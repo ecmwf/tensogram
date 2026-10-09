@@ -53,6 +53,7 @@ uv pip install -e python/tensogram-zarr/
 | `20_scan_validate_layouts.py` | Reader-side symmetry: `scan_file`/`scan_with_options`/`ScanOptions`, `validate_buffer`, `message_layouts`, lazy `objects`/`objects_metadata`, and `open_mmap` |
 | `21_frames_and_message_header.py` | Structural introspection: the `frames()` frame walker and the typed `message_header()`, plus the `aggregate_hash=` / `compression_backend=` encode knobs |
 | `22_xarray_point_cloud.py` | Unstructured points and `chunk_offset` blocks merged by `open_datasets()` |
+| `19_footer_metadata.py` | `set_footer_metadata` — message-level facts learnt while streaming, merged into the footer metadata frame |
 
 For **narrative walk-throughs** with live plots and prose explanations,
 see the companion notebooks under `../jupyter/`.
