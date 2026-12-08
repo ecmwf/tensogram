@@ -28,7 +28,12 @@ EXTRA_DIM_NAMES_KEY = "dim_names"
 # These are read by the backend to shape the Dataset but must not leak into
 # :attr:`xarray.Variable.attrs` or participate in the :mod:`merge` path's
 # hypercube grouping (otherwise hint-like keys could become outer dims).
-STRUCTURAL_META_KEYS: frozenset[str] = frozenset({PER_OBJECT_DIM_NAMES_KEY})
+#: Per-object ``base[i]["chunk_offset"]``: the object is the block of a larger
+#: array that starts at this offset (one integer per axis).  Objects whose
+#: other metadata is equal are joined into that array by ``open_datasets``.
+CHUNK_OFFSET_KEY = "chunk_offset"
+
+STRUCTURAL_META_KEYS: frozenset[str] = frozenset({PER_OBJECT_DIM_NAMES_KEY, CHUNK_OFFSET_KEY})
 
 
 def strip_structural_keys(meta: Mapping[str, Any]) -> dict[str, Any]:
@@ -157,7 +162,8 @@ def resolve_dims_for_axes(
     Priority (highest to lowest):
 
     1. ``user_dim_names`` — explicit caller kwarg.
-    2. Coord size-match — an existing coord dim whose size equals the axis size.
+    2. Coord size-match — an existing coord dim whose size equals the axis size;
+       when several match, the one the per-object hint names for this axis.
     3. Per-object ``base[i]["dim_names"]`` — validated by
        :func:`parse_per_object_dim_names`.
     4. ``_extra_["dim_names"]`` — list or size-to-name dict, parsed by
@@ -187,7 +193,11 @@ def resolve_dims_for_axes(
     for axis, axis_size in enumerate(shape):
         name: str | None = None
         if axis_size in size_to_coord:
-            for cname in size_to_coord[axis_size]:
+            candidates = size_to_coord[axis_size]
+            if per_obj is not None and per_obj[axis] in candidates:
+                # several coords of this size (3 steps of 3 points): take the one the object names
+                candidates = [per_obj[axis], *candidates]
+            for cname in candidates:
                 if cname not in used:
                     name = cname
                     break
@@ -209,6 +219,28 @@ def resolve_dims_for_axes(
         dims.append((name, False))
         used.add(name)
     return dims
+
+
+def coord_dims(canonical: str, ndim: int, obj_meta: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Dimensions of a coordinate object.
+
+    A valid per-object ``dim_names`` hint wins, so coordinates of
+    unstructured points (``latitude`` and ``longitude`` both along
+    ``point``) share one dimension.  Otherwise the coordinate is its own
+    dimension, named after it.
+    """
+    hinted = parse_per_object_dim_names(ndim, obj_meta)
+    if hinted is not None:
+        return tuple(hinted)
+    return (canonical,)
+
+
+def dim_sizes(variables: Mapping[str, Any]) -> dict[str, int]:
+    """Map every dimension used by *variables* (xarray Variables) to its size."""
+    sizes: dict[str, int] = {}
+    for var in variables.values():
+        sizes.update(zip(var.dims, var.shape))
+    return sizes
 
 
 def _resolve_dotted(meta: dict[str, Any], dotted_key: str) -> Any:

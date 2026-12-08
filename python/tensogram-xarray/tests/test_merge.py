@@ -13,6 +13,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
+import tensogram
 import xarray as xr
 from tensogram_xarray.merge import open_datasets
 
@@ -82,6 +84,47 @@ class TestSingleMessageMerge:
         ds = xr.open_dataset(str(simple_tgm), engine="tensogram", merge_objects=True)
         assert "object_0" in ds.data_vars
         np.testing.assert_array_equal(ds["object_0"].values, simple_data)
+
+
+class TestMergeObjectsBackend:
+    """``xr.open_dataset(..., merge_objects=True)`` on a file of several messages."""
+
+    @staticmethod
+    def _steps(path: Path, names=("t", "t", "t"), sizes=(4, 4, 4)) -> str:
+        with tensogram.TensogramFile.create(str(path)) as f:
+            for step, (name, n) in enumerate(zip(names, sizes)):
+                desc = {"type": "ntensor", "shape": [n], "dtype": "float64"}
+                f.append(
+                    {"version": 3, "base": [{"name": name}], "_extra_": {"mars": {"step": step}}},
+                    [(desc, np.full(n, float(step)))],
+                )
+        return str(path)
+
+    def test_all_messages_are_merged(self, tmp_path: Path):
+        ds = xr.open_dataset(
+            self._steps(tmp_path / "f.tgm"), engine="tensogram", merge_objects=True
+        )
+        assert ds["t"].dims == ("mars.step", "dim_0")
+        np.testing.assert_array_equal(ds["t"].values[:, 0], [0.0, 1.0, 2.0])
+
+    def test_drop_variables_applies(self, tmp_path: Path):
+        path = self._steps(tmp_path / "f.tgm", names=("t", "u", "t"))
+        ds = xr.open_dataset(path, engine="tensogram", merge_objects=True, drop_variables=["u"])
+        assert list(ds.data_vars) == ["t"]
+        assert ds._close is not None  # the file handle is still released on close()
+        ds.close()
+
+    def test_xarray_options_apply(self, tmp_path: Path):
+        pytest.importorskip("dask")
+        path = self._steps(tmp_path / "f.tgm")
+        ds = xr.open_dataset(path, engine="tensogram", merge_objects=True, chunks={})
+        assert ds["t"].chunks is not None
+        np.testing.assert_array_equal(ds["t"].values[:, 0], [0.0, 1.0, 2.0])
+
+    def test_several_datasets_raise_instead_of_returning_the_first(self, tmp_path: Path):
+        path = self._steps(tmp_path / "f.tgm", sizes=(4, 4, 5))
+        with pytest.raises(ValueError, match="form 2 Datasets"):
+            xr.open_dataset(path, engine="tensogram", merge_objects=True)
 
 
 class TestHypercubeDataCorrectness:

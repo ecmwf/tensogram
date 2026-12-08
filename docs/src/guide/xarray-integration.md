@@ -342,6 +342,59 @@ with tensogram.TensogramFile.create("multi.tgm") as f:
    so it became an outer dimension.
 5. Each variable has shape `(2, 3, 4)` with a `mars.date` coordinate.
 
+### How the outer dimensions are chosen
+
+Message-level (`_extra_`) and per-object (`base[i]`) metadata are combined
+key by key, and nested maps are flattened to dotted keys (`mars.step`).
+For the objects of one variable:
+
+1. Keys that change together (`mars.step` and a running `coverage` index,
+   say) are one candidate dimension.  It is named after a known axis key
+   (`number`, `step`, `levelist`, `date`, `time`), else a dotted key; the
+   other keys become coordinates on it.
+2. Keys that only label the objects (unique per object, or numbering the
+   combinations of other keys) are axes only when nothing else works.
+3. The fewest candidates whose value combinations each hold exactly one
+   object become the outer dimensions, slowest-varying first.  Other
+   varying keys become coordinates on the dimensions that determine them
+   (`mars.type` on `mars.number`).
+4. If the objects form no complete hypercube, the first is kept with a
+   warning; if their number fills the grid but a combination is missing,
+   `ValueError` is raised.
+
+Selecting a single value on an outer dimension drops that dimension, as in
+numpy.
+
+### Unstructured points
+
+Points without latitude and longitude axes (a polygon cut out of a reduced
+Gaussian grid, say): give the coordinate objects and the fields the same
+`dim_names` hint (`["point"]`), and `latitude` and `longitude` become
+coordinates along `point`.
+
+### Arrays split into blocks (`chunk_offset`)
+
+A writer that bounds its message size can split an array into blocks, in
+one message or several.  Each block carries `base[i]["chunk_offset"]`, the
+index of its first element on every axis.  `open_datasets()` joins blocks
+with otherwise equal metadata into one array, read lazily block by block.
+Blocks that overlap or leave a gap raise `ValueError`; a missing last block
+cannot be detected, as the size is taken from the blocks.  Coordinates may
+be repeated in every message: a copy is read once, other values raise
+`ValueError`.
+
+```python
+for start in range(0, n, block):
+    f.append(
+        {"_extra_": {"mars": {"step": step}},
+         "base": [{"name": "t", "dim_names": ["point"], "chunk_offset": [start]}]},
+        [(desc_for(values[start:start + block]), values[start:start + block])],
+    )
+```
+
+polytope-mars' tensogram output uses both hints, so a feature-extraction
+result opens as one Dataset.
+
 ---
 
 ## Example 5: Heterogeneous File -- Auto-Split
@@ -415,7 +468,7 @@ ds = xr.open_dataset(
 | `dim_names` | `list[str]` | Names for the innermost tensor axes (positional) |
 | `variable_key` | `str` | Dotted path in per-object metadata for variable naming |
 | `message_index` | `int` | Which message to open (default `0`) |
-| `merge_objects` | `bool` | If `True`, calls `open_datasets()` and returns first result |
+| `merge_objects` | `bool` | If `True`, opens all messages with `open_datasets()`; raises `ValueError` when they form several Datasets |
 | `verify_hash` | `bool` | Verify xxh3 hashes during decode |
 | `drop_variables` | `list[str]` | Variables to exclude from the Dataset |
 | `range_threshold` | `float` | Fraction of total elements below which partial reads are used (default `0.5`) |

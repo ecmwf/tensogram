@@ -44,11 +44,44 @@ class ObjectInfo:
 
     @property
     def merged_meta(self) -> dict[str, Any]:
-        """Return common + per-object metadata merged (per-object wins)."""
-        merged: dict[str, Any] = {}
-        merged.update(self.common_meta)
-        merged.update(self.per_object_meta)
-        return merged
+        """Return common + per-object metadata merged (per-object wins).
+
+        Nested maps are merged key by key, so a per-object ``mars`` map such
+        as ``{"param": "167"}`` adds to a message-level ``mars`` map holding
+        ``date`` and ``step`` instead of replacing it.
+        """
+        return deep_merge(self.common_meta, self.per_object_meta)
+
+    @property
+    def flat_meta(self) -> dict[str, Any]:
+        """:attr:`merged_meta` with nested maps flattened to dotted keys (``mars.step``)."""
+        return flatten_meta(self.merged_meta)
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Merge *override* into a copy of *base*, recursing into maps present in both."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def flatten_meta(meta: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Flatten nested maps to dotted keys; lists and scalars are leaves.
+
+    An empty map is kept as a leaf so that its key is not lost.
+    """
+    flat: dict[str, Any] = {}
+    for key, value in meta.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict) and value:
+            flat.update(flatten_meta(value, f"{name}."))
+        else:
+            flat[name] = value
+    return flat
 
 
 @dataclass
@@ -139,14 +172,10 @@ def scan_file(
     with f:
         n_messages = len(f)
         for msg_idx in range(n_messages):
-            if is_remote:
-                result = f.file_decode_descriptors(msg_idx)
-                meta = result["metadata"]
-                descriptors = result["descriptors"]
-            else:
-                raw = f.read_message(msg_idx)
-                meta = tensogram.decode_metadata(raw)
-                _, descriptors = tensogram.decode_descriptors(raw)
+            # Metadata and descriptor frames only: the payloads stay on disk.
+            result = f.file_decode_descriptors(msg_idx)
+            meta = result["metadata"]
+            descriptors = result["descriptors"]
 
             extra = _extra_from_meta(meta)
 

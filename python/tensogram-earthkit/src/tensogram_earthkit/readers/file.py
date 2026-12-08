@@ -134,7 +134,7 @@ class TensogramFileReader(Reader):
     # -- public data-model surface ----------------------------------------------
 
     def to_xarray(self, **kwargs: Any) -> Any:
-        """Return an :class:`xarray.Dataset` via the tensogram-xarray backend."""
+        """Return an :class:`xarray.Dataset` of all messages via the tensogram-xarray backend."""
         import xarray as xr
 
         # Forward storage_options for remote URLs unless the caller
@@ -142,7 +142,10 @@ class TensogramFileReader(Reader):
         if self._is_remote_path and "storage_options" not in kwargs:
             kwargs["storage_options"] = self._storage_options or {}
 
-        # Defer to the backend engine so dim-name / coord logic is single-sourced.
+        # Defer to the backend so dim-name / coord / merge logic is single-sourced.
+        # merge_objects=True opens all messages as one Dataset; without it only
+        # message_index (default 0) is read.  Merge unless a message is asked for.
+        kwargs.setdefault("merge_objects", "message_index" not in kwargs)
         return xr.open_dataset(str(self.path), engine="tensogram", **kwargs)
 
     def to_numpy(self, **kwargs: Any) -> Any:

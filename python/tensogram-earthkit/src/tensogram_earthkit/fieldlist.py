@@ -58,6 +58,9 @@ class TensogramSimpleFieldList(SimpleFieldList):
         if self._tgm_file_path is not None:
             import xarray as xr
 
+            # merge_objects=True opens all messages as one Dataset; without it only
+            # message_index (default 0) is read.  Merge unless a message is asked for.
+            kwargs.setdefault("merge_objects", "message_index" not in kwargs)
             return xr.open_dataset(self._tgm_file_path, engine="tensogram", **kwargs)
         # Fallback — no path available (e.g. built from bytes).
         return super().to_xarray(**kwargs)
