@@ -76,9 +76,12 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
         message_index
             Which message to open when the file contains multiple messages.
         merge_objects
-            If *True*, attempt to merge objects across messages by stacking
-            along metadata dimensions that vary.  When *False* (default),
-            only the single message at *message_index* is opened.
+            If *True*, open all messages with :func:`open_datasets`, which
+            stacks objects along the metadata keys that vary.  The objects
+            must form one Dataset; if they form several (objects of
+            different shapes, say), a :class:`ValueError` names them.  When
+            *False* (default), only the message at *message_index* is
+            opened.
         range_threshold
             Maximum fraction of total array elements (0.0-1.0) for which
             partial ``decode_range()`` is used instead of a full
@@ -131,7 +134,22 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
             )
             if not datasets:
                 return xr.Dataset()
-            return datasets[0]
+            if len(datasets) > 1:
+                sizes = [dict(ds.sizes) for ds in datasets]
+                for ds in datasets:
+                    ds.close()
+                msg = (
+                    f"{file_path}: the objects form {len(datasets)} Datasets ({sizes}), not one; "
+                    "use tensogram_xarray.open_datasets() for all of them, or "
+                    "message_index= for one message"
+                )
+                raise ValueError(msg)
+            (ds,) = datasets
+            if drop_variables:
+                merged = ds
+                ds = merged.drop_vars(list(drop_variables), errors="ignore")
+                ds.set_close(merged.close)  # drop_vars does not keep it
+            return ds
 
         store = TensogramDataStore(
             file_path=file_path,

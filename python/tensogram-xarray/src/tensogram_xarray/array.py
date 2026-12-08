@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import math
+import numbers
 import os
 import threading
 from itertools import product as iterproduct
@@ -404,8 +405,71 @@ class StackedBackendArray(BackendArray):
             out_idx.reverse()
             result[tuple(out_idx)] = inner_data
 
-        # Apply outer slicing to produce correct output shape.
-        return result
+        # Integer keys drop their outer axis, as in numpy's basic indexing.
+        kept = tuple(
+            size
+            for size, k in zip(outer_out_shape, outer_key)
+            if not isinstance(k, numbers.Integral)
+        )
+        return result.reshape(kept + inner_out_shape)
+
+
+class ConcatBackendArray(BackendArray):
+    """Lazy array assembled from blocks that tile it, each a backing array.
+
+    ``parts`` holds ``(offset, array)`` pairs: the block ``array`` covers
+    ``offset[d] : offset[d] + array.shape[d]`` on every axis ``d``.  The
+    blocks must tile ``shape`` exactly (checked by the caller).  A read
+    decodes only the blocks it intersects.
+    """
+
+    def __init__(
+        self, parts: list[tuple[tuple[int, ...], BackendArray]], shape: tuple[int, ...], dtype
+    ):
+        self._parts = parts
+        self.shape = shape
+        self.dtype = dtype
+
+    def __getitem__(self, key: indexing.ExplicitIndexer) -> np.ndarray:
+        return indexing.explicit_indexing_adapter(
+            key,
+            self.shape,
+            indexing.IndexingSupport.BASIC,
+            self._raw_indexing_method,
+        )
+
+    def _raw_indexing_method(self, key: tuple) -> np.ndarray:
+        key = tuple(key) + (slice(None),) * (len(self.shape) - len(key))
+        wanted = [_axis_indices(k, size) for k, size in zip(key, self.shape)]
+        result = np.empty(tuple(len(w) for w in wanted), dtype=self.dtype)
+        # Basic indexing selects evenly spaced indices on every axis; with
+        # them ascending, the ones inside a block are one run, found by
+        # bisection rather than by a scan per block.
+        flips = [w.size > 1 and w[1] < w[0] for w in wanted]
+        ordered = [w[::-1] if f else w for w, f in zip(wanted, flips)]
+        for offset, part in self._parts:
+            local_key: list[slice] = []
+            out_pos: list[slice] = []
+            for w, start, size in zip(ordered, offset, part.shape):
+                lo, hi = np.searchsorted(w, [start, start + size])
+                if lo == hi:
+                    break
+                local = w[lo:hi] - start
+                step = int(local[1] - local[0]) if local.size > 1 else 1
+                local_key.append(slice(int(local[0]), int(local[-1]) + 1, step))
+                out_pos.append(slice(int(lo), int(hi)))
+            else:
+                result[tuple(out_pos)] = part._raw_indexing_method(tuple(local_key))
+        result = result[tuple(slice(None, None, -1) if f else slice(None) for f in flips)]
+        drop = tuple(i for i, k in enumerate(key) if isinstance(k, numbers.Integral))
+        return result.reshape(tuple(n for i, n in enumerate(result.shape) if i not in drop))
+
+
+def _axis_indices(k: Any, size: int) -> np.ndarray:
+    """Indices selected on one axis by a basic indexer element."""
+    if isinstance(k, slice):
+        return np.arange(*k.indices(size))
+    return np.array([int(k) % size])
 
 
 def _expand_key_to_indices(key: tuple, shape: tuple[int, ...]) -> list[list[int]]:
@@ -414,8 +478,8 @@ def _expand_key_to_indices(key: tuple, shape: tuple[int, ...]) -> list[list[int]
     for k, size in zip(key, shape):
         if isinstance(k, slice):
             result.append(list(range(*k.indices(size))))
-        elif isinstance(k, int):
-            result.append([k])
+        elif isinstance(k, numbers.Integral):
+            result.append([int(k) % size])
         else:
             result.append(list(range(size)))
     return result

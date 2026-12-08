@@ -11,6 +11,41 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   metadata, the index and the descriptors, like the remote backend.
   Messages without an index or with preceder frames are still read whole.
 
+### Changed — tensogram-xarray (results differ from 0.24.0)
+
+- Nested metadata maps become dotted names (`mars.step`), in dimensions
+  and attributes.
+- Coordinates follow the `dim_names` hint, also in `xr.open_dataset`:
+  point coordinates lie along `point`, not along a `latitude` dimension.
+- Objects with different names are separate variables, not stacked into
+  one along `name` or `param`.
+- Outer dimensions are ordered as they vary in the file, slowest first,
+  not alphabetically.  Known axis keys (`number`, `step`, `levelist`,
+  `date`, `time`) name a dimension before other keys that change with them.
+
+### Fixed — tensogram-xarray
+
+- Objects whose varying keys change together (an index and its label)
+  were all dropped but one, often without a warning; such keys now form
+  one dimension.  Objects that form no hypercube keep the first object,
+  always with a warning.
+- Selecting one value on a stacked dimension kept the axis.
+- Of several coordinates with the size of an axis, the first one found
+  was taken; the `dim_names` hint now decides.
+- A coordinate repeated in several messages with other values was
+  replaced by the first one; this now raises `ValueError`.
+- `merge_objects=True` ignored `drop_variables` and returned only the
+  first of several Datasets; it now applies `drop_variables` and raises.
+- Opening a local file read every message, and every lazy read opened the
+  file again (scanning all messages).  Opening now reads only metadata and
+  descriptors, and one file handle is shared.
+
+### Added — tensogram-xarray
+
+- `base[i]["chunk_offset"]`: blocks of one array, in one message or
+  several, are joined and read lazily.  Blocks that overlap or leave a gap
+  raise `ValueError`.
+
 ## [0.24.0] - 2026-07-23
 
 ### Added — symmetric metadata access across every binding

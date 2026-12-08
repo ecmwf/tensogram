@@ -30,6 +30,8 @@ from tensogram_xarray.array import TensogramBackendArray, _supports_range_decode
 from tensogram_xarray.coords import detect_coords
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
+    coord_dims,
+    dim_sizes,
     resolve_dims_for_axes,
     resolve_variable_name,
     strip_structural_keys,
@@ -240,16 +242,9 @@ class TensogramDataStore:
         return tensogram.TensogramFile.open(self.file_path)
 
     def _read_metadata(self) -> tuple[Any, list]:
-        import tensogram
-
-        if self._is_remote:
-            result = self._file.file_decode_descriptors(self.msg_index)
-            return result["metadata"], result["descriptors"]
-
-        raw = self._file.read_message(self.msg_index)
-        meta = tensogram.decode_metadata(raw)
-        _, descriptors = tensogram.decode_descriptors(raw)
-        return meta, descriptors
+        # Metadata and descriptor frames only: the payloads stay on disk.
+        result = self._file.file_decode_descriptors(self.msg_index)
+        return result["metadata"], result["descriptors"]
 
     def _get_common_meta(self) -> dict[str, Any]:
         """Extract message-level metadata for Dataset attributes.
@@ -355,10 +350,12 @@ class TensogramDataStore:
             lazy_data = indexing.LazilyIndexedArray(backend_array)
 
             coord_vars[dim_name] = xr.Variable(
-                (dim_name,), lazy_data, strip_structural_keys(obj_metas[ci])
+                coord_dims(dim_name, len(shape), obj_metas[ci]),
+                lazy_data,
+                strip_structural_keys(obj_metas[ci]),
             )
 
-        coord_dim_sizes = {name: var.shape[0] for name, var in coord_vars.items()}
+        coord_dim_sizes = dim_sizes(coord_vars)
 
         plans: list[_DataVarPlan] = []
         for vi in var_indices:

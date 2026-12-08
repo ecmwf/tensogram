@@ -1,0 +1,333 @@
+# (C) Copyright 2026- ECMWF and individual contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation nor
+# does it submit to any jurisdiction.
+
+"""How ``open_datasets`` stacks the objects of a variable, and joins chunked arrays.
+
+The last part builds files the way a feature-extraction producer does (one
+message per (member, step) coverage, lat/lon repeated, fields split into
+blocks) and checks the user-facing result.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import numpy as np
+import pytest
+import tensogram
+import xarray as xr
+from tensogram_xarray import open_datasets
+
+
+def _message(objects, extra=None, compression="none"):
+    """One message from ``[(base_entry, array), ...]``."""
+    meta = {"version": 3, "base": [b for b, _ in objects], "_extra_": dict(extra or {})}
+    payload = []
+    for _, a in objects:
+        desc = {"type": "ntensor", "shape": list(a.shape), "dtype": str(a.dtype)}
+        if compression != "none":
+            desc["compression"] = compression
+        payload.append((desc, np.ascontiguousarray(a)))
+    return tensogram.encode(meta, payload)
+
+
+def _write(path: Path, *messages: bytes) -> str:
+    path.write_bytes(b"".join(messages))
+    return str(path)
+
+
+def _one(path: str) -> xr.Dataset:
+    datasets = open_datasets(path)
+    assert len(datasets) == 1, [dict(d.sizes) for d in datasets]
+    return datasets[0]
+
+
+class TestOuterDimensions:
+    def test_scalar_selection_drops_the_outer_dim(self, tmp_path: Path):
+        msgs = [_message([({"name": "v", "step": s}, np.full(3, float(s)))]) for s in (0, 6, 12)]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        sel = ds["v"].sel(step=6)
+        assert sel.shape == sel.values.shape == (3,)
+        np.testing.assert_array_equal(sel.values, [6, 6, 6])
+        assert ds["v"].isel(step=-1).values.shape == (3,)
+
+    def test_nested_extra_and_base_maps_are_merged(self, tmp_path: Path):
+        """``mars`` in ``_extra_`` and in ``base[i]`` both count: ``mars.step`` stacks."""
+        msgs = [
+            _message(
+                [({"name": "v", "mars": {"param": "167"}}, np.full(3, float(s)))],
+                extra={"mars": {"step": s}},
+            )
+            for s in (0, 6, 12)
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["v"].dims == ("mars.step", "dim_0")
+        assert list(ds["mars.step"].values) == [0, 6, 12]
+        assert ds["v"].attrs["mars.param"] == "167"
+
+    def test_keys_changing_together_are_one_dim(self, tmp_path: Path):
+        """An index, a namespaced key and a list label vary together: one dim, the rest coords."""
+        msgs = [
+            _message(
+                [({"name": "v"}, np.full(3, float(s)))],
+                extra={"coverage": i, "mars": {"step": s}, "times": [f"t{s}"]},
+            )
+            for i, s in enumerate((0, 6, 12))
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["v"].dims == ("mars.step", "dim_0")
+        assert list(ds["coverage"].values) == [0, 1, 2]
+        assert ds["coverage"].dims == ("mars.step",)
+        assert list(ds["times"].values) == [["t0"], ["t6"], ["t12"]]
+        np.testing.assert_array_equal(ds["v"].sel({"mars.step": 12}).values, [12, 12, 12])
+
+    def test_running_index_is_a_label_not_an_axis(self, tmp_path: Path):
+        """``coverage`` numbers (member, step) pairs; the axes are member and step."""
+        msgs, i = [], 0
+        for number in (0, 1, 2):
+            for step in (0, 6):
+                extra = {
+                    "coverage": i,
+                    "mars": {"number": number, "step": step, "type": "pf" if number else "cf"},
+                }
+                msgs.append(
+                    _message([({"name": "v"}, np.full(2, 10.0 * number + step))], extra=extra)
+                )
+                i += 1
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["v"].dims == ("mars.number", "mars.step", "dim_0")
+        assert ds["coverage"].dims == ("mars.number", "mars.step")
+        assert ds["mars.type"].dims == ("mars.number",)
+        assert list(ds["mars.type"].values) == ["cf", "pf", "pf"]
+        np.testing.assert_array_equal(
+            ds["v"].sel({"mars.number": 2, "mars.step": 6}).values, [26, 26]
+        )
+
+    def test_incomplete_grid_keeps_the_first_object_with_a_warning(self, tmp_path: Path, caplog):
+        combos = [("d1", "L1"), ("d1", "L2"), ("d2", "L1")]
+        msgs = [
+            _message([({"name": "v", "date": d, "lev": lv}, np.full(2, float(i)))])
+            for i, (d, lv) in enumerate(combos)
+        ]
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["v"].dims == ("dim_0",)
+        np.testing.assert_array_equal(ds["v"].values, [0, 0])
+        assert any("cannot form a hypercube" in r.message for r in caplog.records)
+
+    def test_axis_keys_name_the_dimension(self, tmp_path: Path):
+        """A control and one perturbed member: type and number change together."""
+        msgs = [
+            _message(
+                [({"name": "v"}, np.full(2, float(number * 10 + step)))],
+                extra={
+                    "mars": {"type": "cf" if number == 0 else "pf", "number": number, "step": step}
+                },
+            )
+            for number in (0, 1)
+            for step in (0, 6)
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["v"].dims == ("mars.number", "mars.step", "dim_0")
+        assert ds["mars.type"].dims == ("mars.number",)
+        assert float(ds["v"].sel({"mars.number": 1, "mars.step": 6})[0]) == 16.0
+
+
+class TestChunkOffset:
+    @pytest.mark.parametrize("compression", ["none", "zstd"])
+    def test_blocks_across_messages_are_joined(self, tmp_path: Path, compression):
+        full = np.arange(10.0)
+        msgs = [
+            _message(
+                [({"name": "v", "chunk_offset": [start]}, full[start : start + 4])],
+                compression=compression,
+            )
+            for start in (8, 0, 4)  # out of order on purpose
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["v"].shape == (10,)
+        assert "chunk_offset" not in ds["v"].attrs
+        np.testing.assert_array_equal(ds["v"].values, full)
+        np.testing.assert_array_equal(ds["v"][3:9:2].values, full[3:9:2])
+        assert float(ds["v"][-1]) == 9.0
+
+    def test_2d_blocks_are_joined(self, tmp_path: Path):
+        full = np.arange(4 * 6.0).reshape(4, 6)
+        blocks = [((r, c), full[r : r + 2, c : c + 3]) for r in (0, 2) for c in (0, 3)]
+        msg = _message([({"name": "v", "chunk_offset": list(off)}, b) for off, b in blocks])
+        ds = _one(_write(tmp_path / "f.tgm", msg))
+        np.testing.assert_array_equal(ds["v"].values, full)
+        np.testing.assert_array_equal(ds["v"][1:3, 2:5].values, full[1:3, 2:5])
+        np.testing.assert_array_equal(ds["v"][3, :].values, full[3, :])
+
+    def test_blocks_that_do_not_tile_raise(self, tmp_path: Path):
+        msgs = [
+            _message([({"name": "v", "chunk_offset": [start]}, np.ones(4))]) for start in (0, 2)
+        ]
+        with pytest.raises(ValueError, match="do not tile"):
+            _one(_write(tmp_path / "f.tgm", *msgs))
+
+    def test_staggered_2d_blocks_are_joined(self, tmp_path: Path):
+        """Rows of blocks with edges at different columns (bricks)."""
+        full = np.arange(4 * 6.0).reshape(4, 6)
+        cuts = {0: (0, 2, 6), 1: (0, 4, 6), 2: (0, 3, 6), 3: (0, 1, 6)}
+        blocks = [
+            ((r, a), full[r : r + 1, a:b]) for r, c in cuts.items() for a, b in zip(c, c[1:])
+        ]
+        msg = _message([({"name": "v", "chunk_offset": list(off)}, b) for off, b in blocks])
+        ds = _one(_write(tmp_path / "f.tgm", msg))
+        np.testing.assert_array_equal(ds["v"].values, full)
+        np.testing.assert_array_equal(ds["v"][::-1, 4:0:-2].values, full[::-1, 4:0:-2])
+
+    def test_overlapping_2d_blocks_raise(self, tmp_path: Path):
+        full = np.arange(4 * 6.0).reshape(4, 6)
+        blocks = [((0, 0), full[:2, :4]), ((0, 3), full[:2, 3:]), ((2, 0), full[2:, :])]
+        msg = _message([({"name": "v", "chunk_offset": list(off)}, b) for off, b in blocks])
+        with pytest.raises(ValueError, match="do not tile"):
+            _one(_write(tmp_path / "f.tgm", msg))
+
+    def test_coordinates_that_differ_between_messages_raise(self, tmp_path: Path):
+        """Each message repeats its latitude; the second one has other values."""
+        msgs = [
+            _message(
+                [
+                    ({"name": "latitude", "dim_names": ["point"]}, lat),
+                    ({"name": "t", "dim_names": ["point"]}, np.full(3, float(step))),
+                ],
+                extra={"mars": {"step": step}},
+            )
+            for step, lat in ((0, np.array([46.0, 47.0, 48.0])), (6, np.array([50.0, 51.0, 52.0])))
+        ]
+        with pytest.raises(ValueError, match="'latitude' has other values"):
+            open_datasets(_write(tmp_path / "f.tgm", *msgs))
+
+    def test_repeated_coordinates_are_read_once(self, tmp_path: Path):
+        lat = np.array([46.0, 47.0, 48.0])
+        msgs = [
+            _message(
+                [
+                    ({"name": "latitude", "dim_names": ["point"]}, lat),
+                    ({"name": "t", "dim_names": ["point"]}, np.full(3, float(step))),
+                ],
+                extra={"mars": {"step": step}},
+            )
+            for step in (0, 6)
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["t"].dims == ("mars.step", "point")
+        np.testing.assert_array_equal(ds["latitude"].values, lat)
+
+
+class TestUnstructuredPoints:
+    def _points(self):
+        lat = np.array([46.0, 46.5, 47.0])
+        lon = np.array([7.0, 8.5, 6.0])
+        return lat, lon
+
+    def test_single_message_coords_share_the_point_dim(self, tmp_path: Path):
+        lat, lon = self._points()
+        hint = {"dim_names": ["point"]}
+        msg = _message(
+            [
+                ({"name": "latitude", **hint}, lat),
+                ({"name": "longitude", **hint}, lon),
+                ({"name": "t", **hint}, lat * 2),
+            ]
+        )
+        ds = xr.open_dataset(_write(tmp_path / "f.tgm", msg), engine="tensogram")
+        assert ds["t"].dims == ds["latitude"].dims == ds["longitude"].dims == ("point",)
+        np.testing.assert_array_equal(ds["longitude"].values, lon)
+
+    def test_merged_coords_share_the_point_dim(self, tmp_path: Path):
+        lat, lon = self._points()
+        hint = {"dim_names": ["point"]}
+        msgs = [
+            _message(
+                [
+                    ({"name": "latitude", **hint}, lat),
+                    ({"name": "longitude", **hint}, lon),
+                    ({"name": "t", **hint}, lat + s),
+                ],
+                extra={"mars": {"step": s}},
+            )
+            for s in (0, 1)
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["t"].dims == ("mars.step", "point")
+        assert ds["latitude"].dims == ds["longitude"].dims == ("point",)
+
+
+class TestFeatureExtractionLayout:
+    """Files shaped like polytope-mars' ``format: tensogram`` output."""
+
+    N = 10
+    BLOCK = 4  # values per object: every field is split in three blocks
+
+    def _write_stream(self, path: Path, numbers=(0, 1), steps=(0, 3), levels=(500, 850)):
+        rng = np.random.default_rng(0)
+        lat = np.sort(rng.uniform(45, 48, self.N))
+        lon = rng.uniform(5, 11, self.N)
+        common = {"schema": "polytope-feature-extraction", "domain_type": "MultiPoint"}
+        msgs = [_message([], extra={**common, "parameters": [{"id": "130", "shortname": "t"}]})]
+        truth, coverage = {}, 0
+        for number in numbers:
+            for step in steps:
+                extra = {
+                    **common,
+                    "coverage": coverage,
+                    "mars": {"class": "od", "number": number, "step": step},
+                    "time_values": [f"2026-01-01T{step:02d}:00:00Z"],
+                    "levels": list(levels),
+                    "n_points": self.N,
+                }
+                objects = []
+                arrays = [("latitude", None, lat), ("longitude", None, lon)]
+                for level in levels:
+                    v = rng.normal(280, 5, self.N)
+                    truth[(number, step, level)] = v
+                    arrays.append(("t", level, v))
+                for name, level, values in arrays:
+                    for start in range(0, self.N, self.BLOCK):
+                        base = {"name": name, "dim_names": ["point"], "chunk_offset": [start]}
+                        if level is not None:
+                            base["mars"] = {"param": "130", "levelist": level}
+                        objects.append((base, values[start : start + self.BLOCK]))
+                # one message per block, as a producer bounding its message size writes
+                msgs += [_message([o], extra=extra) for o in objects]
+                coverage += 1
+        msgs.append(_message([], extra={**common, "end_of_stream": True}))
+        return _write(path, *msgs), lat, lon, truth
+
+    def test_opens_as_one_hypercube_on_points(self, tmp_path: Path):
+        path, lat, lon, truth = self._write_stream(tmp_path / "fe.tgm")
+        ds = _one(path)
+        assert ds["t"].dims == ("mars.number", "mars.step", "mars.levelist", "point")
+        assert ds["t"].shape == (2, 2, 2, self.N)
+        assert ds["latitude"].dims == ds["longitude"].dims == ("point",)
+        np.testing.assert_array_equal(ds["latitude"].values, lat)
+        np.testing.assert_array_equal(ds["longitude"].values, lon)
+        for (number, step, level), values in truth.items():
+            got = (
+                ds["t"]
+                .sel({"mars.number": number, "mars.step": step, "mars.levelist": level})
+                .values
+            )
+            np.testing.assert_array_equal(got, values)
+        assert ds["coverage"].dims == ("mars.number", "mars.step")
+        assert ds["time_values"].dims == ("mars.step",)
+
+    def test_a_point_slice_reads_across_blocks(self, tmp_path: Path):
+        path, _, _, truth = self._write_stream(tmp_path / "fe.tgm")
+        ds = _one(path)
+        got = (
+            ds["t"]
+            .isel({"mars.number": 1, "mars.step": 0, "mars.levelist": 1, "point": slice(3, 9)})
+            .values
+        )
+        np.testing.assert_array_equal(got, truth[(1, 0, 850)][3:9])

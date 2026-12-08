@@ -20,6 +20,7 @@ import logging
 from pathlib import Path
 
 import numpy as np
+import pytest
 import tensogram
 import xarray as xr
 from tensogram_xarray.mapping import resolve_variable_name
@@ -901,6 +902,99 @@ class TestPerObjectDimNames:
 
         ds = xr.open_dataset(path, engine="tensogram")
         assert ds["field"].dims == ("latitude", "col")
+
+    def test_hint_picks_among_coords_of_the_same_size(self, tmp_path: Path):
+        """Two coords of one size (3 steps of 3 points): each axis takes the one its hint names."""
+        path = str(tmp_path / "same_size_coords.tgm")
+        lat = np.linspace(46, 47, 3, dtype=np.float64)
+        step = np.array([0.0, 1.0, 2.0])
+        data = np.arange(9, dtype=np.float32).reshape(3, 3)
+        meta = {
+            "version": 3,
+            "base": [
+                {"name": "latitude", "dim_names": ["point"]},
+                {"name": "step", "dim_names": ["step"]},
+                {"name": "field", "dim_names": ["step", "point"]},
+            ],
+        }
+        with tensogram.TensogramFile.create(path) as f:
+            f.append(
+                meta,
+                [
+                    (_desc([3], dtype="float64"), lat),
+                    (_desc([3], dtype="float64"), step),
+                    (_desc([3, 3]), data),
+                ],
+            )
+
+        ds = xr.open_dataset(path, engine="tensogram")
+        assert ds["field"].dims == ("step", "point")
+        np.testing.assert_array_equal(ds["field"].sel(step=2.0).values, data[2])
+
+    def test_repeated_coordinate_blocks_are_one_coordinate(self, tmp_path: Path):
+        """Each message repeats the coordinates at offset 0, values are split along the step."""
+        path = str(tmp_path / "repeated_coords.tgm")
+        lat = np.linspace(46, 47, 4, dtype=np.float64)
+        with tensogram.TensogramFile.create(path) as f:
+            for start, steps in ((0, [0.0, 1.0]), (2, [2.0])):
+                values = np.array(
+                    [[s * 10 + i for i in range(4)] for s in steps], dtype=np.float32
+                )
+                meta = {
+                    "version": 3,
+                    "base": [
+                        {"name": "latitude", "dim_names": ["point"], "chunk_offset": [0]},
+                        {"name": "step", "dim_names": ["step"], "chunk_offset": [start]},
+                        {
+                            "name": "field",
+                            "dim_names": ["step", "point"],
+                            "chunk_offset": [start, 0],
+                        },
+                    ],
+                }
+                f.append(
+                    meta,
+                    [
+                        (_desc([4], dtype="float64"), lat),
+                        (_desc([len(steps)], dtype="float64"), np.asarray(steps)),
+                        (_desc([len(steps), 4]), values),
+                    ],
+                )
+
+        (ds,) = open_datasets(path)
+        assert dict(ds.sizes) == {"step": 3, "point": 4}
+        assert list(ds["step"].values) == [0.0, 1.0, 2.0]
+        np.testing.assert_array_equal(ds["field"].sel(step=2.0).values, [20, 21, 22, 23])
+
+    def test_repeated_coordinate_blocks_with_other_values_raise(self, tmp_path: Path):
+        """Two messages give different latitudes at offset 0: not a copy, so opening fails."""
+        path = str(tmp_path / "conflicting_coords.tgm")
+        with tensogram.TensogramFile.create(path) as f:
+            for start, lat0 in ((0, 46.0), (1, 50.0)):
+                lat = np.linspace(lat0, lat0 + 1, 4, dtype=np.float64)
+                meta = {
+                    "version": 3,
+                    "base": [
+                        {"name": "latitude", "dim_names": ["point"], "chunk_offset": [0]},
+                        {"name": "step", "dim_names": ["step"], "chunk_offset": [start]},
+                        {
+                            "name": "field",
+                            "dim_names": ["step", "point"],
+                            "chunk_offset": [start, 0],
+                        },
+                    ],
+                }
+                f.append(
+                    meta,
+                    [
+                        (_desc([4], dtype="float64"), lat),
+                        (_desc([1], dtype="float64"), np.asarray([float(start)])),
+                        (_desc([1, 4]), np.ones((1, 4), dtype=np.float32)),
+                    ],
+                )
+
+        with pytest.raises(ValueError, match="do not tile"):
+            open_datasets(path)
 
     def test_per_object_overrides_extra_hint(self, tmp_path: Path):
         """Per-object hint outranks the message-level ``_extra_`` hint."""
