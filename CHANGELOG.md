@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed — tensogram
+
+- `TensogramFile::decode_descriptors` on a local file reads only the
+  metadata, the index and the descriptors, like the remote backend.
+  Messages without an index or with preceder frames are still read whole.
+
 ## [0.24.0] - 2026-07-23
 
 ### Added — symmetric metadata access across every binding

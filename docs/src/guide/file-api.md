@@ -84,6 +84,17 @@ println!("shape: {:?}, dtype: {}", desc.shape, desc.dtype);
 
 Both are O(1) after the initial scan: they seek to the stored offset and read `length` bytes.
 
+## Reading Metadata and Descriptors
+
+```rust
+let (meta, descriptors) = file.decode_descriptors(3)?;
+for desc in &descriptors {
+    println!("shape: {:?}, dtype: {}", desc.shape, desc.dtype);
+}
+```
+
+`decode_descriptors` reads the metadata and index frames and the CBOR descriptor of each data object frame, not the payloads, so its cost does not grow with the size of the objects. Messages without an index frame (e.g. a message without objects) or with preceder metadata frames are read whole.
+
 ## Iterating Over All Messages
 
 ```rust

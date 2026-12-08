@@ -15,7 +15,98 @@ use crate::decode::{self, DecodeOptions};
 use crate::encode::{self, EncodeOptions};
 use crate::error::{Result, TensogramError};
 use crate::framing;
-use crate::types::{DataObjectDescriptor, DecodedObject, GlobalMetadata};
+use crate::metadata;
+use crate::types::{DataObjectDescriptor, DecodedObject, GlobalMetadata, IndexFrame};
+use crate::wire::{
+    self, DATA_OBJECT_FOOTER_SIZE, DataObjectFlags, FRAME_COMMON_FOOTER_SIZE, FRAME_END,
+    FRAME_HEADER_SIZE, FRAME_MAGIC, FrameHeader, FrameType, MessageFlags, POSTAMBLE_SIZE,
+    PREAMBLE_SIZE, Postamble, Preamble,
+};
+
+fn to_usize(v: u64) -> Result<usize> {
+    usize::try_from(v).map_err(|_| TensogramError::Framing(format!("{v} overflows usize")))
+}
+
+fn align8(v: u64) -> u64 {
+    (v + 7) & !7
+}
+
+type ReadAt<'a> = Box<dyn FnMut(u64, usize) -> Result<Vec<u8>> + 'a>;
+
+/// The metadata and index frames of a header or footer region.
+struct RegionFrames {
+    meta: Option<GlobalMetadata>,
+    index: Option<IndexFrame>,
+    /// End of the last frame of the region, before padding.
+    end: u64,
+}
+
+/// Walk the header frames (`header_region`) or the footer frames of a
+/// message from `pos`, until the first frame of another kind or `end`.
+/// Parses the metadata and index frames when `parse` is set.
+///
+/// Returns `None` when the frames are not as expected.
+fn walk_frames(
+    read_at: &mut ReadAt<'_>,
+    msg_off: u64,
+    mut pos: u64,
+    end: u64,
+    header_region: bool,
+    parse: bool,
+) -> Result<Option<RegionFrames>> {
+    let (mut meta, mut index, mut last_end) = (None, None, pos);
+    while pos + FRAME_HEADER_SIZE as u64 <= end {
+        let fh_bytes = read_at(msg_off + pos, FRAME_HEADER_SIZE)?;
+        if &fh_bytes[..FRAME_MAGIC.len()] != FRAME_MAGIC {
+            return Ok(None);
+        }
+        let fh = FrameHeader::read_from(&fh_bytes)?;
+        let in_region = if header_region {
+            matches!(
+                fh.frame_type,
+                FrameType::HeaderMetadata | FrameType::HeaderIndex | FrameType::HeaderHash
+            )
+        } else {
+            matches!(
+                fh.frame_type,
+                FrameType::FooterMetadata | FrameType::FooterIndex | FrameType::FooterHash
+            )
+        };
+        if !in_region {
+            break;
+        }
+        let total = fh.total_length;
+        if total < (FRAME_HEADER_SIZE + FRAME_COMMON_FOOTER_SIZE) as u64
+            || pos
+                .checked_add(total)
+                .is_none_or(|frame_end| frame_end > end)
+        {
+            return Ok(None);
+        }
+        let wanted = !matches!(fh.frame_type, FrameType::HeaderHash | FrameType::FooterHash);
+        if parse && wanted {
+            let frame = read_at(msg_off + pos, to_usize(total)?)?;
+            if &frame[frame.len() - FRAME_END.len()..] != FRAME_END {
+                return Ok(None);
+            }
+            let body = &frame[FRAME_HEADER_SIZE..frame.len() - FRAME_COMMON_FOOTER_SIZE];
+            match fh.frame_type {
+                FrameType::HeaderMetadata | FrameType::FooterMetadata => {
+                    meta = Some(metadata::cbor_to_global_metadata(body)?);
+                }
+                _ => index = Some(metadata::cbor_to_index(body)?),
+            }
+        }
+        // Frames start on 8-byte boundaries.
+        last_end = pos + total;
+        pos = align8(last_end);
+    }
+    Ok(Some(RegionFrames {
+        meta,
+        index,
+        end: last_end,
+    }))
+}
 
 // ── Public layout shape ─────────────────────────────────────────────────────
 
@@ -415,6 +506,12 @@ impl TensogramFile {
         }
     }
 
+    /// Global metadata and the descriptor of every object of message
+    /// `msg_idx`, without decoding the payloads.
+    ///
+    /// Remote and local files read only the metadata and index frames and
+    /// the descriptor of each data object frame.  Local messages without
+    /// an index frame or with preceder metadata frames are read whole.
     pub fn decode_descriptors(
         &self,
         msg_idx: usize,
@@ -423,10 +520,175 @@ impl TensogramFile {
             #[cfg(feature = "remote")]
             Backend::Remote(remote) => remote.read_descriptors(msg_idx),
             _ => {
+                // Read the metadata, the index and each descriptor, not the
+                // payloads.  Anything this path does not handle, including a
+                // malformed message, goes through the full decode below, so
+                // results and errors stay those of `decode::decode_descriptors`.
+                if let Ok(Some(found)) = self.read_local_descriptors(msg_idx) {
+                    return Ok(found);
+                }
                 let msg = self.read_message(msg_idx)?;
                 decode::decode_descriptors(&msg)
             }
         }
+    }
+
+    /// Global metadata and descriptors of a local message, read from its
+    /// metadata and index frames and from the descriptor of each data
+    /// object frame.
+    ///
+    /// Returns `Ok(None)` for layouts it leaves to the full decode: no
+    /// index (e.g. a message without objects), preceder frames, or
+    /// anything unexpected in the frames it reads.
+    fn read_local_descriptors(
+        &self,
+        msg_idx: usize,
+    ) -> Result<Option<(GlobalMetadata, Vec<DataObjectDescriptor>)>> {
+        self.ensure_scanned()?;
+        let (msg_off, msg_len) = self.checked_offsets(msg_idx)?;
+        let (msg_off, msg_len) = (msg_off as u64, msg_len as u64);
+        // First byte of the postamble, relative to the message start.
+        let Some(body_end) = msg_len.checked_sub(POSTAMBLE_SIZE as u64) else {
+            return Ok(None);
+        };
+        if body_end < PREAMBLE_SIZE as u64 {
+            return Ok(None);
+        }
+        let mut read_at = self.local_reader()?;
+
+        let flags = Preamble::read_from(&read_at(msg_off, PREAMBLE_SIZE)?)?.flags;
+        // `decode_message` keeps the last metadata frame it meets, so with
+        // metadata in both places (streamed messages) the footer's counts.
+        let footer =
+            flags.has(MessageFlags::FOOTER_METADATA) && flags.has(MessageFlags::FOOTER_INDEX);
+        let header = !flags.has(MessageFlags::FOOTER_METADATA)
+            && flags.has(MessageFlags::HEADER_METADATA)
+            && flags.has(MessageFlags::HEADER_INDEX);
+        if !(header || footer) {
+            return Ok(None);
+        }
+
+        // Header frames; the data object frames follow them.
+        let Some(mut region) = walk_frames(
+            &mut read_at,
+            msg_off,
+            PREAMBLE_SIZE as u64,
+            body_end,
+            true,
+            header,
+        )?
+        else {
+            return Ok(None);
+        };
+        let data_start = region.end;
+        if footer {
+            let pa = Postamble::read_from(&read_at(msg_off + body_end, POSTAMBLE_SIZE)?)?;
+            if pa.first_footer_offset < data_start || pa.first_footer_offset >= body_end {
+                return Ok(None);
+            }
+            let Some(footer_region) = walk_frames(
+                &mut read_at,
+                msg_off,
+                pa.first_footer_offset,
+                body_end,
+                false,
+                true,
+            )?
+            else {
+                return Ok(None);
+            };
+            region = footer_region;
+        }
+        let (Some(mut meta), Some(index)) = (region.meta, region.index) else {
+            return Ok(None);
+        };
+
+        let n = index.offsets.len();
+        if index.lengths.len() != n || meta.base.len() > n {
+            return Ok(None);
+        }
+        let min_frame = (FRAME_HEADER_SIZE + DATA_OBJECT_FOOTER_SIZE) as u64;
+        let mut descriptors = Vec::with_capacity(n);
+        // End of the previous frame.  Anything between it and the next data
+        // object frame other than alignment padding, such as a preceder
+        // metadata frame (whose keys `decode_message` merges into `base`),
+        // sends the message to the full decode.
+        let mut prev_end = data_start;
+        for (&off, &len) in index.offsets.iter().zip(&index.lengths) {
+            if off < prev_end
+                || off - prev_end >= 8
+                || len < min_frame
+                || off.checked_add(len).is_none_or(|end| end > body_end)
+            {
+                return Ok(None);
+            }
+            let start = msg_off + off;
+            let fh = FrameHeader::read_from(&read_at(start, FRAME_HEADER_SIZE)?)?;
+            let total = fh.total_length;
+            if !fh.frame_type.is_data_object() || total < min_frame || total > len {
+                return Ok(None);
+            }
+            prev_end = off + total;
+            let cbor_end = total - DATA_OBJECT_FOOTER_SIZE as u64;
+            let footer = read_at(start + cbor_end, DATA_OBJECT_FOOTER_SIZE)?;
+            if &footer[DATA_OBJECT_FOOTER_SIZE - FRAME_END.len()..] != FRAME_END {
+                return Ok(None);
+            }
+            // v3 data-object footer: [cbor_offset u64][hash u64][ENDF 4]
+            let cbor_offset = wire::read_u64_be(&footer, 0);
+            let desc = if fh.flags & DataObjectFlags::CBOR_AFTER_PAYLOAD != 0
+                && cbor_offset >= FRAME_HEADER_SIZE as u64
+                && cbor_offset < cbor_end
+            {
+                let cbor = read_at(start + cbor_offset, to_usize(cbor_end - cbor_offset)?)?;
+                metadata::cbor_to_object_descriptor(&cbor)?
+            } else {
+                // Descriptor before the payload: its length is only known
+                // by parsing it, so read the frame.
+                let frame = read_at(start, to_usize(total)?)?;
+                framing::decode_data_object_frame(&frame)?.0
+            };
+            descriptors.push(desc);
+        }
+        // As in `framing::decode_message`: one base entry per object.
+        meta.base.resize_with(n, Default::default);
+        Ok(Some((meta, descriptors)))
+    }
+
+    /// A function that reads `len` bytes at an absolute offset of the local file.
+    fn local_reader(&self) -> Result<ReadAt<'_>> {
+        #[cfg(feature = "mmap")]
+        if let Backend::Local {
+            mmap: Some(mmap), ..
+        } = &self.backend
+        {
+            let data: &[u8] = &mmap[..];
+            return Ok(Box::new(move |off, len| {
+                let start = to_usize(off)?;
+                let end = start
+                    .checked_add(len)
+                    .filter(|&end| end <= data.len())
+                    .ok_or_else(|| {
+                        TensogramError::Framing(format!(
+                            "read of {len} bytes at offset {off} past the end of the file"
+                        ))
+                    })?;
+                Ok(data[start..end].to_vec())
+            }));
+        }
+        let path = self.local_path()?;
+        let mut file = fs::File::open(path).map_err(|e| {
+            TensogramError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path.display()),
+            ))
+        })?;
+        Ok(Box::new(move |off, len| {
+            file.seek(SeekFrom::Start(off))?;
+            let mut buf = vec![0u8; len];
+            file.read_exact(&mut buf)?;
+            Ok(buf)
+        }))
     }
 
     pub fn decode_object(
@@ -2546,6 +2808,149 @@ mod tests {
             .decode_message_async(0, &DecodeOptions::default())
             .await?;
         assert_eq!(objs[0].1, data);
+        Ok(())
+    }
+
+    // ── Local descriptor reads (metadata, index and descriptors only) ──
+
+    fn text(v: &str) -> ciborium::Value {
+        ciborium::Value::Text(v.to_string())
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+    }
+
+    /// A file of: a message without objects, a buffered message with three
+    /// objects (one with a NaN mask), a streamed message and a streamed
+    /// message with a preceder frame.
+    fn write_descriptor_cases(path: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut bytes = Vec::new();
+
+        let mut header = make_global_meta();
+        header.extra.insert("kind".to_string(), text("header"));
+        bytes.extend(encode::encode(&header, &[], &EncodeOptions::default())?);
+
+        let mut meta = make_global_meta();
+        meta.extra
+            .insert("step".to_string(), ciborium::Value::Integer(6.into()));
+        meta.base = ["t", "u", "v"]
+            .iter()
+            .map(|n| BTreeMap::from([("name".to_string(), text(n))]))
+            .collect();
+        let d0 = make_descriptor(vec![4]);
+        let d1 = make_descriptor(vec![2, 3]);
+        let mut d2 = make_descriptor(vec![5]);
+        d2.filter = "shuffle".to_string();
+        d2.params.insert(
+            "shuffle_element_size".to_string(),
+            ciborium::Value::Integer(4.into()),
+        );
+        let p0 = f32_bytes(&[1.0, f32::NAN, 3.0, 4.0]);
+        let p1 = f32_bytes(&[0.5; 6]);
+        let p2 = f32_bytes(&[2.0; 5]);
+        let opts = EncodeOptions {
+            allow_nan: true,
+            ..Default::default()
+        };
+        bytes.extend(encode::encode(
+            &meta,
+            &[
+                (&d0, p0.as_slice()),
+                (&d1, p1.as_slice()),
+                (&d2, p2.as_slice()),
+            ],
+            &opts,
+        )?);
+
+        let mut enc = crate::streaming::StreamingEncoder::new(
+            Vec::new(),
+            &make_global_meta(),
+            &EncodeOptions::default(),
+        )?;
+        enc.write_object(&d0, &f32_bytes(&[1.0; 4]))?;
+        enc.write_object(&d1, &p1)?;
+        bytes.extend(enc.finish()?);
+
+        let mut enc = crate::streaming::StreamingEncoder::new(
+            Vec::new(),
+            &make_global_meta(),
+            &EncodeOptions::default(),
+        )?;
+        enc.write_preceder(BTreeMap::from([("units".to_string(), text("K"))]))?;
+        enc.write_object(&d0, &f32_bytes(&[1.0; 4]))?;
+        bytes.extend(enc.finish()?);
+
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    fn check_local_descriptors(
+        file: &TensogramFile,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(file.message_count()?, 4);
+        for i in 0..4 {
+            let full = decode::decode_descriptors(&file.read_message(i)?)?;
+            let got = file.decode_descriptors(i)?;
+            assert_eq!(format!("{got:?}"), format!("{full:?}"), "message {i}");
+        }
+        // Read without the payloads where the layout allows it.
+        assert!(file.read_local_descriptors(0)?.is_none(), "no index frame");
+        assert!(file.read_local_descriptors(1)?.is_some(), "header index");
+        assert!(file.read_local_descriptors(2)?.is_some(), "footer index");
+        assert!(file.read_local_descriptors(3)?.is_none(), "preceder frame");
+
+        let (meta, descs) = file.decode_descriptors(1)?;
+        assert_eq!(descs.len(), 3);
+        assert!(descs[0].masks.is_some());
+        assert_eq!(descs[1].shape, vec![2, 3]);
+        assert_eq!(descs[2].filter, "shuffle");
+        assert_eq!(meta.base.len(), 3);
+        assert_eq!(meta.base[2].get("name"), Some(&text("v")));
+        let (meta, _) = file.decode_descriptors(3)?;
+        assert_eq!(meta.base[0].get("units"), Some(&text("K")));
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_descriptors_match_full_decode()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("descriptors.tgm");
+        write_descriptor_cases(&path)?;
+        check_local_descriptors(&TensogramFile::open(&path)?)
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn test_local_descriptors_match_full_decode_mmap()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("descriptors.tgm");
+        write_descriptor_cases(&path)?;
+        check_local_descriptors(&TensogramFile::open_mmap(&path)?)
+    }
+
+    #[test]
+    fn test_local_descriptors_fall_back_on_damaged_descriptor()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("damaged.tgm");
+        write_descriptor_cases(&path)?;
+        // Overwrite the ENDF of the first data object frame of message 1:
+        // the fast path declines it and the full decode reports the error.
+        let file = TensogramFile::open(&path)?;
+        let msg = file.read_message(1)?;
+        let (msg_off, _) = file.checked_offsets(1)?;
+        let index = framing::decode_message(&msg)?.index.ok_or("no index")?;
+        let endf = msg_off + (index.offsets[0] + index.lengths[0]) as usize - FRAME_END.len();
+        let mut bytes = fs::read(&path)?;
+        bytes[endf..endf + FRAME_END.len()].copy_from_slice(b"XXXX");
+        fs::write(&path, bytes)?;
+
+        let file = TensogramFile::open(&path)?;
+        assert!(file.read_local_descriptors(1)?.is_none());
+        assert!(file.decode_descriptors(1).is_err());
         Ok(())
     }
 }
