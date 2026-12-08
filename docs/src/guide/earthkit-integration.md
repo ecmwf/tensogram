@@ -148,6 +148,8 @@ every xarray Dataset it produces to
 `tensogram_xarray.TensogramBackendEntrypoint.open_dataset`.  There is
 exactly one place in the stack where coordinate detection,
 dim-name resolution, and lazy backing arrays are implemented.
+`to_xarray()` opens all messages as one Dataset (`merge_objects=True`);
+pass `message_index=` to read one.
 
 ## Edge cases
 

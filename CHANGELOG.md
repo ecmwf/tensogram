@@ -40,6 +40,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   file again (scanning all messages).  Opening now reads only metadata and
   descriptors, and one file handle is shared.
 
+### Fixed — tensogram-earthkit
+
+- `to_xarray()` read only the first message; it now opens all messages as
+  one Dataset (`merge_objects=True`).  `message_index=` still reads one.
+
 ### Added — tensogram-xarray
 
 - `base[i]["chunk_offset"]`: blocks of one array, in one message or
