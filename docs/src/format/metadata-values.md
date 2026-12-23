@@ -18,16 +18,17 @@ Use only the subset of CBOR types that have direct JSON equivalents:
 
 Map keys **must** be text strings. Nested arrays and maps are allowed and encoded recursively.
 
+On the wire, a float takes the shortest CBOR form that keeps its value exactly (16, 32 or 64 bits), so a reader must accept all three.
+
 ## Forbidden Types
 
-The following CBOR types are **not** allowed in Tensogram metadata:
+Do **not** use the following CBOR types in Tensogram metadata. The Rust library does not enforce this list; on decode it only rejects non-text keys at the top level and directly inside `base` entries, `_reserved_` and `_extra_`:
 
 | Type | Reason |
 |------|--------|
 | **byte strings** | Opaque blobs break cross-language interoperability; use base64 text instead |
 | **CBOR tags** | Tags (`#6.<n>`) are not parsed by most CBOR libraries and can change value semantics |
 | **undefined** | Only valid in streaming CBOR; never appears in map values |
-| **half-precision floats** (f16) | Not supported by many JSON bridges; use `f64` |
 | **non-string map keys** | Integer or binary keys are non-canonical and not searchable |
 
 ## The `base` Section
@@ -66,8 +67,8 @@ extract commonalities (e.g. for display), use the `compute_common()` utility in
 software after decoding.
 
 > **Note:** `base` describes the *collection* of objects at the message level.
-> Individual tensor encoding details (encoding pipeline, hash) remain in each
-> object's own `DataObjectDescriptor`. The `DataObjectDescriptor.params` field
+> Individual tensor encoding details (the encoding pipeline) remain in each
+> object's own `DataObjectDescriptor`, and the object's hash is in its frame footer. The `DataObjectDescriptor.params` field
 > is reserved for encoding parameters only — it does not carry application
 > metadata.
 

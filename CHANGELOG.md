@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — documentation
+
+The format pages and the encoding and decoding guides now match the code (postamble size, `EncodeOptions`, `DecodeOptions`, error behaviour and other details).
+
 ### Removed — free-threaded Python 3.13
 
 Free-threaded CPython 3.13 (3.13t) is no longer supported, because the security

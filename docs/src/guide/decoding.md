@@ -43,7 +43,7 @@ Reads only the CBOR section. Does not touch any payload bytes. Use this for filt
 
 ```rust
 let meta = decode_metadata(&message)?;
-println!("version: {}", meta.version);
+println!("base entries: {}", meta.base.len());
 ```
 
 ### `decode_object` — single object by index
@@ -56,7 +56,7 @@ pub fn decode_object(
 ) -> Result<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)>
 ```
 
-Decodes one object without reading the others. Uses the binary header's offset table to seek directly to the right payload. O(1) seek regardless of how many objects the message contains.
+Decodes one object without decoding the others. It still walks the message's frames and reads every descriptor, but only the requested payload goes through the decoding pipeline.
 
 Returns the global metadata, the object's descriptor, and the decoded bytes as a three-element tuple.
 
@@ -66,7 +66,7 @@ let (meta, descriptor, payload) = decode_object(&message, 1, &DecodeOptions::def
 println!("shape: {:?}, dtype: {}", descriptor.shape, descriptor.dtype);
 ```
 
-> **Edge case:** If `index >= num_objects`, returns `TensogramError::Object("index out of range")`.
+> **Edge case:** If `index >= num_objects`, returns `TensogramError::Object` with the message `object index N out of range (num_objects=M)`.
 
 ### `decode_range` — partial sub-tensor
 
@@ -127,16 +127,14 @@ print(arr.shape)          # (75,)
 > `(offset, count)` pairs that `decode_range` expects, so you rarely need to
 > compute flattened offsets by hand when working through xarray.
 
-> **Pre-encoded messages:** Messages produced via `encode_pre_encoded` only support `decode_range` if the caller provided the necessary bit-precise `szip_block_offsets` (see [Pre-encoded Payloads](./encode-pre-encoded.md)).
+> **Pre-encoded messages:** `szip` objects produced via `encode_pre_encoded` only support `decode_range` if the caller provided the necessary bit-precise `szip_block_offsets` (see [Pre-encoded Payloads](./encode-pre-encoded.md)).
 
-> **Edge case:** `decode_range` works with all encoding+compression combinations that support random access: uncompressed data, `simple_packing` (bit extraction), `szip` (RSI block seeking), `blosc2` (chunk access), and `zfp` fixed-rate mode. It returns an error for the `shuffle` filter (byte rearrangement breaks contiguous sample ranges) and for stream compressors (`zstd`, `lz4`, `sz3`) that don't support partial decode.
+> **Edge case:** `decode_range` works with all encoding+compression combinations that support random access: uncompressed data, `simple_packing` (bit extraction), `szip` (RSI block seeking), `blosc2` (chunk access), and `zfp` (which today decompresses the whole object and then slices it). It returns an error for the `bitmask` dtype, for the `shuffle` filter (byte rearrangement breaks contiguous sample ranges) and for stream compressors (`zstd`, `lz4`, `sz3`) that don't support partial decode.
 
 ## DecodeOptions
 
 ```rust
 pub struct DecodeOptions {
-    /// If true, verify the hash of each decoded payload.
-    pub verify_hash: bool,
     /// When true (the default), decoded payloads are converted to the
     /// caller's native byte order. Set to false to receive bytes in the
     /// message's declared wire byte order.
@@ -144,14 +142,26 @@ pub struct DecodeOptions {
     /// Which backend to use for szip / zstd when both FFI and pure-Rust
     /// implementations are compiled in.
     pub compression_backend: CompressionBackend,
+    /// Thread budget. 0 = sequential (`TENSOGRAM_THREADS` can override).
+    pub threads: u32,
+    /// Payload size below which threads are not used. None = 64 KiB.
+    pub parallel_threshold_bytes: Option<usize>,
+    /// When true (the default), write NaN / Inf back at the positions
+    /// that the object's masks record.
+    pub restore_non_finite: bool,
+    /// If true, verify the hash of each decoded data object frame.
+    pub verify_hash: bool,
 }
 
 impl Default for DecodeOptions {
     fn default() -> Self {
         Self {
-            verify_hash: false,
             native_byte_order: true,
             compression_backend: CompressionBackend::default(),
+            threads: 0,
+            parallel_threshold_bytes: None,
+            restore_non_finite: true,
+            verify_hash: false,
         }
     }
 }
@@ -195,10 +205,10 @@ Hash verification is opt-in. Enable it when data integrity is critical:
 ```rust
 let options = DecodeOptions { verify_hash: true, ..Default::default() };
 let result = decode(&message, &options);
-// Returns Err(TensogramError::HashMismatch { expected, actual }) if corrupted
+// Returns Err(TensogramError::HashMismatch { object_index, expected, actual }) if corrupted
 ```
 
-> **Edge case:** If the descriptor has no hash (i.e. the message was encoded with `hash_algorithm: None`), `verify_hash: true` silently skips verification for that object. No error is returned.
+> **Edge case:** If the object has no hash (i.e. the message was encoded with `hashing: false`), `verify_hash: true` returns `TensogramError::MissingHash { object_index }`.
 
 ## Working with the Decoded Bytes
 
@@ -212,7 +222,7 @@ let floats: Vec<f32> = data
     .collect();
 ```
 
-For simple_packing decoded data, the output is always **f64** bytes (8 bytes per element), regardless of the original dtype stored in the descriptor:
+simple_packing accepts only `float64`, so its decoded output is always **f64** bytes (8 bytes per element):
 
 ```rust
 // simple_packing always decodes to f64, in native byte order
@@ -232,7 +242,7 @@ let offsets = scan(&big_buffer); // Vec<(usize, usize)> = (start, length)
 for (start, len) in offsets {
     let msg = &big_buffer[start..start + len];
     let meta = decode_metadata(msg)?;
-    println!("version: {}", meta.version);
+    println!("base entries: {}", meta.base.len());
 }
 ```
 
