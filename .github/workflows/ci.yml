@@ -101,13 +101,33 @@ jobs:
           done <<< "$used"
           exit "$status"
 
+  # ── Image scan: its exceptions and its scripts ─────────────────
+  image-scan-scripts:
+    name: Image scan scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: mkdir -p "$TMPDIR"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Check the exceptions of the image scan
+        run: make scan-exceptions-check
+
+      - name: Test the image scan scripts
+        run: make scripts-test
+
   # ── Linux: lint ────────────────────────────────────────────────
   lint:
     name: Lint
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     # The build cache, shared by all Linux jobs. sccache reaches its store
     # only from ECMWF's network and with the S3 key, so it is off on GitHub's
     # machines and whenever the key is absent. The AWS_* names are those of
@@ -147,7 +167,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -181,7 +201,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -214,7 +234,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -251,7 +271,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -286,7 +306,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -326,7 +346,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -386,7 +406,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -506,7 +526,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -539,7 +559,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -600,7 +620,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -705,7 +725,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -769,7 +789,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -794,7 +814,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -845,7 +865,7 @@ jobs:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env: *build_cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

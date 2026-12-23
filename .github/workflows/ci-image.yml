@@ -1,8 +1,11 @@
 name: CI Image
 
-# Pull requests build the image and push nothing.  A push to `main` or a
-# manual run pushes it to the registry through the `eccr-publish`
+# Pull requests build the image, scan it and push nothing.  A push to `main`
+# or a manual run pushes it to the registry through the `eccr-publish`
 # environment, which admits `main` and version tags only.
+#
+# The publish job builds once, scans that image, and only then logs in to the
+# registry and pushes the same image.  A failed scan ends the job there.
 #
 # Neither build uses a layer cache.  Cache contents are not verified and
 # any job running on `main` can write to the cache `main` reads, so the
@@ -103,12 +106,23 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # Provides the Python that `make image-scan-one` runs the scan with.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
       - name: Build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .github/ci/
           build-args: RUST_VERSION=${{ needs.inputs.outputs.rust }}
           push: false
+          load: true
+          provenance: false
+          tags: tensogram-ci:scan
+
+      - name: Scan the image
+        run: make image-scan-one IMAGE=tensogram-ci:scan FROM=local
 
   publish:
     name: Build and push CI image
@@ -123,6 +137,38 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # Provides the Python that `make image-scan-one` runs the scan with.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      # `load` puts the image into the Docker daemon.  An attestation cannot
+      # be loaded that way, so none is made.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .github/ci/
+          build-args: RUST_VERSION=${{ needs.inputs.outputs.rust }}
+          push: false
+          load: true
+          provenance: false
+          tags: tensogram-ci:scan
+
+      # The id is derived from the content of the image.  The scan, the tags
+      # and the check after the push all use it, not a name that can move.
+      - name: Read the id of the built image
+        id: image
+        run: |
+          set -euo pipefail
+          id=$(docker image inspect --format '{{.Id}}' tensogram-ci:scan)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Scan the image
+        env:
+          SCANNED: ${{ steps.image.outputs.id }}
+        run: make image-scan-one IMAGE="$SCANNED" FROM=local
+
+      # Only now: the password is not on the runner during the build or the scan.
       - name: Login to ECCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -130,14 +176,38 @@ jobs:
           username: ${{ vars.ECCR_ROBOT_NAME }}
           password: ${{ secrets.ECCR_ROBOT_TOKEN }}
 
-      - name: Build and push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .github/ci/
-          build-args: RUST_VERSION=${{ needs.inputs.outputs.rust }}
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ needs.inputs.outputs.full }}
-            ${{ env.IMAGE }}:${{ needs.inputs.outputs.minor }}
-            ${{ env.IMAGE }}:${{ needs.inputs.outputs.major }}
-            ${{ env.IMAGE }}:latest
+      - name: Push the scanned image
+        env:
+          SCANNED: ${{ steps.image.outputs.id }}
+          FULL: ${{ needs.inputs.outputs.full }}
+          MINOR: ${{ needs.inputs.outputs.minor }}
+          MAJOR: ${{ needs.inputs.outputs.major }}
+        run: |
+          set -euo pipefail
+          for tag in "$FULL" "$MINOR" "$MAJOR" latest; do
+            docker tag "$SCANNED" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
+
+      # Depending on Docker's image store, the id of an image is the digest of
+      # its manifest or of its configuration.  Each tag in the registry must
+      # show the scanned id as one of the two.
+      - name: Check that the registry holds the scanned image
+        env:
+          SCANNED: ${{ steps.image.outputs.id }}
+          FULL: ${{ needs.inputs.outputs.full }}
+          MINOR: ${{ needs.inputs.outputs.minor }}
+          MAJOR: ${{ needs.inputs.outputs.major }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/manifest.json"
+          for tag in "$FULL" "$MINOR" "$MAJOR" latest; do
+            docker buildx imagetools inspect --raw "$IMAGE:$tag" > "$manifest"
+            digest="sha256:$(sha256sum < "$manifest" | cut -d ' ' -f 1)"
+            config=$(jq -r '.config.digest // ""' "$manifest")
+            if [[ "$SCANNED" != "$digest" && "$SCANNED" != "$config" ]]; then
+              echo "::error::$IMAGE:$tag is not the scanned image $SCANNED (manifest $digest, configuration $config)"
+              exit 1
+            fi
+            echo "$IMAGE:$tag is the scanned image: $digest"
+          done

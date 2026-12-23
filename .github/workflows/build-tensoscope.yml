@@ -25,7 +25,7 @@ jobs:
     name: Build WASM and TypeScript
     runs-on: [self-hosted, platform-builder-docker]
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,6 +47,8 @@ jobs:
   # runner. The push credentials belong to the environment, which only admits
   # runs started from main or from a version tag. No build cache is used: the
   # published image is built from the checked-out sources and base images only.
+  # The image is built once and scanned; only then does the job log in and push
+  # that same image. A failed scan ends the job there.
   build-and-push:
     name: Build and push Tensoscope image
     needs: build-artifacts
@@ -87,6 +89,38 @@ jobs:
         with:
           cache-binary: false
 
+      # Provides the Python that `make image-scan-one` runs the scan with.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      # `load` puts the image into the Docker daemon. An attestation cannot be
+      # loaded that way, so none is made.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: tensoscope/Dockerfile
+          push: false
+          load: true
+          provenance: false
+          tags: tensogram-tensoscope:scan
+
+      # The id is derived from the content of the image. The scan, the tags
+      # and the check after the push all use it, not a name that can move.
+      - name: Read the id of the built image
+        id: image
+        run: |
+          set -euo pipefail
+          id=$(docker image inspect --format '{{.Id}}' tensogram-tensoscope:scan)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Scan the image
+        env:
+          SCANNED: ${{ steps.image.outputs.id }}
+        run: make image-scan-one IMAGE="$SCANNED" FROM=local
+
+      # Only now: the password is not on the runner during the build or the scan.
       - name: Login to ECCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -94,12 +128,34 @@ jobs:
           username: ${{ vars.ECCR_ROBOT_NAME }}
           password: ${{ secrets.ECCR_ROBOT_TOKEN }}
 
-      - name: Build and push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: tensoscope/Dockerfile
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ steps.tag.outputs.value }}
-            ${{ env.IMAGE }}:latest
+      - name: Push the scanned image
+        env:
+          SCANNED: ${{ steps.image.outputs.id }}
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          set -euo pipefail
+          for tag in "$TAG" latest; do
+            docker tag "$SCANNED" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
+
+      # Depending on Docker's image store, the id of an image is the digest of
+      # its manifest or of its configuration. Each tag in the registry must
+      # show the scanned id as one of the two.
+      - name: Check that the registry holds the scanned image
+        env:
+          SCANNED: ${{ steps.image.outputs.id }}
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/manifest.json"
+          for tag in "$TAG" latest; do
+            docker buildx imagetools inspect --raw "$IMAGE:$tag" > "$manifest"
+            digest="sha256:$(sha256sum < "$manifest" | cut -d ' ' -f 1)"
+            config=$(jq -r '.config.digest // ""' "$manifest")
+            if [[ "$SCANNED" != "$digest" && "$SCANNED" != "$config" ]]; then
+              echo "::error::$IMAGE:$tag is not the scanned image $SCANNED (manifest $digest, configuration $config)"
+              exit 1
+            fi
+            echo "$IMAGE:$tag is the scanned image: $digest"
+          done
