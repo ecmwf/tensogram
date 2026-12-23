@@ -44,6 +44,8 @@ rust-build: ## Build the Rust workspace (debug binaries + libs)
 
 rust-test: ## Run all Rust tests
 	cargo test --workspace
+	# Both zstd backends together: the default features build only one.
+	cargo test -p tensogram-encodings --features zstd-pure --test zstd_backend_interop
 
 rust-clippy: ## Run clippy on Rust workspace
 	cargo clippy --workspace --all-targets -- -D warnings

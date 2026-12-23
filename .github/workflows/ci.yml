@@ -166,6 +166,8 @@ jobs:
           # the dispatcher pool, streaming-encoder, and null-arg
           # validation tests actually run in CI.
           cargo test -p tensogram-ffi --features "async,async-remote"
+          # Both zstd backends together: the default features build only one.
+          cargo test -p tensogram-encodings --features zstd-pure --test zstd_backend_interop
 
       - name: sccache stats
         if: always() && env.RUSTC_WRAPPER != ''

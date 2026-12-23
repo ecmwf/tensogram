@@ -3,13 +3,13 @@
 Interactive web viewer for [Tensogram](https://github.com/ecmwf/tensogram) `.tgm` files.
 
 Decodes data directly in the browser via the `@ecmwf.int/tensogram` WebAssembly package and
-renders geospatial fields on an interactive map using deck.gl + MapLibre GL JS.
+renders geospatial fields on a flat map (MapLibre GL JS) or a globe (CesiumJS).
 
 ## Features
 
 - Drag-and-drop or URL-based `.tgm` file loading
 - Field browser with metadata panel
-- Interactive map with deck.gl bitmap layers
+- Interactive map with the data drawn as an image overlay
 - Colour scale controls and colour bar
 - Multi-step animation with play/pause
 - Multiple map projections (equirectangular, globe)
@@ -17,8 +17,8 @@ renders geospatial fields on an interactive map using deck.gl + MapLibre GL JS.
 
 ## Prerequisites
 
-- Node ≥ 20
-- The WASM package built first: `cd typescript && make ts-build`
+- Node ≥ 22
+- The WASM package built first: `make ts-build` in the repository root
 
 ## Dev server
 
@@ -56,7 +56,7 @@ Tensoscope is a thin UI layer. All heavy lifting is done by the
 
 - `src/tensogram/index.ts` — wraps the WASM API into a `TensoscopeViewer` class
 - `src/store/useAppStore.ts` — Zustand state for selected file, field, and step
-- `src/components/map/` — deck.gl + MapLibre rendering, regrid worker, colour maps
+- `src/components/map/` — MapLibre flat map (`MapView.tsx`), CesiumJS globe (`CesiumView.tsx`), regrid worker, colour maps
 - `src/components/file-browser/` — file open dialog, field selector, metadata panel
 - `src/components/animation/` — step slider and animation controls
 
