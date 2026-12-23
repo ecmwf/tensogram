@@ -23,74 +23,95 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write   # softprops/action-gh-release attaches assets to the GitHub Release
+  contents: read
 
 env:
   CARGO_INCREMENTAL: "0"
   TMPDIR: ${{ github.workspace }}/.tmp
 
 jobs:
-  # Compute the checkout ref + version + ci-ffi image tag once so every
-  # downstream job is consistent.  workflow_dispatch must check out the
-  # tag (not the branch the workflow was launched from), otherwise
-  # binaries would be built from the wrong source.  The image tag is
-  # read from .github/ci-ffi/VERSION (the single source of truth — the
-  # same file ci-image-ffi.yml uses to tag pushed images), so there is
-  # no separately-pinned tag in this file that can drift.
+  # Decide once what gets built, so every downstream job is consistent.
+  # The version must name an existing tag, and the builds check out the
+  # commit that tag points to, never a ref typed by the user.
+  #
+  # The ci-ffi image tag is read from .github/ci-ffi/VERSION (the same file
+  # ci-image-ffi.yml uses to tag pushed images) at the ref the run was
+  # started from, which is main or a version tag.  That ref also provides
+  # this workflow file, so the two stay in step, and an old tag can be
+  # rebuilt from main with today's image.
   resolve-ref:
-    name: Resolve checkout ref + image tag
+    name: Check version and resolve the tag
     runs-on: ubuntu-24.04
     outputs:
-      ref: ${{ steps.r.outputs.ref }}
+      sha: ${{ steps.r.outputs.sha }}
       version: ${{ steps.r.outputs.version }}
       image_tag: ${{ steps.r.outputs.image_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - id: r
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "ref=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
-            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          export LC_ALL=C
+          version_form='[0-9]+\.[0-9]+\.[0-9]+'
+
+          if [[ ! "$GITHUB_REF" =~ ^(refs/heads/main|refs/tags/$version_form)$ ]]; then
+            echo "::error::start this workflow from main or from a version tag"
+            exit 1
           fi
-          echo "image_tag=$(tr -d '[:space:]' < .github/ci-ffi/VERSION)" >> "$GITHUB_OUTPUT"
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$VERSION" =~ ^$version_form$ ]]; then
+            echo "::error::the version must have the form X.Y.Z"
+            exit 1
+          fi
+
+          # An annotated tag is listed twice: the tag object, and the commit
+          # it points to (suffix ^{}). A lightweight tag is listed once.
+          ref="refs/tags/$VERSION"
+          refs=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$ref" "$ref^{}")
+          sha=$(awk -v ref="$ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled != "" ? peeled : direct) }
+          ' <<< "$refs")
+          if [ -z "$sha" ]; then
+            echo "::error::there is no tag named $VERSION"
+            exit 1
+          fi
+
+          {
+            echo "sha=$sha"
+            echo "version=$VERSION"
+            echo "image_tag=$(tr -d '[:space:]' < .github/ci-ffi/VERSION)"
+          } >> "$GITHUB_OUTPUT"
 
   build-linux:
     name: Build linux-x86_64
     needs: resolve-ref
     # Runs inside the AlmaLinux 8-based ci-ffi image (see .github/ci-ffi/
     # Dockerfile) which pre-bakes Rust, cargo-c (vendored-openssl),
-    # sccache, perl-core, and clang-libs — eliminating the ~4 min
-    # cargo-c install and the package-install step the previous workflow
-    # paid on every tag push.  Self-hosted runner sits next to the
-    # SCCACHE_ENDPOINT object store so cache hits are cheap.
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    # perl-core, and clang-libs — eliminating the ~4 min cargo-c install
+    # and the package-install step on every run.  There is no build cache:
+    # released files are compiled from the tagged sources only.
+    runs-on: [self-hosted, platform-builder-docker]
     container:
       image: eccr.ecmwf.int/tensogram/ci-ffi:${{ needs.resolve-ref.outputs.image_tag }}
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
-    # sccache + S3 credentials scoped to this build job.  resolve-ref and
-    # release don't compile anything; exporting AWS keys to those jobs
-    # would be unnecessary surface area.  AWS_* names are required by
-    # the S3 SDK sccache uses internally — no actual AWS service involved.
     env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_BUCKET: tensogram-ci-cache
-      SCCACHE_ENDPOINT: "https://object-store.os-api.cci1.ecmwf.int"
-      SCCACHE_REGION: us-east-1
-      SCCACHE_S3_USE_SSL: "true"
-      SCCACHE_S3_KEY_PREFIX: tensogram/
-      SCCACHE_BASEDIRS: ${{ github.workspace }}
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-      AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+      VERSION: ${{ needs.resolve-ref.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha }}
+          persist-credentials: false
 
       - run: mkdir -p "$TMPDIR"
 
@@ -115,22 +136,18 @@ jobs:
 
       - name: Pack tarball
         run: |
-          ASSET="tensogram-ffi-${{ needs.resolve-ref.outputs.version }}-linux-x86_64.tar.gz"
+          ASSET="tensogram-ffi-${VERSION}-linux-x86_64.tar.gz"
           bash .github/scripts/pack-ffi-tarball.sh \
             "$PWD/staging" \
-            "${{ needs.resolve-ref.outputs.version }}" \
+            "$VERSION" \
             "linux-x86_64" \
             "$ASSET"
           echo "ASSET=$ASSET" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ASSET }}
           path: ${{ env.ASSET }}
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-adv-stats
 
       - name: Cleanup
         if: always()
@@ -139,22 +156,25 @@ jobs:
   build-macos:
     name: Build macos-aarch64
     needs: resolve-ref
-    # GitHub-hosted arm64 macOS (the self-hosted Apple Silicon runner is
-    # offline). sccache is disabled — its ECMWF-internal backend is
-    # unreachable from GitHub-hosted runners.
-    runs-on: macos-14
+    # GitHub-hosted arm64 macOS: each run gets a fresh machine.
+    runs-on: macos-15
     env:
       CARGO_C_VERSION: "0.10.21"
-      RUSTC_WRAPPER: ""
+      # The oldest macOS the released files run on. rustc and the `cc` and
+      # `cmake` crates (which build the bundled C/C++ codecs) all read it.
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      VERSION: ${{ needs.resolve-ref.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha }}
+          persist-credentials: false
 
       - run: mkdir -p "$TMPDIR"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin
 
       - name: Install pkg-config
@@ -173,6 +193,28 @@ jobs:
             --prefix=/usr/local --libdir=lib \
             --destdir="$PWD/staging"
 
+      - name: Check the minimum macOS version
+        # Every object in the libraries records the oldest macOS it was built
+        # for. Fail if one needs more than the deployment target, or if the
+        # record cannot be read.
+        run: |
+          set -euo pipefail
+          for lib in staging/usr/local/lib/libtensogram.a staging/usr/local/lib/libtensogram.dylib; do
+            otool -l "$lib" | awk -v max="$MACOSX_DEPLOYMENT_TARGET" -v lib="$lib" '
+              $1 == "cmd" { cmd = $2 }
+              (cmd == "LC_BUILD_VERSION" && $1 == "minos") ||
+              (cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version") {
+                seen++
+                if ($2 + 0 > max + 0) newer[$2]++
+              }
+              END {
+                for (v in newer) { print lib ": " newer[v] " object(s) need macOS " v; bad = 1 }
+                if (!seen) { print lib ": no minimum macOS version found"; bad = 1 }
+                exit bad
+              }
+            '
+          done
+
       - name: Smoke test
         run: |
           export PKG_CONFIG_SYSROOT_DIR="$PWD/staging"
@@ -180,26 +222,28 @@ jobs:
 
       - name: Pack tarball
         run: |
-          ASSET="tensogram-ffi-${{ needs.resolve-ref.outputs.version }}-macos-aarch64.tar.gz"
+          ASSET="tensogram-ffi-${VERSION}-macos-aarch64.tar.gz"
           bash .github/scripts/pack-ffi-tarball.sh \
             "$PWD/staging" \
-            "${{ needs.resolve-ref.outputs.version }}" \
+            "$VERSION" \
             "macos-aarch64" \
             "$ASSET"
           echo "ASSET=$ASSET" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ASSET }}
           path: ${{ env.ASSET }}
-
 
   release:
     name: Attach binaries to GitHub Release
     needs: [resolve-ref, build-linux, build-macos]
     runs-on: ubuntu-24.04
+    environment: github-release
+    permissions:
+      contents: write # attach the files to the GitHub release
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           merge-multiple: true
@@ -207,10 +251,17 @@ jobs:
       - name: List artifacts
         run: ls -la artifacts/
 
+      # `gh` acts on the repository named in GH_REPO, so no checkout is needed.
+      # The release normally exists already; it is created if it does not.
+      # Files of the same name are replaced, so a rebuild updates them.
       - name: Upload to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.resolve-ref.outputs.version }}
-          files: artifacts/*.tar.gz
-          fail_on_unmatched_files: true
-          generate_release_notes: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.resolve-ref.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release create "$VERSION" --verify-tag --title "$VERSION" --notes ""
+          fi
+          gh release upload "$VERSION" artifacts/*.tar.gz --clobber

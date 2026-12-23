@@ -3,6 +3,9 @@ name: Publish Rust crates to crates.io
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -11,12 +14,18 @@ jobs:
     name: Publish all crates
     runs-on: ubuntu-24.04
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write # crates.io trusted publishing
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
 
       - name: Install system dependencies (eccodes + netcdf)
         run: |
@@ -80,42 +89,86 @@ jobs:
           chmod +x /tmp/publish-crate.sh
 
       # ── Publish in strict dependency order ─────────────────────────────
+      # A crates.io trusted-publishing token expires after 30 minutes, and the
+      # publishes (with their verify builds) can take longer than that in total.
+      # So each crate gets a new token just before it is published. The auth
+      # action revokes every token it issued when the job ends.
+      - name: "1/10 — token for tensogram-szip"
+        id: token-szip
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "1/10 — tensogram-szip"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-szip.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram-szip -p tensogram-szip
 
+      - name: "2/10 — token for tensogram-sz3-sys"
+        id: token-sz3-sys
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "2/10 — tensogram-sz3-sys"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-sz3-sys.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram-sz3-sys -p tensogram-sz3-sys
 
+      - name: "3/10 — token for tensogram-sz3"
+        id: token-sz3
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "3/10 — tensogram-sz3"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-sz3.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram-sz3 -p tensogram-sz3
 
+      - name: "4/10 — token for tensogram-encodings"
+        id: token-encodings
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "4/10 — tensogram-encodings"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-encodings.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram-encodings -p tensogram-encodings
 
+      - name: "5/10 — token for tensogram"
+        id: token-core
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "5/10 — tensogram"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-core.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram -p tensogram
 
+      - name: "6/10 — token for tensogram-grib"
+        id: token-grib
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "6/10 — tensogram-grib"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-grib.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram-grib --manifest-path rust/tensogram-grib/Cargo.toml --no-verify --allow-dirty
 
+      - name: "7/10 — token for tensogram-netcdf"
+        id: token-netcdf
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "7/10 — tensogram-netcdf"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-netcdf.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram-netcdf --manifest-path rust/tensogram-netcdf/Cargo.toml --no-verify --allow-dirty
 
+      - name: "8/10 — token for tensogram-ffi"
+        id: token-ffi
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "8/10 — tensogram-ffi"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-ffi.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram-ffi -p tensogram-ffi
 
+      - name: "9/10 — token for tensogram-cli"
+        id: token-cli
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "9/10 — tensogram-cli"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-cli.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram-cli -p tensogram-cli
 
+      - name: "10/10 — token for tensogram-wasm"
+        id: token-wasm
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: "10/10 — tensogram-wasm"
-        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        env: { CARGO_REGISTRY_TOKEN: "${{ steps.token-wasm.outputs.token }}" }
         run: /tmp/publish-crate.sh tensogram-wasm --manifest-path rust/tensogram-wasm/Cargo.toml --no-verify --allow-dirty
