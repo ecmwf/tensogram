@@ -35,7 +35,9 @@ make help         # list every target
 `make all` needs the optional toolchains listed under Prerequisites (uv, Node +
 `wasm-pack`, a C/C++ compiler + CMake, gfortran + pkg-config, cargo-c). When
 preparing a release, also run `make release-check` (see
-[docs/src/dev/releasing.md](docs/src/dev/releasing.md)).
+[docs/src/dev/releasing.md](docs/src/dev/releasing.md)). It includes the
+[container image scan](#container-image-scan), which needs docker or podman and
+network access.
 
 ## Project Structure
 
@@ -201,6 +203,18 @@ including how to change the CI images, are in
 
 A pull request does not publish a documentation preview. To see the built site,
 download the `tensogram-docs` artifact from the `Docs Sites Publish` run.
+
+### Container image scan
+
+`make image-scan` looks for known security problems in the project's three
+container images. It is a required step of every release, and a red scan stops
+the release. Run it when you change a Dockerfile (add `CI_IMAGES=local` for the
+CI images).
+
+First fix the image: a newer base image, a newer tool, or a package upgrade. An
+exception is only for a fix that cannot be taken yet, and it always needs the
+approval of a maintainer. See
+[The container image scan](docs/src/dev/releasing.md#the-container-image-scan).
 
 ### Maintainers: approving runs from outside contributors
 
