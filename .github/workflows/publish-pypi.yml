@@ -54,13 +54,13 @@ jobs:
           dnf install -y clang-devel
           uv python install \
             3.11 3.12 3.13 3.14 \
-            cpython-3.13+freethreaded cpython-3.14+freethreaded
+            cpython-3.14+freethreaded
 
       - name: Build wheels
         run: |
           ARGS=""
           for v in 3.11 3.12 3.13 3.14 \
-                   cpython-3.13+freethreaded cpython-3.14+freethreaded; do
+                   cpython-3.14+freethreaded; do
             ARGS="$ARGS --interpreter $(uv python find $v)"
           done
           make python-dist MATURIN_INTERP_ARGS="$ARGS" MATURIN_COMPAT=${{ matrix.manylinux }}
@@ -93,13 +93,13 @@ jobs:
         run: |
           uv python install \
             3.11 3.12 3.13 3.14 \
-            cpython-3.13+freethreaded cpython-3.14+freethreaded
+            cpython-3.14+freethreaded
 
       - name: Build wheels
         run: |
           ARGS=""
           for v in 3.11 3.12 3.13 3.14 \
-                   cpython-3.13+freethreaded cpython-3.14+freethreaded; do
+                   cpython-3.14+freethreaded; do
             ARGS="$ARGS --interpreter $(uv python find $v)"
           done
           # NOTE aligned macos target with https://github.com/ecmwf/python-develop-bundle

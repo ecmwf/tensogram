@@ -166,6 +166,8 @@ jobs:
           # the dispatcher pool, streaming-encoder, and null-arg
           # validation tests actually run in CI.
           cargo test -p tensogram-ffi --features "async,async-remote"
+          # Both zstd backends together: the default features build only one.
+          cargo test -p tensogram-encodings --features zstd-pure --test zstd_backend_interop
 
       - name: sccache stats
         if: always() && env.RUSTC_WRAPPER != ''
@@ -380,9 +382,9 @@ jobs:
         if: always()
         run: rm -rf "$TMPDIR" .venv target
 
-  # ── Linux: free-threaded Python 3.13t ──────────────────────────
+  # ── Linux: free-threaded Python 3.14t ──────────────────────────
   test-python-ft:
-    name: Test (Python 3.13t free-threaded)
+    name: Test (Python 3.14t free-threaded)
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
@@ -394,12 +396,12 @@ jobs:
           persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
-      - name: Python free-threaded (3.13t)
+      - name: Python free-threaded (3.14t)
         env:
           PYTHON_GIL: "0"
         run: |
-          uv python install cpython-3.13+freethreaded
-          uv venv .venv --python python3.13t
+          uv python install cpython-3.14+freethreaded
+          uv venv .venv --python python3.14t
           . .venv/bin/activate
           uv pip install maturin pytest pytest-asyncio "numpy>=2.1"
           python -c "import sys; assert not sys._is_gil_enabled(), 'GIL should be disabled'"
