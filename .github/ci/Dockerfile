@@ -14,7 +14,7 @@
 # rust-toolchain.toml is the source of truth for the Rust version: the
 # image workflow passes it in, and fails if this default differs.
 ARG RUST_VERSION=1.96.0
-ARG UV_VERSION=0.11.6
+ARG UV_VERSION=0.13.15
 # Each SHA-256 belongs to the version above it: change them together.
 ARG SCCACHE_VERSION=0.10.0
 ARG SCCACHE_SHA256=1fbb35e135660d04a2d5e42b59c7874d39b3deb17de56330b25b713ec59f849b
@@ -63,9 +63,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # ── System packages ─────────────────────────────────────────────
 # Ubuntu 24.04 ships cmake 3.28 and LLVM 18 — zero PPAs needed.
+# The upgrade takes the security updates that the base image does not have yet.
 # Only the strip step may fail (it skips linker scripts among lib*.so*).
 RUN set -eux \
  && apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends \
       build-essential pkg-config git curl ca-certificates \
       cmake \
@@ -101,14 +103,35 @@ RUN set -eux \
  && rm /tmp/sccache.tar.gz
 
 # ── Node.js (full distribution — node, npm, npx) ───────────────
-ARG NODE_VERSION=22.22.2
-ARG NODE_SHA256=88fd1ce767091fd8d4a99fdb2356e98c819f93f3b1f8663853a2dee9b438068a
+# The npm that Node.js brings carries packages with known security problems,
+# so a newer release replaces it.  npm's own copy of tar is then moved to a
+# newer patch release of the same line, which npm does not bundle yet: drop
+# that step once an npm release brings this tar or a newer one.
+ARG NODE_VERSION=22.24.0
+ARG NODE_SHA256=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
+ARG NPM_VERSION=11.21.3
+ARG NPM_SHA256=ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514
+ARG NPM_TAR_VERSION=7.5.24
+ARG NPM_TAR_SHA256=c6720e7bb10839d1bc01261741b12ec0e5f46d16f15f5e5691ce6bae561d85f6
 RUN set -eux \
  && curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/node.tar.xz \
       "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
  && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
  && tar xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local \
- && rm -rf /tmp/node.tar.xz \
+ && curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/npm.tgz \
+      "https://registry.npmjs.org/npm/-/npm-${NPM_VERSION}.tgz" \
+ && echo "${NPM_SHA256}  /tmp/npm.tgz" | sha256sum -c - \
+ && curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/npm-tar.tgz \
+      "https://registry.npmjs.org/tar/-/tar-${NPM_TAR_VERSION}.tgz" \
+ && echo "${NPM_TAR_SHA256}  /tmp/npm-tar.tgz" | sha256sum -c - \
+ && npm_dir=/usr/local/lib/node_modules/npm \
+ && rm -rf "${npm_dir}" \
+ && mkdir "${npm_dir}" \
+ && tar xzf /tmp/npm.tgz --no-same-owner --strip-components=1 -C "${npm_dir}" \
+ && rm -rf "${npm_dir}/node_modules/tar" \
+ && mkdir "${npm_dir}/node_modules/tar" \
+ && tar xzf /tmp/npm-tar.tgz --no-same-owner --strip-components=1 -C "${npm_dir}/node_modules/tar" \
+ && rm -rf /tmp/node.tar.xz /tmp/npm.tgz /tmp/npm-tar.tgz \
            /usr/local/share/doc /usr/local/share/man /usr/local/share/systemtap
 
 # ── Smoke test ──────────────────────────────────────────────────
@@ -123,6 +146,8 @@ RUN set -eux \
  && wasm-pack --version \
  && uv --version \
  && sccache --version \
- && node --version && npm --version
+ && node --version \
+ && npm --version | grep -xF "${NPM_VERSION}" \
+ && npx --version
 
 WORKDIR /workspace
