@@ -355,6 +355,12 @@ tags publish by themselves; a manual run publishes only if you set its
 
 ## Registering a new package or crate
 
+> **Before the first release that uses trusted publishing**, every existing
+> package must be registered once, or its publish step fails: the ten crates on
+> crates.io and the four Python packages on PyPI (and on Test PyPI, if you use
+> it). Only the owner of a package can do this. The entries do not expire. For
+> npm, do it on the day of the release.
+
 A new package needs a trusted publisher on its registry:
 
 | Field | Value |

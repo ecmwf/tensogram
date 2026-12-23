@@ -28,7 +28,7 @@ The global metadata frame contains a single CBOR map.  The frame is
 > `version` field is the single source of truth (currently `3`);
 > every binding exposes it as `WIRE_VERSION` (Rust / Python /
 > TypeScript) or `tgm_message_version` / `msg.version()` (FFI / C++).
-> See [`wire-format.md`](wire-format.md) §3.
+> See [the preamble](wire-format.md#preamble-24-bytes).
 
 Each data object is self-describing via its own per-frame descriptor (see below). The `base` array provides per-object metadata at the message level so readers can discover object metadata from the global frame alone, without opening each data object frame.
 
@@ -181,14 +181,14 @@ Each data object frame contains its own CBOR descriptor. This descriptor fully d
 | `shape` | array of uint | Yes | Size of each dimension |
 | `strides` | array of uint | Yes | Element stride per dimension |
 | `dtype` | text | Yes | Data type string (see [Data Types](dtypes.md)) |
-| `byte_order` | text | Yes | `"big"` or `"little"` |
+| `byte_order` | text | No | `"big"` or `"little"`. The library always writes it; a reader takes a missing key as its own native order |
 | `encoding` | text | Yes | `"none"` or `"simple_packing"` |
 | `filter` | text | Yes | `"none"` or `"shuffle"` |
 | `compression` | text | Yes | `"none"`, `"szip"`, `"zstd"`, `"lz4"`, `"blosc2"`, `"zfp"`, `"sz3"`, `"rle"`, or `"roaring"` (last two `bitmask` dtype only) |
 | `masks` | map | No | NaN / Inf bitmask companion descriptors (see below) |
 | *encoding params* | various | Conditional | Required when `encoding != "none"` |
 | *filter params* | various | Conditional | Required when `filter != "none"` |
-| *compression params* | various | Conditional | Required when `compression != "none"` |
+| *compression params* | various | Conditional | Depend on the codec (see below); some have defaults, some codecs take none |
 | *any other key* | any | No | Per-object encoding parameters |
 
 > **Note.** The `hash` key is **not** part of the descriptor in v3.
@@ -205,7 +205,7 @@ Here is what a descriptor might look like for a global temperature field at 0.25
   "ndim": 2,
   "shape": [721, 1440],
   "strides": [1440, 1],
-  "dtype": "float32",
+  "dtype": "float64",
   "byte_order": "little",
   "encoding": "simple_packing",
   "sp_reference_value": 193.72,
@@ -227,7 +227,7 @@ The `params` field in `DataObjectDescriptor` is for encoding parameters only (e.
 | `sp_reference_value` | float | Minimum value in the original data |
 | `sp_binary_scale_factor` | int | Power-of-2 scaling factor |
 | `sp_decimal_scale_factor` | int | Power-of-10 scaling factor |
-| `sp_bits_per_value` | uint | Number of bits per packed value (1-64) |
+| `sp_bits_per_value` | uint | Number of bits per packed value (0-64; 0 is lossless only for a constant field) |
 
 ### Filter Parameters (shuffle)
 
@@ -260,7 +260,8 @@ The `params` field in `DataObjectDescriptor` is for encoding parameters only (e.
 |-----|------|---------|-------------|
 | `blosc2_codec` | text | `"lz4"` | Internal codec: `blosclz`, `lz4`, `lz4hc`, `zlib`, `zstd` |
 | `blosc2_clevel` | int | 5 | Compression level (0-9) |
-| `blosc2_typesize` | uint | (auto) | Element byte width for shuffle optimization |
+
+The element size that blosc2 works with is not a key. The library derives it from the pipeline: the dtype byte width for unencoded data, 1 after `shuffle`, or the packed byte width after `simple_packing`.
 
 **zfp:**
 
@@ -313,9 +314,12 @@ Each entry:
 | `length` | uint | Byte length of the mask blob on disk |
 | `params` | map | Optional method-specific parameters (e.g. `{"level": 3}` for zstd, `{"codec": "lz4", "level": 5}` for blosc2) |
 
-Canonical key order for `masks` is the byte-lex sort `inf+` < `inf-` < `nan`.
+The library writes the `masks` keys in the order `nan`, `inf+`, `inf-`
+(the shorter key comes first, see [Canonical Encoding](#canonical-encoding));
+[`plans/WIRE_FORMAT.md`](https://github.com/ecmwf/tensogram/blob/main/plans/WIRE_FORMAT.md) §6.5.1
+gives a different order, `inf+`, `inf-`, `nan`.
 The encoder writes mask blobs between the payload and the CBOR
-descriptor in the same canonical order.  See
+descriptor in the order `nan`, `inf+`, `inf-`.  See
 [NaN / Inf Handling](../guide/nan-inf-handling.md) for the encode
 / decode semantics.
 
@@ -348,7 +352,7 @@ to `offsets[i]` and read `lengths[i]` bytes.
 
 Hash frames (header or footer) mirror the per-object inline hash
 slots of each data-object frame's footer (see
-[wire-format.md §2.4](./wire-format.md#24-frame-hash-scope)), so
+[`plans/WIRE_FORMAT.md`](https://github.com/ecmwf/tensogram/blob/main/plans/WIRE_FORMAT.md) §2.4), so
 readers can inspect the aggregate without walking every frame.
 
 | Key         | Type           | Description                                        |
@@ -377,6 +381,6 @@ validate time; the inline slots remain the authoritative check.
 
 All CBOR maps are encoded with keys sorted by the byte representation of their CBOR-encoded key (RFC 8949 section 4.2). This sorting is applied recursively — nested maps are also sorted.
 
-For short string keys (the common case), this is equivalent to sorting by the key string itself. For long keys or non-string keys, the CBOR byte encoding determines the order.
+The CBOR encoding of a text key starts with its length, so shorter keys come first and keys of the same length are in byte order: `"type"` comes before `"dtype"`.
 
-> **Why does this matter?** If you hash an entire message or compare messages by digest, deterministic encoding ensures that logically identical messages produce identical bytes even if the keys were inserted in different order during construction.
+> **Why does this matter?** If you hash an entire message or compare messages by digest, deterministic encoding ensures that logically identical CBOR maps produce identical bytes even if the keys were inserted in different order during construction. Two encodes of the same input still differ as whole messages, because the library writes a new `_reserved_.uuid` and `time` each time.
