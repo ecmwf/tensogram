@@ -17,10 +17,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   TMPDIR: ${{ github.workspace }}/.tmp
-  # sccache with S3-compatible backend (ECMWF object store).
-  # AWS_* env var names are required by the S3 SDK that sccache uses
-  # internally — no actual AWS service is involved.
-  RUSTC_WRAPPER: sccache
+  CARGO_C_VERSION: "0.10.21"
+  # sccache with S3-compatible backend (ECMWF object store). These settings
+  # alone switch nothing on: the Linux jobs set RUSTC_WRAPPER and the S3 key.
   SCCACHE_BUCKET: tensogram-ci-cache
   SCCACHE_ENDPOINT: "https://object-store.os-api.cci1.ecmwf.int"
   SCCACHE_REGION: us-east-1
@@ -28,28 +27,106 @@ env:
   SCCACHE_S3_KEY_PREFIX: tensogram/
   SCCACHE_BASEDIRS: ${{ github.workspace }}
   SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-  AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-  AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
 
 jobs:
+  # ── Choose where the Linux jobs run ────────────────────────────
+  # Pull requests from forks and from Dependabot run on GitHub's own
+  # machines; everything else runs on ECMWF's runners. A deleted fork has
+  # no head repository name, so it counts as a fork. The pull request's
+  # author is read rather than `github.actor`, so that a re-run by someone
+  # else gives the same answer. Anything unexpected goes to GitHub's machines.
+  route:
+    name: Choose runner
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      linux: ${{ steps.choose.outputs.linux }}
+      ecmwf: ${{ steps.choose.outputs.ecmwf }}
+    steps:
+      - name: Choose the Linux runner
+        id: choose
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          ecmwf=false
+          case "$EVENT_NAME" in
+            push | workflow_dispatch)
+              ecmwf=true
+              ;;
+            pull_request)
+              if [[ -n "$HEAD_REPOSITORY" && "$HEAD_REPOSITORY" == "$REPOSITORY" &&
+                    -n "$AUTHOR" && "$AUTHOR" != 'dependabot[bot]' ]]; then
+                ecmwf=true
+              fi
+              ;;
+          esac
+          if [[ "$ecmwf" == true ]]; then
+            linux='["self-hosted","platform-builder-docker"]'
+          else
+            linux='["ubuntu-24.04"]'
+          fi
+          echo "Linux jobs run on $linux"
+          {
+            echo "linux=$linux"
+            echo "ecmwf=$ecmwf"
+          } >> "$GITHUB_OUTPUT"
+
+  # ── The CI image tag has one source: .github/ci/VERSION ────────
+  image-tag:
+    name: CI image tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Every workflow uses the tag in .github/ci/VERSION
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < .github/ci/VERSION)
+          used=$(grep -rnoE "eccr\.ecmwf\.int/tensogram/ci:[^[:space:]\"'@]+" .github/workflows) || {
+            echo "::error::no workflow names the CI image"
+            exit 1
+          }
+          status=0
+          while IFS=: read -r file line _ tag; do
+            if [[ "$tag" != "$version" ]]; then
+              echo "::error file=$file,line=$line::CI image tag is '$tag' but .github/ci/VERSION says '$version'"
+              status=1
+            fi
+          done <<< "$used"
+          exit "$status"
+
   # ── Linux: lint ────────────────────────────────────────────────
   lint:
     name: Lint
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    # The build cache, shared by all Linux jobs. sccache reaches its store
+    # only from ECMWF's network and with the S3 key, so it is off on GitHub's
+    # machines and whenever the key is absent. The AWS_* names are those of
+    # the S3 SDK inside sccache; no AWS service is involved.
+    env: &build_cache
+      RUSTC_WRAPPER: ${{ needs.route.outputs.ecmwf == 'true' && secrets.S3_ACCESS_KEY_ID != '' && secrets.S3_SECRET_ACCESS_KEY != '' && 'sccache' || '' }}
+      AWS_ACCESS_KEY_ID: ${{ needs.route.outputs.ecmwf == 'true' && secrets.S3_ACCESS_KEY_ID || '' }}
+      AWS_SECRET_ACCESS_KEY: ${{ needs.route.outputs.ecmwf == 'true' && secrets.S3_SECRET_ACCESS_KEY || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Format + Clippy
         run: make rust-lint
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-audit
 
@@ -57,7 +134,7 @@ jobs:
         run: cargo audit
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -67,14 +144,15 @@ jobs:
   # ── Linux: Rust tests ──────────────────────────────────────────
   test-rust:
     name: Test (Rust)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Test
@@ -90,7 +168,7 @@ jobs:
           cargo test -p tensogram-ffi --features "async,async-remote"
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -100,14 +178,15 @@ jobs:
   # ── Linux: Python 3.13 bindings ────────────────────────────────
   test-python:
     name: Test (Python 3.13)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Python bindings (3.13)
@@ -122,7 +201,7 @@ jobs:
           cargo check --manifest-path python/bindings/Cargo.toml --no-default-features
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -132,14 +211,15 @@ jobs:
   # ── Linux: xarray + zarr (Python 3.12) ─────────────────────────
   test-python-packages:
     name: Test (xarray + zarr)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Python packages (3.12, xarray + zarr)
@@ -155,7 +235,7 @@ jobs:
           python -m pytest python/tensogram-zarr/tests/ -v
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -168,14 +248,15 @@ jobs:
   # self-contained ones (Rust `fn main()` + Python with their own imports).
   doc-examples:
     name: Doc examples
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Run runnable docs examples (Rust + Python)
@@ -192,7 +273,7 @@ jobs:
           python scripts/test_doc_examples.py
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -202,14 +283,15 @@ jobs:
   # ── Linux: earthkit-data integration ───────────────────────────
   test-earthkit:
     name: Test (earthkit-data integration)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: tensogram-earthkit (3.12)
@@ -231,7 +313,7 @@ jobs:
           python examples/python/18_earthkit_integration.py
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -241,14 +323,15 @@ jobs:
   # ── Linux: Jupyter notebooks (executes examples/jupyter/*.ipynb end-to-end) ──
   notebooks:
     name: Test (Jupyter notebooks)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       # The CI image does not carry libeccodes / libnetcdf — installing
@@ -290,7 +373,7 @@ jobs:
           python examples/python/17_convert_grib.py
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -300,14 +383,15 @@ jobs:
   # ── Linux: free-threaded Python 3.13t ──────────────────────────
   test-python-ft:
     name: Test (Python 3.13t free-threaded)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Python free-threaded (3.13t)
@@ -323,7 +407,7 @@ jobs:
           python -m pytest python/tests/ -v
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -333,21 +417,21 @@ jobs:
   # ── macOS: lint + test + GRIB + NetCDF + Python ────────────────
   main-macos:
     name: Main (macOS)
-    # GitHub-hosted arm64 macOS — the self-hosted runner is offline (the org
-    # pays for these minutes). sccache is disabled (RUSTC_WRAPPER="") because
+    # GitHub-hosted arm64 macOS: each run gets a fresh machine. No sccache:
     # its backend is the ECMWF-internal object store, unreachable from
     # GitHub-hosted runners.
-    runs-on: macos-14
-    env:
-      RUSTC_WRAPPER: ""
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - run: mkdir -p "$TMPDIR"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - run: mkdir -p "$TMPDIR"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
@@ -419,27 +503,30 @@ jobs:
   # ── C++: Linux ─────────────────────────────────────────────────
   cpp-linux:
     name: C++ (Linux)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
+      # The C and C++ compilers use the same launcher as rustc; CMake treats
+      # an empty one as none.
       - name: Build and test
         run: |
           cargo build --release -p tensogram-ffi
           cmake -S cpp -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+            -DCMAKE_C_COMPILER_LAUNCHER="$RUSTC_WRAPPER" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$RUSTC_WRAPPER"
           cmake --build build -j
           ctest --test-dir build --output-on-failure
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -449,16 +536,15 @@ jobs:
   # ── cargo-c: build + install + smoke test the C API distribution ─
   cargo-c:
     name: cargo-c (C API)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
-    env:
-      CARGO_C_VERSION: "0.10.21"
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Install cargo-c
@@ -495,7 +581,7 @@ jobs:
           bash cpp/tests/test_cargo_c_smoke.sh "$PFX"
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -511,16 +597,15 @@ jobs:
   # fpm manifest cannot drift from the CMake build.
   fortran:
     name: Fortran (Linux)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
-    env:
-      CARGO_C_VERSION: "0.10.21"
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       # The CI image carries a C/C++ toolchain (used by the cpp + cargo-c
@@ -581,7 +666,7 @@ jobs:
           make fortran-fpm-test
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -591,15 +676,17 @@ jobs:
   # ── C++: macOS ─────────────────────────────────────────────────
   cpp-macos:
     name: C++ (macOS)
-    # GitHub-hosted arm64 macOS (self-hosted runner offline). sccache disabled
-    # — its ECMWF-internal backend is unreachable from GitHub-hosted runners.
-    runs-on: macos-14
-    env:
-      RUSTC_WRAPPER: ""
+    # GitHub-hosted arm64 macOS: each run gets a fresh machine. No sccache:
+    # its ECMWF-internal backend is unreachable from GitHub-hosted runners.
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
 
       - name: Build and test
         run: |
@@ -615,14 +702,15 @@ jobs:
   # workspace), the TS package, the Python bindings, and runs pytest.
   remote-parity:
     name: Remote parity (Rust ↔ TS)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Set up Python toolchain
@@ -664,7 +752,7 @@ jobs:
           python -m pytest tests/remote-parity/ -v
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -678,21 +766,22 @@ jobs:
   # ── WASM: build + test ────────────────────────────────────────
   wasm:
     name: WASM
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Build and test
         run: make wasm-test
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -702,14 +791,15 @@ jobs:
   # ── TypeScript: wrapper build, typecheck, vitest ──────────────
   typescript:
     name: TypeScript
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       - name: Install typescript deps
@@ -742,7 +832,7 @@ jobs:
           npx tsx 07_hash_and_errors.ts
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
@@ -752,14 +842,15 @@ jobs:
   # ── Tensoscope: vitest unit tests ────────────────────────────────
   tensoscope:
     name: Tensoscope
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+    env: *build_cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
       # tensoscope depends on @ecmwf.int/tensogram via file:../typescript;
@@ -782,70 +873,9 @@ jobs:
         run: npm test
 
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER != ''
         run: sccache --show-adv-stats
 
       - name: Cleanup
         if: always()
         run: rm -rf "$TMPDIR" target tensoscope/node_modules typescript/node_modules typescript/dist typescript/wasm
-
-  # ── Mutation testing (PR diff only, non-blocking) ──────────────
-  # Runs on ECMWF self-hosted infrastructure to avoid burning
-  # GitHub-Actions minutes on every PR push.  Container matches the
-  # rest of the test matrix (libaec, libnetcdf, eccodes etc. pre-built).
-  #
-  # DISABLED by default.  `make mutants-diff` hard-codes
-  # `--features async,remote`, which cargo-mutants applies to whatever
-  # package the diff touches — but only the core `tensogram` crate has a
-  # `remote` feature, so a diff confined to `tensogram-ffi` (whose remote
-  # surface is `async-remote`) fails to build before any mutant is tested.
-  # Re-enable by setting the `RUN_MUTANTS` repository variable to `true`
-  # (Settings → Secrets and variables → Actions → Variables), or by
-  # restoring the `github.event_name == 'pull_request'` guard, once the
-  # feature selection is made per-package.
-  mutants-diff:
-    name: Mutants (diff)
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
-    container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
-    if: ${{ vars.RUN_MUTANTS == 'true' }}
-    timeout-minutes: 30
-    # Override the workflow-wide TMPDIR (which sits inside the workspace
-    # at $GITHUB_WORKSPACE/.tmp) for this job only.  cargo-mutants copies
-    # the workspace into a tempdir under TMPDIR; if TMPDIR is inside the
-    # workspace, the copy walks its own freshly-created tempdir and
-    # recurses until macOS / Linux PATH_MAX kicks in with
-    # "File name too long".  /tmp is outside the workspace and free of
-    # this trap.
-    env:
-      TMPDIR: /tmp
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # need base branch for --in-diff
-      - run: mkdir -p "$TMPDIR"
-      - name: Compute diff vs base
-        # Generated here rather than inside `make mutants-diff` so the
-        # `actions/checkout`-set `safe.directory` config applies (it's
-        # configured on the host runner, not always inherited into the
-        # Docker container — manifests as "Not a git repository" when
-        # git is invoked from inside the container's recipe shell).
-        run: |
-          git -c safe.directory='*' diff \
-            origin/${{ github.base_ref }}...HEAD \
-            > "$TMPDIR/mutants-diff.patch"
-      - name: Mutate diff vs base
-        # `make mutants-diff` runs cargo-mutants with the project's
-        # seven concurrency clamps applied; only `MUTANTS_JOBS` is
-        # tunable (the others are pinned at 1/-j1 to prevent the
-        # nested-fan-out load spikes documented in
-        # docs/src/dev/mutation-testing.md "Concurrency").
-        run: make mutants-diff DIFF_FILE="$TMPDIR/mutants-diff.patch" MUTANTS_JOBS=4
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: mutants-diff-output
-          path: mutants.out/

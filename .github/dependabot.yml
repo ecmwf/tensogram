@@ -1,0 +1,20 @@
+# Keeps the actions used by the workflows up to date. Each one is pinned to a
+# commit SHA with a version comment; Dependabot updates both.
+# Images named in the workflows are not covered and are updated by hand: see
+# docs/src/dev/releasing.md.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    # "/" is the value that makes Dependabot read .github/workflows.
+    directory: "/"
+    schedule:
+      interval: weekly
+    # Propose a release only once it has been public for a week.
+    cooldown:
+      default-days: 7
+    # One pull request for all updates.
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
