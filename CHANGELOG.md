@@ -14,6 +14,14 @@ documentation preview. The prebuilt macOS C library needs macOS 14 or later.
 Mutation testing is now run by hand (`make mutants-*`). See
 `docs/src/dev/releasing.md`.
 
+### Security — container image scan
+
+The three container images are now scanned for known security problems. A HIGH
+or CRITICAL finding with a fix stops a release and the image push, and only a
+maintainer can approve an exception. A green `release-preflight` is now required
+before a release tag. Tensoscope is now served by nginx 1.30, and its base
+images are pinned by version and digest.
+
 ## [0.24.0] - 2026-07-23
 
 ### Added — symmetric metadata access across every binding

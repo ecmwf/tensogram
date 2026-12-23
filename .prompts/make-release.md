@@ -34,7 +34,8 @@ git diff --stat origin/main   # must be empty (also pushed)
 ```bash
 make all            # build + test + lint across every language
 make release-check  # version-check, crate packaging + leaf dry-run publish,
-                    # cargo-c header-drift diff, wheels + twine, npm wasm-blob guard
+                    # cargo-c header-drift diff, wheels + twine, npm wasm-blob guard,
+                    # container image scan (needs docker or podman)
 ```
 
 `make all` + `make release-check` are the single source of truth for the local
@@ -42,6 +43,11 @@ release gate — do not re-list the underlying `cargo` / `ruff` / `pytest`
 commands here. The GRIB and NetCDF checks and the real dry-run publishes run on
 a clean checkout in the `release-preflight` CI workflow (see *Release
 Process* below).
+
+**A red image scan stops the release.** First fix the image. NEVER write or
+change an exception in `.trivyignore.yaml`, and never weaken the scan, without
+the clear approval of a maintainer: see the rules in `AGENTS.md` and
+"The container image scan" in `docs/src/dev/releasing.md`.
 
 ## Release Process
 
@@ -98,14 +104,15 @@ git checkout main && git pull            # sync before tagging
 
 ### 4. Preflight and Tag
 
-With the release PR squash-merged and `main` checked out:
+With the release PR merged and `main` checked out. The preflight is required:
+do not tag before it is green.
 
 ```bash
-# Trigger release-preflight.yml workflow (workflow_dispatch, input: version)
+gh workflow run release-preflight.yml --ref main -f version=X.Y.Z
 # Wait for it to pass — all green required.
 # release-preflight also exercises `cargo cbuild -p tensogram-ffi` and the
 # C-API smoke test, so broken cargo-c metadata or header drift is caught
-# here before tagging.
+# here before tagging. It also scans the container images.
 git tag X.Y.Z                            # on main, NO 'v' prefix
 git push origin X.Y.Z
 ```
@@ -115,6 +122,10 @@ tarballs (Linux x86_64, macOS arm64 for macOS 14 or later) and attaches them to
 the GitHub Release. It **creates the release** if there is none. This runs in
 parallel with the registry publishes below; you must wait for it to
 finish before editing release notes (step 6).
+
+The tag push also starts `build-tensoscope.yml`, which scans the Tensoscope
+image before it pushes it. Wait for it. If its scan is red, STOP: do not publish
+to the registries, and tell the user.
 
 ### 5. Publish to Registries
 
