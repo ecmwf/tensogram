@@ -262,11 +262,9 @@ mutants: mutants-install ## Full-workspace cargo-mutants sweep (long; use mutant
 # The auto-compute path runs `git diff origin/main...HEAD` (three-dot
 # form: PR-relative diff, ignoring main commits made after the branch
 # point) with `safe.directory='*'` set so it works inside Docker
-# containers where the runner's checkout safe-directory configuration
-# isn't inherited.  The DIFF_FILE override is the recommended path
-# for CI workflows that want to compute the diff in a step that's
-# already authenticated against the repo (e.g. right after
-# actions/checkout) — see `.github/workflows/ci.yml`.
+# containers where the checkout's safe-directory configuration
+# isn't inherited.  Use the DIFF_FILE override when `origin/main` is
+# not available, or to mutate a diff computed some other way.
 mutants-diff: mutants-install ## Run cargo-mutants on a diff (auto from origin/main, or DIFF_FILE=path)
 	@if [ -n "$(DIFF_FILE)" ]; then \
 	  DIFF="$(DIFF_FILE)"; \
@@ -286,8 +284,7 @@ mutants-diff: mutants-install ## Run cargo-mutants on a diff (auto from origin/m
 	fi
 
 # Single-shard run.  SHARD must be N/M (e.g. SHARD=1/16).
-# Used by .github/workflows/mutants-weekly.yml; matrix-ed across all
-# 16 shards by GitHub Actions.
+# Splits a full sweep so that it can be run in parts.
 mutants-shard: mutants-install ## Run a single mutant shard (SHARD=N/M, e.g. SHARD=1/16)
 	@test -n "$(SHARD)" || (echo "Usage: make mutants-shard SHARD=N/M  (e.g. SHARD=1/16)" && exit 1)
 	$(MUTANTS_ENV) cargo mutants --shard $(SHARD) $(MUTANTS_FLAGS)

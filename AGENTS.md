@@ -254,11 +254,12 @@ human-facing version of this list.
     5. Commit and push everything. STOP and warn the user if anything is
        uncommitted — a tag must point at a clean tree.
     6. Optionally dispatch the `release-preflight` GitHub workflow — the
-       authoritative pre-tag gate, which additionally runs the grib/netcdf +
-       macOS matrices and real dry-run publishes on a clean checkout.
+       authoritative pre-tag gate, which additionally runs GRIB and NetCDF and
+       real dry-run publishes on a clean Linux checkout (macOS: `ci.yml`).
     7. `git tag X.Y.Z` (NO `v` prefix), push the tag, and create the GitHub
-       release. The tag push triggers the `publish-crates` / `publish-pypi` /
-       `publish-npm` / `publish-ffi` workflows.
+       release. The tag push triggers `publish-ffi`, `build-tensoscope` and
+       the docs site. Run `publish-crates`, `publish-pypi` and `publish-npm` by
+       hand from the tag (see `docs/src/dev/releasing.md`).
 
 - NOTE: SINGLE SOURCE OF TRUTH FOR VERSION — The `VERSION` file at the repo root is the
   canonical version for the ENTIRE project. ALL version strings everywhere MUST match it.

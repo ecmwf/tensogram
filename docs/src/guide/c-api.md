@@ -31,7 +31,8 @@ Each tagged release publishes two tarballs at
 
 The Linux tarball is built on AlmaLinux 8 (glibc 2.28; ABI-compatible
 with the `manylinux_2_28` wheel platform tag, works on RHEL 8 / Debian 11
-/ Ubuntu 20.04 and newer). The macOS tarball is built on Apple Silicon.
+/ Ubuntu 20.04 and newer). The macOS tarball is built on Apple Silicon
+and needs macOS 14 or later.
 For other platforms (linux-aarch64, macos-x86_64, etc.) build from
 source with `cargo cinstall` below.
 

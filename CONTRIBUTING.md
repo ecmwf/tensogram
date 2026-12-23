@@ -191,6 +191,31 @@ or do it by hand:
 The full review / approval / merge policy is in [AGENTS.md](AGENTS.md) under
 "Review & merge".
 
+### Where CI runs
+
+In the `CI` workflow, Linux jobs run on ECMWF runners. Pull requests from forks
+and from Dependabot run the same jobs on GitHub's machines, without secrets or
+the shared compiler cache. macOS jobs run on GitHub's machines. Details,
+including how to change the CI images, are in
+[docs/src/dev/releasing.md](docs/src/dev/releasing.md#ci-runners-and-images).
+
+A pull request does not publish a documentation preview. To see the built site,
+download the `tensogram-docs` artifact from the `Docs Sites Publish` run.
+
+### Maintainers: approving runs from outside contributors
+
+GitHub holds every workflow run from an outside contributor until a maintainer
+approves it. A pull request can edit the workflow files, so it could ask to run
+its own code on ECMWF's shared machines. Before you approve:
+
+- Read the whole diff.
+- Do not approve if it changes any of these in a way you do not understand:
+  - `.github/`
+  - a build script: `build.rs`, `Makefile`, CMake files, `package.json` scripts,
+    build settings in `pyproject.toml`, shell scripts
+  - dependencies
+- Check again after each new push. Every push needs a new approval.
+
 ## Code Style
 
 Follow [plans/DESIGN.md](plans/DESIGN.md) principles. When in doubt, read the existing code.
