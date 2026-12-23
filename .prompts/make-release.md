@@ -141,7 +141,7 @@ CI image have their own steps: see `docs/src/dev/releasing.md`.
    `true` for Test PyPI). This single workflow builds
    and publishes ALL Python packages in one run:
    - native `tensogram` wheels (Linux x86_64 + aarch64 and macOS arm64, CPython
-     3.11 / 3.12 / 3.13 / 3.14 + free-threaded 3.13t / 3.14t)
+     3.11 / 3.12 / 3.13 / 3.14 + free-threaded 3.14t)
    - pure-Python extras: `tensogram-xarray`, `tensogram-zarr`,
      `tensogram-anemoi` (built via `make python-dist-extras`)
    The publish job runs in the `pypi` environment, or `test-pypi` for Test

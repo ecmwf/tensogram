@@ -47,7 +47,7 @@ Tensogram defines a binary message format, not strictly a file format. Multiple 
 ## Language Support
 
 - **Multiple languages** — Rust, Python (NumPy), C/C++, Fortran (encode/decode), WebAssembly
-- **Free-threaded Python** — GIL-free operation on Python 3.13t with full parallel encode/decode
+- **Free-threaded Python** — GIL-free operation on Python 3.14t with full parallel encode/decode
 
 ## Extensions
 

@@ -15,7 +15,7 @@ Two orthogonal dimensions of parallelism are measured:
    Python threads each run their own encode/decode. Each call goes
    through tensogram with ``threads=0`` so no internal pool is
    built. This measures GIL-release + library thread-safety. Still
-   relevant for free-threaded Python (3.13t+).
+   relevant for free-threaded Python (3.14t+).
 
 2. **Tensogram-thread scaling** (``--dimension=tensogram``) — one
    Python thread runs repeated encode/decode calls with
