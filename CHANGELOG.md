@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed — CI and release pipeline
+
+crates.io, PyPI and npm releases use trusted publishing instead of stored
+tokens. Actions are pinned to commit SHAs and updated by Dependabot. Pull
+requests from forks run on GitHub-hosted runners and no longer publish a
+documentation preview. The prebuilt macOS C library needs macOS 14 or later.
+Mutation testing is now run by hand (`make mutants-*`). See
+`docs/src/dev/releasing.md`.
+
 ## [0.24.0] - 2026-07-23
 
 ### Added — symmetric metadata access across every binding

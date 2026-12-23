@@ -30,70 +30,26 @@ ideal targets for mutation testing:
   in the encoder and decoder.
 
 This page is the reference for the process. Remaining rollout work
-(weekly-sweep triage, finishing critical-path coverage, and flipping
-the PR-time gate to required-for-merge) is tracked in
+(finishing critical-path coverage) is tracked in
 [`plans/TODO.md`](../../../plans/TODO.md) under *Code Quality*.
 
-## The two regimes
+## When it runs
 
-Mutation testing runs in two complementary modes:
+Mutation testing is run **by hand**. No CI job or schedule runs it: a
+sweep is slow and costly, so a person decides when to start one.
 
-### PR-time (`--in-diff`)
+| Target | What it mutates |
+|---|---|
+| `make mutants-diff` | Only the lines your commits changed since `origin/main` |
+| `make mutants` | The whole configured workspace (slow) |
+| `make mutants-shard SHARD=N/M` | One part of a full sweep, for example `SHARD=1/16` |
 
-Every pull request runs `cargo mutants --in-diff origin/main..HEAD` as
-a non-blocking job inside
-[`.github/workflows/ci.yml`](../../../.github/workflows/ci.yml). This
-restricts mutation to lines the PR actually touches, keeping wall-clock
-time reasonable (typically under five minutes). The job uploads
-`mutants.out/` as a CI artifact so reviewers can inspect survivors
-without running locally. The plan is to flip this job to
-required-for-merge once Phase 1 stabilises.
-
-### Weekly full sweep (sharded)
-
-A scheduled workflow in
-[`.github/workflows/mutants-weekly.yml`](../../../.github/workflows/mutants-weekly.yml)
-runs the full mutation sweep across all configured modules, split into
-sixteen shards (`--shard 1/16` through `--shard 16/16`) for parallelism.
-
-**Schedule**: Saturday + Sunday at 09:00 UTC (weekend daytime, when
-the ECMWF builder fleet is least contended). Two runs per weekend
-catches commits made on Friday (Saturday's run) and on Saturday
-(Sunday's run).
-
-**Runner**: ECMWF self-hosted infrastructure
-(`platform-builder-docker-xl` fleet) inside the
-`eccr.ecmwf.int/tensogram/ci:1.3.0` container — the same runner the
-rest of the test matrix uses. Zero GitHub-Actions minutes are
-consumed by the sweep itself; only the small "open triage issue"
-job at the end runs on `ubuntu-latest` (one short API call per
-failed weekend).
-
-**Failure detection**: surviving mutants surface through three
-independent channels:
-
-1. **GitHub issue auto-created** with labels `mutation-testing` and
-   `triage`, containing a status table, the full `missed.txt`
-   dump, and a link to the run artifact. Repo watchers receive an
-   email.
-2. **Workflow run summary** (`$GITHUB_STEP_SUMMARY`) shows the
-   caught/missed/timeout/unviable totals + the first 50 surviving
-   mutants directly on the GitHub Actions run page — no artifact
-   download needed for triage.
-3. **Red badge** on the Actions tab + commit status.
-
-The triage SLA is seven days from the auto-issue date.
-
-**Timeout safety**: each shard has an 8-hour hard cap via
-GH-Actions `timeout-minutes: 480`, with a `timeout 7h` wrapper
-around `cargo mutants` so that if a shard hits the cap, the
-artifact-upload step still runs with whatever was tested before
-the kill. Typical shard wallclock is ~30 minutes, so the cap is
-belt-and-braces only.
+Each target sets the concurrency limits described below.
 
 ## Running mutation testing locally
 
-Install the pinned version of `cargo-mutants`:
+The `make` targets install `cargo-mutants` if it is missing. To install
+the pinned version yourself:
 
 ```bash
 cargo install cargo-mutants --version 27.0.0 --locked
@@ -179,7 +135,6 @@ sweep from a desk and watching it.
 | Default (12-core laptop, attended) | `2` | `2` | `1` | `1` / `-j1` | optional |
 | Unattended overnight on a laptop | `2` | `2` | `1` | `1` / `-j1` | **required** |
 | Workstation (≥16 cores, good cooling) | `4` | `4` | `1` | `2` / `-j2` | not needed |
-| CI runner | `2` | `2` | `1` | `1` / `-j1` | not applicable |
 
 ### Common invocations
 
@@ -196,9 +151,7 @@ CMAKE_BUILD_PARALLEL_LEVEL=1 MAKEFLAGS=-j1 \
 lines you changed):
 
 ```bash
-CARGO_MUTANTS_JOBS=2 TENSOGRAM_THREADS=1 \
-CMAKE_BUILD_PARALLEL_LEVEL=1 MAKEFLAGS=-j1 \
-  cargo mutants --in-diff origin/main..HEAD --jobserver-tasks 2
+make mutants-diff
 ```
 
 Both commands write results to `mutants.out/` in the current directory.
@@ -282,11 +235,12 @@ Two strict rules apply in all cases:
 
 ## Bumping cargo-mutants
 
-The version is pinned at **27.0.0** across local installs, CI workflows,
-and this documentation. Version bumps land in dedicated PRs that:
+The version is pinned at **27.0.0** in the `Makefile`
+(`mutants-install`) and in this documentation. Version bumps land in
+dedicated PRs that:
 
-1. Update the version in `.cargo/mutants.toml` comments, CI workflow
-   files, and this page.
+1. Update the version in `.cargo/mutants.toml` comments, the
+   `Makefile`, and this page.
 2. Re-run the full sweep on `rust/tensogram/src/hash.rs` as a smoke
    test to confirm the new version produces comparable results.
 3. Document any changed mutant operators or output-format differences

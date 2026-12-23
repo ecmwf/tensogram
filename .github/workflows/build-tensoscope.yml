@@ -23,20 +23,19 @@ env:
 jobs:
   build-artifacts:
     name: Build WASM and TypeScript
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    runs-on: [self-hosted, platform-builder-docker]
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build WASM and TypeScript
         run: make ts-build
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tensoscope-build
           path: |
@@ -44,42 +43,59 @@ jobs:
             typescript/dist/
             typescript/wasm/
 
+  # The image build needs a Docker daemon, so it runs on a GitHub-hosted
+  # runner. The push credentials belong to the environment, which only admits
+  # runs started from main or from a version tag. No build cache is used: the
+  # published image is built from the checked-out sources and base images only.
   build-and-push:
     name: Build and push Tensoscope image
     needs: build-artifacts
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    runs-on: ubuntu-24.04
+    environment: eccr-publish
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve image tag
         id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          elif [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
+          set -euo pipefail
+          export LC_ALL=C
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
           else
-            TAG="$(cat VERSION | tr -d '[:space:]')"
+            TAG="$(tr -d '[:space:]' < VERSION)"
+          fi
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::not a valid image tag: up to 128 of A-Z a-z 0-9 _ . - and not starting with . or -"
+            exit 1
           fi
           echo "value=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tensoscope-build
           path: typescript/
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
 
       - name: Login to ECCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: eccr.ecmwf.int
-          username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-          password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+          username: ${{ vars.ECCR_ROBOT_NAME }}
+          password: ${{ secrets.ECCR_ROBOT_TOKEN }}
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: tensoscope/Dockerfile
@@ -87,5 +103,3 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:${{ steps.tag.outputs.value }}
             ${{ env.IMAGE }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max

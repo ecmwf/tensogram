@@ -1,0 +1,4 @@
+# Labels of ECMWF's self-hosted runners, so that actionlint accepts them.
+self-hosted-runner:
+  labels:
+    - platform-builder-docker

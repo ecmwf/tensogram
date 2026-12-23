@@ -1,16 +1,26 @@
 name: CI Image
 
+# Pull requests build the image and push nothing.  A push to `main` or a
+# manual run pushes it to the registry through the `eccr-publish`
+# environment, which admits `main` and version tags only.
+#
+# Neither build uses a layer cache.  Cache contents are not verified and
+# any job running on `main` can write to the cache `main` reads, so the
+# published image is always built from the pinned inputs alone.
+
 on:
   push:
     branches: [main]
-    paths: [".github/ci/**"]
+    paths: [".github/ci/**", "rust-toolchain.toml"]
   pull_request:
-    paths: [".github/ci/**"]
+    paths: [".github/ci/**", "rust-toolchain.toml"]
   workflow_dispatch:
 
 concurrency:
   group: ci-image-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push to a pull request replaces its build; a push to the
+  # registry is never interrupted halfway through its tags.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -19,41 +29,115 @@ env:
   IMAGE: eccr.ecmwf.int/tensogram/ci
 
 jobs:
-  build-and-push:
-    name: Build CI image
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+  require-version-bump:
+    name: Require a version bump
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Read version
-        id: version
-        run: |
-          VERSION=$(cat .github/ci/VERSION | tr -d '[:space:]')
-          MAJOR=$(echo "$VERSION" | cut -d. -f1)
-          MINOR=$(echo "$VERSION" | cut -d. -f1-2)
-          echo "full=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "major=$MAJOR"  >> "$GITHUB_OUTPUT"
-          echo "minor=$MINOR"  >> "$GITHUB_OUTPUT"
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Login to ECCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          registry: eccr.ecmwf.int
-          username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-          password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+          # The merge commit under test and its first parent, the base.
+          fetch-depth: 2
+          persist-credentials: false
 
-      - name: Build and push
-        uses: docker/build-push-action@v6
+      - name: Check that VERSION rose with the image inputs
+        run: |
+          set -euo pipefail
+          if git diff --quiet HEAD^1 HEAD -- .github/ci rust-toolchain.toml; then
+            echo "No image input changed."
+            exit 0
+          fi
+          old=$(git show HEAD^1:.github/ci/VERSION | tr -d '[:space:]')
+          new=$(tr -d '[:space:]' < .github/ci/VERSION)
+          highest=$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n 1)
+          if [ "$new" = "$old" ] || [ "$new" != "$highest" ]; then
+            echo "::error file=.github/ci/VERSION::The image inputs changed: set .github/ci/VERSION higher than $old."
+            exit 1
+          fi
+          echo "Image version: $old -> $new"
+
+  inputs:
+    name: Read image inputs
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.read.outputs.rust }}
+      full: ${{ steps.read.outputs.full }}
+      minor: ${{ steps.read.outputs.minor }}
+      major: ${{ steps.read.outputs.major }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the image and Rust versions
+        id: read
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < .github/ci/VERSION)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=.github/ci/VERSION::Expected MAJOR.MINOR.MICRO."
+            exit 1
+          fi
+          rust=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          default=$(sed -n 's/^ARG RUST_VERSION=//p' .github/ci/Dockerfile)
+          if [ -z "$rust" ] || [ "$rust" != "$default" ]; then
+            echo "::error file=.github/ci/Dockerfile::rust-toolchain.toml says '$rust' but the Dockerfile default is '$default'."
+            exit 1
+          fi
+          {
+            echo "rust=$rust"
+            echo "full=$version"
+            echo "minor=${version%.*}"
+            echo "major=${version%%.*}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build CI image
+    if: github.event_name == 'pull_request'
+    needs: inputs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .github/ci/
-          push: ${{ github.event_name != 'pull_request' }}
+          build-args: RUST_VERSION=${{ needs.inputs.outputs.rust }}
+          push: false
+
+  publish:
+    name: Build and push CI image
+    if: github.event_name != 'pull_request'
+    needs: inputs
+    runs-on: ubuntu-24.04
+    environment: eccr-publish
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to ECCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: eccr.ecmwf.int
+          username: ${{ vars.ECCR_ROBOT_NAME }}
+          password: ${{ secrets.ECCR_ROBOT_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .github/ci/
+          build-args: RUST_VERSION=${{ needs.inputs.outputs.rust }}
+          push: true
           tags: |
-            ${{ env.IMAGE }}:${{ steps.version.outputs.full }}
-            ${{ env.IMAGE }}:${{ steps.version.outputs.minor }}
-            ${{ env.IMAGE }}:${{ steps.version.outputs.major }}
+            ${{ env.IMAGE }}:${{ needs.inputs.outputs.full }}
+            ${{ env.IMAGE }}:${{ needs.inputs.outputs.minor }}
+            ${{ env.IMAGE }}:${{ needs.inputs.outputs.major }}
             ${{ env.IMAGE }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
