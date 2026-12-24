@@ -366,6 +366,145 @@ async fn async_file_metadata_matches_full_decode_for_a_streamed_message() {
     assert_eq!(file.decode_metadata_async(0).await.unwrap().base, full.base);
 }
 
+/// `TensogramFile::decode_descriptors`, which reads a local message without
+/// its payloads where it can, must agree with a full decode of `message`.
+/// Returns that metadata.
+#[track_caller]
+fn assert_file_descriptors_match_full_decode(message: &[u8]) -> GlobalMetadata {
+    let full = decode_descriptors(message).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("descriptors.tgm");
+    // Two copies: the second one does not start at the start of the file.
+    std::fs::write(&path, [message, message].concat()).unwrap();
+
+    let file = TensogramFile::open(&path).unwrap();
+    assert_eq!(file.message_count().unwrap(), 2);
+    for index in 0..2 {
+        let got = file.decode_descriptors(index).unwrap();
+        assert_eq!(format!("{got:?}"), format!("{full:?}"), "message {index}");
+    }
+    full.0
+}
+
+#[test]
+fn file_descriptors_match_full_decode_of_a_stream_of_unknown_length() {
+    for hashing in [true, false] {
+        let options = EncodeOptions {
+            hashing,
+            ..Default::default()
+        };
+        let message = stream_objects(&[None, None], &options)
+            .finish()
+            .unwrap()
+            .into_inner();
+        assert_eq!(Preamble::read_from(&message).unwrap().total_length, 0);
+        let metadata = assert_file_descriptors_match_full_decode(&message);
+        assert_eq!(metadata.base.len(), 2);
+    }
+}
+
+#[test]
+fn file_descriptors_match_full_decode_of_a_stream_of_declared_length() {
+    for hashing in [true, false] {
+        let options = EncodeOptions {
+            hashing,
+            ..Default::default()
+        };
+        let message = stream_objects(&[None, None], &options)
+            .finish_with_backfill()
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            Preamble::read_from(&message).unwrap().total_length,
+            message.len() as u64
+        );
+        let metadata = assert_file_descriptors_match_full_decode(&message);
+        assert_eq!(metadata.base.len(), 2);
+    }
+}
+
+#[test]
+fn file_descriptors_match_full_decode_with_a_preceder_before_every_object() {
+    let stations = [Some("first"), Some("second"), Some("third")];
+    let unknown_length = stream_objects(&stations, &EncodeOptions::default())
+        .finish()
+        .unwrap()
+        .into_inner();
+    let declared_length = stream_objects(&stations, &EncodeOptions::default())
+        .finish_with_backfill()
+        .unwrap()
+        .into_inner();
+
+    for message in [unknown_length, declared_length] {
+        let metadata = assert_file_descriptors_match_full_decode(&message);
+        for (index, name) in ["first", "second", "third"].into_iter().enumerate() {
+            assert_eq!(
+                metadata.get_at(index, "station").unwrap().as_str(),
+                Some(name)
+            );
+        }
+    }
+}
+
+#[test]
+fn file_descriptors_match_full_decode_wherever_the_hash_frames_are() {
+    let data = 1.0f32.to_ne_bytes();
+    for aggregate_hash in [
+        AggregateHashPolicy::None,
+        AggregateHashPolicy::Header,
+        AggregateHashPolicy::Footer,
+        AggregateHashPolicy::Both,
+    ] {
+        let options = EncodeOptions {
+            aggregate_hash,
+            ..Default::default()
+        };
+        let message = encode(
+            &message_metadata(),
+            &[(&descriptor(), &data[..]), (&descriptor(), &data[..])],
+            &options,
+        )
+        .unwrap();
+        let metadata = assert_file_descriptors_match_full_decode(&message);
+        assert_eq!(metadata.base.len(), 2);
+    }
+}
+
+#[test]
+fn file_descriptors_take_footer_metadata_whatever_the_preamble_flags_say() {
+    // Header metadata and a header index, then a footer metadata frame that
+    // says something else.
+    let footer = global_metadata_to_cbor(&GlobalMetadata {
+        base: vec![station("from-footer")],
+        ..Default::default()
+    })
+    .unwrap();
+    let buffered = encode(
+        &message_metadata(),
+        &[(&descriptor(), &1.0f32.to_ne_bytes())],
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    let mut parts: Vec<Frame> = frames(&buffered).into_iter().map(|(_, p)| p).collect();
+    parts.push(frame(FrameType::FooterMetadata, &footer));
+    let flagged = reassemble(&buffered, parts);
+
+    let mut preamble = Preamble::read_from(&flagged).unwrap();
+    preamble.flags = MessageFlags::new(preamble.flags.bits() & !MessageFlags::FOOTER_METADATA);
+    let mut preamble_bytes = Vec::new();
+    preamble.write_to(&mut preamble_bytes);
+    let mut unflagged = flagged.clone();
+    unflagged[..PREAMBLE_SIZE].copy_from_slice(&preamble_bytes);
+
+    for message in [flagged, unflagged] {
+        let metadata = assert_file_descriptors_match_full_decode(&message);
+        assert_eq!(
+            metadata.get_at(0, "station").unwrap().as_str(),
+            Some("from-footer")
+        );
+    }
+}
+
 /// A buffered message of two objects, so indexed in its header.
 fn two_object_message() -> Vec<u8> {
     let data = 1.0f32.to_ne_bytes();

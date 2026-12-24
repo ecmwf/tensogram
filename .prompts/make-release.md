@@ -40,9 +40,9 @@ make release-check  # version-check, crate packaging + leaf dry-run publish,
 
 `make all` + `make release-check` are the single source of truth for the local
 release gate — do not re-list the underlying `cargo` / `ruff` / `pytest`
-commands here. The GRIB and NetCDF checks and the real dry-run publishes run on
-a clean checkout in the `release-preflight` CI workflow (see *Release
-Process* below).
+commands here. The GRIB and NetCDF checks, and a real dry-run publish of the two
+leaf crates, run on a clean checkout in the `release-preflight` CI workflow (see
+*Release Process* below).
 
 **A red image scan stops the release.** First fix the image. NEVER write or
 change an exception in `.trivyignore.yaml`, and never weaken the scan, without
@@ -53,24 +53,25 @@ the clear approval of a maintainer: see the rules in `AGENTS.md` and
 
 ### 1. Version bump
 
-`VERSION` is the single source of truth. Bump every manifest with the tooling —
-never hand-edit them:
+`VERSION` is the single source of truth. Bump with the tooling — never hand-edit
+manifests, lock files or dependency ranges:
 
 ```bash
-make bump-version VERSION=X.Y.Z   # rewrites every manifest, then greps for stragglers
-make version-check                # confirms everything matches VERSION
+make bump-version VERSION=X.Y.Z RANGES=1   # leave out RANGES=1 for a MICRO release
+make version-check                         # manifests, lock entries and ranges
 ```
 
 `make bump-version` (wrapping `scripts/bump_version.py`) is the authoritative
 list of what carries a version string — including the workspace `version`, the
 excluded-crate Cargo.tomls, the internal `version = "=X.Y.Z"` pins, every Python
-`pyproject.toml`, the `package.json` files, and `fortran/`. It already knows to
-skip the vendored `rust/tensogram-sz3-sys/SZ3/.../pyproject.toml`. The full
+`pyproject.toml`, the `package.json` files, `fortran/`, and the project's own
+entries in the Cargo and npm lock files. It already knows to skip the vendored
+`rust/tensogram-sz3-sys/SZ3/.../pyproject.toml`. `RANGES=1` rewrites every
+dependency range on a tensogram package to `>=X.Y.0,<X.(Y+1)`. The full
 contract is in AGENTS.md "Version control".
 
-It deliberately does NOT touch `CHANGELOG.md` or the Python dependency
-*constraint ranges* (`tensogram>=X.Y.Z,<X.(Y+1)`) — handle those by hand (next
-step).
+Read the lines that it lists as still saying the old version: each should be
+history. It deliberately does NOT touch `CHANGELOG.md` (next step).
 
 ### 2. Write CHANGELOG Entry
 
@@ -84,8 +85,10 @@ Include a Stats section with test counts and coverage.
 Releases land on `main` through a PR like every other change (see AGENTS.md
 "Review & merge") — NEVER push the release commit straight to `main`.
 
+The release commit holds what `make bump-version` changed and the CHANGELOG
+entry.
+
 ```bash
-cargo check --workspace                 # verify Cargo.lock updates cleanly
 git checkout -b chore/release-X.Y.Z
 git add -A                              # but NOT build artifacts (dist/, build/, target/)
 git commit -m "chore: release X.Y.Z"

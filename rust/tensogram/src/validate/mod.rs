@@ -4307,13 +4307,13 @@ mod tests {
         // The frame header starts with "FR" magic.
         let mut data_frame_start = None;
         for pos in (PREAMBLE_SIZE..pa_start).rev() {
-            if pos + 2 <= msg.len() && &msg[pos..pos + 2] == b"FR" {
-                if let Ok(fh) = crate::wire::FrameHeader::read_from(&msg[pos..]) {
-                    if fh.frame_type.is_data_object() {
-                        data_frame_start = Some(pos);
-                        break;
-                    }
-                }
+            if pos + 2 <= msg.len()
+                && &msg[pos..pos + 2] == b"FR"
+                && let Ok(fh) = crate::wire::FrameHeader::read_from(&msg[pos..])
+                && fh.frame_type.is_data_object()
+            {
+                data_frame_start = Some(pos);
+                break;
             }
         }
         let frame_start = data_frame_start.expect("should find data object frame");

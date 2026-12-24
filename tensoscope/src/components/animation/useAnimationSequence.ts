@@ -25,7 +25,7 @@ function getMarsLevel(mars: Record<string, unknown>): number | null {
  * - **Per-object levels**: separate objects per level with mars.level/levelist.
  *   Filters to `selectedLevel` so animation only cycles through steps at one level.
  * - **Packed levels**: levels baked into the object shape. All objects match
- *   (level slicing is handled by fetchSlice, not by object selection).
+ *   (the selected level picks the slice, not the object).
  *
  * Frames are sorted by mars.step, deduplicated.
  */
@@ -83,4 +83,23 @@ export function useAnimationSequence(
 
     return frames;
   }, [fileIndex, paramName, selectedLevel]);
+}
+
+/**
+ * The frame that stands for the selected object. Frames keep one object per
+ * step, so for another object of a step it is that step's frame.
+ */
+export function frameIndexOf(
+  frames: AnimationFrame[],
+  fileIndex: FileIndex | null,
+  selected: { msgIdx: number; objIdx: number } | null,
+): number {
+  if (!selected) return 0;
+  const own = frames.findIndex((f) => f.msgIdx === selected.msgIdx && f.objIdx === selected.objIdx);
+  if (own >= 0) return own;
+  const variable = fileIndex?.variables.find(
+    (v) => v.msgIndex === selected.msgIdx && v.objIndex === selected.objIdx,
+  );
+  const step = Number((variable?.metadata?.mars as Record<string, unknown> | undefined)?.step ?? 0);
+  return Math.max(frames.findIndex((f) => f.step === step), 0);
 }
