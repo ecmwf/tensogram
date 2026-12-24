@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import type { CoordinateData, DecodedField, FileIndex, Tensoscope } from '../../tensogram';
 import type { AnimationFrame } from '../animation/useAnimationSequence';
-import { decideSliceDim } from '../../store/useAppStore';
+import { buildLevelSliceIndex, decideSliceDim, levelSliceIndex } from '../../store/useAppStore';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -27,6 +27,8 @@ export interface ClickPoint {
   screenX: number;
   screenY: number;
 }
+
+export { buildLevelSliceIndex };
 
 // ── Nearest point ────────────────────────────────────────────────────────────
 
@@ -55,22 +57,6 @@ export function findNearestPointIndex(
     }
   }
   return best;
-}
-
-// ── Level slice index ────────────────────────────────────────────────────────
-
-/**
- * Resolves which slice index along the level dimension corresponds to
- * `selectedLevel`, using `anemoi.levels` metadata when available.
- * Exported for testing.
- */
-export function buildLevelSliceIndex(
-  selectedLevel: number | null,
-  anemoiLevels: number[] | undefined,
-): number {
-  if (selectedLevel == null || !anemoiLevels) return 0;
-  const idx = anemoiLevels.indexOf(selectedLevel);
-  return idx >= 0 ? idx : 0;
 }
 
 // ── Time series fetch ────────────────────────────────────────────────────────
@@ -102,9 +88,7 @@ export async function fetchTimeSeries(
 
     let field: DecodedField;
     if (sliceDim >= 0) {
-      const anemoi = varInfo?.metadata?.anemoi as Record<string, unknown> | undefined;
-      const anemoiLevels = anemoi?.levels as number[] | undefined;
-      const sliceIdx = buildLevelSliceIndex(selectedLevel, anemoiLevels);
+      const sliceIdx = varInfo ? levelSliceIndex(varInfo, coordLength, selectedLevel) : 0;
       field = await viewer.decodeFieldSlice(frame.msgIdx, frame.objIdx, sliceDim, sliceIdx);
     } else {
       field = await viewer.decodeField(frame.msgIdx, frame.objIdx);
@@ -201,4 +185,20 @@ export function usePointInspection(params: UsePointInspectionParams): Inspection
       loading: !current,
     };
   }, [nearest, hasSeries, fieldData, request, series]);
+}
+
+/**
+ * Where the inspected point is, for the map's marker. The same object until the
+ * point moves: the map reports the marker's screen position whenever it gets a
+ * new one, and that report renders the app again.
+ */
+export function useSelectedPoint(
+  result: Pick<InspectionData, 'pointLat' | 'pointLon'> | null,
+): { lat: number; lon: number } | null {
+  const lat = result?.pointLat;
+  const lon = result?.pointLon;
+  return useMemo(
+    () => (lat === undefined || lon === undefined ? null : { lat, lon }),
+    [lat, lon],
+  );
 }

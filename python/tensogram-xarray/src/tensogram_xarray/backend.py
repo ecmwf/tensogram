@@ -76,9 +76,14 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
         message_index
             Which message to open when the file contains multiple messages.
         merge_objects
-            If *True*, attempt to merge objects across messages by stacking
-            along metadata dimensions that vary.  When *False* (default),
-            only the single message at *message_index* is opened.
+            If *True*, open all messages with :func:`open_datasets`, which
+            stacks objects along the metadata keys that vary, and return its
+            Datasets as one.  Unnamed dimensions (``dim_0``) of different
+            sizes are renamed after a variable.  If the Datasets do not fit
+            in one (a variable name with two shapes or dtypes, or a named
+            dimension with two sizes or other labels), a :class:`ValueError`
+            names them.  When *False* (default), only the message at
+            *message_index* is opened.
         range_threshold
             Maximum fraction of total array elements (0.0-1.0) for which
             partial ``decode_range()`` is used instead of a full
@@ -108,8 +113,8 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
             raise ValueError(msg)
 
         if merge_objects:
-            # Delegate to open_datasets and return the first result.
-            from tensogram_xarray.merge import open_datasets
+            # Delegate to open_datasets; its Datasets must fit in one.
+            from tensogram_xarray.merge import _as_one_dataset, open_datasets
 
             datasets = open_datasets(
                 file_path,
@@ -121,7 +126,23 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
             )
             if not datasets:
                 return xr.Dataset()
-            return datasets[0]
+            ds = _as_one_dataset(datasets)
+            if ds is None:
+                found = ", ".join(f"{list(d.data_vars)} {dict(d.sizes)}" for d in datasets)
+                count = len(datasets)
+                for d in datasets:
+                    d.close()
+                msg = (
+                    f"{file_path}: the objects form {count} Datasets ({found}), not one; "
+                    "use tensogram_xarray.open_datasets() for all of them, or "
+                    "message_index= for one message"
+                )
+                raise ValueError(msg)
+            if drop_variables:
+                merged = ds
+                ds = merged.drop_vars(list(drop_variables), errors="ignore")
+                ds.set_close(merged.close)  # drop_vars does not keep it
+            return ds
 
         store = TensogramDataStore(
             file_path=file_path,
