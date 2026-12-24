@@ -87,25 +87,15 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
             Key-value pairs forwarded to the object store backend when
             the path is a remote URL.  Ignored for local files.
         verify_hash
-            When *True*, every full ``decode_object`` (or
-            ``file_decode_object``) call materialised by this Dataset's
-            lazy backing arrays is verified against its inline xxh3
-            hash; ``MissingHashError`` / ``HashMismatchError`` from
-            the underlying tensogram bindings propagate to the
-            caller's first read.
-
-            **Caveat — partial-range fast path is unverified.**  Per
-            the decode-time verification contract (see
-            ``plans/DESIGN.md`` §"Integrity Hashing" and
-            ``plans/WIRE_FORMAT.md`` §11.1), ``decode_range`` reads
-            only a slice of the encoded payload and cannot meaningfully
-            verify a whole-frame hash.  When ``verify_hash=True`` and
-            the lazy reader chooses ``file_decode_range`` (because
-            the requested slice is below ``range_threshold``), no
-            verification happens for that read.  Set
-            ``range_threshold=0`` to force every read through the
-            full-decode path if you need consistent integrity
-            coverage.
+            When *True*, every read materialised by this Dataset's lazy
+            backing arrays, whole objects and ranges alike, is checked
+            against the object's inline xxh3 hash;
+            ``MissingHashError`` / ``HashMismatchError`` from the
+            underlying tensogram bindings propagate to the caller's
+            first read.  A range read fetches the whole object anyway, so
+            verification costs only the computation of the hash.  With
+            tensogram 0.24.0, which cannot verify a range read, the whole
+            object is decoded instead.
 
         Returns
         -------

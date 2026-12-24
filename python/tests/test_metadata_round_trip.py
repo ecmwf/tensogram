@@ -234,3 +234,36 @@ def test_reader_returns_the_smallest_cbor_integer_exactly():
     patched = message.replace(placeholder, b"\x3b" + b"\xff" * 8)
 
     _assert_int(tensogram.decode_metadata(patched)["serial"], -(2**64))
+
+
+# ── The other writers of metadata hold the same integers ─────────────────────
+
+
+def test_compute_common_keeps_large_integers_exact():
+    entries = [{"id": _LARGEST, "low": _SMALLEST, "n": i} for i in range(2)]
+    common, remaining = tensogram.compute_common(entries)
+    assert common == {"id": _LARGEST, "low": _SMALLEST}
+    assert remaining == [{"n": 0}, {"n": 1}]
+    with pytest.raises(ValueError, match=r"integer at key 'base\[1\]\.id' is out of range"):
+        tensogram.compute_common([{"id": 0}, {"id": 2**64}])
+
+
+def test_preceder_keeps_large_integers_exact():
+    encoder = tensogram.StreamingEncoder({})
+    encoder.write_object(_DESCRIPTOR, _DATA)
+    with pytest.raises(ValueError, match=r"integer at key 'base\[1\]\.id' is out of range"):
+        encoder.write_preceder({"id": 2**64})
+    encoder.write_preceder({"id": _LARGEST})
+    encoder.write_object(_DESCRIPTOR, _DATA)
+    assert tensogram.decode_metadata(encoder.finish()).base[1]["id"] == _LARGEST
+
+
+@pytest.mark.asyncio
+async def test_async_preceder_keeps_large_integers_exact():
+    encoder = await tensogram.AsyncStreamingEncoder.create({})
+    with pytest.raises(ValueError, match=r"integer at key 'base\[0\]\.id' is out of range"):
+        encoder.write_preceder({"id": 2**64})
+    await encoder.write_preceder({"id": _LARGEST})
+    await encoder.write_object(_DESCRIPTOR, _DATA)
+    message = await encoder.finish()
+    assert tensogram.decode_metadata(message).base[0]["id"] == _LARGEST

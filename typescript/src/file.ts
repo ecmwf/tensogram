@@ -31,7 +31,7 @@
  * bytes.  Existing call sites add `await`.
  */
 
-import { decode, decodeMetadata, scan } from './decode.js';
+import { decode, decodeMetadata, scan, scanWithOptions } from './decode.js';
 import { typedArrayFor } from './dtype.js';
 import { encode } from './encode.js';
 import {
@@ -56,6 +56,7 @@ import {
 } from './internal/layout.js';
 import { createLimiter, DEFAULT_CONCURRENCY } from './internal/pool.js';
 import { concatBytes, flattenRangePairs } from './internal/rangePack.js';
+import { assertValidScanOptions } from './internal/validation.js';
 import type {
   AppendOptions,
   DataObjectDescriptor,
@@ -64,12 +65,14 @@ import type {
   DecodeRangeOptions,
   DecodeRangeResult,
   EncodeInput,
+  EncodeOptions,
   FileSource,
   FromUrlOptions,
   GlobalMetadata,
   MessagePosition,
   OpenFileOptions,
   RangePair,
+  ScanOptions,
 } from './types.js';
 
 // ── Module-level constants ────────────────────────────────────────────────
@@ -115,6 +118,8 @@ interface LocalFileBackend {
   path: string | URL;
   bytes: Uint8Array;
   positions: MessagePosition[];
+  /** Applied again when an append rescans the file. */
+  scanOptions: ScanOptions;
 }
 
 /** HTTP with Range request support — message bytes fetched on demand. */
@@ -156,16 +161,21 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
   /**
    * Open a local `.tgm` file.  Node-only — the `node:fs/promises`
    * import is dynamic so browser bundlers can tree-shake this path.
+   *
+   * @param path    - A file system path or a `file:` URL.
+   * @param options - An abort signal and the {@link ScanOptions} used to
+   *   locate the messages, on open and after every append.
+   * @throws {InvalidArgumentError} if `path` is not a string or `file:`
+   *   URL, or an option is invalid
+   * @throws {IoError} if Node is unavailable or the file cannot be read
    */
   static async open(
     path: string | URL,
     options: OpenFileOptions = {},
   ): Promise<TensogramFile> {
-    if (typeof path !== 'string' && !(path instanceof URL)) {
-      throw new InvalidArgumentError(
-        'TensogramFile.open: path must be a string or file:// URL',
-      );
-    }
+    assertLocalPath(path, 'TensogramFile.open');
+    assertValidScanOptions(options);
+    const scanOptions = scanOptionsOf(options);
     let readFile: typeof import('node:fs/promises').readFile;
     try {
       ({ readFile } = await import('node:fs/promises'));
@@ -184,13 +194,84 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
     } catch (err) {
       throw withCause(new IoError(`TensogramFile.open: ${errorMessage(err)}`), err);
     }
-    const positions = rethrowTyped(() => scan(bytes));
+    const positions = rethrowTyped(() => scanWithOptions(bytes, scanOptions));
     return new TensogramFile({
       kind: 'local',
       source: 'local',
       path,
       bytes,
       positions,
+      scanOptions,
+    });
+  }
+
+  /**
+   * Create a new, empty local `.tgm` file for writing.
+   *
+   * Mirrors the Rust core `tensogram::file::create` (and the Python /
+   * FFI / C++ `TensogramFile::create` factories): the file is created
+   * if absent and **truncated to empty** if it already exists, and any
+   * missing parent directories are created first.  The returned handle
+   * is backed by the local filesystem with an empty message index, so
+   * subsequent {@link TensogramFile.append} calls extend it on disk.
+   *
+   * Node-only, exactly like {@link TensogramFile.open} and
+   * {@link TensogramFile.append} — the `node:fs/promises` import is
+   * dynamic so browser bundlers can tree-shake this write path.  In a
+   * browser, build messages with {@link encode} and persist them by
+   * other means.
+   *
+   * ```ts
+   * const file = await TensogramFile.create('out/series.tgm');
+   * await file.append(meta, objects);   // grows the file
+   * file.close();
+   * ```
+   *
+   * @throws {InvalidArgumentError} if `path` is not a string or `file:` URL,
+   *   or an option is invalid
+   * @throws {IoError} if Node is unavailable or the file cannot be created
+   */
+  static async create(
+    path: string | URL,
+    options: OpenFileOptions = {},
+  ): Promise<TensogramFile> {
+    assertLocalPath(path, 'TensogramFile.create');
+    assertValidScanOptions(options);
+    // Copied before the first `await`, so that a later change is not seen.
+    const scanOptions = scanOptionsOf(options);
+    let mkdir: typeof import('node:fs/promises').mkdir;
+    let writeFile: typeof import('node:fs/promises').writeFile;
+    try {
+      ({ mkdir, writeFile } = await import('node:fs/promises'));
+    } catch (cause) {
+      throw withCause(
+        new IoError(
+          'TensogramFile.create requires Node; build bytes with encode() in browsers',
+        ),
+        cause,
+      );
+    }
+
+    try {
+      // Mirror Rust `file::create`: ensure the parent directory exists,
+      // then create-or-truncate the target to a zero-length file.
+      const parent = await parentDir(path);
+      if (parent !== undefined) {
+        await mkdir(parent, { recursive: true });
+      }
+      const writeOpts = options.signal ? { signal: options.signal } : undefined;
+      await writeFile(path, new Uint8Array(0), writeOpts);
+    } catch (err) {
+      throw withCause(new IoError(`TensogramFile.create: ${errorMessage(err)}`), err);
+    }
+
+    return new TensogramFile({
+      kind: 'local',
+      source: 'local',
+      path,
+      bytes: new Uint8Array(0),
+      positions: [],
+      scanOptions,
     });
   }
 
@@ -333,13 +414,16 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
   /**
    * Wrap an already-loaded byte buffer.  The input is defensively
    * copied so later mutation by the caller is invisible.
+   *
+   * @param bytes   - Wire-format bytes, one or more messages.
+   * @param options - How to locate the messages.
    */
-  static fromBytes(bytes: Uint8Array): TensogramFile {
+  static fromBytes(bytes: Uint8Array, options?: ScanOptions): TensogramFile {
     if (!(bytes instanceof Uint8Array)) {
       throw new InvalidArgumentError('TensogramFile.fromBytes: expected a Uint8Array');
     }
     const copy = new Uint8Array(bytes);
-    const positions = rethrowTyped(() => scan(copy));
+    const positions = rethrowTyped(() => scanWithOptions(copy, options));
     return new TensogramFile({
       kind: 'buffer',
       source: 'buffer',
@@ -468,7 +552,7 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
    * frame for frames up to `DESCRIPTOR_PREFIX_THRESHOLD` (64 KB) and
    * header (16 B) + footer (20 B) + CBOR region for larger frames.
    * For local / in-memory / eager-HTTP backends, falls through to the
-   * core `decodeDescriptors` helper on the full message bytes.
+   * core `decode_descriptors` parse of the full message bytes.
    */
   async messageDescriptors(
     index: number,
@@ -490,14 +574,16 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
     // Eager fallback: in-memory / local-file / eager-HTTP backend.
     // `parse_footer_chunk` is *not* called here — it expects a footer-
     // region slice and would error on stray "FR" sequences inside
-    // arbitrary payload bytes.  The full-message decode below is the
-    // source of truth and is cheap when bytes are already in memory.
+    // arbitrary payload bytes.  The parse of the whole message below is
+    // the source of truth; it decodes no payload.
     const slice = await this.rawMessage(index);
-    const metadata = decodeMetadata(slice);
-    const decoded = decode(slice);
-    const descriptors = decoded.objects.map((o) => o.descriptor);
-    decoded.close();
-    return { metadata, descriptors };
+    return rethrowTyped(
+      () =>
+        getWbg().decode_descriptors(slice) as {
+          metadata: GlobalMetadata;
+          descriptors: DataObjectDescriptor[];
+        },
+    );
   }
 
   /**
@@ -985,7 +1071,7 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
     }
     const { start, end } = indexedFrameRange(layout, idx, objectIndex);
     const frameBytes = await b.limit(() => fetchRange(lazyFetchContext(b), start, end));
-    return await this.#wrapWasmDecodedObject(frameBytes, layout.metadata, options);
+    return await this.#wrapWasmDecodedObject(frameBytes, objectIndex, layout.metadata, options);
   }
 
   /**
@@ -1049,13 +1135,20 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
    */
   async #wrapWasmDecodedObject(
     frameBytes: Uint8Array,
+    objectIndex: number,
     metadata: GlobalMetadata,
     options?: DecodeOptions,
   ): Promise<DecodedMessage> {
     const { wrapWbgDecodedMessage } = await import('./internal/wbgWrap.js');
     const wbg = getWbg();
     const handle = rethrowTyped(() =>
-      wbg.decode_object_from_frame(frameBytes, options?.restoreNonFinite ?? true),
+      wbg.decode_object_from_frame(
+        frameBytes,
+        options?.restoreNonFinite ?? true,
+        options?.verifyHash ?? false,
+        options?.nativeByteOrder ?? true,
+        objectIndex,
+      ),
     );
     return wrapWbgDecodedMessage(handle, metadata);
   }
@@ -1086,7 +1179,20 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
     }
     const b = this.#backend;
 
-    const encodeOpts = options.hash === false ? { hash: false as const } : { hash: 'xxh3' as const };
+    // `AppendOptions` mirrors `EncodeOptions` field for field, so every
+    // field is passed on: without the mask options an appended NaN / ±Inf
+    // would be refused even with `allowNan` / `allowInf`.
+    const encodeOpts: EncodeOptions = {
+      hash: options.hash ?? 'xxh3',
+      allowNan: options.allowNan ?? false,
+      allowInf: options.allowInf ?? false,
+      nanMaskMethod: options.nanMaskMethod,
+      posInfMaskMethod: options.posInfMaskMethod,
+      negInfMaskMethod: options.negInfMaskMethod,
+      smallMaskThresholdBytes: options.smallMaskThresholdBytes,
+      aggregateHash: options.aggregateHash,
+      compressionBackend: options.compressionBackend,
+    };
     const bytes = rethrowTyped(() => encode(metadata, objects, encodeOpts));
 
     let writeFile: typeof import('node:fs/promises').appendFile;
@@ -1110,7 +1216,7 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
     try {
       const buf = await readFile(b.path);
       b.bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-      b.positions = rethrowTyped(() => scan(b.bytes));
+      b.positions = rethrowTyped(() => scanWithOptions(b.bytes, b.scanOptions));
     } catch (err) {
       throw withCause(
         new IoError(`TensogramFile.append: refresh failed: ${errorMessage(err)}`),
@@ -1131,6 +1237,41 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
       throw new InvalidArgumentError('TensogramFile has been closed');
     }
   }
+}
+
+// ── Local path helpers ────────────────────────────────────────────────────
+
+/** Refuse anything but a file system path or a `file:` URL. */
+function assertLocalPath(path: unknown, context: string): asserts path is string | URL {
+  if (typeof path === 'string') return;
+  if (path instanceof URL && path.protocol === 'file:') return;
+  throw new InvalidArgumentError(`${context}: path must be a string or file:// URL`);
+}
+
+/** The scan options held by `options`, copied so that a later change is not seen. */
+function scanOptionsOf({ bidirectional, maxMessageSize }: ScanOptions): ScanOptions {
+  return { bidirectional, maxMessageSize };
+}
+
+// ── Node write helpers ────────────────────────────────────────────────────
+
+/**
+ * Resolve the parent directory of a `string` / `file://` URL path using
+ * Node's `path` + `url` modules (dynamically imported so browser
+ * bundlers can drop this Node-only write path).  Returns `undefined`
+ * when the path has no distinct parent to create — a bare filename
+ * (`dirname` → `"."`) or a filesystem root.  Used by
+ * {@link TensogramFile.create} to mirror the Rust `create_dir_all`
+ * step in core `file::create`.
+ */
+async function parentDir(path: string | URL): Promise<string | undefined> {
+  const [{ dirname }, { fileURLToPath }] = await Promise.all([
+    import('node:path'),
+    import('node:url'),
+  ]);
+  const fsPath = typeof path === 'string' ? path : fileURLToPath(path);
+  const parent = dirname(fsPath);
+  return parent === '' || parent === '.' || parent === fsPath ? undefined : parent;
 }
 
 // ── Lazy HTTP helpers ─────────────────────────────────────────────────────

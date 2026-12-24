@@ -50,6 +50,7 @@ rust-test: ## Run all Rust tests
 
 rust-clippy: ## Run clippy on Rust workspace
 	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy -p tensogram --all-targets --features remote -- -D warnings
 	cargo clippy -p tensogram --all-targets --features "remote,async" -- -D warnings
 
 rust-fmt: ## Check Rust formatting (root workspace + the crates it excludes)

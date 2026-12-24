@@ -231,6 +231,61 @@ export interface DecodedMessage {
 }
 
 /**
+ * Raw per-kind NaN / Inf bitmasks for one object, as returned by
+ * {@link decodeWithMasks}.
+ *
+ * Each mask is a `Uint8Array` of length `n_elements` (the descriptor's
+ * shape product), **one byte per tensor element**: `1` marks a position
+ * that held the corresponding non-finite value at encode time, `0` marks
+ * a finite position.  A kind the frame did not carry is `null`.
+ *
+ * The three kinds never overlap at the same index — the encoder assigns
+ * each element to at most one kind (the complex priority rule, see
+ * `plans/WIRE_FORMAT.md` §6.5.2).  Mask arrays are JS-heap copies and are
+ * safe to retain after the owning {@link DecodedMaskedMessage} is closed.
+ *
+ * Mirrors the Rust core `DecodedMaskSet { nan, pos_inf, neg_inf }`
+ * (each `Option<Vec<bool>>`).
+ */
+export interface DecodedMaskSet {
+  /** Positions that held NaN at encode time, or `null`. */
+  readonly nan: Uint8Array | null;
+  /** Positions that held `+Inf`, or `null`. */
+  readonly posInf: Uint8Array | null;
+  /** Positions that held `-Inf`, or `null`. */
+  readonly negInf: Uint8Array | null;
+}
+
+/**
+ * A single object decoded by {@link decodeWithMasks}: a normal
+ * {@link DecodedObject} whose `data()` / `dataView()` expose the
+ * `0.0`-substituted payload, plus the raw {@link DecodedMaskSet} for the
+ * three non-finite kinds.
+ */
+export interface DecodedMaskedObject extends DecodedObject {
+  /** Raw decompressed NaN / +Inf / -Inf masks for this object. */
+  readonly masks: DecodedMaskSet;
+}
+
+/**
+ * Result of {@link decodeWithMasks}.
+ *
+ * Like {@link DecodedMessage} but every object additionally carries a
+ * {@link DecodedMaskSet}.  The payloads are always `0.0`-substituted
+ * (restoration is intentionally not applied — that is the whole point of
+ * this advanced API); use the masks to reconstruct or reinterpret the
+ * missing positions.
+ */
+export interface DecodedMaskedMessage {
+  /** Global metadata parsed from the message's header metadata frame. */
+  readonly metadata: GlobalMetadata;
+  /** One entry per data-object frame in the message, in wire order. */
+  readonly objects: readonly DecodedMaskedObject[];
+  /** Release the underlying WASM memory. Idempotent. */
+  close(): void;
+}
+
+/**
  * A single decoded object frame from a streaming decoder.
  *
  * Similar to {@link DecodedObject} but additionally carries the
@@ -342,6 +397,132 @@ export interface MessagePosition {
 }
 
 /**
+ * Canonical wire-format name of a frame type, as spelled in
+ * `plans/WIRE_FORMAT.md` §6 and in the Rust `FrameType` enum.
+ *
+ * Type 4 is reserved (it held the obsolete v2 tensor frame) and never
+ * appears — a v3 reader that meets one raises a {@link FramingError}.
+ */
+export type FrameTypeName =
+  | 'HeaderMetadata'
+  | 'HeaderIndex'
+  | 'HeaderHash'
+  | 'FooterHash'
+  | 'FooterIndex'
+  | 'FooterMetadata'
+  | 'PrecederMetadata'
+  | 'NTensorFrame';
+
+/**
+ * One frame of a message, as returned by {@link frames}.
+ *
+ * Mirrors the Rust core `tensogram::FrameInfo`.
+ */
+export interface Frame {
+  /** Canonical frame-type name.  See {@link FrameTypeName}. */
+  frameType: FrameTypeName;
+  /** The frame type's wire number (1–3, 5–9). */
+  frameTypeCode: number;
+  /** Frame-type-specific version field from the frame header. */
+  version: number;
+  /**
+   * Raw 16-bit frame flags.  Bit 1 is `HASH_PRESENT`, surfaced as
+   * {@link Frame.hasHash}.
+   */
+  flags: number;
+  /**
+   * Byte offset of the frame header, **relative to the start of the
+   * message** passed to {@link frames} — not to a multi-message file.
+   */
+  offset: number;
+  /**
+   * Whole-frame span in bytes: the frame header through its `ENDF`
+   * magic, excluding any inter-frame alignment padding that follows.
+   */
+  length: number;
+  /**
+   * The frame's content: everything between the 16-byte frame header
+   * and the type-specific footer (20 bytes for `NTensorFrame`, 12 for
+   * every other type).  For an `NTensorFrame` this is the encoded
+   * payload plus any mask blobs plus the trailing CBOR descriptor; for
+   * every other frame type it is the CBOR body.
+   *
+   * Always a **copy on the JS heap**, never a view into WASM linear
+   * memory: safe to retain across later WASM calls (which may grow that
+   * memory) and safe to mutate without touching the caller's buffer.
+   * Same ownership contract as the mask arrays from
+   * {@link decodeWithMasks}.  Use {@link Frame.offset} /
+   * {@link Frame.length} when you want the whole frame instead.
+   */
+  payload: Uint8Array;
+  /**
+   * `true` when this frame's `HASH_PRESENT` flag is set, i.e. its hash
+   * slot holds a meaningful digest.
+   */
+  hasHash: boolean;
+}
+
+/**
+ * A message's envelope (its 24-byte preamble) decoded into typed
+ * values, as returned by {@link messageHeader}.
+ *
+ * Mirrors the Rust core `tensogram::MessageHeader`.
+ */
+export interface MessageHeader {
+  /** Wire-format version — always {@link WIRE_VERSION} in v3. */
+  version: number;
+  /**
+   * Total message length in bytes, preamble through postamble.  `0` for
+   * a streaming message whose length was never back-filled.
+   */
+  totalLength: number;
+  /** A `HeaderMetadata` frame is present (random-access mode). */
+  hasHeaderMetadata: boolean;
+  /** A `FooterMetadata` frame is present (streaming mode). */
+  hasFooterMetadata: boolean;
+  /** A `HeaderIndex` frame is present. */
+  hasHeaderIndex: boolean;
+  /** A `FooterIndex` frame is present. */
+  hasFooterIndex: boolean;
+  /** A `HeaderHash` frame is present. */
+  hasHeaderHashes: boolean;
+  /** A `FooterHash` frame is present. */
+  hasFooterHashes: boolean;
+  /** At least one `PrecederMetadata` frame appears in the body. */
+  hasPrecederMetadata: boolean;
+  /**
+   * Advisory: every frame in this message has its per-frame
+   * `HASH_PRESENT` bit set.  {@link Frame.hasHash} remains
+   * authoritative for any single frame.
+   */
+  hasHashesPresent: boolean;
+}
+
+/**
+ * Options for {@link scanWithOptions}.
+ *
+ * Mirrors the Rust core `framing::ScanOptions`.
+ */
+export interface ScanOptions {
+  /**
+   * Enable the meet-in-the-middle walker pair (default `true`).  When
+   * `false`, the scanner walks forward from offset 0 only — still
+   * correct, just without the hop-count halving on multi-message
+   * buffers.
+   */
+  bidirectional?: boolean;
+  /**
+   * Upper bound (in bytes) on the `total_length` a postamble may
+   * advertise.  Anything larger is treated as corruption and the
+   * backward walker yields to the forward walker.  Default `4 GiB`
+   * (`4 * 1024 ** 3`).  Lower this for producers that guarantee
+   * smaller messages to tighten corruption detection.  A non-negative
+   * safe integer.
+   */
+  maxMessageSize?: number;
+}
+
+/**
  * Mask compression methods recognised by the NaN / Inf companion
  * bitmask frame (wire type 9 `NTensorFrame`, see
  * `plans/WIRE_FORMAT.md` §6.5.1).
@@ -353,6 +534,51 @@ export type MaskMethod =
   | 'lz4'
   | 'zstd'
   | 'blosc2';
+
+/**
+ * Where the aggregate hash frame is written inside a message.
+ *
+ * The aggregate frame is a CBOR list of every per-object inline hash
+ * slot — a redundant copy that lets tools read all digests at once
+ * without walking the body.  The per-frame inline slots always remain
+ * authoritative (see {@link dataObjectInlineHashes}).
+ *
+ * Mirrors the Rust core `AggregateHashPolicy`:
+ *
+ * - `"auto"` — the encoder picks; buffered {@link encode} writes a
+ *   `HeaderHash` frame.  This is the default.
+ * - `"none"` — no aggregate frame at all.
+ * - `"header"` — a `HeaderHash` frame only.
+ * - `"footer"` — a `FooterHash` frame only.
+ * - `"both"` — a `HeaderHash` **and** a `FooterHash` frame, carrying
+ *   identical hash lists.
+ *
+ * Ignored when `hash: false`: with per-frame hashing disabled there is
+ * nothing to aggregate, so no frame is written whichever policy is
+ * requested.  Use {@link frames} to observe the resulting placement.
+ */
+export type AggregateHashPolicy = 'auto' | 'none' | 'header' | 'footer' | 'both';
+
+/**
+ * Which compression implementation the encode pipeline should use.
+ *
+ * Mirrors the Rust core `CompressionBackend` (`"auto"` consults the
+ * `TENSOGRAM_COMPRESSION_BACKEND` environment variable and the platform
+ * default; `"ffi"` selects the C libraries — libaec, libzstd; `"pure"`
+ * selects the pure-Rust codecs).
+ *
+ * **Platform no-op in these bindings.**  The WASM bundle is compiled
+ * with the pure-Rust codecs only (`lz4`, `szip-pure`, `zstd-pure`);
+ * there is no C library to link against in a browser or in Node's WASM
+ * sandbox.  Every accepted value therefore produces byte-identical
+ * output here.  The knob exists for source symmetry with the Rust,
+ * Python, and C bindings — code written against one binding reads the
+ * same against another — and is validated (an unrecognised name
+ * throws) but never changes behaviour.  The same accepted asymmetry
+ * applies to the core's `threads` knob, which the single-threaded WASM
+ * build does not expose at all.
+ */
+export type CompressionBackend = 'auto' | 'ffi' | 'pure';
 
 /** Options for `encode()`. */
 export interface EncodeOptions {
@@ -384,13 +610,46 @@ export interface EncodeOptions {
   /**
    * Uncompressed byte-count threshold below which mask blobs are
    * written with method `"none"` regardless of the requested method.
-   * Default `128`.  Set to `0` to disable the auto-fallback.
+   * Default `128`.  Set to `0` to disable the auto-fallback.  A
+   * non-negative safe integer.  A value above `0xffffffff` acts as
+   * `0xffffffff`, with the same meaning: no mask in WASM can be that
+   * large, so every mask stays uncompressed.
    */
   smallMaskThresholdBytes?: number;
+  /**
+   * Where to emit the aggregate hash frame.  Default `"auto"`, which
+   * this buffered encoder resolves to a `HeaderHash` frame.  See
+   * {@link AggregateHashPolicy}.
+   */
+  aggregateHash?: AggregateHashPolicy;
+  /**
+   * Which compression implementation to use.  **No-op in the WASM
+   * bindings** — this build carries pure-Rust codecs only.  Accepted
+   * and validated for source symmetry with the other bindings; see
+   * {@link CompressionBackend}.
+   */
+  compressionBackend?: CompressionBackend;
 }
 
 /** Options for `decode()` / `decodeObject()`. */
 export interface DecodeOptions {
+  /**
+   * When `true` (the default), decoded payloads are converted to the
+   * host's native byte order regardless of the wire byte order
+   * declared in the object descriptor.  Set to `false` to receive the
+   * bytes in the message's declared wire `byte_order` — useful for
+   * zero-copy forwarding to another consumer that expects the wire
+   * order.
+   *
+   * Note the {@link TypedArray} views returned by `.data()` /
+   * `.dataView()` always interpret bytes in the **host's** native
+   * order, so a non-native payload read back through a typed view
+   * appears byte-swapped; use the raw byte length / an explicit
+   * `DataView` when forwarding in wire order.
+   *
+   * Mirrors the Rust core `DecodeOptions.native_byte_order`.
+   */
+  nativeByteOrder?: boolean;
   /**
    * When `true` (the default), decode writes canonical NaN / ±Inf
    * bit patterns at positions recorded in the frame's mask companion.
@@ -418,11 +677,9 @@ export interface DecodeOptions {
    * Both errors carry the offending `objectIndex` and subclass
    * {@link IntegrityError} for unified catch.
    *
-   * **Not respected by `decodeRange` / `TensogramFile.decodeRange`:**
-   * range decode reads only a slice of the encoded payload, so
-   * verifying the whole-frame hash would defeat the optimisation.
-   * When integrity matters on a partial-load workflow, use
-   * `decodeObject` with `verifyHash=true`.
+   * **`decodeRange` and `TensogramFile.messageObjectRange` do not take
+   * this option.**  When integrity matters on a partial-load workflow,
+   * use `decodeObject` with `verifyHash=true`.
    */
   verifyHash?: boolean;
 }
@@ -518,7 +775,7 @@ export interface FromUrlOptions {
 }
 
 /** Options for {@link TensogramFile.open}. */
-export interface OpenFileOptions {
+export interface OpenFileOptions extends ScanOptions {
   /**
    * AbortSignal to cancel the initial file read. Once the file is
    * loaded, further operations are synchronous.
@@ -692,6 +949,10 @@ export interface AppendOptions {
   negInfMaskMethod?: MaskMethod;
   /** See {@link EncodeOptions.smallMaskThresholdBytes}.  Default `128`. */
   smallMaskThresholdBytes?: number;
+  /** See {@link EncodeOptions.aggregateHash}.  Default `"auto"`. */
+  aggregateHash?: AggregateHashPolicy;
+  /** See {@link EncodeOptions.compressionBackend}.  No-op on WASM. */
+  compressionBackend?: CompressionBackend;
 }
 
 /** Options for {@link StreamingEncoder}. */
@@ -710,6 +971,13 @@ export interface StreamingEncoderOptions {
   negInfMaskMethod?: MaskMethod;
   /** See {@link EncodeOptions.smallMaskThresholdBytes}.  Default `128`. */
   smallMaskThresholdBytes?: number;
+  /**
+   * Where to emit the aggregate hash frame.  A streaming message writes its
+   * header before any object, so only `"auto"` (a `FooterHash` frame, the
+   * default), `"footer"` and `"none"` are possible: `"header"` and `"both"`
+   * throw an `EncodingError` from the constructor.
+   */
+  aggregateHash?: AggregateHashPolicy;
   /**
    * Synchronous streaming sink.
    *

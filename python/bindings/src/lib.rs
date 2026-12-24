@@ -32,14 +32,21 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 #[cfg(feature = "async")]
 use std::sync::Arc;
 
+#[cfg(feature = "async")]
+use tensogram_lib::AsyncStreamingEncoder;
 use tensogram_lib::validate::{
-    ValidateOptions, ValidationLevel, validate_file as core_validate_file, validate_message,
+    ValidateOptions, ValidationLevel, validate_buffer as core_validate_buffer,
+    validate_file as core_validate_file, validate_message,
 };
 use tensogram_lib::{
-    ByteOrder, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions, GlobalMetadata,
-    RESERVED_KEY, RemoteScanOptions, StreamingEncoder, TensogramError, TensogramFile, decode,
-    decode_descriptors, decode_metadata, decode_object, decode_range, encode, encode_pre_encoded,
-    parse_hash_name, scan,
+    ByteOrder, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions, FrameType,
+    GlobalMetadata, MessageLayout, ObjectIter as CoreObjectIter, RESERVED_KEY, RemoteScanOptions,
+    ScanOptions as CoreScanOptions, StreamingEncoder, TensogramError, TensogramFile,
+    compute_common, data_object_inline_hashes, decode, decode_descriptors, decode_metadata,
+    decode_object, decode_range, decode_range_from_payload, encode, encode_pre_encoded,
+    frames as core_frames, message_header as core_message_header, objects as core_objects,
+    objects_metadata as core_objects_metadata, parse_hash_name, scan, scan_file,
+    scan_file_with_options, scan_with_options,
 };
 
 type PyObject = Py<PyAny>;
@@ -358,12 +365,25 @@ impl PyDataObjectDescriptor {
         extra_to_py(py, &self.inner.params)
     }
 
-    /// **Deprecated in v3.**  The per-object hash moved from the
-    /// CBOR descriptor to the frame footer's inline slot (see
-    /// `plans/WIRE_FORMAT.md` §2.4).  This getter returns `None`
-    /// unconditionally.  The Python API does not expose the stored
-    /// hash; to check it, decode with `verify_hash=True` or call
-    /// `validate()`.
+    /// **Deprecated in v3 — always returns ``None``.**
+    ///
+    /// The per-object hash moved from the CBOR descriptor to the data
+    /// object frame's inline footer slot (see `plans/WIRE_FORMAT.md`
+    /// §2.4), so it is no longer carried by the descriptor.  The
+    /// descriptor alone cannot reach the slot — it does not retain the
+    /// surrounding wire bytes.
+    ///
+    /// To read the inline digests, pass the message bytes to the
+    /// module-level :func:`tensogram.object_inline_hashes` function,
+    /// which mirrors the Rust core ``data_object_inline_hashes`` walker::
+    ///
+    ///     msg = tensogram.encode(meta, [(desc, data)])   # hashing on
+    ///     digests = tensogram.object_inline_hashes(msg)
+    ///     # digests[i] is the 16-char xxh3-64 hex string for object i,
+    ///     # or None when that frame was written without a hash.
+    ///
+    /// To check the digests against the data, decode with
+    /// ``verify_hash=True`` or call ``validate()``.
     #[getter]
     fn hash(&self, py: Python<'_>) -> PyResult<PyObject> {
         Ok(py.None())
@@ -645,6 +665,58 @@ impl PyMetadata {
 }
 
 // ---------------------------------------------------------------------------
+// PyMessageLayout — wraps MessageLayout
+// ---------------------------------------------------------------------------
+
+/// Byte offset and length of a single message inside a ``.tgm`` file.
+///
+/// Direct binding of the Rust core :class:`tensogram::MessageLayout`,
+/// returned in scan order by :meth:`TensogramFile.message_layouts`.
+///
+/// Exposes ``offset`` and ``length`` read-only attributes and also
+/// behaves like a 2-tuple (``len(layout) == 2``; ``layout[0]`` is the
+/// offset, ``layout[1]`` the length), so ``off, length = layout`` works.
+#[pyclass(name = "MessageLayout", skip_from_py_object)]
+#[derive(Clone)]
+struct PyMessageLayout {
+    /// Byte offset of the message preamble.
+    #[pyo3(get)]
+    offset: u64,
+    /// Total message length in bytes (preamble through postamble).
+    #[pyo3(get)]
+    length: u64,
+}
+
+#[pymethods]
+impl PyMessageLayout {
+    fn __repr__(&self) -> String {
+        format!(
+            "MessageLayout(offset={}, length={})",
+            self.offset, self.length
+        )
+    }
+
+    fn __len__(&self) -> usize {
+        2
+    }
+
+    /// Tuple-style access: ``layout[0]`` → offset, ``layout[1]`` → length.
+    fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<PyObject> {
+        match index {
+            0 | -2 => Ok(self.offset.into_pyobject(py)?.into_any().unbind()),
+            1 | -1 => Ok(self.length.into_pyobject(py)?.into_any().unbind()),
+            _ => Err(pyo3::exceptions::PyIndexError::new_err(
+                "MessageLayout index out of range (expected 0 or 1)",
+            )),
+        }
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.offset == other.offset && self.length == other.length
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PyTensogramFile — wraps TensogramFile
 // ---------------------------------------------------------------------------
 
@@ -701,9 +773,62 @@ impl PyTensogramFile {
         Ok(PyTensogramFile { file })
     }
 
+    /// Open a local file with memory-mapped I/O for zero-copy scans.
+    ///
+    /// Direct binding of the Rust core ``TensogramFile::open_mmap``
+    /// (Cargo feature ``mmap``, enabled by default in this build).  The
+    /// file is mapped into memory and the boundary scan runs directly on
+    /// the mapped buffer; :meth:`read_message` copies out of the mapped
+    /// region.  Memory-mapped files are read-only — :meth:`append` raises.
+    ///
+    /// Availability can be probed at runtime via ``tensogram.__has_mmap__``.
+    ///
+    /// Args:
+    ///     path: Path to a local ``.tgm`` file.
+    ///
+    /// Raises:
+    ///     OSError: If the file cannot be opened or mapped.
+    #[cfg(feature = "mmap")]
+    #[staticmethod]
+    fn open_mmap(py: Python<'_>, path: &str) -> PyResult<Self> {
+        let path = path.to_string();
+        let file = py
+            .detach(|| TensogramFile::open_mmap(&path))
+            .map_err(to_py_err)?;
+        Ok(PyTensogramFile { file })
+    }
+
     /// Number of valid messages in the file.
     fn message_count(&self, py: Python<'_>) -> PyResult<usize> {
         py.detach(|| self.file.message_count()).map_err(to_py_err)
+    }
+
+    /// Per-message ``(offset, length)`` layout, in scan order.
+    ///
+    /// Direct binding of the Rust core ``TensogramFile::message_layouts``.
+    /// Triggers a full scan if the file has not yet been scanned, then
+    /// returns one :class:`MessageLayout` per message — each carrying the
+    /// byte ``offset`` of the preamble and the total ``length`` (preamble
+    /// through postamble).  ``offset + length`` lands on the first byte of
+    /// the next message, or EOF for the last one.
+    ///
+    /// A :class:`MessageLayout` also unpacks like a 2-tuple, so both
+    /// ``layout.offset`` / ``layout.length`` and ``off, length = layout``
+    /// work.
+    ///
+    /// Example::
+    ///
+    ///     with tensogram.TensogramFile.open("data.tgm") as f:
+    ///         for layout in f.message_layouts():
+    ///             print(layout.offset, layout.length)
+    fn message_layouts(&self, py: Python<'_>) -> PyResult<Vec<PyMessageLayout>> {
+        let layouts = py
+            .detach(|| self.file.message_layouts())
+            .map_err(to_py_err)?;
+        Ok(layouts
+            .into_iter()
+            .map(|MessageLayout { offset, length }| PyMessageLayout { offset, length })
+            .collect())
     }
 
     /// Append one message.
@@ -715,6 +840,12 @@ impl PyTensogramFile {
     ///         optionally ``byte_order``, ``encoding``, ``filter``, ``compression``.
     ///     hash: ``"xxh3"`` (default) or ``None`` to skip hashing.
     ///     threads: thread budget (0 = sequential / env fallback).
+    ///     parallel_threshold_bytes: payload size from which the thread budget
+    ///         is used (``None`` = 64 KiB, ``0`` = always).
+    ///     aggregate_hash: aggregate hash frame placement — ``"auto"``
+    ///         (default), ``"none"``, ``"header"``, ``"footer"``, ``"both"``.
+    ///     compression_backend: szip / zstd implementation — ``"auto"``
+    ///         (default), ``"ffi"``, ``"pure"``.
     #[pyo3(
         signature = (
             global_meta_dict,
@@ -728,6 +859,8 @@ impl PyTensogramFile {
             neg_inf_mask_method=None,
             small_mask_threshold_bytes=None,
             aggregate_hash=None,
+            compression_backend=None,
+            parallel_threshold_bytes=None,
         )
     )]
     #[allow(clippy::too_many_arguments)]
@@ -745,6 +878,8 @@ impl PyTensogramFile {
         neg_inf_mask_method: Option<&str>,
         small_mask_threshold_bytes: Option<usize>,
         aggregate_hash: Option<&str>,
+        compression_backend: Option<&str>,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<()> {
         let global_meta = dict_to_global_metadata(global_meta_dict)?;
         let pairs = extract_descriptor_data_pairs(py, descriptors_and_data)?;
@@ -754,6 +889,7 @@ impl PyTensogramFile {
         let options = make_encode_options_full(
             hash,
             threads,
+            parallel_threshold_bytes,
             allow_nan,
             allow_inf,
             nan_mask_method,
@@ -761,6 +897,7 @@ impl PyTensogramFile {
             neg_inf_mask_method,
             small_mask_threshold_bytes,
             aggregate_hash,
+            compression_backend,
         )?;
         py.detach(|| self.file.append(&global_meta, &refs, &options))
             .map_err(to_py_err)
@@ -771,6 +908,8 @@ impl PyTensogramFile {
     /// Set *native_byte_order* to ``False`` to get wire-order bytes (default ``True``).
     /// Set *threads* to ``N`` to spend a budget of ``N`` threads on decoding
     /// (0 = sequential / env fallback).
+    /// The budget is used for payloads of at least *parallel_threshold_bytes*
+    /// bytes (``None`` = 64 KiB, ``0`` = always).
     #[pyo3(
         signature = (
             index,
@@ -778,6 +917,7 @@ impl PyTensogramFile {
             threads=0,
             restore_non_finite=true,
             verify_hash=false,
+            parallel_threshold_bytes=None,
         )
     )]
     #[allow(clippy::too_many_arguments)]
@@ -789,10 +929,12 @@ impl PyTensogramFile {
         threads: u32,
         restore_non_finite: bool,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             restore_non_finite,
             verify_hash,
             ..Default::default()
@@ -833,7 +975,7 @@ impl PyTensogramFile {
         Ok(result.into_any().unbind())
     }
 
-    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false))]
+    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None, restore_non_finite=true))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object(
         &self,
@@ -843,11 +985,15 @@ impl PyTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             verify_hash,
+            restore_non_finite,
             ..Default::default()
         };
         let (meta, desc, data) = py
@@ -865,7 +1011,7 @@ impl PyTensogramFile {
         Ok(result.into_any().unbind())
     }
 
-    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0))]
+    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None, restore_non_finite=true, verify_hash=false))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range(
         &self,
@@ -876,10 +1022,16 @@ impl PyTensogramFile {
         join: bool,
         native_byte_order: bool,
         threads: u32,
+        parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
+        verify_hash: bool,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
+            restore_non_finite,
+            verify_hash,
             ..Default::default()
         };
 
@@ -894,7 +1046,7 @@ impl PyTensogramFile {
     }
 
     /// Batch-decode full objects across multiple messages. Remote only.
-    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false))]
+    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None, restore_non_finite=true))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object_batch(
         &self,
@@ -904,11 +1056,15 @@ impl PyTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             verify_hash,
+            restore_non_finite,
             ..Default::default()
         };
 
@@ -939,7 +1095,7 @@ impl PyTensogramFile {
 
     /// Batch-decode a sub-array range from the same object across multiple
     /// messages via batched HTTP. Remote only.
-    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0))]
+    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None, restore_non_finite=true, verify_hash=false))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range_batch(
         &self,
@@ -950,10 +1106,16 @@ impl PyTensogramFile {
         join: bool,
         native_byte_order: bool,
         threads: u32,
+        parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
+        verify_hash: bool,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
+            restore_non_finite,
+            verify_hash,
             ..Default::default()
         };
 
@@ -1072,7 +1234,7 @@ impl PyTensogramFile {
                     "message index {index} out of range for file with {count} messages"
                 )));
             }
-            return self.decode_message(py, idx as usize, true, 0, true, false);
+            return self.decode_message(py, idx as usize, true, 0, true, false, None);
         }
 
         if let Ok(slice) = key.cast::<pyo3::types::PySlice>() {
@@ -1080,7 +1242,7 @@ impl PyTensogramFile {
             let mut items: Vec<PyObject> = Vec::with_capacity(indices.slicelength);
             let mut i = indices.start;
             while (indices.step > 0 && i < indices.stop) || (indices.step < 0 && i > indices.stop) {
-                items.push(self.decode_message(py, i as usize, true, 0, true, false)?);
+                items.push(self.decode_message(py, i as usize, true, 0, true, false, None)?);
                 i += indices.step;
             }
             return Ok(PyList::new(py, items)?.into_any().unbind());
@@ -1172,9 +1334,23 @@ impl PyFileIter {
 ///     global_meta_dict: ``{"base": [...], ...}`` with any extra keys.
 ///     descriptors_and_data: list of ``(descriptor_dict, numpy_array)`` pairs.
 ///     hash: ``"xxh3"`` (default) or ``None`` to skip integrity hashing.
+///     aggregate_hash: where to place the aggregate hash frame —
+///         ``"auto"`` (default; buffered → header), ``"none"``,
+///         ``"header"``, ``"footer"`` or ``"both"``.  Verifiable with
+///         :func:`frames` (``HeaderHash`` / ``FooterHash``).
+///     parallel_threshold_bytes: payload size from which the ``threads``
+///         budget is used (``None`` = 64 KiB, ``0`` = always).  Every
+///         function that takes ``threads`` takes it too.
+///     compression_backend: which szip / zstd implementation to use when
+///         both are compiled in — ``"auto"`` (default; consults
+///         ``TENSOGRAM_COMPRESSION_BACKEND``), ``"ffi"`` or ``"pure"``.
 ///
 /// Returns:
 ///     ``bytes`` — the complete wire-format message.
+///
+/// Raises:
+///     ValueError: On an unknown ``aggregate_hash`` or
+///         ``compression_backend`` value.
 #[pyfunction]
 #[pyo3(
     name = "encode",
@@ -1190,6 +1366,8 @@ impl PyFileIter {
         neg_inf_mask_method=None,
         small_mask_threshold_bytes=None,
         aggregate_hash=None,
+        compression_backend=None,
+        parallel_threshold_bytes=None,
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -1206,6 +1384,8 @@ fn py_encode<'py>(
     neg_inf_mask_method: Option<&str>,
     small_mask_threshold_bytes: Option<usize>,
     aggregate_hash: Option<&str>,
+    compression_backend: Option<&str>,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let global_meta = dict_to_global_metadata(global_meta_dict)?;
     let pairs = extract_descriptor_data_pairs(py, descriptors_and_data)?;
@@ -1215,6 +1395,7 @@ fn py_encode<'py>(
     let options = make_encode_options_full(
         hash,
         threads,
+        parallel_threshold_bytes,
         allow_nan,
         allow_inf,
         nan_mask_method,
@@ -1222,6 +1403,7 @@ fn py_encode<'py>(
         neg_inf_mask_method,
         small_mask_threshold_bytes,
         aggregate_hash,
+        compression_backend,
     )?;
     let msg = py.detach(|| encode(&global_meta, &refs, &options).map_err(to_py_err))?;
     Ok(PyBytes::new(py, &msg))
@@ -1247,20 +1429,21 @@ fn py_encode<'py>(
 /// Returns:
 ///     ``bytes`` — the complete wire-format message.
 #[pyfunction]
-#[pyo3(name = "encode_pre_encoded", signature = (global_meta_dict, descriptors_and_data, hash=Some("xxh3"), threads=0))]
+#[pyo3(name = "encode_pre_encoded", signature = (global_meta_dict, descriptors_and_data, hash=Some("xxh3"), threads=0, parallel_threshold_bytes=None))]
 fn py_encode_pre_encoded<'py>(
     py: Python<'py>,
     global_meta_dict: &Bound<'_, PyDict>,
     descriptors_and_data: &Bound<'_, PyList>,
     hash: Option<&str>,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let global_meta = dict_to_global_metadata(global_meta_dict)?;
     let pairs = extract_pre_encoded_pairs(descriptors_and_data)?;
     let refs: Vec<(&DataObjectDescriptor, &[u8])> =
         pairs.iter().map(|(d, b)| (d, b.as_slice())).collect();
 
-    let options = make_encode_options(hash, threads)?;
+    let options = make_encode_options(hash, threads, parallel_threshold_bytes)?;
     let msg = py.detach(|| encode_pre_encoded(&global_meta, &refs, &options).map_err(to_py_err))?;
     Ok(PyBytes::new(py, &msg))
 }
@@ -1276,6 +1459,7 @@ fn py_encode_pre_encoded<'py>(
         threads=0,
         restore_non_finite=true,
         verify_hash=false,
+        parallel_threshold_bytes=None,
     )
 )]
 fn py_decode(
@@ -1285,10 +1469,12 @@ fn py_decode(
     threads: u32,
     restore_non_finite: bool,
     verify_hash: bool,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         restore_non_finite,
         verify_hash,
         ..Default::default()
@@ -1314,6 +1500,9 @@ fn py_decode(
 /// mapped to a boolean numpy array of length ``n_elements``.  An
 /// empty dict means the frame carried no mask companion.
 ///
+/// With ``verify_hash=True`` every object is checked against its hash,
+/// as by :func:`decode`.
+///
 /// See :doc:`nan-inf-handling` and ``plans/WIRE_FORMAT.md`` §6.5.
 #[pyfunction]
 #[pyo3(
@@ -1322,6 +1511,8 @@ fn py_decode(
         buf,
         native_byte_order=true,
         threads=0,
+        parallel_threshold_bytes=None,
+        verify_hash=false,
     )
 )]
 fn py_decode_with_masks(
@@ -1329,14 +1520,18 @@ fn py_decode_with_masks(
     buf: PyBackedBytes,
     native_byte_order: bool,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
+    verify_hash: bool,
 ) -> PyResult<PyObject> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         // Forced false by the underlying `decode_with_masks`
         // regardless of what we pass; stated explicitly for
         // symmetry with the Rust API contract.
         restore_non_finite: false,
+        verify_hash,
         ..Default::default()
     };
     let (global_meta, objects) =
@@ -1390,6 +1585,7 @@ fn py_decode_descriptors(py: Python<'_>, buf: &[u8]) -> PyResult<(PyMetadata, Py
         threads=0,
         restore_non_finite=true,
         verify_hash=false,
+        parallel_threshold_bytes=None,
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -1401,10 +1597,12 @@ fn py_decode_object(
     threads: u32,
     restore_non_finite: bool,
     verify_hash: bool,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<(PyMetadata, PyDataObjectDescriptor, PyObject)> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         restore_non_finite,
         verify_hash,
         ..Default::default()
@@ -1429,6 +1627,8 @@ fn py_decode_object(
 ///     join: when ``True``, return a single concatenated 1-d ndarray
 ///         (like the pre-0.6 behaviour).  When ``False`` (default),
 ///         return a ``list`` of 1-d ndarrays, one per range.
+///     verify_hash: Check the hash of the object's frame first, which
+///         reads the whole payload (``False``, default).
 ///
 /// Returns:
 ///     ``list[ndarray]`` (default) or ``ndarray`` (when ``join=True``).
@@ -1443,6 +1643,8 @@ fn py_decode_object(
         native_byte_order=true,
         threads=0,
         restore_non_finite=true,
+        parallel_threshold_bytes=None,
+        verify_hash=false,
     )
 )]
 // The argument list is the public Python ABI — each one is a documented
@@ -1459,16 +1661,91 @@ fn py_decode_range(
     native_byte_order: bool,
     threads: u32,
     restore_non_finite: bool,
+    parallel_threshold_bytes: Option<usize>,
+    verify_hash: bool,
 ) -> PyResult<PyObject> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         restore_non_finite,
+        verify_hash,
         ..Default::default()
     };
     let (desc, parts) =
         py.detach(|| decode_range(&buf, object_index, &ranges, &options).map_err(to_py_err))?;
 
+    build_range_result(py, desc.dtype, parts, &ranges, join)
+}
+
+/// Decode sub-ranges directly from a raw object *payload*.
+///
+/// Direct binding of the Rust core
+/// :func:`tensogram::decode_range_from_payload` — the payload-relative
+/// primitive that :func:`decode_range` calls internally after it has
+/// located the frame.  Use it when you already hold a decoded
+/// :class:`DataObjectDescriptor` and the object's raw encoded payload
+/// bytes (e.g. from a custom container) and want to pull element
+/// sub-ranges without re-parsing the whole message frame.
+///
+/// The payload must be the object's on-wire encoded bytes matching the
+/// descriptor's ``encoding`` / ``filter`` / ``compression`` / ``params``.
+/// A ``filter`` other than ``"none"`` (e.g. ``shuffle``) and the
+/// sub-byte ``bitmask`` dtype are rejected — the same constraints as the
+/// Rust core.
+///
+/// Args:
+///     descriptor: the object's :class:`DataObjectDescriptor` (from
+///         :func:`decode_descriptors` / :func:`decode_object`).
+///     payload: the object's raw encoded payload bytes.
+///     ranges: list of ``(start, count)`` element-offset tuples,
+///         e.g. ``[(0, 10), (50, 5)]`` reads elements 0..10 and 50..55.
+///     join: when ``True``, return a single concatenated 1-d ndarray;
+///         when ``False`` (default), a ``list`` of 1-d ndarrays, one per
+///         range.
+///     native_byte_order: return native-endian bytes (``True``, default)
+///         or wire-order bytes (``False``).
+///     threads: thread budget (``0`` = sequential / env fallback).
+///     parallel_threshold_bytes: payload size from which the thread budget
+///         is used (``None`` = 64 KiB, ``0`` = always).
+///
+/// Raises:
+///     ValueError: on an unsupported ``filter``/dtype, a malformed
+///         payload, or an out-of-bounds range.
+#[pyfunction]
+#[pyo3(
+    name = "decode_range_from_payload",
+    signature = (
+        descriptor,
+        payload,
+        ranges,
+        join=false,
+        native_byte_order=true,
+        threads=0,
+        parallel_threshold_bytes=None,
+    )
+)]
+#[allow(clippy::too_many_arguments)]
+fn py_decode_range_from_payload(
+    py: Python<'_>,
+    descriptor: PyDataObjectDescriptor,
+    payload: PyBackedBytes,
+    ranges: Vec<(u64, u64)>,
+    join: bool,
+    native_byte_order: bool,
+    threads: u32,
+    parallel_threshold_bytes: Option<usize>,
+) -> PyResult<PyObject> {
+    let options = DecodeOptions {
+        native_byte_order,
+        threads,
+        parallel_threshold_bytes,
+        ..Default::default()
+    };
+    let desc = descriptor.inner;
+    let parts = py.detach(|| {
+        decode_range_from_payload(&desc, &payload, &ranges, &options).map_err(to_py_err)
+    })?;
     build_range_result(py, desc.dtype, parts, &ranges, join)
 }
 
@@ -1480,6 +1757,279 @@ fn py_decode_range(
 #[pyo3(name = "scan")]
 fn py_scan(py: Python<'_>, buf: PyBackedBytes) -> Vec<(usize, usize)> {
     py.detach(|| scan(&buf))
+}
+
+/// Reader-side options for the scan walkers.
+///
+/// Direct binding of the Rust core :class:`tensogram::ScanOptions` — the
+/// options consumed by :func:`scan_with_options` (in-memory) and
+/// :func:`scan_file_with_options` (streaming file I/O).
+///
+/// Args:
+///     bidirectional: When ``True`` (the default) the scanner runs a
+///         meet-in-the-middle walker pair — one forward from offset 0,
+///         one backward from EOF using the v3 postamble's mirrored
+///         ``total_length`` field — which can halve the hop count on
+///         multi-message inputs.  Set ``False`` to force a forward-only
+///         walk (pre-v3 behaviour; still correct).
+///     max_message_size: Upper bound on the ``total_length`` advertised
+///         by a postamble.  Anything larger is treated as corruption and
+///         the backward walker yields to the forward walker.  Defaults to
+///         4 GiB.  Lower it for producers that guarantee smaller messages
+///         to tighten corruption detection.
+///
+/// Example::
+///
+///     opts = tensogram.ScanOptions(bidirectional=False)
+///     spans = tensogram.scan_with_options(buf, opts)
+#[pyclass(name = "ScanOptions", from_py_object)]
+#[derive(Clone)]
+struct PyScanOptions {
+    inner: CoreScanOptions,
+}
+
+#[pymethods]
+impl PyScanOptions {
+    #[new]
+    #[pyo3(signature = (*, bidirectional=true, max_message_size=None))]
+    fn new(bidirectional: bool, max_message_size: Option<u64>) -> Self {
+        let defaults = CoreScanOptions::default();
+        PyScanOptions {
+            inner: CoreScanOptions {
+                bidirectional,
+                max_message_size: max_message_size.unwrap_or(defaults.max_message_size),
+            },
+        }
+    }
+
+    #[getter]
+    fn bidirectional(&self) -> bool {
+        self.inner.bidirectional
+    }
+
+    #[setter]
+    fn set_bidirectional(&mut self, value: bool) {
+        self.inner.bidirectional = value;
+    }
+
+    #[getter]
+    fn max_message_size(&self) -> u64 {
+        self.inner.max_message_size
+    }
+
+    #[setter]
+    fn set_max_message_size(&mut self, value: u64) {
+        self.inner.max_message_size = value;
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ScanOptions(bidirectional={}, max_message_size={})",
+            if self.inner.bidirectional {
+                "True"
+            } else {
+                "False"
+            },
+            self.inner.max_message_size,
+        )
+    }
+}
+
+/// Scan *buf* for message boundaries with explicit :class:`ScanOptions`.
+///
+/// Like :func:`scan` but lets the caller control the walker strategy
+/// (bidirectional vs forward-only, corruption cap).  Returns the same
+/// ``list[(offset, length)]`` — one tuple per complete message.
+///
+/// Args:
+///     buf: bytes containing zero or more wire-format messages.
+///     options: a :class:`ScanOptions` instance.
+#[pyfunction]
+#[pyo3(name = "scan_with_options")]
+fn py_scan_with_options(
+    py: Python<'_>,
+    buf: PyBackedBytes,
+    options: PyScanOptions,
+) -> Vec<(usize, usize)> {
+    py.detach(|| scan_with_options(&buf, &options.inner))
+}
+
+/// Scan a ``.tgm`` file for message boundaries using streaming I/O.
+///
+/// Direct binding of the Rust core :func:`tensogram::scan_file`.  Reads
+/// preamble-sized chunks and seeks forward, so the whole file is never
+/// loaded into memory — the counterpart to the in-memory :func:`scan`
+/// for large local files.  Returns the same ``list[(offset, length)]``
+/// pairs as :func:`scan`.
+///
+/// Args:
+///     path: Path to a local ``.tgm`` file.
+///
+/// Raises:
+///     OSError: If the file cannot be opened or read.
+///     ValueError: If the file is structurally malformed.
+#[pyfunction]
+#[pyo3(name = "scan_file")]
+fn py_scan_file(py: Python<'_>, path: &str) -> PyResult<Vec<(usize, usize)>> {
+    let path = path.to_string();
+    py.detach(|| {
+        let mut file = std::fs::File::open(&path).map_err(|e| {
+            TensogramError::Io(std::io::Error::new(e.kind(), format!("{path}: {e}")))
+        })?;
+        scan_file(&mut file)
+    })
+    .map_err(to_py_err)
+}
+
+/// Scan a ``.tgm`` file with explicit :class:`ScanOptions`.
+///
+/// Streaming-I/O sibling of :func:`scan_with_options`, binding the Rust
+/// core :func:`tensogram::scan_file_with_options`.
+///
+/// Args:
+///     path: Path to a local ``.tgm`` file.
+///     options: a :class:`ScanOptions` instance.
+///
+/// Raises:
+///     OSError: If the file cannot be opened or read.
+///     ValueError: If the file is structurally malformed.
+#[pyfunction]
+#[pyo3(name = "scan_file_with_options")]
+fn py_scan_file_with_options(
+    py: Python<'_>,
+    path: &str,
+    options: PyScanOptions,
+) -> PyResult<Vec<(usize, usize)>> {
+    let path = path.to_string();
+    py.detach(|| {
+        let mut file = std::fs::File::open(&path).map_err(|e| {
+            TensogramError::Io(std::io::Error::new(e.kind(), format!("{path}: {e}")))
+        })?;
+        scan_file_with_options(&mut file, &options.inner)
+    })
+    .map_err(to_py_err)
+}
+
+/// Read the per-object inline hash slots from a wire-format message.
+///
+/// Mirrors the Rust core :func:`tensogram::data_object_inline_hashes`
+/// walker (and the C FFI ``tgm_object_hash_value`` accessor): it walks
+/// the frame chain of a **single** message and collects the inline hash
+/// slot of every data-object frame, in emission order.
+///
+/// This is the working accessor for the per-object integrity digests
+/// that :attr:`DataObjectDescriptor.hash` cannot reach — in v3 the hash
+/// lives in the frame footer, not the CBOR descriptor
+/// (``plans/WIRE_FORMAT.md`` §2.4).
+///
+/// Args:
+///     buf: Wire-format message bytes (a single message, not a file).
+///
+/// Returns:
+///     ``list[str | None]`` with one entry per data object, in order:
+///       - a 16-character lowercase xxh3-64 hex string (identical in
+///         form to :func:`compute_hash`) when the frame carries a
+///         non-zero digest — the common case with hashing enabled;
+///       - ``None`` when the slot is empty, i.e. the message was
+///         encoded with ``hash=None`` (the ``HASHES_PRESENT`` flag is
+///         clear) or that specific frame opted out of hashing.
+///
+/// Raises:
+///     ValueError: If *buf* is not a structurally valid message
+///         (truncated, bad frame header, length overflow).
+///
+/// Example::
+///
+///     >>> msg = tensogram.encode({"base": [{}]}, [(desc, data)])
+///     >>> tensogram.object_inline_hashes(msg)
+///     ['1f3d9c0a4b7e5620']
+///     >>> off = tensogram.encode({"base": [{}]}, [(desc, data)], hash=None)
+///     >>> tensogram.object_inline_hashes(off)
+///     [None]
+#[pyfunction]
+#[pyo3(name = "object_inline_hashes")]
+fn py_object_inline_hashes(py: Python<'_>, buf: PyBackedBytes) -> PyResult<PyObject> {
+    let hashes = py.detach(|| data_object_inline_hashes(&buf).map_err(to_py_err))?;
+    let mut items: Vec<PyObject> = Vec::with_capacity(hashes.len());
+    for h in hashes {
+        match h {
+            // Match `hash::format_xxh3_digest` / the FFI `tgm_object_hash_value`
+            // 16-char zero-padded lowercase hex so the digest string is
+            // byte-for-byte comparable across every binding.
+            Some(digest) => items.push(
+                format!("{digest:016x}")
+                    .into_pyobject(py)?
+                    .into_any()
+                    .unbind(),
+            ),
+            None => items.push(py.None()),
+        }
+    }
+    Ok(PyList::new(py, items)?.into_any().unbind())
+}
+
+/// Extract keys common to every ``base[i]`` metadata entry.
+///
+/// Direct binding of the Rust core :func:`tensogram::compute_common`.
+/// **Commonalities are never encoded on the wire** — this is a
+/// post-decode software convenience (e.g. for display or merge
+/// operations) that inspects the per-object metadata already returned
+/// by :func:`decode` / :func:`decode_metadata`.
+///
+/// A key is *common* only when it appears at the **top level** of every
+/// entry with an identical CBOR value (nested maps are compared as
+/// whole values — two ``mars`` sub-maps that differ in any field are
+/// *not* common).  The library-managed ``_reserved_`` namespace is
+/// always excluded.
+///
+/// Args:
+///     base: The per-object metadata entries to compare.  Accepts either
+///         a :class:`Metadata` object (its ``base`` list is used) or a
+///         ``list[dict]`` such as ``meta.base``.
+///
+/// Returns:
+///     ``(common, remaining)`` where *common* is a ``dict`` of the shared
+///     keys/values and *remaining* is a ``list[dict]`` — one entry per
+///     object holding only that object's non-common keys (``_reserved_``
+///     stripped).  Mirrors the Rust tuple return exactly.
+///
+/// Example::
+///
+///     >>> meta = tensogram.decode_metadata(multi_object_msg)
+///     >>> common, remaining = tensogram.compute_common(meta.base)
+///     >>> common
+///     {'class': 'od', 'stream': 'oper'}
+#[pyfunction]
+#[pyo3(name = "compute_common")]
+fn py_compute_common(py: Python<'_>, base: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    // Accept either a `Metadata` object (use its `base`) or a raw list of
+    // per-object metadata dicts (e.g. `meta.base`).  Anything else is a
+    // clear caller error surfaced up front.
+    let entries: Vec<BTreeMap<String, ciborium::Value>> =
+        if let Ok(meta) = base.extract::<PyMetadata>() {
+            meta.inner.base
+        } else if let Ok(list) = base.cast::<PyList>() {
+            let mut out = Vec::with_capacity(list.len());
+            for (i, item) in list.iter().enumerate() {
+                out.push(py_dict_to_btree(&item, &|| format!("base[{i}]"))?);
+            }
+            out
+        } else {
+            return Err(PyValueError::new_err(
+                "compute_common expects a Metadata object or a list of per-object \
+                 metadata dicts (e.g. meta.base)",
+            ));
+        };
+
+    let (common, remaining) = compute_common(&entries);
+    let common_py = extra_to_py(py, &common)?;
+    let remaining_items: Vec<PyObject> = remaining
+        .iter()
+        .map(|m| extra_to_py(py, m))
+        .collect::<PyResult<Vec<_>>>()?;
+    let remaining_py = PyList::new(py, remaining_items)?.into_any().unbind();
+    let tuple = pyo3::types::PyTuple::new(py, [common_py, remaining_py])?;
+    Ok(tuple.into_any().unbind())
 }
 
 /// Iterate over messages in a byte buffer.
@@ -1570,6 +2120,563 @@ impl PyBufferIter {
             self.index, remaining
         )
     }
+}
+
+/// Lazily decode each object (tensor) in a single message.
+///
+/// Direct binding of the Rust core :func:`tensogram::objects` iterator.
+/// Unlike :func:`decode` (which eagerly materialises every object into a
+/// ``list``), this returns an :class:`ObjectIter` that decodes one object
+/// at a time on each ``next()`` — handy for large multi-object messages
+/// where the caller streams objects and discards each after use.
+///
+/// Args:
+///     buf: Wire-format message bytes (a single message, not a file).
+///     native_byte_order: Return native-endian bytes (``True``, default)
+///         or preserve the wire byte order (``False``).
+///     threads: intra-object thread budget (``0`` = sequential / env
+///         fallback).
+///     parallel_threshold_bytes: payload size from which the thread budget
+///         is used (``None`` = 64 KiB, ``0`` = always).
+///     restore_non_finite: Re-materialise canonical NaN / ±Inf bit
+///         patterns from the frame's mask companion (``True``, default).
+///     verify_hash: Check every object against its hash before the first
+///         one is yielded (``False``, default).
+///
+/// Yields:
+///     ``(DataObjectDescriptor, ndarray)`` tuples, one per object.
+///
+/// Example::
+///
+///     for desc, arr in tensogram.objects(msg):
+///         print(desc.shape, arr.mean())
+#[pyfunction]
+#[pyo3(
+    name = "objects",
+    signature = (
+        buf,
+        native_byte_order=true,
+        threads=0,
+        restore_non_finite=true,
+        parallel_threshold_bytes=None,
+        verify_hash=false,
+    )
+)]
+fn py_objects(
+    buf: PyBackedBytes,
+    native_byte_order: bool,
+    threads: u32,
+    restore_non_finite: bool,
+    parallel_threshold_bytes: Option<usize>,
+    verify_hash: bool,
+) -> PyResult<PyObjectIter> {
+    let options = DecodeOptions {
+        native_byte_order,
+        threads,
+        parallel_threshold_bytes,
+        restore_non_finite,
+        verify_hash,
+        ..Default::default()
+    };
+    let inner = core_objects(&buf, options).map_err(to_py_err)?;
+    Ok(PyObjectIter { inner })
+}
+
+/// Lazy iterator over the decoded objects in a single message.
+///
+/// Created by :func:`objects`.  Owns per-frame byte clones so it survives
+/// independently of the source buffer.  Implements ``__len__`` (remaining
+/// object count).
+#[pyclass(name = "ObjectIter")]
+struct PyObjectIter {
+    inner: CoreObjectIter,
+}
+
+#[pymethods]
+impl PyObjectIter {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+        // Decode the next object off-GIL; `bytes_to_numpy` runs under
+        // the GIL because it constructs Python (numpy) objects.
+        match py.detach(|| self.inner.next()) {
+            None => Ok(None),
+            Some(Ok((desc, bytes))) => {
+                let arr = bytes_to_numpy(py, &desc, &bytes)?;
+                let py_desc = PyDataObjectDescriptor { inner: desc }
+                    .into_pyobject(py)?
+                    .into_any()
+                    .unbind();
+                let pair = pyo3::types::PyTuple::new(py, [py_desc, arr])?
+                    .into_any()
+                    .unbind();
+                Ok(Some(pair))
+            }
+            Some(Err(e)) => Err(to_py_err(e)),
+        }
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("ObjectIter(remaining={})", self.inner.len())
+    }
+}
+
+/// Lazily iterate over the per-object descriptors in a message.
+///
+/// Direct binding of the Rust core :func:`tensogram::objects_metadata`.
+/// Reads only the frame headers and CBOR descriptors — no payload
+/// decompression — so it is much cheaper than :func:`objects` when the
+/// caller only needs shape / dtype / encoding metadata.
+///
+/// Args:
+///     buf: Wire-format message bytes (a single message, not a file).
+///
+/// Yields:
+///     :class:`DataObjectDescriptor` objects, one per object.
+///
+/// Example::
+///
+///     for desc in tensogram.objects_metadata(msg):
+///         print(desc.shape, desc.dtype)
+#[pyfunction]
+#[pyo3(name = "objects_metadata")]
+fn py_objects_metadata(buf: PyBackedBytes) -> PyResult<PyObjectMetadataIter> {
+    let descs: Vec<DataObjectDescriptor> =
+        core_objects_metadata(&buf).map_err(to_py_err)?.collect();
+    Ok(PyObjectMetadataIter { descs, index: 0 })
+}
+
+/// Lazy iterator over the per-object descriptors in a message.
+///
+/// Created by :func:`objects_metadata`.  Yields one
+/// :class:`DataObjectDescriptor` per ``next()`` without decoding any
+/// payload data.
+#[pyclass(name = "ObjectMetadataIter")]
+struct PyObjectMetadataIter {
+    descs: Vec<DataObjectDescriptor>,
+    index: usize,
+}
+
+#[pymethods]
+impl PyObjectMetadataIter {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+        if self.index >= self.descs.len() {
+            return Ok(None);
+        }
+        let i = self.index;
+        self.index += 1;
+        let obj = PyDataObjectDescriptor {
+            inner: self.descs[i].clone(),
+        };
+        Ok(Some(obj.into_pyobject(py)?.into_any().unbind()))
+    }
+
+    fn __len__(&self) -> usize {
+        self.descs.len().saturating_sub(self.index)
+    }
+
+    fn __repr__(&self) -> String {
+        let remaining = self.descs.len().saturating_sub(self.index);
+        format!(
+            "ObjectMetadataIter(position={}, remaining={})",
+            self.index, remaining
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame walker — Frame / FrameIter / MessageHeader
+// ---------------------------------------------------------------------------
+
+/// Canonical wire-format name of a frame type (`plans/WIRE_FORMAT.md` §4).
+///
+/// The name is the Python-facing identity of a frame type: it is what
+/// :attr:`Frame.frame_type` returns, paired with the numeric wire code in
+/// :attr:`Frame.frame_type_code`.  Type 4 is reserved (the obsolete v2
+/// tensor frame) and never reaches this function — the core walker
+/// rejects it while parsing the frame header.
+fn frame_type_name(frame_type: FrameType) -> &'static str {
+    match frame_type {
+        FrameType::HeaderMetadata => "HeaderMetadata",
+        FrameType::HeaderIndex => "HeaderIndex",
+        FrameType::HeaderHash => "HeaderHash",
+        FrameType::FooterHash => "FooterHash",
+        FrameType::FooterIndex => "FooterIndex",
+        FrameType::FooterMetadata => "FooterMetadata",
+        FrameType::PrecederMetadata => "PrecederMetadata",
+        FrameType::NTensorFrame => "NTensorFrame",
+    }
+}
+
+/// One frame of a message, as reported by :func:`frames`.
+///
+/// Direct binding of the Rust core ``tensogram::FrameInfo``.  All byte
+/// positions are relative to the start of the message that was handed to
+/// :func:`frames`.
+///
+/// Attributes:
+///     frame_type (str): Wire-format name — one of ``"HeaderMetadata"``,
+///         ``"HeaderIndex"``, ``"HeaderHash"``, ``"FooterHash"``,
+///         ``"FooterIndex"``, ``"FooterMetadata"``, ``"PrecederMetadata"``,
+///         ``"NTensorFrame"``.
+///     frame_type_code (int): The same type as its numeric wire code
+///         (1, 2, 3, 5, 6, 7, 8, 9 — code 4 is reserved and never appears).
+///     version (int): Frame-type-specific version from the frame header.
+///     flags (int): Raw 16-bit frame flags; bit 1 is ``HASH_PRESENT``
+///         (see :attr:`has_hash`).
+///     offset (int): Byte offset of the frame header within the message.
+///     length (int): Whole-frame span in bytes, frame header through
+///         ``ENDF``, excluding trailing alignment padding.
+///     payload (bytes): The frame *content* — the 16-byte frame header and
+///         the type-specific footer are excluded.  For a data-object frame
+///         that is the encoded payload plus the trailing CBOR descriptor;
+///         for every other type it is the CBOR body.  Materialised on
+///         access from the source buffer, so walking frames for their
+///         offsets costs no payload copies.
+///     has_hash (bool): The frame's ``HASH_PRESENT`` flag — its hash slot
+///         holds a real digest.
+///     is_data_object (bool): ``True`` for data-object frames
+///         (``NTensorFrame`` in v3).
+#[pyclass(name = "Frame")]
+struct PyFrame {
+    #[pyo3(get)]
+    frame_type: String,
+    #[pyo3(get)]
+    frame_type_code: u16,
+    #[pyo3(get)]
+    version: u16,
+    #[pyo3(get)]
+    flags: u16,
+    #[pyo3(get)]
+    offset: usize,
+    #[pyo3(get)]
+    length: usize,
+    #[pyo3(get)]
+    has_hash: bool,
+    #[pyo3(get)]
+    is_data_object: bool,
+    /// The source message, retained so :attr:`payload` can be sliced on
+    /// demand rather than copied for every frame the walk yields.
+    buf: PyBackedBytes,
+    payload_offset: usize,
+    payload_len: usize,
+}
+
+#[pymethods]
+impl PyFrame {
+    /// The frame's content as ``bytes`` (header and footer excluded).
+    #[getter]
+    fn payload<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(
+            py,
+            &self.buf[self.payload_offset..self.payload_offset + self.payload_len],
+        )
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Frame(frame_type='{}', offset={}, length={}, payload_len={}, has_hash={})",
+            self.frame_type,
+            self.offset,
+            self.length,
+            self.payload_len,
+            if self.has_hash { "True" } else { "False" },
+        )
+    }
+}
+
+/// Structural description of one frame, without its payload bytes.
+///
+/// `payload_offset` is an absolute offset into the source message (the
+/// core reports the payload as a borrowed slice; the binding keeps the
+/// span so the bytes can be produced later from the retained buffer).
+struct FrameRecord {
+    frame_type: FrameType,
+    version: u16,
+    flags: u16,
+    offset: usize,
+    length: usize,
+    has_hash: bool,
+    payload_offset: usize,
+    payload_len: usize,
+}
+
+/// Walk the frames of a **single** message.
+///
+/// Direct binding of the Rust core :func:`tensogram::frames`.  Yields one
+/// :class:`Frame` per ``next()``, in wire order, for frame types 1–9.  The
+/// preamble and postamble are *not* frames and are never yielded — use
+/// :func:`message_header` for the envelope.
+///
+/// Args:
+///     buf: The bytes of **one** message, starting at its ``TENSOGRM``
+///         preamble.  For a multi-message buffer or file, slice it first::
+///
+///             for offset, length in tensogram.scan(buf):
+///                 for frame in tensogram.frames(buf[offset:offset + length]):
+///                     ...
+///
+///         Passing an unsliced multi-message buffer is not an error, but the
+///         walk stops at the end of the first message.
+///
+/// Returns:
+///     :class:`FrameIter` — an iterator of :class:`Frame` objects.
+///
+/// Raises:
+///     ValueError: If ``buf`` does not start with a readable preamble.  A
+///         preamble that parses but is followed by a malformed frame chain
+///         raises from ``next()`` instead, after the frames that did parse:
+///         a message that is cut short, bytes between frames that are not
+///         alignment padding, and a frame without ``ENDF`` are all errors.
+///
+/// Example::
+///
+///     for frame in tensogram.frames(msg):
+///         print(frame.frame_type, frame.offset, frame.length, len(frame.payload))
+#[pyfunction]
+#[pyo3(name = "frames")]
+fn py_frames(buf: PyBackedBytes) -> PyResult<PyFrameIter> {
+    use tensogram_lib::wire::FRAME_HEADER_SIZE;
+
+    // The core iterator borrows `buf`, so the structural walk (frame
+    // headers only — no payload is touched) runs here and the payload
+    // spans are resolved against the retained buffer on demand.  This is
+    // the same shape as `objects_metadata` / `ObjectMetadataIter`.
+    let mut records: Vec<FrameRecord> = Vec::new();
+    let mut error: Option<TensogramError> = None;
+    for item in core_frames(&buf).map_err(to_py_err)? {
+        match item {
+            Ok(info) => records.push(FrameRecord {
+                frame_type: info.frame_type,
+                version: info.version,
+                flags: info.flags,
+                offset: info.offset,
+                length: info.length,
+                // The core owns the meaning of the flag bits.
+                has_hash: info.has_hash(),
+                // `FrameInfo::payload` starts right after the frame header
+                // and stops before the type-specific footer.
+                payload_offset: info.offset + FRAME_HEADER_SIZE,
+                payload_len: info.payload.len(),
+            }),
+            // The core iterator yields at most one error and then stops;
+            // it is surfaced from `__next__` in the position it occurred.
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    Ok(PyFrameIter {
+        buf,
+        records,
+        index: 0,
+        error,
+    })
+}
+
+/// Iterator over the frames of a single message.
+///
+/// Created by :func:`frames`.  Implements ``__len__`` (frames left to
+/// yield, not counting a trailing framing error).  A malformed frame chain
+/// raises ``ValueError`` from ``next()`` once, after the frames that did
+/// parse; iteration then stops cleanly.
+///
+/// Cost model: the structural walk reads frame *headers* only and never
+/// touches payload bytes; each ``next()`` then materialises one
+/// :class:`Frame`, whose ``payload`` is sliced out of the retained source
+/// buffer on access.  Walking a large message to inspect offsets and
+/// lengths therefore copies nothing.
+#[pyclass(name = "FrameIter")]
+struct PyFrameIter {
+    buf: PyBackedBytes,
+    records: Vec<FrameRecord>,
+    index: usize,
+    /// Framing error that ended the walk, replayed once in position.
+    error: Option<TensogramError>,
+}
+
+#[pymethods]
+impl PyFrameIter {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+        if let Some(record) = self.records.get(self.index) {
+            self.index += 1;
+            let frame = PyFrame {
+                frame_type: frame_type_name(record.frame_type).to_string(),
+                frame_type_code: record.frame_type as u16,
+                version: record.version,
+                flags: record.flags,
+                offset: record.offset,
+                length: record.length,
+                has_hash: record.has_hash,
+                is_data_object: record.frame_type.is_data_object(),
+                buf: self.buf.clone_ref(py),
+                payload_offset: record.payload_offset,
+                payload_len: record.payload_len,
+            };
+            return Ok(Some(frame.into_pyobject(py)?.into_any().unbind()));
+        }
+        // `take` makes the error a one-shot: the next call ends the walk.
+        match self.error.take() {
+            Some(e) => Err(to_py_err(e)),
+            None => Ok(None),
+        }
+    }
+
+    fn __len__(&self) -> usize {
+        self.records.len().saturating_sub(self.index)
+    }
+
+    fn __repr__(&self) -> String {
+        let remaining = self.records.len().saturating_sub(self.index);
+        format!(
+            "FrameIter(position={}, remaining={})",
+            self.index, remaining
+        )
+    }
+}
+
+/// A message's envelope (its 24-byte preamble), decoded into typed values.
+///
+/// Direct binding of the Rust core ``tensogram::MessageHeader``, returned
+/// by :func:`message_header`.  The eight structural predicates keep the
+/// core's ``has_`` prefix and are plain read-only ``bool`` attributes, so
+/// ``header.has_header_index`` reads the same in every binding.
+///
+/// Attributes:
+///     version (int): Wire-format version (3 in v3).
+///     total_length (int): Total message length in bytes, preamble through
+///         postamble.  ``0`` for a streaming message whose length was never
+///         back-filled.
+///     flags (int): Raw preamble flag bits; prefer the predicates below.
+///     has_header_metadata (bool): A ``HeaderMetadata`` frame is present
+///         (random-access mode).
+///     has_footer_metadata (bool): A ``FooterMetadata`` frame is present
+///         (streaming mode).
+///     has_header_index (bool): A ``HeaderIndex`` frame is present.
+///     has_footer_index (bool): A ``FooterIndex`` frame is present.
+///     has_header_hashes (bool): A ``HeaderHash`` frame is present.
+///     has_footer_hashes (bool): A ``FooterHash`` frame is present.
+///     has_preceder_metadata (bool): At least one ``PrecederMetadata``
+///         frame appears in the body.
+///     has_hashes_present (bool): Advisory — every frame has its per-frame
+///         ``HASH_PRESENT`` bit set.  The per-frame :attr:`Frame.has_hash`
+///         stays authoritative for any single frame.
+///
+/// In a buffered (``encode``) message the flags describe the frames
+/// exactly.  A streaming message writes its preamble before any object, so
+/// its flags are advisory: a frame that *is* present is always advertised,
+/// but ``has_preceder_metadata`` may be set optimistically with no
+/// ``PrecederMetadata`` frame in the body.
+#[pyclass(name = "MessageHeader")]
+struct PyMessageHeader {
+    #[pyo3(get)]
+    version: u16,
+    #[pyo3(get)]
+    total_length: u64,
+    #[pyo3(get)]
+    flags: u16,
+    #[pyo3(get)]
+    has_header_metadata: bool,
+    #[pyo3(get)]
+    has_footer_metadata: bool,
+    #[pyo3(get)]
+    has_header_index: bool,
+    #[pyo3(get)]
+    has_footer_index: bool,
+    #[pyo3(get)]
+    has_header_hashes: bool,
+    #[pyo3(get)]
+    has_footer_hashes: bool,
+    #[pyo3(get)]
+    has_preceder_metadata: bool,
+    #[pyo3(get)]
+    has_hashes_present: bool,
+}
+
+#[pymethods]
+impl PyMessageHeader {
+    fn __repr__(&self) -> String {
+        let mut present: Vec<&str> = Vec::new();
+        for (name, set) in [
+            ("header_metadata", self.has_header_metadata),
+            ("footer_metadata", self.has_footer_metadata),
+            ("header_index", self.has_header_index),
+            ("footer_index", self.has_footer_index),
+            ("header_hashes", self.has_header_hashes),
+            ("footer_hashes", self.has_footer_hashes),
+            ("preceder_metadata", self.has_preceder_metadata),
+            ("hashes_present", self.has_hashes_present),
+        ] {
+            if set {
+                present.push(name);
+            }
+        }
+        format!(
+            "MessageHeader(version={}, total_length={}, flags=0x{:04x}, present=[{}])",
+            self.version,
+            self.total_length,
+            self.flags,
+            present.join(", ")
+        )
+    }
+}
+
+/// Read a message's envelope without walking its frames.
+///
+/// Direct binding of the Rust core :func:`tensogram::message_header`.
+/// Parses only the 24-byte preamble, so it is the cheapest way to tell a
+/// random-access message (metadata / index / hashes in the *header*) from a
+/// streaming one (in the *footer*).
+///
+/// Args:
+///     buf: The bytes of **one** message, starting at its ``TENSOGRM``
+///         preamble.  For a multi-message buffer, slice it with
+///         :func:`scan` first; reading an unsliced buffer describes only
+///         the first message.
+///
+/// Returns:
+///     :class:`MessageHeader`.
+///
+/// Raises:
+///     ValueError: If ``buf`` does not start with a readable preamble.
+///
+/// Example::
+///
+///     header = tensogram.message_header(msg)
+///     if header.has_header_index:
+///         print("random-access message of", header.total_length, "bytes")
+#[pyfunction]
+#[pyo3(name = "message_header")]
+fn py_message_header(buf: PyBackedBytes) -> PyResult<PyMessageHeader> {
+    let header = core_message_header(&buf).map_err(to_py_err)?;
+    Ok(PyMessageHeader {
+        version: header.version,
+        total_length: header.total_length,
+        flags: header.flags.bits(),
+        has_header_metadata: header.has_header_metadata(),
+        has_footer_metadata: header.has_footer_metadata(),
+        has_header_index: header.has_header_index(),
+        has_footer_index: header.has_footer_index(),
+        has_header_hashes: header.has_header_hashes(),
+        has_footer_hashes: header.has_footer_hashes(),
+        has_preceder_metadata: header.has_preceder_metadata(),
+        has_hashes_present: header.has_hashes_present(),
+    })
 }
 
 /// Compute a hash digest over arbitrary bytes.
@@ -1763,6 +2870,14 @@ impl PyStreamingEncoder {
     ///         :meth:`write_object` (axis B only — streaming encoding
     ///         does not have cross-object parallelism by design).
     ///         Default ``0`` preserves the sequential path.
+    ///     parallel_threshold_bytes: payload size from which the thread budget
+    ///         is used (``None`` = 64 KiB, ``0`` = always).
+    ///     aggregate_hash: aggregate hash frame placement — ``"auto"``
+    ///         (default; streaming → footer), ``"none"`` or ``"footer"``.
+    ///         ``"header"`` / ``"both"`` raise ``ValueError``: the
+    ///         streaming header is written before any data object.
+    ///     compression_backend: szip / zstd implementation — ``"auto"``
+    ///         (default), ``"ffi"``, ``"pure"``.
     #[new]
     #[pyo3(
         signature = (
@@ -1776,6 +2891,8 @@ impl PyStreamingEncoder {
             neg_inf_mask_method=None,
             small_mask_threshold_bytes=None,
             aggregate_hash=None,
+            compression_backend=None,
+            parallel_threshold_bytes=None,
         )
     )]
     #[allow(clippy::too_many_arguments)]
@@ -1790,11 +2907,14 @@ impl PyStreamingEncoder {
         neg_inf_mask_method: Option<&str>,
         small_mask_threshold_bytes: Option<usize>,
         aggregate_hash: Option<&str>,
+        compression_backend: Option<&str>,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<Self> {
         let global_meta = dict_to_global_metadata(global_meta_dict)?;
         let options = make_encode_options_full(
             hash,
             threads,
+            parallel_threshold_bytes,
             allow_nan,
             allow_inf,
             nan_mask_method,
@@ -1802,10 +2922,41 @@ impl PyStreamingEncoder {
             neg_inf_mask_method,
             small_mask_threshold_bytes,
             aggregate_hash,
+            compression_backend,
         )?;
         let inner = StreamingEncoder::new(std::io::Cursor::new(Vec::new()), &global_meta, &options)
             .map_err(to_py_err)?;
         Ok(Self { inner: Some(inner) })
+    }
+
+    /// Write a ``PrecederMetadata`` frame for the next data object.
+    ///
+    /// The *metadata* dict becomes ``base[0]`` of a metadata frame written
+    /// immediately *ahead* of the following object, so a progressive reader
+    /// learns that object's shape/dtype/annotations before its payload
+    /// bytes arrive.  Must be followed by exactly one :meth:`write_object`
+    /// or :meth:`write_object_pre_encoded` call before the next
+    /// :meth:`write_preceder` or :meth:`finish`.
+    ///
+    /// Mirrors the Rust ``StreamingEncoder::write_preceder``.
+    ///
+    /// Args:
+    ///     metadata: dict of per-object metadata.  Must not contain the
+    ///         library-managed ``_reserved_`` key.
+    ///
+    /// Raises:
+    ///     ValueError: if ``_reserved_`` is present, or a preceder is
+    ///         already pending (two ``write_preceder`` calls in a row).
+    ///     RuntimeError: if the encoder has already been finished.
+    fn write_preceder(&mut self, metadata: &Bound<'_, PyDict>) -> PyResult<()> {
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("StreamingEncoder already finished"))?;
+        // The entry is merged into `base` at the next object's index.
+        let index = inner.object_count();
+        let map = py_dict_to_btree(metadata.as_any(), &|| format!("base[{index}]"))?;
+        inner.write_preceder(map).map_err(to_py_err)
     }
 
     /// Encode and write a single data object frame.
@@ -1946,6 +3097,34 @@ impl PyStreamingEncoder {
         let bytes = inner.finish_and_reset_with_backfill().map_err(to_py_err)?;
         Ok(PyBytes::new(py, &bytes))
     }
+
+    /// Number of data object frames written so far.
+    ///
+    /// Mirrors the Rust ``StreamingEncoder::object_count``.  Raises
+    /// ``RuntimeError`` once the encoder has been consumed by
+    /// :meth:`finish` / :meth:`finish_backfilled` (its counters are
+    /// moved into the footer at that point and no longer readable).
+    fn object_count(&self) -> PyResult<usize> {
+        let inner = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("StreamingEncoder already finished"))?;
+        Ok(inner.object_count())
+    }
+
+    /// Total bytes written to the in-memory buffer so far (including the
+    /// preamble and header frame, excluding the not-yet-written footer +
+    /// postamble).
+    ///
+    /// Mirrors the Rust ``StreamingEncoder::bytes_written``.  Raises
+    /// ``RuntimeError`` once the encoder has been finished.
+    fn bytes_written(&self) -> PyResult<u64> {
+        let inner = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("StreamingEncoder already finished"))?;
+        Ok(inner.bytes_written())
+    }
 }
 
 /// Parse a Python level string into ValidateOptions.
@@ -2076,6 +3255,42 @@ fn py_validate_file(
     json_value_to_py(py, &json_val)
 }
 
+/// Validate all messages in an in-memory multi-message buffer.
+///
+/// Direct binding of the Rust core :func:`tensogram::validate_buffer` —
+/// the in-memory counterpart to :func:`validate_file`.  Distinct from
+/// :func:`validate`, which checks a **single** message: this scans *buf*
+/// for message boundaries, validates each message, and also reports
+/// file-level issues (gaps between messages, trailing bytes).
+///
+/// Args:
+///     buf: bytes containing zero or more wire-format messages.
+///     level: Validation depth (same as :func:`validate`).
+///     check_canonical: Check RFC 8949 deterministic CBOR key ordering.
+///
+/// Returns:
+///     A dict with keys ``"file_issues"`` (list of file-level issue dicts)
+///     and ``"messages"`` (list of per-message validation report dicts) —
+///     the same shape as :func:`validate_file`.  Each file-level issue has
+///     ``"byte_offset"``, ``"length"``, and ``"description"``.  Each
+///     message report has the same structure as the return value of
+///     :func:`validate` (``"issues"`` / ``"object_count"`` /
+///     ``"hash_verified"``).
+#[pyfunction]
+#[pyo3(name = "validate_buffer", signature = (buf, level="default", check_canonical=false))]
+fn py_validate_buffer(
+    py: Python<'_>,
+    buf: PyBackedBytes,
+    level: &str,
+    check_canonical: bool,
+) -> PyResult<PyObject> {
+    let options = parse_validate_options(level, check_canonical)?;
+    let report = py.detach(|| core_validate_buffer(&buf, &options));
+    let json_val = serde_json::to_value(&report)
+        .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))?;
+    json_value_to_py(py, &json_val)
+}
+
 // ---------------------------------------------------------------------------
 // Module definition
 // ---------------------------------------------------------------------------
@@ -2189,8 +3404,10 @@ impl PyAsyncTensogramFile {
     /// Decode message at *index* asynchronously.
     ///
     /// Returns ``Message(metadata, objects)`` — identical to the sync
-    /// :meth:`TensogramFile.decode_message`.
-    #[pyo3(signature = (index,  native_byte_order=true, threads=0, verify_hash=false))]
+    /// :meth:`TensogramFile.decode_message`, which takes the same options in
+    /// another order: pass them by name.
+    #[pyo3(signature = (index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None, restore_non_finite=true))]
+    #[allow(clippy::too_many_arguments)]
     fn decode_message<'py>(
         &self,
         py: Python<'py>,
@@ -2198,11 +3415,15 @@ impl PyAsyncTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
+            restore_non_finite,
             verify_hash,
             ..Default::default()
         };
@@ -2276,7 +3497,7 @@ impl PyAsyncTensogramFile {
     /// Decode a single data object asynchronously.
     ///
     /// Returns ``dict(metadata=Metadata, descriptor=DataObjectDescriptor, data=ndarray)``.
-    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false))]
+    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None, restore_non_finite=true))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object<'py>(
         &self,
@@ -2286,12 +3507,16 @@ impl PyAsyncTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             verify_hash,
+            restore_non_finite,
             ..Default::default()
         };
 
@@ -2369,7 +3594,7 @@ impl PyAsyncTensogramFile {
 
     // ── file_decode_range (native async for remote, spawn_blocking for local) ─
 
-    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0))]
+    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None, restore_non_finite=true, verify_hash=false))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range<'py>(
         &self,
@@ -2380,11 +3605,17 @@ impl PyAsyncTensogramFile {
         join: bool,
         native_byte_order: bool,
         threads: u32,
+        parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
+        verify_hash: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
+            restore_non_finite,
+            verify_hash,
             ..Default::default()
         };
         let ranges_for_result = ranges.clone();
@@ -2400,7 +3631,7 @@ impl PyAsyncTensogramFile {
     }
 
     /// Batch-decode full objects across multiple messages. Remote only.
-    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false))]
+    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None, restore_non_finite=true))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object_batch<'py>(
         &self,
@@ -2410,12 +3641,16 @@ impl PyAsyncTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             verify_hash,
+            restore_non_finite,
             ..Default::default()
         };
 
@@ -2448,7 +3683,7 @@ impl PyAsyncTensogramFile {
     }
 
     /// Batch-decode sub-array ranges across multiple messages via batched HTTP. Remote only. Call ``prefetch_layouts`` first to avoid per-message discovery overhead.
-    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0))]
+    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None, restore_non_finite=true, verify_hash=false))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range_batch<'py>(
         &self,
@@ -2459,11 +3694,17 @@ impl PyAsyncTensogramFile {
         join: bool,
         native_byte_order: bool,
         threads: u32,
+        parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
+        verify_hash: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
+            restore_non_finite,
+            verify_hash,
             ..Default::default()
         };
         let ranges_for_result = ranges.clone();
@@ -2604,6 +3845,312 @@ impl PyAsyncTensogramFileIter {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PyAsyncStreamingEncoder — async wrapper around AsyncStreamingEncoder
+// ---------------------------------------------------------------------------
+
+/// `Option` so `finish`/`finish_backfilled` can move the encoder out
+/// (they consume `self` in the core); `tokio::sync::Mutex` so the guard
+/// can be held across `.await`, matching the C FFI wrapper.  The sink is
+/// an in-memory `std::io::Cursor<Vec<u8>>` (tokio implements AsyncWrite +
+/// AsyncSeek for it) so `finish` can return the wire bytes like the sync
+/// `StreamingEncoder`.
+#[cfg(feature = "async")]
+type AsyncStreamingEncoderCell =
+    Arc<tokio::sync::Mutex<Option<AsyncStreamingEncoder<std::io::Cursor<Vec<u8>>>>>>;
+
+/// Asynchronous, frame-at-a-time streaming encoder for Python ``asyncio``.
+///
+/// The async sibling of :class:`StreamingEncoder` (and the read-side
+/// :class:`AsyncTensogramFile`).  It wraps the Rust
+/// ``AsyncStreamingEncoder`` over an in-memory buffer, so every method
+/// returns a coroutine and :meth:`finish` yields the complete
+/// wire-format ``bytes`` — byte-identical to what the synchronous
+/// :class:`StreamingEncoder` would produce for the same sequence of
+/// writes.
+///
+/// Construct it with the async :meth:`create` factory (the preamble and
+/// header frame are written before the coroutine resolves), then
+/// ``await`` each write::
+///
+///     enc = await tensogram.AsyncStreamingEncoder.create({"base": [{}]})
+///     await enc.write_object(
+///         {"type": "ntensor", "shape": [4], "dtype": "float32"},
+///         np.ones(4, dtype=np.float32),
+///     )
+///     msg = await enc.finish()              # streaming-mode (total_length=0)
+///     # or
+///     msg = await enc.finish_backfilled()   # full backward locatability
+///
+/// The encoder is **single-task-owned**: it serialises concurrent calls
+/// behind an async mutex (the underlying ``AsyncWrite`` is inherently
+/// serial), so drive it from one task at a time.
+///
+/// **Cancellation.**  Cancelling an ``await`` stops the wait, not
+/// necessarily the operation: a write that waits for the encoder may still
+/// complete after Python has cancelled it.  The encoder stays usable and the
+/// message never holds part of an object, but whether a cancelled write is in
+/// it is unknown.  If the exact content matters, discard the encoder and its
+/// output.  After a cancelled ``finish()``, call it again: it returns the
+/// message, or raises ``RuntimeError`` if it had already run.
+#[cfg(feature = "async")]
+#[pyclass(name = "AsyncStreamingEncoder")]
+struct PyAsyncStreamingEncoder {
+    inner: AsyncStreamingEncoderCell,
+}
+
+#[cfg(feature = "async")]
+#[pymethods]
+impl PyAsyncStreamingEncoder {
+    /// Begin a new streaming message (async factory).
+    ///
+    /// Writes the preamble + header metadata frame to the in-memory sink
+    /// before the returned coroutine resolves.  Accepts the same kwargs
+    /// as :class:`StreamingEncoder`, including ``aggregate_hash`` and
+    /// ``compression_backend``.  ``aggregate_hash="header"`` /
+    /// ``"both"`` are rejected in streaming mode (the header is written
+    /// before any data object).
+    ///
+    /// Returns a coroutine; use ``await``::
+    ///
+    ///     enc = await AsyncStreamingEncoder.create({"base": [{}]})
+    #[staticmethod]
+    #[pyo3(
+        signature = (
+            global_meta_dict,
+            hash=Some("xxh3"),
+            threads=0,
+            allow_nan=false,
+            allow_inf=false,
+            nan_mask_method=None,
+            pos_inf_mask_method=None,
+            neg_inf_mask_method=None,
+            small_mask_threshold_bytes=None,
+            aggregate_hash=None,
+            compression_backend=None,
+            parallel_threshold_bytes=None,
+        )
+    )]
+    #[allow(clippy::too_many_arguments)]
+    fn create<'py>(
+        py: Python<'py>,
+        global_meta_dict: &Bound<'_, PyDict>,
+        hash: Option<&str>,
+        threads: u32,
+        allow_nan: bool,
+        allow_inf: bool,
+        nan_mask_method: Option<&str>,
+        pos_inf_mask_method: Option<&str>,
+        neg_inf_mask_method: Option<&str>,
+        small_mask_threshold_bytes: Option<usize>,
+        aggregate_hash: Option<&str>,
+        compression_backend: Option<&str>,
+        parallel_threshold_bytes: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // Convert the caller's metadata + options while the GIL is held,
+        // yielding owned `Send + 'static` values to move into the future.
+        let global_meta = dict_to_global_metadata(global_meta_dict)?;
+        let options = make_encode_options_full(
+            hash,
+            threads,
+            parallel_threshold_bytes,
+            allow_nan,
+            allow_inf,
+            nan_mask_method,
+            pos_inf_mask_method,
+            neg_inf_mask_method,
+            small_mask_threshold_bytes,
+            aggregate_hash,
+            compression_backend,
+        )?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let enc = AsyncStreamingEncoder::new(
+                std::io::Cursor::new(Vec::new()),
+                &global_meta,
+                &options,
+            )
+            .await
+            .map_err(to_py_err)?;
+            let wrapped = PyAsyncStreamingEncoder {
+                inner: Arc::new(tokio::sync::Mutex::new(Some(enc))),
+            };
+            Python::attach(|py| Ok(wrapped.into_pyobject(py)?.into_any().unbind()))
+        })
+    }
+
+    /// Encode and write a single data object frame (async).
+    ///
+    /// Mirrors :meth:`StreamingEncoder.write_object`.
+    fn write_object<'py>(
+        &self,
+        py: Python<'py>,
+        descriptor: &Bound<'_, PyDict>,
+        data: &Bound<'_, pyo3::PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let desc = dict_to_data_object_descriptor(descriptor)?;
+        let bytes = extract_single_data_item(data)?;
+        let inner = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut guard = inner.lock().await;
+            let enc = guard
+                .as_mut()
+                .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
+            enc.write_object(&desc, &bytes).await.map_err(to_py_err)?;
+            Ok(())
+        })
+    }
+
+    /// Write a pre-encoded data object frame directly, no pipeline (async).
+    ///
+    /// Mirrors :meth:`StreamingEncoder.write_object_pre_encoded`.  ``data``
+    /// must be a ``bytes``-like object already carrying the encoded payload.
+    fn write_object_pre_encoded<'py>(
+        &self,
+        py: Python<'py>,
+        descriptor: &Bound<'_, PyDict>,
+        data: &Bound<'_, pyo3::PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let desc = dict_to_data_object_descriptor(descriptor)?;
+        // Pre-encoded payloads are already in final wire form — accept only
+        // bytes-like input (rejecting numpy arrays), matching the sync path.
+        let bytes = data.extract::<Vec<u8>>().map_err(|_| {
+            let type_name = data
+                .get_type()
+                .name()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| "<unknown>".to_string());
+            PyValueError::new_err(format!(
+                "write_object_pre_encoded requires bytes data (got {type_name}) — \
+                 the payload must already be in its final wire form",
+            ))
+        })?;
+        let inner = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut guard = inner.lock().await;
+            let enc = guard
+                .as_mut()
+                .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
+            enc.write_object_pre_encoded(&desc, &bytes)
+                .await
+                .map_err(to_py_err)?;
+            Ok(())
+        })
+    }
+
+    /// Write a ``PrecederMetadata`` frame for the next object (async).
+    ///
+    /// Mirrors :meth:`StreamingEncoder.write_preceder`.  Must be followed
+    /// by exactly one ``write_object`` / ``write_object_pre_encoded``.
+    fn write_preceder<'py>(
+        &self,
+        py: Python<'py>,
+        metadata: &Bound<'_, PyDict>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // The entry is merged into `base` at the next object's index.  The
+        // index is unknown while another operation holds the encoder.
+        let path = || match self.inner.try_lock().ok().as_deref() {
+            Some(Some(enc)) => format!("base[{}]", enc.object_count()),
+            _ => "preceder".to_string(),
+        };
+        let map = py_dict_to_btree(metadata.as_any(), &path)?;
+        let inner = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut guard = inner.lock().await;
+            let enc = guard
+                .as_mut()
+                .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
+            enc.write_preceder(map).await.map_err(to_py_err)?;
+            Ok(())
+        })
+    }
+
+    /// Finalise the stream and return the complete wire-format ``bytes`` (async).
+    ///
+    /// Streaming mode: ``total_length = 0`` in both the preamble and
+    /// postamble (readers forward-scan).  See :meth:`finish_backfilled`
+    /// for the backward-locatable alternative.  Subsequent calls raise
+    /// ``RuntimeError``.
+    fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut guard = inner.lock().await;
+            let enc = guard
+                .take()
+                .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
+            let cursor = enc.finish().await.map_err(to_py_err)?;
+            let bytes = cursor.into_inner();
+            Python::attach(|py| Ok(PyBytes::new(py, &bytes).into_any().unbind()))
+        })
+    }
+
+    /// Finalise the stream, back-filling ``total_length`` in the preamble
+    /// and postamble, and return the complete wire-format ``bytes`` (async).
+    ///
+    /// Equivalent to :meth:`finish` but the produced message satisfies the
+    /// backward-locatability invariant (wire-format §7) — readers can O(1)
+    /// seek to ``end - 16`` for the mirrored length.  Subsequent calls
+    /// raise ``RuntimeError``.
+    fn finish_backfilled<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut guard = inner.lock().await;
+            let enc = guard
+                .take()
+                .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
+            let cursor = enc.finish_with_backfill().await.map_err(to_py_err)?;
+            let bytes = cursor.into_inner();
+            Python::attach(|py| Ok(PyBytes::new(py, &bytes).into_any().unbind()))
+        })
+    }
+
+    /// Number of data object frames written so far.
+    ///
+    /// Synchronous (no I/O): a best-effort ``try_lock`` read of the live
+    /// counter.  Raises ``RuntimeError`` if a concurrent async operation
+    /// currently holds the encoder, or if it has already been finished.
+    fn object_count(&self) -> PyResult<usize> {
+        let guard = self.inner.try_lock().map_err(|_| {
+            PyRuntimeError::new_err(
+                "AsyncStreamingEncoder is busy: a concurrent async operation holds the encoder",
+            )
+        })?;
+        let enc = guard
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
+        Ok(enc.object_count())
+    }
+
+    /// Total bytes written to the in-memory buffer so far.
+    ///
+    /// Synchronous best-effort read; see :meth:`object_count` for the
+    /// ``try_lock`` / finished-state semantics.
+    fn bytes_written(&self) -> PyResult<u64> {
+        let guard = self.inner.try_lock().map_err(|_| {
+            PyRuntimeError::new_err(
+                "AsyncStreamingEncoder is busy: a concurrent async operation holds the encoder",
+            )
+        })?;
+        let enc = guard
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
+        Ok(enc.bytes_written())
+    }
+
+    fn __repr__(&self) -> String {
+        match self.inner.try_lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(enc) => format!(
+                    "AsyncStreamingEncoder(objects={}, bytes_written={})",
+                    enc.object_count(),
+                    enc.bytes_written()
+                ),
+                None => "AsyncStreamingEncoder(finished)".to_string(),
+            },
+            Err(_) => "AsyncStreamingEncoder(busy)".to_string(),
+        }
+    }
+}
+
 /// Check whether a source string looks like a remote URL.
 ///
 /// Returns ``True`` for sources starting with ``http://``, ``https://``,
@@ -2710,6 +4257,7 @@ fn build_grib_options(
     compression: &str,
     compression_level: Option<i32>,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
     hash: Option<&str>,
 ) -> PyResult<tensogram_grib::ConvertOptions> {
     let grouping = match grouping {
@@ -2726,7 +4274,7 @@ fn build_grib_options(
         grouping,
         preserve_all_keys,
         pipeline: build_data_pipeline(encoding, bits, filter, compression, compression_level),
-        encode_options: make_encode_options(hash, threads)?,
+        encode_options: make_encode_options(hash, threads, parallel_threshold_bytes)?,
     })
 }
 
@@ -2743,6 +4291,7 @@ fn build_netcdf_options(
     compression: &str,
     compression_level: Option<i32>,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
     hash: Option<&str>,
 ) -> PyResult<tensogram_netcdf::ConvertOptions> {
     let split_by = match split_by {
@@ -2760,7 +4309,7 @@ fn build_netcdf_options(
         split_by,
         cf,
         pipeline: build_data_pipeline(encoding, bits, filter, compression, compression_level),
-        encode_options: make_encode_options(hash, threads)?,
+        encode_options: make_encode_options(hash, threads, parallel_threshold_bytes)?,
     })
 }
 
@@ -2860,6 +4409,8 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
 /// - `threads`: parallelism budget. `0` uses the default behaviour and may
 ///   be overridden by `TENSOGRAM_THREADS=N`; use `1` to force
 ///   single-threaded execution.
+/// - `parallel_threshold_bytes`: payload size from which the thread budget is
+///   used (`None` = 64 KiB, `0` = always).
 /// - `hash`: `"xxh3"` (default) or `None` to skip hashing.
 ///
 /// There are no `allow_nan` / `allow_inf` arguments: NaN or ±Inf values
@@ -2878,6 +4429,7 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
     compression_level = None,
     threads = 0,
     hash = Some("xxh3"),
+    parallel_threshold_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_convert_grib(
@@ -2892,6 +4444,7 @@ fn py_convert_grib(
     compression_level: Option<i32>,
     threads: u32,
     hash: Option<&str>,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     #[cfg(feature = "grib")]
     {
@@ -2904,6 +4457,7 @@ fn py_convert_grib(
             compression,
             compression_level,
             threads,
+            parallel_threshold_bytes,
             hash,
         )?;
         let path_buf = std::path::PathBuf::from(path);
@@ -2938,6 +4492,7 @@ fn py_convert_grib(
         compression,
         compression_level,
         threads,
+        parallel_threshold_bytes,
         hash,
     )
 }
@@ -2974,6 +4529,7 @@ fn py_convert_grib(
     compression_level = None,
     threads = 0,
     hash = Some("xxh3"),
+    parallel_threshold_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_convert_grib_buffer(
@@ -2988,6 +4544,7 @@ fn py_convert_grib_buffer(
     compression_level: Option<i32>,
     threads: u32,
     hash: Option<&str>,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     #[cfg(feature = "grib")]
     {
@@ -3012,6 +4569,7 @@ fn py_convert_grib_buffer(
             compression,
             compression_level,
             threads,
+            parallel_threshold_bytes,
             hash,
         )?;
 
@@ -3035,6 +4593,7 @@ fn py_convert_grib_buffer(
         compression,
         compression_level,
         threads,
+        parallel_threshold_bytes,
         hash,
     )
 }
@@ -3069,6 +4628,7 @@ fn py_convert_grib_buffer(
 /// - `threads`: parallelism budget. `0` uses the default behaviour and may
 ///   be overridden by `TENSOGRAM_THREADS=N`; use `1` to force
 ///   single-threaded execution.
+/// - `parallel_threshold_bytes`: see [`convert_grib`].
 /// - `hash`: `"xxh3"` (default) or `None` to skip hashing.
 ///
 /// There are no `allow_nan` / `allow_inf` arguments.  Without
@@ -3089,6 +4649,7 @@ fn py_convert_grib_buffer(
     compression_level = None,
     threads = 0,
     hash = Some("xxh3"),
+    parallel_threshold_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_convert_netcdf(
@@ -3103,6 +4664,7 @@ fn py_convert_netcdf(
     compression_level: Option<i32>,
     threads: u32,
     hash: Option<&str>,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     #[cfg(feature = "netcdf")]
     {
@@ -3115,6 +4677,7 @@ fn py_convert_netcdf(
             compression,
             compression_level,
             threads,
+            parallel_threshold_bytes,
             hash,
         )?;
         let path_buf = std::path::PathBuf::from(path);
@@ -3146,6 +4709,7 @@ fn py_convert_netcdf(
         compression,
         compression_level,
         threads,
+        parallel_threshold_bytes,
         hash,
     )
 }
@@ -3247,9 +4811,20 @@ fn tensogram(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_decode_descriptors, m)?)?;
     m.add_function(wrap_pyfunction!(py_decode_object, m)?)?;
     m.add_function(wrap_pyfunction!(py_decode_range, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decode_range_from_payload, m)?)?;
     m.add_function(wrap_pyfunction!(py_scan, m)?)?;
+    m.add_function(wrap_pyfunction!(py_scan_with_options, m)?)?;
+    m.add_function(wrap_pyfunction!(py_scan_file, m)?)?;
+    m.add_function(wrap_pyfunction!(py_scan_file_with_options, m)?)?;
+    m.add_function(wrap_pyfunction!(py_objects, m)?)?;
+    m.add_function(wrap_pyfunction!(py_objects_metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(py_object_inline_hashes, m)?)?;
+    m.add_function(wrap_pyfunction!(py_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(py_message_header, m)?)?;
+    m.add_function(wrap_pyfunction!(py_compute_common, m)?)?;
     m.add_function(wrap_pyfunction!(py_iter_messages, m)?)?;
     m.add_function(wrap_pyfunction!(py_validate, m)?)?;
+    m.add_function(wrap_pyfunction!(py_validate_buffer, m)?)?;
     m.add_function(wrap_pyfunction!(py_validate_file, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_hash, m)?)?;
     m.add_function(wrap_pyfunction!(compute_packing_params, m)?)?;
@@ -3261,14 +4836,23 @@ fn tensogram(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_doctor, m)?)?;
     m.add_class::<PyMetadata>()?;
     m.add_class::<PyDataObjectDescriptor>()?;
+    m.add_class::<PyMessageLayout>()?;
+    m.add_class::<PyScanOptions>()?;
     m.add_class::<PyTensogramFile>()?;
     m.add_class::<PyFileIter>()?;
     m.add_class::<PyBufferIter>()?;
+    m.add_class::<PyObjectIter>()?;
+    m.add_class::<PyObjectMetadataIter>()?;
+    m.add_class::<PyFrame>()?;
+    m.add_class::<PyFrameIter>()?;
+    m.add_class::<PyMessageHeader>()?;
     m.add_class::<PyStreamingEncoder>()?;
     #[cfg(feature = "async")]
     m.add_class::<PyAsyncTensogramFile>()?;
     #[cfg(feature = "async")]
     m.add_class::<PyAsyncTensogramFileIter>()?;
+    #[cfg(feature = "async")]
+    m.add_class::<PyAsyncStreamingEncoder>()?;
 
     // Feature-flag probes for Python consumers. Useful for tests and for
     // branching behaviour in notebooks / examples so they can skip cleanly
@@ -3277,6 +4861,9 @@ fn tensogram(m: &Bound<'_, PyModule>) -> PyResult<()> {
     //       msgs = tensogram.convert_grib(...)
     m.add("__has_grib__", cfg!(feature = "grib"))?;
     m.add("__has_netcdf__", cfg!(feature = "netcdf"))?;
+    // Probe for memory-mapped file support. When true,
+    // `TensogramFile.open_mmap(path)` is available.
+    m.add("__has_mmap__", cfg!(feature = "mmap"))?;
 
     // Wire-format version constant.  See `plans/WIRE_FORMAT.md` §3 —
     // the version lives in the preamble of every message, never in the
@@ -3307,8 +4894,24 @@ fn tensogram(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn make_encode_options(hash: Option<&str>, threads: u32) -> PyResult<EncodeOptions> {
-    make_encode_options_full(hash, threads, false, false, None, None, None, None, None)
+fn make_encode_options(
+    hash: Option<&str>,
+    threads: u32,
+    parallel_threshold_bytes: Option<usize>,
+) -> PyResult<EncodeOptions> {
+    make_encode_options_full(
+        hash,
+        threads,
+        parallel_threshold_bytes,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Build an [`EncodeOptions`] from the full kwargs set exposed by the
@@ -3332,10 +4935,22 @@ fn make_encode_options(hash: Option<&str>, threads: u32) -> PyResult<EncodeOptio
 /// object.  Earlier versions silently folded those into a footer
 /// hash; the current contract surfaces the mismatch as a `ValueError`
 /// from the encoder constructor.
+///
+/// `compression_backend` selects the szip / zstd implementation when
+/// both an FFI and a pure-Rust one are compiled in.  Accepted values:
+/// - `None` (or omitted) / `"auto"` → `Auto`: consult
+///   `TENSOGRAM_COMPRESSION_BACKEND`, else the platform default.
+/// - `"ffi"` → the C libraries (libaec / libzstd).
+/// - `"pure"` → the pure-Rust codecs (tensogram-szip / ruzstd).
+///
+/// When only one implementation is compiled in, the value is ignored —
+/// the available one is always used, so `"pure"` never fails at encode
+/// time on an FFI-only build.
 #[allow(clippy::too_many_arguments)]
 fn make_encode_options_full(
     hash: Option<&str>,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
     allow_nan: bool,
     allow_inf: bool,
     nan_mask_method: Option<&str>,
@@ -3343,7 +4958,9 @@ fn make_encode_options_full(
     neg_inf_mask_method: Option<&str>,
     small_mask_threshold_bytes: Option<usize>,
     aggregate_hash: Option<&str>,
+    compression_backend: Option<&str>,
 ) -> PyResult<EncodeOptions> {
+    use tensogram_lib::CompressionBackend;
     use tensogram_lib::encode::{AggregateHashPolicy, MaskMethod};
 
     // Python-side `hash=` semantics — distinct from the Rust core
@@ -3387,10 +5004,23 @@ fn make_encode_options_full(
         }
     };
 
+    let backend = match compression_backend {
+        None | Some("auto") => CompressionBackend::Auto,
+        Some("ffi") => CompressionBackend::Ffi,
+        Some("pure") => CompressionBackend::Pure,
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "unknown compression_backend {other:?}; \
+                 expected one of: 'auto', 'ffi', 'pure'"
+            )));
+        }
+    };
+
     let defaults = EncodeOptions::default();
     Ok(EncodeOptions {
         hashing,
         threads,
+        parallel_threshold_bytes,
         allow_nan,
         allow_inf,
         nan_mask_method: parse_method(nan_mask_method, defaults.nan_mask_method)?,
@@ -3399,7 +5029,7 @@ fn make_encode_options_full(
         small_mask_threshold_bytes: small_mask_threshold_bytes
             .unwrap_or(defaults.small_mask_threshold_bytes),
         aggregate_hash: aggregate,
-        ..defaults
+        compression_backend: backend,
     })
 }
 

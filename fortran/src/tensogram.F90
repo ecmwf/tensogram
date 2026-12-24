@@ -47,6 +47,15 @@
 !>   The types are NON-COPYABLE: a defined `assignment(=)` calls `error stop`,
 !>   so an accidental `b = a` aborts loudly at the copy site instead of
 !>   aliasing the handle and double-freeing later. Pass handles by reference.
+!>   `tensogram_frame_iterator` is the same handle design over the C frame
+!>   cursor, plus one Fortran-specific twist: the C cursor BORROWS the message
+!>   bytes for its whole lifetime, which no Fortran dummy argument can promise
+!>   (a non-contiguous or non-target actual is associated through a compiler
+!>   temporary that dies at the end of the call), so the iterator keeps a
+!>   private HEAP COPY of the buffer and lends the cursor that instead. What
+!>   the walk yields — `tensogram_frame` — is by contrast a plain VALUE with
+!>   its payload bytes copied out: freely assignable, owning nothing, and
+!>   valid after both the iterator and the message buffer are gone.
 module tensogram
    use, intrinsic :: iso_c_binding
    use, intrinsic :: iso_fortran_env, only : error_unit
@@ -83,6 +92,71 @@ module tensogram
    public :: tensogram_streaming_encoder_finish, tensogram_streaming_encoder_count
    public :: tensogram_num_objects, tensogram_object_ndim
    public :: tensogram_object_shape, tensogram_object_dtype
+   !> Object descriptor accessors (mirror _dtype /
+   !> _shape), inline hash accessors, wire-version, whole-buffer utilities
+   !> (doctor / validate / scan / compute_hash), pre-encoded encode and the
+   !> decode-object / decode-range / decode-metadata variants.
+   public :: tensogram_object_type, tensogram_object_byte_order
+   public :: tensogram_object_filter, tensogram_object_compression
+   public :: tensogram_payload_encoding, tensogram_object_strides
+   public :: tensogram_object_hash_type, tensogram_object_hash_value
+   public :: tensogram_object_has_hash
+   public :: tensogram_message_version, tensogram_metadata_version
+   public :: TGM_WIRE_VERSION
+   public :: tensogram_doctor, tensogram_compute_hash
+   public :: tensogram_validate, tensogram_validate_file
+   public :: tensogram_scan
+   public :: tensogram_encode_pre_encoded
+   public :: tensogram_decode_object, tensogram_decode_metadata
+   public :: tensogram_decode_range
+   !> Reader helpers: buffer-level validate,
+   !> compute_common over a metadata handle, canonical-CBOR check, the
+   !> scan-options / file-scan family + inline object hashes, and the
+   !> mask-aware decode with its per-object non-finite mask accessors (plus
+   !> the mask-companion encode entry point that produces them).
+   public :: tensogram_validate_buffer
+   public :: tensogram_compute_common, tensogram_verify_canonical_cbor
+   public :: tensogram_scan_options
+   public :: tensogram_scan_file, tensogram_scan_with_options
+   public :: tensogram_scan_file_with_options
+   public :: tensogram_data_object_inline_hashes
+   public :: tensogram_encode_with_masks
+   public :: tensogram_decode_with_masks
+   public :: tensogram_object_has_masks, tensogram_object_mask
+   public :: TGM_MASK_KIND_NAN, TGM_MASK_KIND_POS_INF, TGM_MASK_KIND_NEG_INF
+   !> The lazy frame walker (one value type per
+   !> frame, with the payload bytes COPIED out of the message) and the typed
+   !> message header (the preamble's structural flags as named logicals).
+   public :: tensogram_frame, tensogram_frame_iterator, tensogram_frames
+   public :: tensogram_message_header, tensogram_message_header_read
+   !> The SYNCHRONOUS remote surface. The
+   !> handle returned by tensogram_file_open_remote is an ordinary
+   !> tensogram_file, so the whole existing file API works against S3 / GCS /
+   !> Azure / HTTP sources unchanged.
+   public :: tensogram_is_remote_url, tensogram_file_open_remote
+   !> The typed enum surface (the `switch`able
+   !> companions of the dtype / byte-order STRING getters, which stay).
+   public :: tensogram_object_dtype_enum, tensogram_object_byte_order_enum
+   !> …and the full encode-side option set (TgmEncodeOptions): the hash
+   !> algorithm, WHERE the aggregate hash frame goes, which codec backend to
+   !> use, plus every mask-companion knob — one entry point per encode target.
+   public :: tensogram_encode_with_options, tensogram_file_append_with_options
+   public :: tensogram_streaming_encoder_create_with_options
+   public :: TGM_FRAME_TYPE_HEADER_METADATA, TGM_FRAME_TYPE_HEADER_INDEX,     &
+             TGM_FRAME_TYPE_HEADER_HASH, TGM_FRAME_TYPE_FOOTER_HASH,          &
+             TGM_FRAME_TYPE_FOOTER_INDEX, TGM_FRAME_TYPE_FOOTER_METADATA,     &
+             TGM_FRAME_TYPE_PRECEDER_METADATA, TGM_FRAME_TYPE_NTENSOR
+   public :: TGM_DTYPE_FLOAT16, TGM_DTYPE_BFLOAT16, TGM_DTYPE_FLOAT32,        &
+             TGM_DTYPE_FLOAT64, TGM_DTYPE_COMPLEX64, TGM_DTYPE_COMPLEX128,    &
+             TGM_DTYPE_INT8, TGM_DTYPE_INT16, TGM_DTYPE_INT32, TGM_DTYPE_INT64, &
+             TGM_DTYPE_UINT8, TGM_DTYPE_UINT16, TGM_DTYPE_UINT32,             &
+             TGM_DTYPE_UINT64, TGM_DTYPE_BITMASK
+   public :: TGM_BYTE_ORDER_LITTLE, TGM_BYTE_ORDER_BIG
+   public :: TGM_AGGREGATE_HASH_POLICY_AUTO, TGM_AGGREGATE_HASH_POLICY_NONE,  &
+             TGM_AGGREGATE_HASH_POLICY_HEADER, TGM_AGGREGATE_HASH_POLICY_FOOTER, &
+             TGM_AGGREGATE_HASH_POLICY_BOTH
+   public :: TGM_COMPRESSION_BACKEND_AUTO, TGM_COMPRESSION_BACKEND_FFI,       &
+             TGM_COMPRESSION_BACKEND_PURE
    public :: tensogram_strerror, tensogram_last_error, tensogram_check
    public :: TGM_ERROR_OK, TGM_ERROR_FRAMING, TGM_ERROR_METADATA,            &
              TGM_ERROR_ENCODING, TGM_ERROR_COMPRESSION, TGM_ERROR_OBJECT,    &
@@ -106,6 +180,14 @@ module tensogram
    integer(c_int), parameter :: TGM_ERROR_TIMEOUT       = 12
    integer(c_int), parameter :: TGM_ERROR_CANCELLED     = 13
 
+   ! ---- Wire-format version — mirror of TGM_WIRE_VERSION in tensogram.h -----
+   !  The wire version lives in the message PREAMBLE, never in the CBOR
+   !  metadata frame (see plans/WIRE_FORMAT.md §3). Exposed so callers can
+   !  reference it without decoding a message first; tensogram_message_version
+   !  / tensogram_metadata_version report the version a live handle carries
+   !  (always this value, since a v3 decoder rejects any other at parse time).
+   integer(c_int), parameter :: TGM_WIRE_VERSION = 3
+
    ! ---- tgm_value_type enum — mirror of tensogram.h (header order) ---------
    !  The kind of a metadata value handle. CBOR integers are i128-backed and
    !  surface as the single TGM_VALUE_TYPE_INT; use %as_int / %as_uint to
@@ -119,11 +201,201 @@ module tensogram
    integer(c_int), parameter :: TGM_VALUE_TYPE_ARRAY  = 6
    integer(c_int), parameter :: TGM_VALUE_TYPE_MAP    = 7
 
+   ! ---- tgm_mask_kind enum — mirror of tensogram.h (header order) ----------
+   !  Which non-finite bitmask kind to fetch from a mask-aware decode (see
+   !  tensogram_object_mask). Passed by value as the C `tgm_mask_kind` enum
+   !  (an int); any other value is rejected with TGM_ERROR_INVALID_ARG.
+   integer(c_int), parameter :: TGM_MASK_KIND_NAN     = 0
+   integer(c_int), parameter :: TGM_MASK_KIND_POS_INF = 1
+   integer(c_int), parameter :: TGM_MASK_KIND_NEG_INF = 2
+
+   ! ---- tgm_frame_type enum — mirror of tensogram.h ------------------------
+   !  A frame's type identifier, as reported by tensogram_frame%frame_type().
+   !  These numbers ARE the wire format's frame-type field (see
+   !  plans/WIRE_FORMAT.md §2.2), not an FFI invention: type 4 is RESERVED (it
+   !  held the obsolete v2 data-object layout) and therefore has no parameter,
+   !  which is why the sequence skips from 3 to 5. NTENSOR is the only
+   !  data-object type in v3 and the only one with a 20-byte frame footer
+   !  (every other type has 12). CI guards this mirror against the C header.
+   integer(c_int), parameter :: TGM_FRAME_TYPE_HEADER_METADATA   = 1
+   integer(c_int), parameter :: TGM_FRAME_TYPE_HEADER_INDEX      = 2
+   integer(c_int), parameter :: TGM_FRAME_TYPE_HEADER_HASH       = 3
+   integer(c_int), parameter :: TGM_FRAME_TYPE_FOOTER_HASH       = 5
+   integer(c_int), parameter :: TGM_FRAME_TYPE_FOOTER_INDEX      = 6
+   integer(c_int), parameter :: TGM_FRAME_TYPE_FOOTER_METADATA   = 7
+   integer(c_int), parameter :: TGM_FRAME_TYPE_PRECEDER_METADATA = 8
+   integer(c_int), parameter :: TGM_FRAME_TYPE_NTENSOR           = 9
+
+   ! ---- tgm_dtype enum — mirror of tensogram.h -----------------------------
+   !  An element type, as reported by tensogram_object_dtype_enum. The WIRE
+   !  stores the dtype as a STRING (plans/WIRE_FORMAT.md §6.1), so unlike the
+   !  frame types these codes are an FFI convenience rather than a wire value
+   !  — but they are part of the frozen C ABI and must not be renumbered.
+   !  tensogram_object_dtype returns the same information as text. Fortran can
+   !  encode/decode arrays of float32/64 and int32/64 (see tensogram_encode);
+   !  every other code can still appear on a message written elsewhere.
+   integer(c_int), parameter :: TGM_DTYPE_FLOAT16    =  0
+   integer(c_int), parameter :: TGM_DTYPE_BFLOAT16   =  1
+   integer(c_int), parameter :: TGM_DTYPE_FLOAT32    =  2
+   integer(c_int), parameter :: TGM_DTYPE_FLOAT64    =  3
+   integer(c_int), parameter :: TGM_DTYPE_COMPLEX64  =  4
+   integer(c_int), parameter :: TGM_DTYPE_COMPLEX128 =  5
+   integer(c_int), parameter :: TGM_DTYPE_INT8       =  6
+   integer(c_int), parameter :: TGM_DTYPE_INT16      =  7
+   integer(c_int), parameter :: TGM_DTYPE_INT32      =  8
+   integer(c_int), parameter :: TGM_DTYPE_INT64      =  9
+   integer(c_int), parameter :: TGM_DTYPE_UINT8      = 10
+   integer(c_int), parameter :: TGM_DTYPE_UINT16     = 11
+   integer(c_int), parameter :: TGM_DTYPE_UINT32     = 12
+   integer(c_int), parameter :: TGM_DTYPE_UINT64     = 13
+   integer(c_int), parameter :: TGM_DTYPE_BITMASK    = 14
+
+   ! ---- tgm_byte_order enum — mirror of tensogram.h ------------------------
+   !  A payload's byte order, as reported by tensogram_object_byte_order_enum;
+   !  the wire stores "little" / "big" as text (tensogram_object_byte_order).
+   integer(c_int), parameter :: TGM_BYTE_ORDER_LITTLE = 0
+   integer(c_int), parameter :: TGM_BYTE_ORDER_BIG    = 1
+
+   ! ---- tgm_aggregate_hash_policy enum — mirror of tensogram.h -------------
+   !  Where the aggregate hash frame goes (tensogram_encode_with_options).
+   !  AUTO is the zero value: header when buffering, footer when streaming.
+   !  HEADER and BOTH are BUFFERED-MODE ONLY — a streaming encoder writes its
+   !  header before any data object exists, so the per-object hashes are not
+   !  yet known and tensogram_streaming_encoder_create_with_options rejects
+   !  them with TGM_ERROR_ENCODING.
+   integer(c_int), parameter :: TGM_AGGREGATE_HASH_POLICY_AUTO   = 0
+   integer(c_int), parameter :: TGM_AGGREGATE_HASH_POLICY_NONE   = 1
+   integer(c_int), parameter :: TGM_AGGREGATE_HASH_POLICY_HEADER = 2
+   integer(c_int), parameter :: TGM_AGGREGATE_HASH_POLICY_FOOTER = 3
+   integer(c_int), parameter :: TGM_AGGREGATE_HASH_POLICY_BOTH   = 4
+
+   ! ---- tgm_compression_backend enum — mirror of tensogram.h ---------------
+   !  Which codec implementation to prefer for szip / zstd where both are
+   !  compiled in. AUTO is the zero value (consult TENSOGRAM_COMPRESSION_
+   !  BACKEND, else the platform default); FFI and PURE always win over the
+   !  environment. Purely an implementation choice — the bytes are identical.
+   integer(c_int), parameter :: TGM_COMPRESSION_BACKEND_AUTO = 0
+   integer(c_int), parameter :: TGM_COMPRESSION_BACKEND_FFI  = 1
+   integer(c_int), parameter :: TGM_COMPRESSION_BACKEND_PURE = 2
+
    ! ---- Interoperable POD struct: tgm_bytes_t ------------------------------
    type, bind(C) :: tgm_bytes_t
       type(c_ptr)       :: data = c_null_ptr
       integer(c_size_t) :: len  = 0_c_size_t
    end type tgm_bytes_t
+
+   ! ---- Interoperable POD struct: tgm_scan_entry_t -------------------------
+   !  One message's (byte offset, byte length) location within a scanned
+   !  buffer. A bind(C) POD like tgm_bytes_t, but returned BY VALUE from
+   !  tgm_scan_entry (never freed — the owning handle is tgm_scan_result_t*).
+   type, bind(C) :: tgm_scan_entry_t
+      integer(c_size_t) :: offset = 0_c_size_t
+      integer(c_size_t) :: length = 0_c_size_t
+   end type tgm_scan_entry_t
+
+   ! ---- Interoperable POD struct: TgmScanOptions ---------------------------
+   !  Options for the *_with_options scanners (mirror of the C `TgmScanOptions`
+   !  POD). A default-constructed value reproduces the library defaults exactly
+   !  — passing it is equivalent to passing a NULL options pointer:
+   !    * bidirectional    = .true.  (meet-in-the-middle walk)
+   !    * max_message_size = 0        (0 selects the library default, 4 GiB)
+   !  `max_message_size` is a u64 on the wire; Fortran has no unsigned kind, so
+   !  it maps onto a signed c_int64_t bit pattern (as elsewhere in this binding).
+   type, bind(C), public :: tensogram_scan_options
+      logical(c_bool)    :: bidirectional    = .true._c_bool
+      integer(c_int64_t) :: max_message_size = 0_c_int64_t
+   end type tensogram_scan_options
+
+   ! ---- Interoperable POD struct: TgmEncodeMaskOptions ---------------------
+   !  Encode-side NaN / ±Inf mask-companion options (mirror of the C
+   !  `TgmEncodeMaskOptions` POD). Populated internally by
+   !  tensogram_encode_with_masks; not part of the public surface. The
+   !  `*_mask_method` fields hold C string pointers (NULL => the library
+   !  default "roaring"); `small_mask_threshold_bytes` is a `ptrdiff_t`, which
+   !  has no F2008 iso_c_binding constant (c_ptrdiff_t is F2018), so it maps
+   !  onto the pointer-width signed c_int64_t (correct on LP64/LLP64-64). A
+   !  negative value (default -1) requests the library default (128).
+   type, bind(C) :: tgm_encode_mask_options_t
+      logical(c_bool)    :: allow_nan                  = .false._c_bool
+      logical(c_bool)    :: allow_inf                  = .false._c_bool
+      type(c_ptr)        :: nan_mask_method            = c_null_ptr
+      type(c_ptr)        :: pos_inf_mask_method        = c_null_ptr
+      type(c_ptr)        :: neg_inf_mask_method        = c_null_ptr
+      integer(c_int64_t) :: small_mask_threshold_bytes = -1_c_int64_t
+   end type tgm_encode_mask_options_t
+
+   ! ---- Interoperable POD struct: TgmEncodeOptions -------------------------
+   !  The FULL encode-side option set (mirror of the C `TgmEncodeOptions`
+   !  POD), which supersedes tgm_encode_mask_options_t: the same six mask
+   !  fields plus the hash algorithm, the aggregate-hash placement and the
+   !  codec backend.
+   !  Populated internally by the tensogram_*_with_options wrappers from their
+   !  optional arguments; not part of the public surface (the string fields
+   !  are C pointers). EVERY field's default below IS the library default, so
+   !  a default-constructed value behaves exactly like a NULL options pointer:
+   !  no hashing, AUTO placement, AUTO backend, non-finite input rejected,
+   !  default mask methods ("roaring") and the default small-mask threshold.
+   !  `small_mask_threshold_bytes` is a `ptrdiff_t`, which has no F2008
+   !  iso_c_binding constant (c_ptrdiff_t is F2018), so it maps onto the
+   !  pointer-width signed c_int64_t as in tgm_encode_mask_options_t.
+   type, bind(C) :: tgm_encode_options_t
+      type(c_ptr)        :: hash                       = c_null_ptr
+      integer(c_int)     :: aggregate_hash             = 0_c_int   ! ..._AUTO
+      integer(c_int)     :: compression_backend        = 0_c_int   ! ..._AUTO
+      logical(c_bool)    :: allow_nan                  = .false._c_bool
+      logical(c_bool)    :: allow_inf                  = .false._c_bool
+      type(c_ptr)        :: nan_mask_method            = c_null_ptr
+      type(c_ptr)        :: pos_inf_mask_method        = c_null_ptr
+      type(c_ptr)        :: neg_inf_mask_method        = c_null_ptr
+      integer(c_int64_t) :: small_mask_threshold_bytes = -1_c_int64_t
+   end type tgm_encode_options_t
+
+   ! ---- Interoperable POD struct: TgmRemoteScanOptions ---------------------
+   !  Reader-side scan-walker options for tgm_file_open_remote. Populated
+   !  internally by tensogram_file_open_remote from its optional
+   !  `bidirectional` argument; not part of the public surface (a one-field
+   !  struct is better spelled as an optional argument than as a type the
+   !  caller must declare). The default reproduces the library default, so
+   !  passing a default-constructed value is equivalent to a NULL pointer.
+   type, bind(C) :: tgm_remote_scan_options_t
+      logical(c_bool) :: bidirectional = .true._c_bool
+   end type tgm_remote_scan_options_t
+
+   ! ---- Interoperable POD struct: TgmFrame ---------------------------------
+   !  One frame's structural description as filled by tgm_frame_iter_next. The
+   !  `payload` member BORROWS the message buffer the cursor walks, so this
+   !  struct never leaves the binding: tensogram_frame (below) copies every
+   !  field, payload bytes included. `version` / `flags` are u16 on the wire
+   !  and are carried here as their c_int16_t bit pattern (Fortran has no
+   !  unsigned kind); u16() widens them back to 0..65535.
+   type, bind(C) :: tgm_frame_t
+      integer(c_int)     :: frame_type  = 0_c_int          ! tgm_frame_type
+      integer(c_int16_t) :: version     = 0_c_int16_t      ! uint16_t
+      integer(c_int16_t) :: flags       = 0_c_int16_t      ! uint16_t
+      integer(c_size_t)  :: offset      = 0_c_size_t
+      integer(c_size_t)  :: length      = 0_c_size_t
+      type(c_ptr)        :: payload     = c_null_ptr       ! borrowed, never freed
+      integer(c_size_t)  :: payload_len = 0_c_size_t
+   end type tgm_frame_t
+
+   ! ---- Interoperable POD struct: TgmMessageHeader -------------------------
+   !  A message's envelope (the 24-byte preamble) as filled by
+   !  tgm_message_header: the wire version, the whole-message byte count (0
+   !  when a streaming writer never back-filled it) and the eight structural
+   !  flags. Copied field-by-field into tensogram_message_header, which
+   !  presents them as Fortran default logicals.
+   type, bind(C) :: tgm_message_header_t
+      integer(c_int16_t) :: version               = 0_c_int16_t   ! uint16_t
+      integer(c_int64_t) :: total_length          = 0_c_int64_t   ! uint64_t
+      logical(c_bool)    :: has_header_metadata   = .false._c_bool
+      logical(c_bool)    :: has_footer_metadata   = .false._c_bool
+      logical(c_bool)    :: has_header_index      = .false._c_bool
+      logical(c_bool)    :: has_footer_index      = .false._c_bool
+      logical(c_bool)    :: has_header_hashes     = .false._c_bool
+      logical(c_bool)    :: has_footer_hashes     = .false._c_bool
+      logical(c_bool)    :: has_preceder_metadata = .false._c_bool
+      logical(c_bool)    :: has_hashes_present    = .false._c_bool
+   end type tgm_message_header_t
 
    ! ---- Owned encoded buffer (RAII over tgm_bytes_t) -----------------------
    type :: tensogram_buffer
@@ -219,6 +491,83 @@ module tensogram
       final     :: stream_enc_final
    end type tensogram_streaming_encoder
 
+   ! ---- One walked frame (a plain VALUE, not a handle) ---------------------
+   !  Everything tgm_frame_iter_next reports about one frame, COPIED: the C
+   !  struct's `payload` borrows the message buffer, so a Fortran frame keeps
+   !  its own `integer(c_int8_t)` copy of those bytes (like %as_bytes on the
+   !  metadata value cursor). Consequences: a frame is freely copyable and
+   !  assignable, owns nothing the caller must release, and stays readable
+   !  after its iterator — and the message buffer — are gone.
+   type :: tensogram_frame
+      integer(c_int),    private :: ftype  = 0_c_int          !> TGM_FRAME_TYPE_*
+      integer,           private :: fver   = 0                !> u16, widened
+      integer,           private :: fflags = 0                !> u16, widened
+      integer(c_size_t), private :: foff   = 0_c_size_t       !> 1-based index
+      integer(c_size_t), private :: flen   = 0_c_size_t
+      logical,           private :: fhash  = .false.
+      integer(c_int8_t), allocatable, private :: fbytes(:)
+   contains
+      procedure :: frame_type => frame_frame_type  !> TGM_FRAME_TYPE_* code
+      procedure :: version    => frame_version     !> frame-header version
+      procedure :: flags      => frame_flags       !> raw 16-bit flags
+      procedure :: offset     => frame_offset      !> 1-based start in the message
+      procedure :: length     => frame_length      !> whole-frame span in bytes
+      procedure :: payload    => frame_payload     !> copied content bytes
+      procedure :: has_hash   => frame_has_hash    !> HASH_PRESENT (flag bit 1)
+   end type tensogram_frame
+
+   ! ---- Owned frame cursor (RAII over tgm_frame_iter_t*) -------------------
+   !  A lazy walk over one message's frames. The C cursor BORROWS the message
+   !  bytes for its whole lifetime, which Fortran cannot promise for an
+   !  arbitrary actual argument (a non-contiguous or non-target actual is
+   !  associated through a compiler temporary that dies at the end of the
+   !  call). So tensogram_frames takes a PRIVATE HEAP COPY of the buffer and
+   !  hands the C cursor that: the borrow is then sound by construction, the
+   !  caller's array may be modified, deallocated or go out of scope while the
+   !  walk continues, and every frame's payload has already been copied out
+   !  anyway. `free` releases both the cursor and the copy (idempotent, and
+   !  run by the finalizer); the type is NON-COPYABLE like every other handle.
+   type :: tensogram_frame_iterator
+      type(c_ptr),                private :: ptr      =  c_null_ptr
+      integer(c_int8_t), pointer, private :: bytes(:) => null()
+   contains
+      procedure :: next => frame_iter_next
+      procedure :: free => frame_iter_free
+      procedure, private :: frame_iter_assign
+      generic, public :: assignment(=) => frame_iter_assign
+      final     :: frame_iter_final
+   end type tensogram_frame_iterator
+
+   ! ---- A message's envelope (the 24-byte preamble), decoded ---------------
+   !  The typed companion to the frame walker: the wire version, the whole
+   !  message byte count and the eight structural flags as named logicals, all
+   !  without reading a single frame. Together the flags say whether a message
+   !  is random-access (metadata / index / hashes in the HEADER) or streaming
+   !  (in the FOOTER). A plain value type: copyable, owns nothing.
+   type :: tensogram_message_header
+      integer,            private :: ver      = 0
+      integer(c_int64_t), private :: total    = 0_c_int64_t
+      logical,            private :: hmeta    = .false.
+      logical,            private :: fmeta    = .false.
+      logical,            private :: hindex   = .false.
+      logical,            private :: findex   = .false.
+      logical,            private :: hhashes  = .false.
+      logical,            private :: fhashes  = .false.
+      logical,            private :: preceder = .false.
+      logical,            private :: hashes   = .false.
+   contains
+      procedure :: version               => hdr_version
+      procedure :: total_length          => hdr_total_length
+      procedure :: has_header_metadata   => hdr_has_header_metadata
+      procedure :: has_footer_metadata   => hdr_has_footer_metadata
+      procedure :: has_header_index      => hdr_has_header_index
+      procedure :: has_footer_index      => hdr_has_footer_index
+      procedure :: has_header_hashes     => hdr_has_header_hashes
+      procedure :: has_footer_hashes     => hdr_has_footer_hashes
+      procedure :: has_preceder_metadata => hdr_has_preceder_metadata
+      procedure :: has_hashes_present    => hdr_has_hashes_present
+   end type tensogram_message_header
+
    ! ---- Generic encode / decode / append over dtype ------------------------
    ! Generic over dtype x rank 0..7, expanded from tgm_iface.inc via the
    ! per-rank table tgm_ranks.inc. The matching
@@ -298,6 +647,16 @@ module tensogram
 #undef TGM_BODY
 #undef FAM
    end interface tensogram_streaming_encoder_write
+
+   ! ---- Remote open, with or without backend storage options ---------------
+   !  Two specifics rather than optional key/value arrays: parallel arrays are
+   !  only meaningful together, so "keys without values" is a compile-time
+   !  error here instead of a runtime one. The specifics are distinguishable
+   !  by the type of their second argument, and no call can match both.
+   interface tensogram_file_open_remote
+      module procedure file_open_remote_plain   !> (source, file, err [, bidirectional])
+      module procedure file_open_remote_opts    !> (source, keys, values, file, err [, bidirectional])
+   end interface tensogram_file_open_remote
 
    ! =========================================================================
    !  Raw C ABI — synchronous subset of tensogram.h.
@@ -699,6 +1058,454 @@ module tensogram
          import :: c_ptr
          type(c_ptr), value :: enc
       end subroutine
+
+      ! ---- Object accessors, buffer utilities and decode variants ----------
+      !  Plain synchronous C entry points: wire-version, environment doctor,
+      !  message/file validation, buffer scan, standalone hash, object
+      !  descriptor accessors, pre-encoded encode, and the decode variants.
+
+      function c_tgm_message_version(msg) &
+            bind(C, name="tgm_message_version") result(v)
+         import :: c_ptr, c_int64_t
+         type(c_ptr), value :: msg
+         integer(c_int64_t) :: v                 ! uint64_t
+      end function
+
+      function c_tgm_metadata_version(meta) &
+            bind(C, name="tgm_metadata_version") result(v)
+         import :: c_ptr, c_int64_t
+         type(c_ptr), value :: meta
+         integer(c_int64_t) :: v                 ! uint64_t
+      end function
+
+      function c_tgm_doctor_to_json(out) &
+            bind(C, name="tgm_doctor_to_json") result(err)
+         import :: c_int, tgm_bytes_t
+         type(tgm_bytes_t), intent(out) :: out
+         integer(c_int)                 :: err
+      end function
+
+      function c_tgm_validate(buf, buf_len, level, check_canonical, out) &
+            bind(C, name="tgm_validate") result(err)
+         import :: c_ptr, c_size_t, c_int32_t, c_int, tgm_bytes_t
+         type(c_ptr),        value       :: buf
+         integer(c_size_t),  value       :: buf_len
+         type(c_ptr),        value       :: level
+         integer(c_int32_t), value       :: check_canonical
+         type(tgm_bytes_t),  intent(out) :: out
+         integer(c_int)                  :: err
+      end function
+
+      function c_tgm_validate_file(path, level, check_canonical, out) &
+            bind(C, name="tgm_validate_file") result(err)
+         import :: c_ptr, c_int32_t, c_int, tgm_bytes_t
+         type(c_ptr),        value       :: path
+         type(c_ptr),        value       :: level
+         integer(c_int32_t), value       :: check_canonical
+         type(tgm_bytes_t),  intent(out) :: out
+         integer(c_int)                  :: err
+      end function
+
+      function c_tgm_scan(buf, buf_len, out) bind(C, name="tgm_scan") result(err)
+         import :: c_ptr, c_size_t, c_int
+         type(c_ptr),       value       :: buf
+         integer(c_size_t), value       :: buf_len
+         type(c_ptr),       intent(out) :: out
+         integer(c_int)                 :: err
+      end function
+
+      function c_tgm_scan_count(res) bind(C, name="tgm_scan_count") result(n)
+         import :: c_ptr, c_size_t
+         type(c_ptr), value :: res
+         integer(c_size_t)  :: n
+      end function
+
+      function c_tgm_scan_entry(res, index) &
+            bind(C, name="tgm_scan_entry") result(e)
+         import :: c_ptr, c_size_t, tgm_scan_entry_t
+         type(c_ptr),       value :: res
+         integer(c_size_t), value :: index
+         type(tgm_scan_entry_t)   :: e           ! POD struct returned BY VALUE
+      end function
+
+      subroutine c_tgm_scan_free(res) bind(C, name="tgm_scan_free")
+         import :: c_ptr
+         type(c_ptr), value :: res
+      end subroutine
+
+      function c_tgm_compute_hash(data, data_len, algo, out) &
+            bind(C, name="tgm_compute_hash") result(err)
+         import :: c_ptr, c_size_t, c_int, tgm_bytes_t
+         type(c_ptr),       value       :: data
+         integer(c_size_t), value       :: data_len
+         type(c_ptr),       value       :: algo
+         type(tgm_bytes_t), intent(out) :: out
+         integer(c_int)                 :: err
+      end function
+
+      function c_tgm_object_type(msg, idx) &
+            bind(C, name="tgm_object_type") result(p)
+         import :: c_ptr, c_size_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         type(c_ptr)              :: p
+      end function
+
+      function c_tgm_object_byte_order(msg, idx) &
+            bind(C, name="tgm_object_byte_order") result(p)
+         import :: c_ptr, c_size_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         type(c_ptr)              :: p
+      end function
+
+      function c_tgm_object_filter(msg, idx) &
+            bind(C, name="tgm_object_filter") result(p)
+         import :: c_ptr, c_size_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         type(c_ptr)              :: p
+      end function
+
+      function c_tgm_object_compression(msg, idx) &
+            bind(C, name="tgm_object_compression") result(p)
+         import :: c_ptr, c_size_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         type(c_ptr)              :: p
+      end function
+
+      function c_tgm_payload_encoding(msg, idx) &
+            bind(C, name="tgm_payload_encoding") result(p)
+         import :: c_ptr, c_size_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         type(c_ptr)              :: p
+      end function
+
+      function c_tgm_object_hash_type(msg, idx) &
+            bind(C, name="tgm_object_hash_type") result(p)
+         import :: c_ptr, c_size_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         type(c_ptr)              :: p
+      end function
+
+      function c_tgm_object_hash_value(msg, idx) &
+            bind(C, name="tgm_object_hash_value") result(p)
+         import :: c_ptr, c_size_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         type(c_ptr)              :: p
+      end function
+
+      function c_tgm_payload_has_hash(msg, idx) &
+            bind(C, name="tgm_payload_has_hash") result(h)
+         import :: c_ptr, c_size_t, c_int32_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         integer(c_int32_t)       :: h
+      end function
+
+      function c_tgm_object_strides(msg, idx) &
+            bind(C, name="tgm_object_strides") result(p)
+         import :: c_ptr, c_size_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         type(c_ptr)              :: p
+      end function
+
+      function c_tgm_encode_pre_encoded(meta, ptrs, lens, n, hash, threads, out) &
+            bind(C, name="tgm_encode_pre_encoded") result(err)
+         import :: c_ptr, c_size_t, c_int32_t, c_int, tgm_bytes_t
+         type(c_ptr),        value       :: meta
+         type(c_ptr),        value       :: ptrs
+         type(c_ptr),        value       :: lens
+         integer(c_size_t),  value       :: n
+         type(c_ptr),        value       :: hash
+         integer(c_int32_t), value       :: threads
+         type(tgm_bytes_t),  intent(out) :: out
+         integer(c_int)                  :: err
+      end function
+
+      function c_tgm_decode_object(buf, buf_len, index, native_bo, threads, verify, out) &
+            bind(C, name="tgm_decode_object") result(err)
+         import :: c_ptr, c_size_t, c_int32_t, c_int
+         type(c_ptr),        value       :: buf
+         integer(c_size_t),  value       :: buf_len
+         integer(c_size_t),  value       :: index
+         integer(c_int32_t), value       :: native_bo
+         integer(c_int32_t), value       :: threads
+         integer(c_int32_t), value       :: verify
+         type(c_ptr),        intent(out) :: out
+         integer(c_int)                  :: err
+      end function
+
+      function c_tgm_decode_metadata(buf, buf_len, out) &
+            bind(C, name="tgm_decode_metadata") result(err)
+         import :: c_ptr, c_size_t, c_int
+         type(c_ptr),       value       :: buf
+         integer(c_size_t), value       :: buf_len
+         type(c_ptr),       intent(out) :: out
+         integer(c_int)                 :: err
+      end function
+
+      function c_tgm_decode_range(buf, buf_len, object_index, ranges_offsets,   &
+            ranges_counts, num_ranges, native_bo, threads, join, out, out_count) &
+            bind(C, name="tgm_decode_range") result(err)
+         import :: c_ptr, c_size_t, c_int32_t, c_int
+         type(c_ptr),        value       :: buf
+         integer(c_size_t),  value       :: buf_len
+         integer(c_size_t),  value       :: object_index
+         type(c_ptr),        value       :: ranges_offsets
+         type(c_ptr),        value       :: ranges_counts
+         integer(c_size_t),  value       :: num_ranges
+         integer(c_int32_t), value       :: native_bo
+         integer(c_int32_t), value       :: threads
+         integer(c_int32_t), value       :: join
+         type(c_ptr),        value       :: out       ! caller-owned tgm_bytes_t[]
+         integer(c_size_t),  intent(out) :: out_count
+         integer(c_int)                  :: err
+      end function
+
+      ! ---- Reader helpers --------------------------------------------------
+      !  Buffer-level validate, compute_common (metadata handle), canonical
+      !  CBOR check, the scan-options / file-scan family, inline object hashes,
+      !  the mask-aware decode + per-object non-finite mask accessors, and the
+      !  mask-companion encode entry point that produces them.
+
+      function c_tgm_validate_buffer(buf, buf_len, level, check_canonical, out) &
+            bind(C, name="tgm_validate_buffer") result(err)
+         import :: c_ptr, c_size_t, c_int32_t, c_int, tgm_bytes_t
+         type(c_ptr),        value       :: buf
+         integer(c_size_t),  value       :: buf_len
+         type(c_ptr),        value       :: level
+         integer(c_int32_t), value       :: check_canonical
+         type(tgm_bytes_t),  intent(out) :: out
+         integer(c_int)                  :: err
+      end function
+
+      function c_tgm_compute_common(meta, out) &
+            bind(C, name="tgm_compute_common") result(err)
+         import :: c_ptr, c_int, tgm_bytes_t
+         type(c_ptr),       value       :: meta
+         type(tgm_bytes_t), intent(out) :: out
+         integer(c_int)                 :: err
+      end function
+
+      function c_tgm_verify_canonical_cbor(cbor, cbor_len) &
+            bind(C, name="tgm_verify_canonical_cbor") result(b)
+         import :: c_ptr, c_size_t, c_bool
+         type(c_ptr),       value :: cbor
+         integer(c_size_t), value :: cbor_len
+         logical(c_bool)          :: b
+      end function
+
+      function c_tgm_scan_file(path, out) bind(C, name="tgm_scan_file") result(err)
+         import :: c_ptr, c_int
+         type(c_ptr), value       :: path
+         type(c_ptr), intent(out) :: out
+         integer(c_int)           :: err
+      end function
+
+      function c_tgm_scan_with_options(buf, buf_len, opts, out) &
+            bind(C, name="tgm_scan_with_options") result(err)
+         import :: c_ptr, c_size_t, c_int
+         type(c_ptr),       value       :: buf
+         integer(c_size_t), value       :: buf_len
+         type(c_ptr),       value       :: opts       ! const TgmScanOptions* (nullable)
+         type(c_ptr),       intent(out) :: out
+         integer(c_int)                 :: err
+      end function
+
+      function c_tgm_scan_file_with_options(path, opts, out) &
+            bind(C, name="tgm_scan_file_with_options") result(err)
+         import :: c_ptr, c_int
+         type(c_ptr), value       :: path
+         type(c_ptr), value       :: opts             ! const TgmScanOptions* (nullable)
+         type(c_ptr), intent(out) :: out
+         integer(c_int)           :: err
+      end function
+
+      function c_tgm_data_object_inline_hashes(buf, buf_len, out) &
+            bind(C, name="tgm_data_object_inline_hashes") result(err)
+         import :: c_ptr, c_size_t, c_int, tgm_bytes_t
+         type(c_ptr),       value       :: buf
+         integer(c_size_t), value       :: buf_len
+         type(tgm_bytes_t), intent(out) :: out
+         integer(c_int)                 :: err
+      end function
+
+      function c_tgm_decode_with_masks(buf, buf_len, native_bo, threads, verify, out) &
+            bind(C, name="tgm_decode_with_masks") result(err)
+         import :: c_ptr, c_size_t, c_int32_t, c_int
+         type(c_ptr),        value       :: buf
+         integer(c_size_t),  value       :: buf_len
+         integer(c_int32_t), value       :: native_bo
+         integer(c_int32_t), value       :: threads
+         integer(c_int32_t), value       :: verify
+         type(c_ptr),        intent(out) :: out
+         integer(c_int)                  :: err
+      end function
+
+      function c_tgm_object_has_masks(msg, obj_index) &
+            bind(C, name="tgm_object_has_masks") result(b)
+         import :: c_ptr, c_size_t, c_bool
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: obj_index
+         logical(c_bool)          :: b
+      end function
+
+      function c_tgm_object_mask(msg, obj_index, kind) &
+            bind(C, name="tgm_object_mask") result(b)
+         import :: c_ptr, c_size_t, c_int, tgm_bytes_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: obj_index
+         integer(c_int),    value :: kind         ! tgm_mask_kind (int enum)
+         type(tgm_bytes_t)        :: b            ! owned POD returned BY VALUE
+      end function
+
+      function c_tgm_encode_with_options(meta, ptrs, lens, n, hash, threads, &
+            mask_opts, out) bind(C, name="tgm_encode_with_options") result(err)
+         import :: c_ptr, c_size_t, c_int32_t, c_int, tgm_bytes_t
+         type(c_ptr),        value       :: meta
+         type(c_ptr),        value       :: ptrs
+         type(c_ptr),        value       :: lens
+         integer(c_size_t),  value       :: n
+         type(c_ptr),        value       :: hash
+         integer(c_int32_t), value       :: threads
+         type(c_ptr),        value       :: mask_opts  ! const TgmEncodeMaskOptions*
+         type(tgm_bytes_t),  intent(out) :: out
+         integer(c_int)                  :: err
+      end function
+
+      ! ---- Frame walker + message header -----------------------------------
+      !  The cursor BORROWS `msg` for its whole lifetime (see
+      !  tensogram_frame_iterator), and each frame's `payload` points into it.
+
+      function c_tgm_frame_iter_create(msg, msg_len) &
+            bind(C, name="tgm_frame_iter_create") result(it)
+         import :: c_ptr, c_size_t
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: msg_len
+         type(c_ptr)              :: it        ! NULL on a bad preamble
+      end function
+
+      function c_tgm_frame_iter_next(it, out) &
+            bind(C, name="tgm_frame_iter_next") result(b)
+         import :: c_ptr, c_bool, tgm_frame_t
+         type(c_ptr),       value       :: it
+         type(tgm_frame_t), intent(out) :: out
+         logical(c_bool)                :: b   ! false = end OR malformed
+      end function
+
+      subroutine c_tgm_frame_iter_free(it) bind(C, name="tgm_frame_iter_free")
+         import :: c_ptr
+         type(c_ptr), value :: it
+      end subroutine
+
+      function c_tgm_frame_has_hash(frame) &
+            bind(C, name="tgm_frame_has_hash") result(b)
+         import :: c_ptr, c_bool
+         type(c_ptr), value :: frame               ! const TgmFrame*
+         logical(c_bool)    :: b
+      end function
+
+      function c_tgm_message_header(msg, msg_len, out) &
+            bind(C, name="tgm_message_header") result(err)
+         import :: c_ptr, c_size_t, c_int, tgm_message_header_t
+         type(c_ptr),                value       :: msg
+         integer(c_size_t),          value       :: msg_len
+         type(tgm_message_header_t), intent(out) :: out
+         integer(c_int)                          :: err
+      end function
+
+      ! ---- The full encode option set --------------------------------------
+      !  NULL options mean the library defaults; the hash algorithm now lives
+      !  INSIDE the struct, so these have no separate hash_algo argument.
+
+      function c_tgm_encode_with_encode_options(meta, ptrs, lens, n, threads, &
+            opts, out) bind(C, name="tgm_encode_with_encode_options") result(err)
+         import :: c_ptr, c_size_t, c_int32_t, c_int, tgm_bytes_t
+         type(c_ptr),        value       :: meta
+         type(c_ptr),        value       :: ptrs
+         type(c_ptr),        value       :: lens
+         integer(c_size_t),  value       :: n
+         integer(c_int32_t), value       :: threads
+         type(c_ptr),        value       :: opts       ! const TgmEncodeOptions*
+         type(tgm_bytes_t),  intent(out) :: out
+         integer(c_int)                  :: err
+      end function
+
+      function c_tgm_file_append_with_encode_options(file, meta, ptrs, lens, n, &
+            threads, opts) bind(C, name="tgm_file_append_with_encode_options") result(err)
+         import :: c_ptr, c_size_t, c_int32_t, c_int
+         type(c_ptr),        value :: file
+         type(c_ptr),        value :: meta
+         type(c_ptr),        value :: ptrs
+         type(c_ptr),        value :: lens
+         integer(c_size_t),  value :: n
+         integer(c_int32_t), value :: threads
+         type(c_ptr),        value :: opts             ! const TgmEncodeOptions*
+         integer(c_int)            :: err
+      end function
+
+      function c_tgm_streaming_encoder_create_with_encode_options(path, meta, &
+            threads, opts, out)                                               &
+            bind(C, name="tgm_streaming_encoder_create_with_encode_options") result(err)
+         import :: c_ptr, c_int32_t, c_int
+         type(c_ptr),        value       :: path
+         type(c_ptr),        value       :: meta
+         integer(c_int32_t), value       :: threads
+         type(c_ptr),        value       :: opts       ! const TgmEncodeOptions*
+         type(c_ptr),        intent(out) :: out
+         integer(c_int)                  :: err
+      end function
+
+      ! ---- Typed object accessors ------------------------------------------
+      !  Enum returns have no spare code for failure: a NULL handle or an
+      !  out-of-range index records the reason in tgm_last_error and returns
+      !  the ZERO variant, so the wrappers bounds-check before calling.
+
+      function c_tgm_object_dtype_enum(msg, idx) &
+            bind(C, name="tgm_object_dtype_enum") result(dt)
+         import :: c_ptr, c_size_t, c_int
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         integer(c_int)           :: dt         ! tgm_dtype
+      end function
+
+      function c_tgm_object_byte_order_enum(msg, idx) &
+            bind(C, name="tgm_object_byte_order_enum") result(bo)
+         import :: c_ptr, c_size_t, c_int
+         type(c_ptr),       value :: msg
+         integer(c_size_t), value :: idx
+         integer(c_int)           :: bo         ! tgm_byte_order
+      end function
+
+      ! ---- Synchronous remote ----------------------------------------------
+      !  Always exported: a C library built WITHOUT the `remote` Cargo feature
+      !  still links, answering .false. / TGM_ERROR_REMOTE with an
+      !  explanatory tgm_last_error message.
+
+      function c_tgm_is_remote_url(source) &
+            bind(C, name="tgm_is_remote_url") result(b)
+         import :: c_ptr, c_bool
+         type(c_ptr), value :: source
+         logical(c_bool)    :: b
+      end function
+
+      function c_tgm_file_open_remote(source, keys, values, n_options, opts, out) &
+            bind(C, name="tgm_file_open_remote") result(err)
+         import :: c_ptr, c_size_t, c_int
+         type(c_ptr),       value       :: source
+         type(c_ptr),       value       :: keys      ! const char *const * (nullable)
+         type(c_ptr),       value       :: values    ! const char *const * (nullable)
+         integer(c_size_t), value       :: n_options
+         type(c_ptr),       value       :: opts      ! const TgmRemoteScanOptions*
+         type(c_ptr),       intent(out) :: out
+         integer(c_int)                 :: err
+      end function
    end interface
 
 contains
@@ -706,6 +1513,44 @@ contains
    ! =========================================================================
    !  String / JSON helpers
    ! =========================================================================
+
+   !> .true. when `s` cannot reach C whole, because a C string ends at its
+   !> first NUL. One closing NUL (trailing blanks after it are padding) is the
+   !> caller having terminated the string already, and is allowed.
+   elemental logical function has_embedded_nul(s)
+      character(len=*), intent(in) :: s
+      integer :: at
+      at = index(s, c_null_char)
+      has_embedded_nul = at > 0 .and. at < len_trim(s)
+   end function has_embedded_nul
+
+   !> has_embedded_nul over the arguments that are present.
+   pure logical function cut_by_nul(s1, s2, s3, s4, s5, s6)
+      character(len=*), intent(in), optional :: s1, s2, s3, s4, s5, s6
+      cut_by_nul = .false.
+      if (present(s1)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s1)
+      if (present(s2)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s2)
+      if (present(s3)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s3)
+      if (present(s4)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s4)
+      if (present(s5)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s5)
+      if (present(s6)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s6)
+   end function cut_by_nul
+
+   !> `s` without its closing NUL, if it has one: for the places that look at
+   !> the text or splice it into JSON, where the terminator is not wanted.
+   pure function without_terminator(s) result(t)
+      character(len=*), intent(in)  :: s
+      character(len=:), allocatable :: t
+      integer :: n
+      n = len_trim(s)
+      if (n > 0) then
+         if (s(n:n) == c_null_char) then
+            t = s(1:n - 1)
+            return
+         end if
+      end if
+      t = s
+   end function without_terminator
 
    subroutine f_to_cstr(f, c)
       character(len=*),                    intent(in)  :: f
@@ -757,6 +1602,32 @@ contains
       end do
    end function cptr_len_to_fstr
 
+   !> C-address of a contiguous int8 buffer, or C_NULL_PTR for a zero-size
+   !> buffer. Honours the C ABI's "buf may be NULL when buf_len == 0" contract
+   !> (validate / scan / decode*) and avoids taking c_loc of a zero-size array.
+   function buf_ptr(b) result(p)
+      integer(c_int8_t), target, contiguous, intent(in) :: b(:)
+      type(c_ptr) :: p
+      if (size(b) > 0) then
+         p = c_loc(b)
+      else
+         p = c_null_ptr
+      end if
+   end function buf_ptr
+
+   !> Copy a Rust-owned tgm_bytes_t (UTF-8, length-delimited, NOT
+   !> NUL-terminated) into an allocatable Fortran string, then release it with
+   !> tgm_bytes_free. Shared by the JSON-report (doctor / validate) and
+   !> hex-digest (compute_hash) wrappers — the ptr+len payloads carry no
+   !> terminating NUL, so cptr_len_to_fstr (exact len, no strlen) is used,
+   !> mirroring the C++ `std::string(data, len)` + `tgm_bytes_free` idiom.
+   function take_bytes_str(raw) result(s)
+      type(tgm_bytes_t), intent(in) :: raw
+      character(len=:), allocatable :: s
+      s = cptr_len_to_fstr(raw%data, raw%len)
+      call c_tgm_bytes_free(raw)
+   end function take_bytes_str
+
    pure function itoa(i) result(s)
       integer(c_int64_t), intent(in) :: i
       character(len=:), allocatable  :: s
@@ -798,7 +1669,7 @@ contains
       type(c_ptr),                                 intent(out) :: hash_ptr
       character(len=:), allocatable :: hash_s
       if (present(hash)) then
-         hash_s = trim(hash)            ! drop fixed-length padding
+         hash_s = trim(without_terminator(hash)) ! drop padding and terminator
       else
          hash_s = 'xxh3'
       end if
@@ -809,6 +1680,136 @@ contains
          hash_ptr = c_loc(hash_c)
       end if
    end subroutine resolve_hash
+
+   !> Marshal a Fortran string array into the C `const char *const *` shape:
+   !> `flat` is ONE contiguous buffer holding every trimmed string with its
+   !> NUL terminator, and `ptrs(k)` points at entry k inside it. Both are
+   !> caller-owned targets that must outlive the C call (the resolve_hash
+   !> pattern). Trailing blanks — unavoidable in a fixed-length array literal
+   !> — are dropped, as everywhere else in this binding. A zero-size `strs`
+   !> still allocates size-1 dummies so nothing ever takes c_loc of a
+   !> zero-size array; pass NULL alongside n_options = 0 in that case.
+   subroutine cstr_array(strs, flat, ptrs)
+      character(len=*),                            intent(in)  :: strs(:)
+      character(kind=c_char), allocatable, target, intent(out) :: flat(:)
+      type(c_ptr),            allocatable,         intent(out) :: ptrs(:)
+      integer :: n, k, i, total, pos, ln
+      n = size(strs)
+      total = 0
+      do k = 1, n
+         total = total + len_trim(strs(k)) + 1
+      end do
+      allocate(flat(max(total, 1)), ptrs(max(n, 1)))
+      flat = c_null_char
+      ptrs = c_null_ptr
+      pos = 1
+      do k = 1, n
+         ln = len_trim(strs(k))
+         do i = 1, ln
+            flat(pos + i - 1) = strs(k)(i:i)
+         end do
+         flat(pos + ln) = c_null_char
+         ptrs(k) = c_loc(flat(pos))
+         pos = pos + ln + 1
+      end do
+   end subroutine cstr_array
+
+   !> Resolve an optional mask-method name to a C string pointer. `name_c` is
+   !> a caller-owned target buffer that must outlive the C call; an absent (or
+   !> empty) name is NULL, which selects the library default ("roaring").
+   subroutine resolve_method(name, name_c, name_ptr)
+      character(len=*), intent(in), optional :: name
+      character(kind=c_char), allocatable, target, intent(out) :: name_c(:)
+      type(c_ptr),                                 intent(out) :: name_ptr
+      name_ptr = c_null_ptr
+      if (.not. present(name)) return
+      if (len_trim(without_terminator(name)) == 0) return
+      call f_to_cstr(trim(without_terminator(name)), name_c)
+      name_ptr = c_loc(name_c)
+   end subroutine resolve_method
+
+   !> Fill a TgmEncodeOptions POD from the optional arguments the
+   !> tensogram_*_with_options wrappers share. Every field starts at the
+   !> library default (see the POD), so only what the caller asked for is
+   !> touched. The four `*_c` buffers hold the C strings the POD points at and
+   !> must outlive the C call — they are the caller's targets, exactly as in
+   !> resolve_hash. `hash` follows the Fortran binding's convention (absent =>
+   !> "xxh3", '' => no hashing), NOT the C ABI's NULL-means-no-hashing.
+   subroutine resolve_encode_opts(opts, hash_c, nan_c, pos_c, neg_c, hash,     &
+                                  aggregate_hash, compression_backend,         &
+                                  allow_nan, allow_inf, nan_mask_method,       &
+                                  pos_inf_mask_method, neg_inf_mask_method,    &
+                                  small_mask_threshold_bytes)
+      type(tgm_encode_options_t), intent(out) :: opts
+      character(kind=c_char), allocatable, target, intent(out) :: hash_c(:)
+      character(kind=c_char), allocatable, target, intent(out) :: nan_c(:)
+      character(kind=c_char), allocatable, target, intent(out) :: pos_c(:)
+      character(kind=c_char), allocatable, target, intent(out) :: neg_c(:)
+      character(len=*),   intent(in), optional :: hash
+      integer(c_int),     intent(in), optional :: aggregate_hash
+      integer(c_int),     intent(in), optional :: compression_backend
+      logical,            intent(in), optional :: allow_nan, allow_inf
+      character(len=*),   intent(in), optional :: nan_mask_method
+      character(len=*),   intent(in), optional :: pos_inf_mask_method
+      character(len=*),   intent(in), optional :: neg_inf_mask_method
+      integer(c_int64_t), intent(in), optional :: small_mask_threshold_bytes
+      call resolve_hash(hash, hash_c, opts%hash)
+      if (present(aggregate_hash))      opts%aggregate_hash      = aggregate_hash
+      if (present(compression_backend)) opts%compression_backend = compression_backend
+      if (present(allow_nan)) opts%allow_nan = logical(allow_nan, kind=c_bool)
+      if (present(allow_inf)) opts%allow_inf = logical(allow_inf, kind=c_bool)
+      call resolve_method(nan_mask_method,     nan_c, opts%nan_mask_method)
+      call resolve_method(pos_inf_mask_method, pos_c, opts%pos_inf_mask_method)
+      call resolve_method(neg_inf_mask_method, neg_c, opts%neg_inf_mask_method)
+      if (present(small_mask_threshold_bytes)) &
+         opts%small_mask_threshold_bytes = small_mask_threshold_bytes
+   end subroutine resolve_encode_opts
+
+   !> Marshal concatenated per-object bytes into the C parallel arrays: object
+   !> k is data(off+1 : off+lens(k)), so num_objects = size(lens). Every
+   !> length must be non-negative and no longer than what is left of `data`,
+   !> and together they must use it up exactly; otherwise `err` is
+   !> TGM_ERROR_INVALID_ARG and no address is taken. `ptrs` / `lens_c` are
+   !> caller-owned targets that must outlive the C call; `ptrs_ptr` /
+   !> `lens_ptr` are NULL for the zero-object case (never take c_loc of a
+   !> zero-size array).
+   subroutine object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
+      integer(c_int8_t), target, contiguous,  intent(in)  :: data(:)
+      integer(c_size_t),                      intent(in)  :: lens(:)
+      type(c_ptr),       allocatable, target, intent(out) :: ptrs(:)
+      integer(c_size_t), allocatable, target, intent(out) :: lens_c(:)
+      type(c_ptr),                            intent(out) :: ptrs_ptr, lens_ptr
+      integer(c_int),                         intent(out) :: err
+      integer(c_size_t) :: off, left
+      integer :: nobj, k
+      ptrs_ptr = c_null_ptr
+      lens_ptr = c_null_ptr
+      ! Counting down what is left cannot overflow, as a running sum could.
+      left = size(data, kind=c_size_t)
+      do k = 1, size(lens)
+         if (lens(k) < 0_c_size_t .or. lens(k) > left) exit
+         left = left - lens(k)
+      end do
+      if (k <= size(lens) .or. left /= 0_c_size_t) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      err = TGM_ERROR_OK
+      nobj = size(lens)
+      allocate(ptrs(max(nobj, 1)), lens_c(max(nobj, 1)))
+      ptrs   = c_null_ptr
+      lens_c = 0_c_size_t
+      off = 0_c_size_t
+      do k = 1, nobj
+         if (lens(k) > 0_c_size_t) ptrs(k) = c_loc(data(off + 1_c_size_t))
+         lens_c(k) = lens(k)
+         off = off + lens(k)
+      end do
+      if (nobj > 0) then
+         ptrs_ptr = c_loc(ptrs)
+         lens_ptr = c_loc(lens_c)
+      end if
+   end subroutine object_arrays
 
    !> Total element count for a Fortran extent vector (1 for a scalar / empty).
    pure function num_elements(ext) result(n)
@@ -852,13 +1853,13 @@ contains
             wstrides(k) = wstrides(k + 1) * wshape(k + 1)
          end do
       end if
-      enc_s = 'none'; if (present(encoding))    enc_s = trim(encoding)
-      flt_s = 'none'; if (present(filter))      flt_s = trim(filter)
-      cmp_s = 'none'; if (present(compression)) cmp_s = trim(compression)
+      enc_s = 'none'; if (present(encoding))    enc_s = trim(without_terminator(encoding))
+      flt_s = 'none'; if (present(filter))      flt_s = trim(without_terminator(filter))
+      cmp_s = 'none'; if (present(compression)) cmp_s = trim(without_terminator(compression))
       js = '{"type":"ntensor","ndim":' // itoa(int(nd, c_int64_t)) // &
            ',"shape":['   // i64list(wshape)   // ']' //                   &
            ',"strides":[' // i64list(wstrides) // ']' //                   &
-           ',"dtype":"' // trim(dtype) // '","byte_order":"' // host_byte_order() // '"' // &
+           ',"dtype":"' // trim(without_terminator(dtype)) // '","byte_order":"' // host_byte_order() // '"' // &
            ',"encoding":"' // enc_s // '","filter":"' // flt_s // &
            '","compression":"' // cmp_s // '"}'
    end function descriptor_object_json
@@ -879,7 +1880,7 @@ contains
          ! (`"base":[...]`, e.g. the output of tensogram_meta%base_json()).
          ! Strip the outer braces of a complete object so the result is a
          ! single valid object either way.
-         e = trim(adjustl(extra))
+         e = trim(adjustl(without_terminator(extra)))
          if (len(e) >= 2) then
             if (e(1:1) == '{' .and. e(len(e):len(e)) == '}') e = e(2:len(e) - 1)
          end if
@@ -1022,6 +2023,10 @@ contains
       integer(c_size_t), target :: lens(1)
       type(c_ptr)               :: hash_ptr
 
+      if (cut_by_nul(metadata_json, hash, encoding, filter, compression)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       meta_s = descriptor_json(fshape, dtype, metadata_json, encoding, filter, compression)
       call f_to_cstr(meta_s, meta_c)
       call resolve_hash(hash, hash_c, hash_ptr)
@@ -1071,6 +2076,205 @@ contains
 #undef FAM
 
    ! =========================================================================
+   !  Encode from pre-encoded payload bytes
+   ! =========================================================================
+
+   !> Encode a message from a full descriptor JSON and ALREADY-encoded payload
+   !> bytes. Unlike the generic tensogram_encode, the library does NOT re-run
+   !> the coding pipeline: each descriptor's encoding / filter / compression
+   !> must already describe `data` as supplied. `metadata_json` is the complete
+   !> `{"descriptors":[...]}` envelope (one descriptor per object). `data` is
+   !> every object's pre-encoded bytes CONCATENATED; `lens(k)` is object k's
+   !> byte length, so num_objects = size(lens) and sum(lens) == size(data). Any
+   !> `hash` embedded in the descriptors is ignored — the digest (default
+   !> "xxh3"; '' disables) is always recomputed over the caller's bytes.
+   subroutine tensogram_encode_pre_encoded(metadata_json, data, lens, buf, err, hash)
+      character(len=*),                      intent(in)  :: metadata_json
+      integer(c_int8_t), target, contiguous, intent(in)  :: data(:)
+      integer(c_size_t),                     intent(in)  :: lens(:)
+      type(tensogram_buffer),                intent(out) :: buf
+      integer(c_int),                        intent(out) :: err
+      character(len=*), intent(in), optional :: hash
+      character(kind=c_char), allocatable, target :: meta_c(:), hash_c(:)
+      type(c_ptr),       allocatable, target :: ptrs(:)
+      integer(c_size_t), allocatable, target :: lens_c(:)
+      type(c_ptr)       :: hash_ptr, ptrs_ptr, lens_ptr
+      if (cut_by_nul(metadata_json, hash)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
+      if (err /= TGM_ERROR_OK) return
+      call f_to_cstr(metadata_json, meta_c)
+      call resolve_hash(hash, hash_c, hash_ptr)
+      err = c_tgm_encode_pre_encoded(c_loc(meta_c), ptrs_ptr, lens_ptr, &
+                                     size(lens, kind=c_size_t), hash_ptr, &
+                                     0_c_int32_t, buf%raw)
+   end subroutine tensogram_encode_pre_encoded
+
+   !> Encode a message running the full coding pipeline while opting into
+   !> NaN / ±Inf substitution with bitmask companion frames (binds
+   !> tgm_encode_with_options). Unlike the default tensogram_encode — which
+   !> REJECTS non-finite values — `allow_nan` / `allow_inf` (default .false.)
+   !> substitute the canonical 0.0 at every non-finite position and record the
+   !> original positions in per-object companion masks, recoverable on decode
+   !> via tensogram_decode_with_masks + tensogram_object_mask.
+   !>
+   !> `metadata_json` is the full `{"descriptors":[...]}` envelope (one
+   !> descriptor per object, same schema as tensogram_encode). `data` is every
+   !> object's RAW element bytes CONCATENATED; `lens(k)` is object k's byte
+   !> length, so num_objects = size(lens) and sum(lens) == size(data). `hash`
+   !> (default "xxh3"; '' disables) sets the inline digest. Mask-method
+   !> selection uses the library defaults ("roaring", with the 128-byte
+   !> auto-fallback to "none" for small masks).
+   subroutine tensogram_encode_with_masks(metadata_json, data, lens, buf, err, &
+                                          hash, allow_nan, allow_inf)
+      character(len=*),                      intent(in)  :: metadata_json
+      integer(c_int8_t), target, contiguous, intent(in)  :: data(:)
+      integer(c_size_t),                     intent(in)  :: lens(:)
+      type(tensogram_buffer),                intent(out) :: buf
+      integer(c_int),                        intent(out) :: err
+      character(len=*), intent(in), optional :: hash
+      logical,          intent(in), optional :: allow_nan, allow_inf
+      character(kind=c_char), allocatable, target :: meta_c(:), hash_c(:)
+      type(c_ptr),       allocatable, target :: ptrs(:)
+      integer(c_size_t), allocatable, target :: lens_c(:)
+      type(tgm_encode_mask_options_t), target :: mopts
+      type(c_ptr)       :: hash_ptr, ptrs_ptr, lens_ptr
+      if (cut_by_nul(metadata_json, hash)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
+      if (err /= TGM_ERROR_OK) return
+      call f_to_cstr(metadata_json, meta_c)
+      call resolve_hash(hash, hash_c, hash_ptr)
+      ! mopts starts at the library defaults (see the POD); flip only the flags.
+      if (present(allow_nan)) mopts%allow_nan = logical(allow_nan, kind=c_bool)
+      if (present(allow_inf)) mopts%allow_inf = logical(allow_inf, kind=c_bool)
+      err = c_tgm_encode_with_options(c_loc(meta_c), ptrs_ptr, lens_ptr, &
+              size(lens, kind=c_size_t), hash_ptr, 0_c_int32_t, c_loc(mopts), buf%raw)
+   end subroutine tensogram_encode_with_masks
+
+   !> Encode a message with the FULL encode-side option set (binds
+   !> tgm_encode_with_encode_options). Supersedes tensogram_encode_with_masks,
+   !> which stays: this entry point carries the same mask knobs PLUS the three
+   !> that had no Fortran surface at all — the hash algorithm, WHERE the
+   !> aggregate hash frame goes, and which codec backend to use. Every
+   !> argument after `err` is optional and defaults to the library default, so
+   !> omitting them all is a plain encode.
+   !>
+   !> `metadata_json` is the full `{"descriptors":[...]}` envelope (one
+   !> descriptor per object, same schema as tensogram_encode). `data` is every
+   !> object's RAW element bytes CONCATENATED; `lens(k)` is object k's byte
+   !> length, so num_objects = size(lens) and sum(lens) == size(data).
+   !>
+   !>   hash                       "xxh3" (default) or '' for no hashing
+   !>   aggregate_hash             TGM_AGGREGATE_HASH_POLICY_* placement; the
+   !>                              default AUTO puts it in the header here
+   !>                              (buffered mode), BOTH writes it twice
+   !>   compression_backend        TGM_COMPRESSION_BACKEND_* codec choice —
+   !>                              an implementation detail, not a format one
+   !>   allow_nan / allow_inf      substitute non-finite values and record
+   !>                              companion masks (default: reject)
+   !>   *_mask_method              "none"/"rle"/"roaring"/"lz4"/"zstd"/"blosc2"
+   !>   small_mask_threshold_bytes raw-storage threshold; 0 disables the
+   !>                              auto-fallback, negative selects the default
+   subroutine tensogram_encode_with_options(metadata_json, data, lens, buf, err, &
+                                            hash, aggregate_hash,                &
+                                            compression_backend,                 &
+                                            allow_nan, allow_inf,                &
+                                            nan_mask_method, pos_inf_mask_method,&
+                                            neg_inf_mask_method,                 &
+                                            small_mask_threshold_bytes)
+      character(len=*),                      intent(in)  :: metadata_json
+      integer(c_int8_t), target, contiguous, intent(in)  :: data(:)
+      integer(c_size_t),                     intent(in)  :: lens(:)
+      type(tensogram_buffer),                intent(out) :: buf
+      integer(c_int),                        intent(out) :: err
+      character(len=*),   intent(in), optional :: hash
+      integer(c_int),     intent(in), optional :: aggregate_hash
+      integer(c_int),     intent(in), optional :: compression_backend
+      logical,            intent(in), optional :: allow_nan, allow_inf
+      character(len=*),   intent(in), optional :: nan_mask_method
+      character(len=*),   intent(in), optional :: pos_inf_mask_method
+      character(len=*),   intent(in), optional :: neg_inf_mask_method
+      integer(c_int64_t), intent(in), optional :: small_mask_threshold_bytes
+      character(kind=c_char), allocatable, target :: meta_c(:), hash_c(:)
+      character(kind=c_char), allocatable, target :: nan_c(:), pos_c(:), neg_c(:)
+      type(c_ptr),       allocatable, target :: ptrs(:)
+      integer(c_size_t), allocatable, target :: lens_c(:)
+      type(tgm_encode_options_t), target :: opts
+      type(c_ptr) :: ptrs_ptr, lens_ptr
+      if (cut_by_nul(metadata_json, hash, nan_mask_method,                   &
+                     pos_inf_mask_method, neg_inf_mask_method)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
+      if (err /= TGM_ERROR_OK) return
+      call f_to_cstr(metadata_json, meta_c)
+      call resolve_encode_opts(opts, hash_c, nan_c, pos_c, neg_c, hash,        &
+                               aggregate_hash, compression_backend,            &
+                               allow_nan, allow_inf, nan_mask_method,          &
+                               pos_inf_mask_method, neg_inf_mask_method,       &
+                               small_mask_threshold_bytes)
+      err = c_tgm_encode_with_encode_options(c_loc(meta_c), ptrs_ptr, lens_ptr, &
+              size(lens, kind=c_size_t), 0_c_int32_t, c_loc(opts), buf%raw)
+   end subroutine tensogram_encode_with_options
+
+   !> Encode a message with the full option set and APPEND it to `file` (binds
+   !> tgm_file_append_with_encode_options). Same options and same
+   !> `metadata_json` / `data` / `lens` contract as
+   !> tensogram_encode_with_options, but the bytes go straight to the open
+   !> file instead of into a buffer — the raw-bytes counterpart of the generic
+   !> tensogram_file_append.
+   subroutine tensogram_file_append_with_options(file, metadata_json, data, lens, err, &
+                                                 hash, aggregate_hash,                 &
+                                                 compression_backend,                  &
+                                                 allow_nan, allow_inf,                 &
+                                                 nan_mask_method,                      &
+                                                 pos_inf_mask_method,                  &
+                                                 neg_inf_mask_method,                  &
+                                                 small_mask_threshold_bytes)
+      type(tensogram_file),                  intent(in)  :: file
+      character(len=*),                      intent(in)  :: metadata_json
+      integer(c_int8_t), target, contiguous, intent(in)  :: data(:)
+      integer(c_size_t),                     intent(in)  :: lens(:)
+      integer(c_int),                        intent(out) :: err
+      character(len=*),   intent(in), optional :: hash
+      integer(c_int),     intent(in), optional :: aggregate_hash
+      integer(c_int),     intent(in), optional :: compression_backend
+      logical,            intent(in), optional :: allow_nan, allow_inf
+      character(len=*),   intent(in), optional :: nan_mask_method
+      character(len=*),   intent(in), optional :: pos_inf_mask_method
+      character(len=*),   intent(in), optional :: neg_inf_mask_method
+      integer(c_int64_t), intent(in), optional :: small_mask_threshold_bytes
+      character(kind=c_char), allocatable, target :: meta_c(:), hash_c(:)
+      character(kind=c_char), allocatable, target :: nan_c(:), pos_c(:), neg_c(:)
+      type(c_ptr),       allocatable, target :: ptrs(:)
+      integer(c_size_t), allocatable, target :: lens_c(:)
+      type(tgm_encode_options_t), target :: opts
+      type(c_ptr) :: ptrs_ptr, lens_ptr
+      if (cut_by_nul(metadata_json, hash, nan_mask_method,                   &
+                     pos_inf_mask_method, neg_inf_mask_method)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
+      if (err /= TGM_ERROR_OK) return
+      call f_to_cstr(metadata_json, meta_c)
+      call resolve_encode_opts(opts, hash_c, nan_c, pos_c, neg_c, hash,        &
+                               aggregate_hash, compression_backend,            &
+                               allow_nan, allow_inf, nan_mask_method,          &
+                               pos_inf_mask_method, neg_inf_mask_method,       &
+                               small_mask_threshold_bytes)
+      err = c_tgm_file_append_with_encode_options(file%ptr, c_loc(meta_c),     &
+              ptrs_ptr, lens_ptr, size(lens, kind=c_size_t), 0_c_int32_t,      &
+              c_loc(opts))
+   end subroutine tensogram_file_append_with_options
+
+   ! =========================================================================
    !  Decode wire bytes -> message handle
    ! =========================================================================
 
@@ -1094,6 +2298,145 @@ contains
                          nbo, 0_c_int32_t, vh, out)
       if (err == TGM_ERROR_OK) msg%ptr = out
    end subroutine tensogram_decode
+
+   !> Decode a single object (1-based `obj_index`) into a message handle that
+   !> holds exactly that one object (accessible at Fortran index 1). `verify_hash`
+   !> (default .false.) and `native_byte_order` (default .true.) mirror
+   !> tensogram_decode.
+   subroutine tensogram_decode_object(wire, obj_index, msg, err, &
+                                      verify_hash, native_byte_order)
+      integer(c_int8_t), target, contiguous, intent(in)  :: wire(:)
+      integer,                                intent(in)  :: obj_index
+      type(tensogram_message),                intent(out) :: msg
+      integer(c_int),                         intent(out) :: err
+      logical, intent(in), optional :: verify_hash        ! default .false.
+      logical, intent(in), optional :: native_byte_order  ! default .true.
+      integer(c_int32_t) :: vh, nbo
+      type(c_ptr)        :: out
+      vh = 0_c_int32_t
+      if (present(verify_hash)) vh = merge(1_c_int32_t, 0_c_int32_t, verify_hash)
+      nbo = 1_c_int32_t
+      if (present(native_byte_order)) &
+         nbo = merge(1_c_int32_t, 0_c_int32_t, native_byte_order)
+      err = c_tgm_decode_object(buf_ptr(wire), size(wire, kind=c_size_t), &
+                                int(obj_index - 1, c_size_t), nbo, 0_c_int32_t, vh, out)
+      if (err == TGM_ERROR_OK) msg%ptr = out
+   end subroutine tensogram_decode_object
+
+   !> Decode wire-format bytes into a message handle, RETAINING the raw per-object
+   !> NaN / ±Inf bitmasks instead of restoring the canonical non-finite values
+   !> (binds tgm_decode_with_masks). Every existing accessor works as for
+   !> tensogram_decode, with one deliberate difference: restoration is NOT
+   !> applied, so each payload holds the canonical 0.0 at every position that was
+   !> non-finite at encode time. The original positions are recoverable through
+   !> tensogram_object_has_masks / tensogram_object_mask. `verify_hash` (default
+   !> .false.) and `native_byte_order` (default .true.) mirror tensogram_decode.
+   subroutine tensogram_decode_with_masks(wire, msg, err, verify_hash, native_byte_order)
+      integer(c_int8_t), target, contiguous, intent(in)  :: wire(:)
+      type(tensogram_message),               intent(out) :: msg
+      integer(c_int),                        intent(out) :: err
+      logical, intent(in), optional :: verify_hash        ! default .false.
+      logical, intent(in), optional :: native_byte_order  ! default .true.
+      integer(c_int32_t) :: vh, nbo
+      type(c_ptr)        :: out
+      vh = 0_c_int32_t
+      if (present(verify_hash)) vh = merge(1_c_int32_t, 0_c_int32_t, verify_hash)
+      nbo = 1_c_int32_t
+      if (present(native_byte_order)) &
+         nbo = merge(1_c_int32_t, 0_c_int32_t, native_byte_order)
+      err = c_tgm_decode_with_masks(buf_ptr(wire), size(wire, kind=c_size_t), &
+                                    nbo, 0_c_int32_t, vh, out)
+      if (err == TGM_ERROR_OK) msg%ptr = out
+   end subroutine tensogram_decode_with_masks
+
+   !> Decode only the global metadata (no payload bytes are read) into an
+   !> independent metadata handle (free with meta%free()).
+   subroutine tensogram_decode_metadata(wire, meta, err)
+      integer(c_int8_t), target, contiguous, intent(in)  :: wire(:)
+      type(tensogram_metadata),               intent(out) :: meta
+      integer(c_int),                         intent(out) :: err
+      type(c_ptr) :: out
+      err = c_tgm_decode_metadata(buf_ptr(wire), size(wire, kind=c_size_t), out)
+      if (err == TGM_ERROR_OK) meta%ptr = out
+   end subroutine tensogram_decode_metadata
+
+   !> Decode partial element ranges from object `obj_index` (1-based). Each
+   !> (offsets(k), counts(k)) pair selects `counts(k)` elements starting at the
+   !> 0-based element offset `offsets(k)` in the object's logical element
+   !> stream (offsets/counts must be the same length). With `join` = .false.
+   !> (default, split mode) the decoded buffers are returned CONCATENATED in
+   !> `out_bytes`, one entry per range in `out_lens`; with join = .true. a
+   !> single joined buffer is returned (out_lens has one entry). Only
+   !> uncompressed / szip objects support ranged decode; other pipelines set a
+   !> non-OK `err`. `native_byte_order` (default .true.) converts to host order.
+   subroutine tensogram_decode_range(wire, obj_index, offsets, counts, &
+                                     out_bytes, out_lens, err, join, native_byte_order)
+      integer(c_int8_t), target, contiguous, intent(in)  :: wire(:)
+      integer,                                intent(in)  :: obj_index
+      integer(c_int64_t),                     intent(in)  :: offsets(:)
+      integer(c_int64_t),                     intent(in)  :: counts(:)
+      integer(c_int8_t), allocatable,         intent(out) :: out_bytes(:)
+      integer(c_size_t), allocatable,         intent(out) :: out_lens(:)
+      integer(c_int),                         intent(out) :: err
+      logical, intent(in), optional :: join               ! default .false.
+      logical, intent(in), optional :: native_byte_order  ! default .true.
+      integer(c_int64_t), allocatable, target :: off_c(:), cnt_c(:)
+      type(tgm_bytes_t),  allocatable, target :: outs(:)
+      integer(c_int8_t),  pointer :: view(:)
+      integer(c_int32_t) :: nbo, jn
+      integer(c_size_t)  :: out_count, off
+      integer :: nr, nout, k
+
+      nr = size(offsets)
+      if (size(counts) /= nr) then
+         err = TGM_ERROR_INVALID_ARG
+         allocate(out_bytes(0), out_lens(0))
+         return
+      end if
+      if (nr == 0) then                          ! nothing requested
+         err = TGM_ERROR_OK
+         allocate(out_bytes(0), out_lens(0))
+         return
+      end if
+      nbo = 1_c_int32_t
+      if (present(native_byte_order)) &
+         nbo = merge(1_c_int32_t, 0_c_int32_t, native_byte_order)
+      jn = 0_c_int32_t
+      if (present(join)) jn = merge(1_c_int32_t, 0_c_int32_t, join)
+      off_c = offsets                            ! contiguous target copies for c_loc
+      cnt_c = counts
+      if (jn /= 0_c_int32_t) then
+         allocate(outs(1))
+      else
+         allocate(outs(nr))
+      end if
+      err = c_tgm_decode_range(buf_ptr(wire), size(wire, kind=c_size_t), &
+                               int(obj_index - 1, c_size_t), c_loc(off_c), c_loc(cnt_c), &
+                               int(nr, c_size_t), nbo, 0_c_int32_t, jn, c_loc(outs), out_count)
+      if (err /= TGM_ERROR_OK) then
+         allocate(out_bytes(0), out_lens(0))
+         return
+      end if
+      ! The C contract sets out_count == num_ranges (split) or 1 (join); clamp
+      ! to the buffers actually allocated as a belt-and-suspenders guard so a
+      ! surprising count can never drive an out-of-bounds read.
+      nout = int(min(out_count, int(size(outs), c_size_t)))
+      off = 0_c_size_t
+      do k = 1, nout                             ! total decoded byte count
+         off = off + outs(k)%len
+      end do
+      allocate(out_bytes(off), out_lens(nout))
+      off = 0_c_size_t
+      do k = 1, nout
+         out_lens(k) = outs(k)%len
+         if (outs(k)%len > 0_c_size_t .and. c_associated(outs(k)%data)) then
+            call c_f_pointer(outs(k)%data, view, [outs(k)%len])
+            out_bytes(off + 1_c_size_t : off + outs(k)%len) = view
+         end if
+         off = off + outs(k)%len
+         call c_tgm_bytes_free(outs(k))
+      end do
+   end subroutine tensogram_decode_range
 
    ! =========================================================================
    !  Object metadata accessors
@@ -1141,6 +2484,200 @@ contains
       character(len=:), allocatable :: dt
       dt = cptr_to_fstr(c_tgm_object_dtype(msg%ptr, int(iobj - 1, c_size_t)))
    end function tensogram_object_dtype
+
+   !> Object-type string of object `iobj` (e.g. "ntensor"); '' out of range.
+   function tensogram_object_type(msg, iobj) result(s)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      character(len=:), allocatable :: s
+      s = cptr_to_fstr(c_tgm_object_type(msg%ptr, int(iobj - 1, c_size_t)))
+   end function tensogram_object_type
+
+   !> Byte-order string of object `iobj` ("big" or "little"); '' out of range.
+   function tensogram_object_byte_order(msg, iobj) result(s)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      character(len=:), allocatable :: s
+      s = cptr_to_fstr(c_tgm_object_byte_order(msg%ptr, int(iobj - 1, c_size_t)))
+   end function tensogram_object_byte_order
+
+   !> dtype of object `iobj` (1-based) as a TGM_DTYPE_* code — the typed
+   !> companion of tensogram_object_dtype, for a SELECT CASE instead of a
+   !> string comparison. An enum return has no spare code for failure, so an
+   !> out-of-range `iobj` (or a null handle) yields the zero variant
+   !> TGM_DTYPE_FLOAT16 and sets the optional `err` to TGM_ERROR_INVALID_ARG —
+   !> the unambiguous way to bounds-check (tensogram_object_dtype returns ''
+   !> for exactly the same inputs).
+   function tensogram_object_dtype_enum(msg, iobj, err) result(dt)
+      type(tensogram_message),  intent(in)            :: msg
+      integer,                  intent(in)            :: iobj
+      integer(c_int),           intent(out), optional :: err
+      integer(c_int) :: dt
+      if (iobj < 1 .or. iobj > tensogram_num_objects(msg)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         dt = TGM_DTYPE_FLOAT16                 ! the zero variant, as in C
+         return
+      end if
+      if (present(err)) err = TGM_ERROR_OK
+      dt = c_tgm_object_dtype_enum(msg%ptr, int(iobj - 1, c_size_t))
+   end function tensogram_object_dtype_enum
+
+   !> Byte order of object `iobj` (1-based) as a TGM_BYTE_ORDER_* code — the
+   !> typed companion of tensogram_object_byte_order. Out-of-range handling
+   !> matches tensogram_object_dtype_enum: the zero variant
+   !> TGM_BYTE_ORDER_LITTLE plus TGM_ERROR_INVALID_ARG in the optional `err`.
+   function tensogram_object_byte_order_enum(msg, iobj, err) result(bo)
+      type(tensogram_message),  intent(in)            :: msg
+      integer,                  intent(in)            :: iobj
+      integer(c_int),           intent(out), optional :: err
+      integer(c_int) :: bo
+      if (iobj < 1 .or. iobj > tensogram_num_objects(msg)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         bo = TGM_BYTE_ORDER_LITTLE             ! the zero variant, as in C
+         return
+      end if
+      if (present(err)) err = TGM_ERROR_OK
+      bo = c_tgm_object_byte_order_enum(msg%ptr, int(iobj - 1, c_size_t))
+   end function tensogram_object_byte_order_enum
+
+   !> Filter string of object `iobj` (e.g. "none", "shuffle"); '' out of range.
+   function tensogram_object_filter(msg, iobj) result(s)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      character(len=:), allocatable :: s
+      s = cptr_to_fstr(c_tgm_object_filter(msg%ptr, int(iobj - 1, c_size_t)))
+   end function tensogram_object_filter
+
+   !> Compression string of object `iobj` (e.g. "none", "zstd"); '' out of range.
+   function tensogram_object_compression(msg, iobj) result(s)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      character(len=:), allocatable :: s
+      s = cptr_to_fstr(c_tgm_object_compression(msg%ptr, int(iobj - 1, c_size_t)))
+   end function tensogram_object_compression
+
+   !> Encoding string of object `iobj` (e.g. "none", "simple_packing"); ''
+   !> out of range. (C name: tgm_payload_encoding.)
+   function tensogram_payload_encoding(msg, iobj) result(s)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      character(len=:), allocatable :: s
+      s = cptr_to_fstr(c_tgm_payload_encoding(msg%ptr, int(iobj - 1, c_size_t)))
+   end function tensogram_payload_encoding
+
+   !> Object element strides in FORTRAN (column-major) order — the on-wire
+   !> strides REVERSED, matching tensogram_object_shape. strd(1) is the
+   !> fastest-varying axis (1 for a C-/Fortran-contiguous array). Empty for an
+   !> out-of-range index.
+   function tensogram_object_strides(msg, iobj) result(strd)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      integer(c_int64_t), allocatable :: strd(:)
+      integer(c_int64_t), pointer     :: cstr(:)
+      integer     :: nd, k
+      type(c_ptr) :: p
+      nd = tensogram_object_ndim(msg, iobj)
+      allocate(strd(nd))
+      if (nd == 0) return
+      p = c_tgm_object_strides(msg%ptr, int(iobj - 1, c_size_t))
+      call c_f_pointer(p, cstr, [nd])
+      do k = 1, nd
+         strd(k) = cstr(nd - k + 1)              ! reverse -> Fortran order
+      end do
+   end function tensogram_object_strides
+
+   !> Hash-type string of object `iobj` ("xxh3"), or '' when it carries no
+   !> inline hash (or the index is out of range).
+   function tensogram_object_hash_type(msg, iobj) result(s)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      character(len=:), allocatable :: s
+      s = cptr_to_fstr(c_tgm_object_hash_type(msg%ptr, int(iobj - 1, c_size_t)))
+   end function tensogram_object_hash_type
+
+   !> Hash-value hex string of object `iobj`, or '' when it carries no inline
+   !> hash (or the index is out of range).
+   function tensogram_object_hash_value(msg, iobj) result(s)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      character(len=:), allocatable :: s
+      s = cptr_to_fstr(c_tgm_object_hash_value(msg%ptr, int(iobj - 1, c_size_t)))
+   end function tensogram_object_hash_value
+
+   !> .true. when object `iobj` has a populated inline xxh3 hash slot (see
+   !> tgm_payload_has_hash); .false. for an unhashed message or out-of-range
+   !> index. The matching digest is tensogram_object_hash_value.
+   function tensogram_object_has_hash(msg, iobj) result(has)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      logical :: has
+      has = c_tgm_payload_has_hash(msg%ptr, int(iobj - 1, c_size_t)) /= 0_c_int32_t
+   end function tensogram_object_has_hash
+
+   !> .true. when object `iobj` (1-based) carries at least one non-finite
+   !> bitmask (NaN / +∞ / −∞). Only ever .true. for a handle produced by
+   !> tensogram_decode_with_masks; every other decode path restores in place and
+   !> retains no masks. .false. for an out-of-range index (or a null handle).
+   function tensogram_object_has_masks(msg, iobj) result(has)
+      type(tensogram_message), intent(in) :: msg
+      integer,                 intent(in) :: iobj
+      logical :: has
+      if (iobj < 1) then       ! guard the 1-based -> unsigned conversion
+         has = .false.
+         return
+      end if
+      has = logical(c_tgm_object_has_masks(msg%ptr, int(iobj - 1, c_size_t)))
+   end function tensogram_object_has_masks
+
+   !> Fetch one non-finite bitmask kind for a mask-aware decoded object into
+   !> `mask`: a flat rank-1 int8 array with ONE BYTE PER ELEMENT in row-major
+   !> (on-wire, descriptor-shape) element order — 1 where the element held the
+   !> requested `kind` (TGM_MASK_KIND_NAN / _POS_INF / _NEG_INF) at encode time,
+   !> 0 otherwise. size(mask) equals the element count (the shape product).
+   !> A size-0 `mask` means that kind is ABSENT (the object carried no mask of
+   !> that kind, or the handle was not produced by tensogram_decode_with_masks).
+   !> `err` is TGM_ERROR_OK for a valid fetch (present OR genuinely absent) and
+   !> TGM_ERROR_INVALID_ARG for an unknown `kind` or an out-of-range `iobj`
+   !> (in which case `mask` is size 0). NOTE: the bytes stay in the C row-major
+   !> order — for a multi-dimensional object this is the transpose of the
+   !> Fortran element order (see the memory-order contract); for rank ≤ 1 the
+   !> two orders coincide.
+   subroutine tensogram_object_mask(msg, iobj, kind, mask, err)
+      type(tensogram_message),        intent(in)  :: msg
+      integer,                        intent(in)  :: iobj
+      integer(c_int),                 intent(in)  :: kind
+      integer(c_int8_t), allocatable, intent(out) :: mask(:)
+      integer(c_int),                 intent(out) :: err
+      type(tgm_bytes_t)          :: raw
+      integer(c_int8_t), pointer :: view(:)
+      err = TGM_ERROR_OK
+      if (kind /= TGM_MASK_KIND_NAN .and. kind /= TGM_MASK_KIND_POS_INF .and. &
+          kind /= TGM_MASK_KIND_NEG_INF) then
+         err = TGM_ERROR_INVALID_ARG          ! unknown mask kind
+         allocate(mask(0))
+         return
+      end if
+      if (iobj < 1 .or. iobj > tensogram_num_objects(msg)) then
+         err = TGM_ERROR_INVALID_ARG          ! out-of-range object (or null handle)
+         allocate(mask(0))
+         return
+      end if
+      raw = c_tgm_object_mask(msg%ptr, int(iobj - 1, c_size_t), kind)
+      allocate(mask(raw%len))                 ! size 0 => that kind is absent
+      if (raw%len > 0_c_size_t .and. c_associated(raw%data)) then
+         call c_f_pointer(raw%data, view, [raw%len])
+         mask = view
+      end if
+      call c_tgm_bytes_free(raw)
+   end subroutine tensogram_object_mask
+
+   !> Wire-format version carried by this decoded message handle (always
+   !> TGM_WIRE_VERSION for a v3 decoder; 0 for a null handle).
+   function tensogram_message_version(msg) result(v)
+      type(tensogram_message), intent(in) :: msg
+      integer :: v
+      v = int(c_tgm_message_version(msg%ptr))
+   end function tensogram_message_version
 
    ! =========================================================================
    !  Decode helper: validate object i against an expected dtype, return the
@@ -1243,6 +2780,10 @@ contains
       integer(c_int),        intent(out) :: err
       character(kind=c_char), allocatable, target :: path_c(:)
       type(c_ptr) :: out
+      if (has_embedded_nul(path)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       err = c_tgm_file_open(c_loc(path_c), out)
       if (err == TGM_ERROR_OK) file%ptr = out
@@ -1255,10 +2796,102 @@ contains
       integer(c_int),        intent(out) :: err
       character(kind=c_char), allocatable, target :: path_c(:)
       type(c_ptr) :: out
+      if (has_embedded_nul(path)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       err = c_tgm_file_create(c_loc(path_c), out)
       if (err == TGM_ERROR_OK) file%ptr = out
    end subroutine tensogram_file_create
+
+   !> .true. when `source` is a URL THIS BUILD can open remotely. The
+   !> recognised schemes are s3, s3a, gs, az, azure, http and https, compared
+   !> case-insensitively; plain paths and `file://` URLs are NOT remote.
+   !> tensogram_file_open takes plain paths only: remove the `file://` prefix
+   !> before calling it. A C library built without the `remote`
+   !> Cargo feature answers .false. for EVERY input (it genuinely cannot open
+   !> any remote URL) and records why in tensogram_last_error().
+   function tensogram_is_remote_url(source) result(is_remote)
+      character(len=*), intent(in) :: source
+      logical :: is_remote
+      character(kind=c_char), allocatable, target :: source_c(:)
+      if (has_embedded_nul(source)) then
+         is_remote = .false.
+         return
+      end if
+      call f_to_cstr(trim(source), source_c)
+      is_remote = logical(c_tgm_is_remote_url(c_loc(source_c)))
+   end function tensogram_is_remote_url
+
+   !> Open a remote `.tgm` (S3 / GCS / Azure / HTTP) for SYNCHRONOUS reading.
+   !> `file` receives an ordinary tensogram_file, so the whole existing file
+   !> API — message_count / read_message / decode_message — works unchanged;
+   !> close it with file%close() as usual.
+   !>
+   !> `keys` / `values` are parallel arrays of backend storage options
+   !> (credentials, region, endpoint, …) forwarded verbatim to the object-store
+   !> backend; call the 3-argument form (source, file, err) when there are
+   !> none. `bidirectional` (default .true.) selects the meet-in-the-middle
+   !> remote scan walk; .false. forces a forward-only walk.
+   !>
+   !> `err` is TGM_ERROR_INVALID_ARG when `keys` and `values` have different
+   !> lengths (the C ABI takes ONE option count for both), and TGM_ERROR_REMOTE
+   !> for an unparseable URL, a missing object, a rejected storage option or a
+   !> transport failure — including EVERY call on a C library built without the
+   !> `remote` Cargo feature, whose tensogram_last_error() says how to enable
+   !> it. Argument validation runs before that feature check, so a mistake is
+   !> reported as a mistake in either build.
+   subroutine file_open_remote_opts(source, keys, values, file, err, bidirectional)
+      character(len=*),     intent(in)  :: source
+      character(len=*),     intent(in)  :: keys(:)
+      character(len=*),     intent(in)  :: values(:)
+      type(tensogram_file), intent(out) :: file
+      integer(c_int),       intent(out) :: err
+      logical, intent(in), optional     :: bidirectional
+      character(kind=c_char), allocatable, target :: source_c(:), kflat(:), vflat(:)
+      type(c_ptr),            allocatable, target :: kptrs(:), vptrs(:)
+      type(tgm_remote_scan_options_t),     target :: opts
+      type(c_ptr)       :: keys_ptr, values_ptr, out
+      integer(c_size_t) :: n
+      if (size(keys) /= size(values)) then
+         err = TGM_ERROR_INVALID_ARG        ! parallel arrays must pair up
+         return
+      end if
+      if (has_embedded_nul(source) .or. any(has_embedded_nul(keys)) .or. &
+          any(has_embedded_nul(values))) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call f_to_cstr(trim(source), source_c)
+      call cstr_array(keys,   kflat, kptrs)
+      call cstr_array(values, vflat, vptrs)
+      n = size(keys, kind=c_size_t)
+      if (n > 0_c_size_t) then
+         keys_ptr   = c_loc(kptrs)
+         values_ptr = c_loc(vptrs)
+      else
+         keys_ptr   = c_null_ptr            ! n_options = 0 ignores both arrays
+         values_ptr = c_null_ptr
+      end if
+      ! opts starts at the library defaults, so passing it always is
+      ! equivalent to passing NULL; flip only what the caller asked for.
+      if (present(bidirectional)) opts%bidirectional = logical(bidirectional, kind=c_bool)
+      err = c_tgm_file_open_remote(c_loc(source_c), keys_ptr, values_ptr, n, &
+                                   c_loc(opts), out)
+      if (err == TGM_ERROR_OK) file%ptr = out
+   end subroutine file_open_remote_opts
+
+   !> Open a remote `.tgm` with no backend storage options — see
+   !> file_open_remote_opts for the full contract.
+   subroutine file_open_remote_plain(source, file, err, bidirectional)
+      character(len=*),     intent(in)  :: source
+      type(tensogram_file), intent(out) :: file
+      integer(c_int),       intent(out) :: err
+      logical, intent(in), optional     :: bidirectional
+      character(len=1) :: none(0)
+      call file_open_remote_opts(source, none, none, file, err, bidirectional)
+   end subroutine file_open_remote_plain
 
    !> Number of messages in the file (may trigger a lazy scan).
    subroutine tensogram_file_message_count(file, count, err)
@@ -1322,6 +2955,10 @@ contains
       type(c_ptr),       target :: ptrs(1)
       integer(c_size_t), target :: lens(1)
       type(c_ptr)               :: hash_ptr
+      if (cut_by_nul(metadata_json, hash, encoding, filter, compression)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       meta_s = descriptor_json(fshape, dtype, metadata_json, encoding, filter, compression)
       call f_to_cstr(meta_s, meta_c)
       call resolve_hash(hash, hash_c, hash_ptr)
@@ -1507,6 +3144,10 @@ contains
       character(len=*),         intent(in) :: key
       character(len=:), allocatable :: val
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) then
+         val = ''
+         return
+      end if
       call f_to_cstr(trim(key), key_c)
       val = cptr_to_fstr(c_tgm_metadata_get_string(meta%ptr, c_loc(key_c)))
    end function tensogram_metadata_get_string
@@ -1522,6 +3163,10 @@ contains
       integer(c_int64_t),       intent(in) :: default_val
       integer(c_int64_t) :: v
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) then
+         v = default_val
+         return
+      end if
       call f_to_cstr(trim(key), key_c)
       v = c_tgm_metadata_get_int(meta%ptr, c_loc(key_c), default_val)
    end function tensogram_metadata_get_int
@@ -1537,6 +3182,10 @@ contains
       real(c_double),           intent(in) :: default_val
       real(c_double) :: v
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) then
+         v = default_val
+         return
+      end if
       call f_to_cstr(trim(key), key_c)
       v = c_tgm_metadata_get_float(meta%ptr, c_loc(key_c), default_val)
    end function tensogram_metadata_get_float
@@ -1706,6 +3355,7 @@ contains
       character(len=*),       intent(in) :: key
       type(tensogram_value) :: v
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) return   ! v defaults to an absent cursor
       call f_to_cstr(trim(key), key_c)
       v%ptr = c_tgm_value_map_get(self%ptr, c_loc(key_c))
    end function value_get
@@ -1717,6 +3367,15 @@ contains
       n = int(c_tgm_metadata_num_objects(meta%ptr))
    end function tensogram_metadata_num_objects
 
+   !> Wire-format version the metadata handle was decoded under (always
+   !> TGM_WIRE_VERSION for a v3 decoder; 0 for a null handle). The version
+   !> lives in the preamble, not the CBOR frame.
+   function tensogram_metadata_version(meta) result(v)
+      type(tensogram_metadata), intent(in) :: meta
+      integer :: v
+      v = int(c_tgm_metadata_version(meta%ptr))
+   end function tensogram_metadata_version
+
    !> Existence check for a dot-notation path. With `obj_index` (1-based) the
    !> lookup is scoped to base[obj_index] (no cross-object first-match, no
    !> _extra_ fallback, _reserved_ hidden at the first segment); without it the
@@ -1726,6 +3385,10 @@ contains
       character(len=*),         intent(in)           :: key
       integer,                  intent(in), optional :: obj_index
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) then
+         tensogram_metadata_has = .false.
+         return
+      end if
       call f_to_cstr(trim(key), key_c)
       if (present(obj_index)) then
          if (obj_index < 1) then     ! out of range: absent (see value_elem)
@@ -1749,6 +3412,7 @@ contains
       integer,                  intent(in), optional :: obj_index
       type(tensogram_value) :: v
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) return   ! v defaults to an absent cursor
       call f_to_cstr(trim(key), key_c)
       if (present(obj_index)) then
          if (obj_index < 1) return   ! out of range: v defaults to an absent cursor
@@ -1872,6 +3536,10 @@ contains
       character(kind=c_char), allocatable, target :: path_c(:), meta_c(:), hash_c(:)
       character(len=:),       allocatable         :: meta_s
       type(c_ptr) :: hash_ptr, out
+      if (cut_by_nul(path, metadata_json, hash)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       if (present(metadata_json)) then
          meta_s = metadata_json
@@ -1884,6 +3552,65 @@ contains
                                            0_c_int32_t, out)
       if (err == TGM_ERROR_OK) enc%ptr = out
    end subroutine tensogram_streaming_encoder_create
+
+   !> Open a streaming encoder with the FULL encode-side option set (binds
+   !> tgm_streaming_encoder_create_with_encode_options). Like
+   !> tensogram_streaming_encoder_create, but the options also carry the
+   !> aggregate-hash placement and the codec backend — see
+   !> tensogram_encode_with_options for the shared argument contract.
+   !>
+   !> TGM_AGGREGATE_HASH_POLICY_HEADER and ..._BOTH are REJECTED here with
+   !> TGM_ERROR_ENCODING (and an explanatory tensogram_last_error): a
+   !> streaming writer emits its header before any data object exists, so the
+   !> per-object hashes are not yet known. Use AUTO — which resolves to the
+   !> footer when streaming — or FOOTER.
+   subroutine tensogram_streaming_encoder_create_with_options(path, enc, err,   &
+                                                 metadata_json, hash,          &
+                                                 aggregate_hash,               &
+                                                 compression_backend,          &
+                                                 allow_nan, allow_inf,         &
+                                                 nan_mask_method,              &
+                                                 pos_inf_mask_method,          &
+                                                 neg_inf_mask_method,          &
+                                                 small_mask_threshold_bytes)
+      character(len=*),                  intent(in)  :: path
+      type(tensogram_streaming_encoder), intent(out) :: enc
+      integer(c_int),                    intent(out) :: err
+      character(len=*),   intent(in), optional :: metadata_json
+      character(len=*),   intent(in), optional :: hash
+      integer(c_int),     intent(in), optional :: aggregate_hash
+      integer(c_int),     intent(in), optional :: compression_backend
+      logical,            intent(in), optional :: allow_nan, allow_inf
+      character(len=*),   intent(in), optional :: nan_mask_method
+      character(len=*),   intent(in), optional :: pos_inf_mask_method
+      character(len=*),   intent(in), optional :: neg_inf_mask_method
+      integer(c_int64_t), intent(in), optional :: small_mask_threshold_bytes
+      character(kind=c_char), allocatable, target :: path_c(:), meta_c(:), hash_c(:)
+      character(kind=c_char), allocatable, target :: nan_c(:), pos_c(:), neg_c(:)
+      character(len=:),       allocatable         :: meta_s
+      type(tgm_encode_options_t), target :: opts
+      type(c_ptr) :: out
+      if (cut_by_nul(path, metadata_json, hash, nan_mask_method,             &
+                     pos_inf_mask_method, neg_inf_mask_method)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call f_to_cstr(trim(path), path_c)
+      if (present(metadata_json)) then
+         meta_s = metadata_json
+      else
+         meta_s = '{}'
+      end if
+      call f_to_cstr(meta_s, meta_c)
+      call resolve_encode_opts(opts, hash_c, nan_c, pos_c, neg_c, hash,        &
+                               aggregate_hash, compression_backend,            &
+                               allow_nan, allow_inf, nan_mask_method,          &
+                               pos_inf_mask_method, neg_inf_mask_method,       &
+                               small_mask_threshold_bytes)
+      err = c_tgm_streaming_encoder_create_with_encode_options(c_loc(path_c),  &
+              c_loc(meta_c), 0_c_int32_t, c_loc(opts), out)
+      if (err == TGM_ERROR_OK) enc%ptr = out
+   end subroutine tensogram_streaming_encoder_create_with_options
 
    !> Finalise the stream: write the footer index/hash + postamble and close
    !> the file. The handle remains valid (release it with `enc%free()`).
@@ -1913,6 +3640,10 @@ contains
       character(len=*), intent(in), optional :: encoding, filter, compression
       character(kind=c_char), allocatable, target :: desc_c(:)
       character(len=:),       allocatable         :: desc_s
+      if (cut_by_nul(encoding, filter, compression)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       desc_s = descriptor_object_json(fshape, dtype, encoding, filter, compression)
       call f_to_cstr(desc_s, desc_c)
       err = c_tgm_streaming_encoder_write(enc_ptr, c_loc(desc_c), ptr, nbytes)
@@ -1950,5 +3681,646 @@ contains
 #undef KS
 #undef TGM_BODY
 #undef FAM
+
+   ! =========================================================================
+   !  Whole-buffer / environment utilities (doctor, validate, scan, hash)
+   ! =========================================================================
+
+   !> Environment diagnostics as a JSON report string (mirrors the CLI
+   !> `tensogram doctor`; keys include "build", "wire_version", "features",
+   !> "self_test"). Returns '' on failure — the optional `err` carries the code.
+   function tensogram_doctor(err) result(json)
+      integer(c_int), intent(out), optional :: err
+      character(len=:), allocatable :: json
+      type(tgm_bytes_t) :: raw
+      integer(c_int)    :: e
+      e = c_tgm_doctor_to_json(raw)
+      if (present(err)) err = e
+      if (e == TGM_ERROR_OK) then
+         json = take_bytes_str(raw)
+      else
+         json = ''
+      end if
+   end function tensogram_doctor
+
+   !> Validate a single message buffer; returns the JSON report string (keys
+   !> "issues", "object_count", "hash_verified"; a clean message has
+   !> "issues":[]). `level` (default "default") is one of "quick" / "default" /
+   !> "checksum" / "full"; `check_canonical` (default .false.) also checks RFC
+   !> 8949 CBOR key ordering. Returns '' on an argument error (optional `err`).
+   function tensogram_validate(buffer, level, check_canonical, err) result(report)
+      integer(c_int8_t), target, contiguous, intent(in)  :: buffer(:)
+      character(len=*), intent(in),  optional :: level
+      logical,          intent(in),  optional :: check_canonical
+      integer(c_int),   intent(out), optional :: err
+      character(len=:), allocatable :: report
+      character(kind=c_char), allocatable, target :: level_c(:)
+      type(c_ptr)        :: level_ptr
+      integer(c_int32_t) :: cc
+      type(tgm_bytes_t)  :: raw
+      integer(c_int)     :: e
+      if (cut_by_nul(level)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         report = ''
+         return
+      end if
+      if (present(level)) then
+         call f_to_cstr(trim(level), level_c)
+         level_ptr = c_loc(level_c)
+      else
+         level_ptr = c_null_ptr                  ! NULL => "default"
+      end if
+      cc = 0_c_int32_t
+      if (present(check_canonical)) cc = merge(1_c_int32_t, 0_c_int32_t, check_canonical)
+      e = c_tgm_validate(buf_ptr(buffer), size(buffer, kind=c_size_t), level_ptr, cc, raw)
+      if (present(err)) err = e
+      if (e == TGM_ERROR_OK) then
+         report = take_bytes_str(raw)
+      else
+         report = ''
+      end if
+   end function tensogram_validate
+
+   !> Validate EVERY message in a multi-message wire buffer; returns the JSON
+   !> report string (a FileValidationReport with keys "file_issues",
+   !> "messages"). The in-memory companion to tensogram_validate_file: where
+   !> tensogram_validate validates a single message, this scans `buffer` for
+   !> message boundaries and validates each, additionally reporting file-level
+   !> anomalies (gaps, trailing junk, no parseable messages). `level` (default
+   !> "default") is one of "quick" / "default" / "checksum" / "full";
+   !> `check_canonical` (default .false.) also checks RFC 8949 CBOR key
+   !> ordering. Returns '' on an argument error (optional `err`).
+   function tensogram_validate_buffer(buffer, level, check_canonical, err) result(report)
+      integer(c_int8_t), target, contiguous, intent(in)  :: buffer(:)
+      character(len=*), intent(in),  optional :: level
+      logical,          intent(in),  optional :: check_canonical
+      integer(c_int),   intent(out), optional :: err
+      character(len=:), allocatable :: report
+      character(kind=c_char), allocatable, target :: level_c(:)
+      type(c_ptr)        :: level_ptr
+      integer(c_int32_t) :: cc
+      type(tgm_bytes_t)  :: raw
+      integer(c_int)     :: e
+      if (cut_by_nul(level)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         report = ''
+         return
+      end if
+      if (present(level)) then
+         call f_to_cstr(trim(level), level_c)
+         level_ptr = c_loc(level_c)
+      else
+         level_ptr = c_null_ptr                  ! NULL => "default"
+      end if
+      cc = 0_c_int32_t
+      if (present(check_canonical)) cc = merge(1_c_int32_t, 0_c_int32_t, check_canonical)
+      e = c_tgm_validate_buffer(buf_ptr(buffer), size(buffer, kind=c_size_t), &
+                                level_ptr, cc, raw)
+      if (present(err)) err = e
+      if (e == TGM_ERROR_OK) then
+         report = take_bytes_str(raw)
+      else
+         report = ''
+      end if
+   end function tensogram_validate_buffer
+
+   !> Validate all messages in a `.tgm` file; returns the JSON report string
+   !> (keys "file_issues", "messages"). `level` / `check_canonical` behave as
+   !> tensogram_validate. Returns '' on an I/O or argument error (optional
+   !> `err` — e.g. TGM_ERROR_IO for a missing file).
+   function tensogram_validate_file(path, level, check_canonical, err) result(report)
+      character(len=*), intent(in)            :: path
+      character(len=*), intent(in),  optional :: level
+      logical,          intent(in),  optional :: check_canonical
+      integer(c_int),   intent(out), optional :: err
+      character(len=:), allocatable :: report
+      character(kind=c_char), allocatable, target :: path_c(:), level_c(:)
+      type(c_ptr)        :: level_ptr
+      integer(c_int32_t) :: cc
+      type(tgm_bytes_t)  :: raw
+      integer(c_int)     :: e
+      if (cut_by_nul(path, level)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         report = ''
+         return
+      end if
+      call f_to_cstr(trim(path), path_c)
+      if (present(level)) then
+         call f_to_cstr(trim(level), level_c)
+         level_ptr = c_loc(level_c)
+      else
+         level_ptr = c_null_ptr                  ! NULL => "default"
+      end if
+      cc = 0_c_int32_t
+      if (present(check_canonical)) cc = merge(1_c_int32_t, 0_c_int32_t, check_canonical)
+      e = c_tgm_validate_file(c_loc(path_c), level_ptr, cc, raw)
+      if (present(err)) err = e
+      if (e == TGM_ERROR_OK) then
+         report = take_bytes_str(raw)
+      else
+         report = ''
+      end if
+   end function tensogram_validate_file
+
+   !> Scan a buffer for message boundaries. For each message found, `offsets(k)`
+   !> is its 1-BASED start index into `buffer` and `lengths(k)` is its byte
+   !> length, so message k is `buffer(offsets(k) : offsets(k) + lengths(k) - 1)`.
+   !> Both arrays are allocated to the message count (size 0 on error / empty
+   !> buffer).
+   subroutine tensogram_scan(buffer, offsets, lengths, err)
+      integer(c_int8_t), target, contiguous, intent(in)  :: buffer(:)
+      integer(c_size_t), allocatable,        intent(out) :: offsets(:)
+      integer(c_size_t), allocatable,        intent(out) :: lengths(:)
+      integer(c_int),                        intent(out) :: err
+      type(c_ptr) :: res
+      err = c_tgm_scan(buf_ptr(buffer), size(buffer, kind=c_size_t), res)
+      call collect_scan(err, res, offsets, lengths)
+   end subroutine tensogram_scan
+
+   !> Shared result-collection for the scan family: on a non-OK `err` allocate
+   !> empty outputs; otherwise drain the tgm_scan_result_t handle `res` into
+   !> `offsets` (1-based Fortran start index into the buffer) and `lengths`
+   !> (byte length), then free the handle. Message k is
+   !> `buffer(offsets(k) : offsets(k) + lengths(k) - 1)`.
+   subroutine collect_scan(err, res, offsets, lengths)
+      integer(c_int),                 intent(in)  :: err
+      type(c_ptr),                    intent(in)  :: res
+      integer(c_size_t), allocatable, intent(out) :: offsets(:)
+      integer(c_size_t), allocatable, intent(out) :: lengths(:)
+      type(tgm_scan_entry_t) :: entry
+      integer(c_size_t)      :: n, k
+      if (err /= TGM_ERROR_OK) then
+         allocate(offsets(0), lengths(0))
+         return
+      end if
+      n = c_tgm_scan_count(res)
+      allocate(offsets(n), lengths(n))
+      do k = 1_c_size_t, n
+         entry = c_tgm_scan_entry(res, k - 1_c_size_t)
+         offsets(k) = entry%offset + 1_c_size_t  ! 1-based Fortran index into buffer
+         lengths(k) = entry%length
+      end do
+      call c_tgm_scan_free(res)
+   end subroutine collect_scan
+
+   !> Scan a `.tgm` file for message boundaries using streaming seek-and-read
+   !> I/O (the whole file is never loaded into memory). `offsets` / `lengths`
+   !> follow the tensogram_scan contract, but index into the FILE (1-based byte
+   !> offset). Size 0 on error. `err` is TGM_ERROR_IO if the file cannot be
+   !> opened / seeked / read, TGM_ERROR_INVALID_ARG for a non-UTF-8 path.
+   subroutine tensogram_scan_file(path, offsets, lengths, err)
+      character(len=*),               intent(in)  :: path
+      integer(c_size_t), allocatable, intent(out) :: offsets(:)
+      integer(c_size_t), allocatable, intent(out) :: lengths(:)
+      integer(c_int),                 intent(out) :: err
+      character(kind=c_char), allocatable, target :: path_c(:)
+      type(c_ptr) :: res
+      if (has_embedded_nul(path)) then
+         err = TGM_ERROR_INVALID_ARG
+         allocate(offsets(0), lengths(0))
+         return
+      end if
+      call f_to_cstr(trim(path), path_c)
+      err = c_tgm_scan_file(c_loc(path_c), res)
+      call collect_scan(err, res, offsets, lengths)
+   end subroutine tensogram_scan_file
+
+   !> Resolve an optional tensogram_scan_options to a C pointer. `opts_c` is a
+   !> caller-owned target copy that must outlive the C call; when `opts` is
+   !> absent the pointer is NULL (library defaults: bidirectional, 4 GiB cap).
+   subroutine resolve_scan_opts(opts, opts_c, opts_ptr)
+      type(tensogram_scan_options), intent(in), optional :: opts
+      type(tensogram_scan_options), target, intent(out)  :: opts_c
+      type(c_ptr),                          intent(out)  :: opts_ptr
+      if (present(opts)) then
+         opts_c   = opts
+         opts_ptr = c_loc(opts_c)
+      else
+         opts_ptr = c_null_ptr
+      end if
+   end subroutine resolve_scan_opts
+
+   !> Scan a buffer for message boundaries with explicit options. Like
+   !> tensogram_scan but takes an optional `opts` (absent => library defaults,
+   !> equivalent to a NULL options pointer). Results follow the tensogram_scan
+   !> contract (1-based offsets into `buffer`, byte lengths; size 0 on error).
+   subroutine tensogram_scan_with_options(buffer, opts, offsets, lengths, err)
+      integer(c_int8_t), target, contiguous, intent(in)  :: buffer(:)
+      type(tensogram_scan_options), intent(in), optional :: opts
+      integer(c_size_t), allocatable,        intent(out) :: offsets(:)
+      integer(c_size_t), allocatable,        intent(out) :: lengths(:)
+      integer(c_int),                        intent(out) :: err
+      type(tensogram_scan_options), target :: opts_c
+      type(c_ptr) :: res, opts_ptr
+      call resolve_scan_opts(opts, opts_c, opts_ptr)
+      err = c_tgm_scan_with_options(buf_ptr(buffer), size(buffer, kind=c_size_t), &
+                                    opts_ptr, res)
+      call collect_scan(err, res, offsets, lengths)
+   end subroutine tensogram_scan_with_options
+
+   !> Scan a `.tgm` file for message boundaries with explicit options. Like
+   !> tensogram_scan_file but takes an optional `opts` (absent => library
+   !> defaults). Results follow the tensogram_scan_file contract.
+   subroutine tensogram_scan_file_with_options(path, opts, offsets, lengths, err)
+      character(len=*),               intent(in)  :: path
+      type(tensogram_scan_options), intent(in), optional :: opts
+      integer(c_size_t), allocatable, intent(out) :: offsets(:)
+      integer(c_size_t), allocatable, intent(out) :: lengths(:)
+      integer(c_int),                 intent(out) :: err
+      character(kind=c_char), allocatable, target :: path_c(:)
+      type(tensogram_scan_options), target :: opts_c
+      type(c_ptr) :: res, opts_ptr
+      if (has_embedded_nul(path)) then
+         err = TGM_ERROR_INVALID_ARG
+         allocate(offsets(0), lengths(0))
+         return
+      end if
+      call f_to_cstr(trim(path), path_c)
+      call resolve_scan_opts(opts, opts_c, opts_ptr)
+      err = c_tgm_scan_file_with_options(c_loc(path_c), opts_ptr, res)
+      call collect_scan(err, res, offsets, lengths)
+   end subroutine tensogram_scan_file_with_options
+
+   !> Extract every data-object frame's inline hash slot from a SINGLE wire
+   !> message, without a full CBOR decode (binds tgm_data_object_inline_hashes).
+   !> Returns a UTF-8 JSON ARRAY string, one element per data object in
+   !> frame-emission order: a 16-char lowercase-hex string (the xxh3-64 digest)
+   !> for a populated slot, or JSON `null` for a zero slot (message-wide
+   !> HASHES_PRESENT = 0, or an unhashed frame). Example: `["1122334455667788",null]`.
+   !> For a multi-message buffer, locate boundaries with tensogram_scan first
+   !> and pass each message slice. Returns '' on error (optional `err`).
+   function tensogram_data_object_inline_hashes(buffer, err) result(json)
+      integer(c_int8_t), target, contiguous, intent(in)  :: buffer(:)
+      integer(c_int), intent(out), optional :: err
+      character(len=:), allocatable :: json
+      type(tgm_bytes_t) :: raw
+      integer(c_int)    :: e
+      e = c_tgm_data_object_inline_hashes(buf_ptr(buffer), &
+                                          size(buffer, kind=c_size_t), raw)
+      if (present(err)) err = e
+      if (e == TGM_ERROR_OK) then
+         json = take_bytes_str(raw)
+      else
+         json = ''
+      end if
+   end function tensogram_data_object_inline_hashes
+
+   !> Extract the metadata keys common to every object of a message from a
+   !> decoded metadata handle (binds tgm_compute_common). Returns a UTF-8 JSON
+   !> OBJECT string `{ "common": {…}, "remaining": [ {…}, … ] }`: `common`
+   !> holds every key present with an identical value in ALL objects;
+   !> `remaining[i]` holds object i's keys that are not common. The
+   !> library-managed `_reserved_` key is excluded from both. Returns '' on
+   !> error (optional `err`; TGM_ERROR_INVALID_ARG for a null handle).
+   function tensogram_compute_common(metadata, err) result(json)
+      type(tensogram_metadata), intent(in)            :: metadata
+      integer(c_int),           intent(out), optional :: err
+      character(len=:), allocatable :: json
+      type(tgm_bytes_t) :: raw
+      integer(c_int)    :: e
+      e = c_tgm_compute_common(metadata%ptr, raw)
+      if (present(err)) err = e
+      if (e == TGM_ERROR_OK) then
+         json = take_bytes_str(raw)
+      else
+         json = ''
+      end if
+   end function tensogram_compute_common
+
+   !> Verify that a CBOR byte string is in RFC 8949 §4.2.1 canonical form (all
+   !> map keys sorted length-first, then lexicographically by encoded bytes;
+   !> binds tgm_verify_canonical_cbor). Returns .true. only when the bytes parse
+   !> AND are canonical; .false. (with the reason in tensogram_last_error) when
+   !> non-canonical, not parseable as CBOR, or empty (an empty input is not
+   !> valid CBOR).
+   function tensogram_verify_canonical_cbor(cbor) result(ok)
+      integer(c_int8_t), target, contiguous, intent(in) :: cbor(:)
+      logical :: ok
+      ok = logical(c_tgm_verify_canonical_cbor(buf_ptr(cbor), &
+                                               size(cbor, kind=c_size_t)))
+   end function tensogram_verify_canonical_cbor
+
+   !> Hex-encoded hash of `data` (default algorithm "xxh3"; xxh3 => 16 hex
+   !> chars). Returns '' on failure (optional `err` carries the code).
+   function tensogram_compute_hash(data, algo, err) result(hex)
+      integer(c_int8_t), target, contiguous, intent(in)  :: data(:)
+      character(len=*), intent(in),  optional :: algo
+      integer(c_int),   intent(out), optional :: err
+      character(len=:), allocatable :: hex
+      character(len=:), allocatable :: algo_s
+      character(kind=c_char), allocatable, target :: algo_c(:)
+      type(tgm_bytes_t) :: raw
+      integer(c_int)    :: e
+      if (cut_by_nul(algo)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         hex = ''
+         return
+      end if
+      if (present(algo)) then
+         algo_s = trim(without_terminator(algo))
+      else
+         algo_s = 'xxh3'
+      end if
+      call f_to_cstr(algo_s, algo_c)
+      e = c_tgm_compute_hash(buf_ptr(data), size(data, kind=c_size_t), c_loc(algo_c), raw)
+      if (present(err)) err = e
+      if (e == TGM_ERROR_OK) then
+         hex = take_bytes_str(raw)
+      else
+         hex = ''
+      end if
+   end function tensogram_compute_hash
+
+   ! =========================================================================
+   !  Frame walker + message header
+   ! =========================================================================
+
+   !> Widen a u16 wire field carried as its signed c_int16_t bit pattern to a
+   !> default integer in 0..65535 (Fortran has no unsigned kind), so bit tests
+   !> on %flags() and comparisons on %version() read naturally.
+   pure function u16(x) result(v)
+      integer(c_int16_t), intent(in) :: x
+      integer :: v
+      v = int(x)
+      if (v < 0) v = v + 65536
+   end function u16
+
+   ! ---- tensogram_frame accessors (pure value reads) -----------------------
+
+   !> Which kind of frame this is, as a TGM_FRAME_TYPE_* code.
+   function frame_frame_type(self) result(t)
+      class(tensogram_frame), intent(in) :: self
+      integer(c_int) :: t
+      t = self%ftype
+   end function frame_frame_type
+
+   !> Frame-type-specific version field from the 16-byte frame header.
+   function frame_version(self) result(v)
+      class(tensogram_frame), intent(in) :: self
+      integer :: v
+      v = self%fver
+   end function frame_version
+
+   !> Raw 16-bit frame flags (0..65535); bit 1 is HASH_PRESENT — prefer
+   !> %has_hash(), which asks the library rather than the bit.
+   function frame_flags(self) result(f)
+      class(tensogram_frame), intent(in) :: self
+      integer :: f
+      f = self%fflags
+   end function frame_flags
+
+   !> 1-BASED index of the frame header within the walked message buffer (the
+   !> C ABI's 0-based byte offset + 1), matching the tensogram_scan
+   !> convention: the frame occupies buffer(offset : offset + length - 1).
+   function frame_offset(self) result(o)
+      class(tensogram_frame), intent(in) :: self
+      integer(c_size_t) :: o
+      o = self%foff
+   end function frame_offset
+
+   !> Whole-frame span in bytes: frame header through the ENDF sentinel,
+   !> excluding any alignment padding that follows.
+   function frame_length(self) result(n)
+      class(tensogram_frame), intent(in) :: self
+      integer(c_size_t) :: n
+      n = self%flen
+   end function frame_length
+
+   !> The frame's content bytes — everything between the 16-byte frame header
+   !> and the type-specific footer (20 bytes for TGM_FRAME_TYPE_NTENSOR, 12
+   !> for every other type) — as an independent COPY, so it outlives both the
+   !> iterator and the message buffer it was walked from. Size 0 for a frame
+   !> with no content (and for a default-initialised frame).
+   function frame_payload(self) result(p)
+      class(tensogram_frame), intent(in) :: self
+      integer(c_int8_t), allocatable :: p(:)
+      if (allocated(self%fbytes)) then
+         p = self%fbytes
+      else
+         allocate(p(0))
+      end if
+   end function frame_payload
+
+   !> .true. when this frame's HASH_PRESENT flag is set, i.e. its inline hash
+   !> slot holds a meaningful digest (plans/WIRE_FORMAT.md §2.5). Authoritative
+   !> per frame — tensogram_message_header%has_hashes_present() is only an
+   !> advisory message-wide summary.
+   function frame_has_hash(self) result(h)
+      class(tensogram_frame), intent(in) :: self
+      logical :: h
+      h = self%fhash
+   end function frame_has_hash
+
+   ! ---- tensogram_frame_iterator methods -----------------------------------
+
+   !> Release the C cursor and the private message copy (idempotent).
+   subroutine frame_iter_free(self)
+      class(tensogram_frame_iterator), intent(inout) :: self
+      if (c_associated(self%ptr)) then
+         call c_tgm_frame_iter_free(self%ptr)   ! cursor first: it borrows bytes
+         self%ptr = c_null_ptr
+      end if
+      if (associated(self%bytes)) then
+         deallocate(self%bytes)
+         nullify(self%bytes)
+      end if
+   end subroutine frame_iter_free
+
+   subroutine frame_iter_final(self)
+      type(tensogram_frame_iterator), intent(inout) :: self
+      call self%free()
+   end subroutine frame_iter_final
+
+   subroutine frame_iter_assign(lhs, rhs)
+      class(tensogram_frame_iterator), intent(out) :: lhs
+      type(tensogram_frame_iterator),  intent(in)  :: rhs
+      if (c_associated(rhs%ptr)) then
+         error stop "tensogram_frame_iterator is non-copyable: a live cursor would alias and double-free; pass by reference"
+      else
+         error stop "tensogram_frame_iterator is non-copyable: do not assign cursors; pass by reference"
+      end if
+   end subroutine frame_iter_assign
+
+   !> Advance the walk. `found` is .true. when `frame` was filled; .false.
+   !> ends the loop for BOTH of the C ABI's stop conditions, which the
+   !> optional `err` tells apart (it is the ONLY place they differ):
+   !>   * clean end       — every frame yielded; err = TGM_ERROR_OK
+   !>   * malformed chain — truncated / inconsistent framing; err =
+   !>     TGM_ERROR_FRAMING, with the reason in tensogram_last_error()
+   !>   * dead cursor     — %next after %free (or before tensogram_frames);
+   !>     err = TGM_ERROR_INVALID_ARG
+   !> Calling %next again after any .false. is safe and keeps returning
+   !> .false.. Omitting `err` collapses the three into "the walk stopped".
+   subroutine frame_iter_next(self, frame, found, err)
+      class(tensogram_frame_iterator), intent(inout) :: self
+      type(tensogram_frame),           intent(out)   :: frame
+      logical,                         intent(out)   :: found
+      integer(c_int),        optional, intent(out)   :: err
+      type(tgm_frame_t), target  :: raw
+      integer(c_int8_t), pointer :: view(:)
+      integer(c_int) :: e
+      found = .false.
+      e     = TGM_ERROR_OK
+      if (.not. c_associated(self%ptr)) then
+         e = TGM_ERROR_INVALID_ARG              ! freed / never created
+      else if (c_tgm_frame_iter_next(self%ptr, raw)) then
+         found        = .true.
+         frame%ftype  = raw%frame_type
+         frame%fver   = u16(raw%version)
+         frame%fflags = u16(raw%flags)
+         frame%foff   = raw%offset + 1_c_size_t ! 1-based Fortran index
+         frame%flen   = raw%length
+         frame%fhash  = logical(c_tgm_frame_has_hash(c_loc(raw)))
+         allocate(frame%fbytes(raw%payload_len))
+         if (raw%payload_len > 0_c_size_t .and. c_associated(raw%payload)) then
+            call c_f_pointer(raw%payload, view, [raw%payload_len])
+            frame%fbytes = view                 ! COPY out of the message
+         end if
+      else if (c_associated(c_tgm_last_error())) then
+         e = TGM_ERROR_FRAMING                  ! malformed: the C layer said why
+      end if                                    ! else: clean end (error cleared)
+      if (present(err)) err = e
+   end subroutine frame_iter_next
+
+   !> Start a lazy walk over the frames of ONE message. `buffer` must start at
+   !> a message preamble (the `TENSOGRM` magic) — for a multi-message buffer,
+   !> locate the boundaries with tensogram_scan first and pass each slice.
+   !> Only the type 1-9 frames are yielded; the preamble and postamble are not
+   !> frames (see tensogram_message_header_read for the envelope).
+   !>
+   !> The iterator takes its OWN copy of `buffer`, so the caller's array may
+   !> be modified or deallocated while the walk continues. Release the
+   !> iterator with %free() (or let it be finalized).
+   !>
+   !> `err` is TGM_ERROR_OK when the walk started, TGM_ERROR_INVALID_ARG for
+   !> an empty buffer, and TGM_ERROR_FRAMING when the preamble does not parse
+   !> (truncated buffer, wrong magic, unsupported version) — the reason is in
+   !> tensogram_last_error().
+   subroutine tensogram_frames(buffer, iterator, err)
+      integer(c_int8_t),              intent(in)  :: buffer(:)
+      type(tensogram_frame_iterator), intent(out) :: iterator
+      integer(c_int),                 intent(out) :: err
+      integer(c_size_t) :: n
+      type(c_ptr)       :: it
+      n = size(buffer, kind=c_size_t)
+      if (n == 0_c_size_t) then
+         err = TGM_ERROR_INVALID_ARG            ! no preamble to parse
+         return
+      end if
+      allocate(iterator%bytes(n))
+      iterator%bytes = buffer                   ! private copy: the C cursor
+      it = c_tgm_frame_iter_create(c_loc(iterator%bytes), n)   ! borrows it
+      if (.not. c_associated(it)) then
+         deallocate(iterator%bytes)
+         nullify(iterator%bytes)
+         err = TGM_ERROR_FRAMING
+         return
+      end if
+      iterator%ptr = it
+      err = TGM_ERROR_OK
+   end subroutine tensogram_frames
+
+   ! ---- tensogram_message_header accessors ---------------------------------
+
+   !> Wire-format version of the message (TGM_WIRE_VERSION for v3 messages).
+   function hdr_version(self) result(v)
+      class(tensogram_message_header), intent(in) :: self
+      integer :: v
+      v = self%ver
+   end function hdr_version
+
+   !> Whole-message byte count, preamble through postamble, or 0 when a
+   !> streaming writer never back-filled it (not an error — "unknown at write
+   !> time"). A u64 on the wire, carried as its signed c_int64_t bit pattern.
+   function hdr_total_length(self) result(n)
+      class(tensogram_message_header), intent(in) :: self
+      integer(c_int64_t) :: n
+      n = self%total
+   end function hdr_total_length
+
+   !> A HeaderMetadata frame is present (random-access mode).
+   function hdr_has_header_metadata(self) result(b)
+      class(tensogram_message_header), intent(in) :: self
+      logical :: b
+      b = self%hmeta
+   end function hdr_has_header_metadata
+
+   !> A FooterMetadata frame is present (streaming mode).
+   function hdr_has_footer_metadata(self) result(b)
+      class(tensogram_message_header), intent(in) :: self
+      logical :: b
+      b = self%fmeta
+   end function hdr_has_footer_metadata
+
+   !> A HeaderIndex frame is present.
+   function hdr_has_header_index(self) result(b)
+      class(tensogram_message_header), intent(in) :: self
+      logical :: b
+      b = self%hindex
+   end function hdr_has_header_index
+
+   !> A FooterIndex frame is present.
+   function hdr_has_footer_index(self) result(b)
+      class(tensogram_message_header), intent(in) :: self
+      logical :: b
+      b = self%findex
+   end function hdr_has_footer_index
+
+   !> A HeaderHash (aggregate hash) frame is present.
+   function hdr_has_header_hashes(self) result(b)
+      class(tensogram_message_header), intent(in) :: self
+      logical :: b
+      b = self%hhashes
+   end function hdr_has_header_hashes
+
+   !> A FooterHash (aggregate hash) frame is present.
+   function hdr_has_footer_hashes(self) result(b)
+      class(tensogram_message_header), intent(in) :: self
+      logical :: b
+      b = self%fhashes
+   end function hdr_has_footer_hashes
+
+   !> At least one PrecederMetadata frame appears in the body. ADVISORY in
+   !> streaming mode: the encoder sets the flag before it knows whether any
+   !> preceder will be written, so .true. does not guarantee a frame (only
+   !> "frame present => flag set" holds); in buffered mode it is exact.
+   function hdr_has_preceder_metadata(self) result(b)
+      class(tensogram_message_header), intent(in) :: self
+      logical :: b
+      b = self%preceder
+   end function hdr_has_preceder_metadata
+
+   !> ADVISORY: every frame in this message has its per-frame HASH_PRESENT bit
+   !> set. For any single frame, tensogram_frame%has_hash() stays authoritative.
+   function hdr_has_hashes_present(self) result(b)
+      class(tensogram_message_header), intent(in) :: self
+      logical :: b
+      b = self%hashes
+   end function hdr_has_hashes_present
+
+   !> Read a message's envelope (the 24-byte preamble) WITHOUT walking its
+   !> frames. `buffer` must start at a message preamble, as for
+   !> tensogram_frames. `err` is TGM_ERROR_OK on success, TGM_ERROR_INVALID_ARG
+   !> for an empty buffer, or the mapped parse error (message truncated, wrong
+   !> magic, unsupported version) with the reason in tensogram_last_error();
+   !> `header` is left default-initialised on any failure.
+   subroutine tensogram_message_header_read(buffer, header, err)
+      integer(c_int8_t), target, contiguous, intent(in)  :: buffer(:)
+      type(tensogram_message_header),        intent(out) :: header
+      integer(c_int),                        intent(out) :: err
+      type(tgm_message_header_t) :: raw
+      err = c_tgm_message_header(buf_ptr(buffer), size(buffer, kind=c_size_t), raw)
+      if (err /= TGM_ERROR_OK) return
+      header%ver      = u16(raw%version)
+      header%total    = raw%total_length
+      header%hmeta    = logical(raw%has_header_metadata)
+      header%fmeta    = logical(raw%has_footer_metadata)
+      header%hindex   = logical(raw%has_header_index)
+      header%findex   = logical(raw%has_footer_index)
+      header%hhashes  = logical(raw%has_header_hashes)
+      header%fhashes  = logical(raw%has_footer_hashes)
+      header%preceder = logical(raw%has_preceder_metadata)
+      header%hashes   = logical(raw%has_hashes_present)
+   end subroutine tensogram_message_header_read
 
 end module tensogram

@@ -88,6 +88,10 @@ contains
       call assert(e == TGM_ERROR_HASH_MISMATCH, 'verify corrupt -> HASH_MISMATCH')
       call tensogram_decode(w, m, e, verify_hash=.false.)
       call assert(e == TGM_ERROR_OK, 'no-verify corrupt -> decodes (digest unchecked)')
+      call tensogram_decode_with_masks(w, m, e, verify_hash=.true.)
+      call assert(e == TGM_ERROR_HASH_MISMATCH, 'with masks, corrupt -> HASH_MISMATCH')
+      call tensogram_decode_with_masks(w, m, e)
+      call assert(e == TGM_ERROR_OK, 'with masks, no-verify corrupt -> decodes')
    end subroutine hash_verify_check
 
    subroutine wrong_dtype(m, e)

@@ -88,6 +88,8 @@ pub struct StreamingEncoder<W: Write> {
     intra_codec_threads: u32,
     /// Snapshot of the parallel-threshold option for the same reason.
     parallel_threshold_bytes: Option<usize>,
+    /// Snapshot of `EncodeOptions.compression_backend`.
+    compression_backend: pipeline::CompressionBackend,
     /// Snapshot of `EncodeOptions.allow_nan` / `allow_inf` — determines
     /// whether `write_object` substitutes non-finite values and emits
     /// a mask companion section (see `plans/WIRE_FORMAT.md` §6.5).
@@ -151,6 +153,7 @@ impl<W: Write> StreamingEncoder<W> {
             preceder_payloads: Vec::new(),
             intra_codec_threads,
             parallel_threshold_bytes: options.parallel_threshold_bytes,
+            compression_backend: options.compression_backend,
             allow_nan: options.allow_nan,
             allow_inf: options.allow_inf,
             nan_mask_method: options.nan_mask_method.clone(),
@@ -257,7 +260,7 @@ impl<W: Write> StreamingEncoder<W> {
             &final_desc,
             num_elements,
             desc.dtype,
-            tensogram_encodings::pipeline::CompressionBackend::default(),
+            self.compression_backend,
             intra,
         )?;
 
@@ -1184,6 +1187,46 @@ mod tests {
                 "streaming threads={t} payload must match sequential"
             );
         }
+    }
+
+    /// The two zstd implementations compress the same input to different
+    /// bytes, so the payload shows which one ran.
+    #[cfg(all(feature = "zstd", feature = "zstd-pure"))]
+    #[test]
+    fn streaming_payload_comes_from_the_requested_backend() {
+        use crate::CompressionBackend;
+
+        let meta = GlobalMetadata::default();
+        let mut desc = make_descriptor(vec![4096]);
+        desc.compression = "zstd".to_string();
+        let data: Vec<u8> = (0..4096u32)
+            .flat_map(|i| ((i % 97) as f32).to_ne_bytes())
+            .collect();
+        let payload = |message: &[u8]| {
+            crate::framing::decode_message(message).unwrap().objects[0]
+                .1
+                .to_vec()
+        };
+
+        let mut seen = Vec::new();
+        for compression_backend in [CompressionBackend::Ffi, CompressionBackend::Pure] {
+            let options = EncodeOptions {
+                compression_backend,
+                ..Default::default()
+            };
+            let buffered = payload(&encode(&meta, &[(&desc, &data)], &options).unwrap());
+
+            let mut enc = StreamingEncoder::new(Vec::new(), &meta, &options).unwrap();
+            enc.write_object(&desc, &data).unwrap();
+            let streamed = payload(&enc.finish().unwrap());
+
+            assert_eq!(streamed, buffered, "{compression_backend:?}");
+            seen.push(buffered);
+        }
+        assert_ne!(
+            seen[0], seen[1],
+            "the input must tell the implementations apart"
+        );
     }
 
     #[test]

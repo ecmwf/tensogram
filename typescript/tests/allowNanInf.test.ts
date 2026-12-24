@@ -7,7 +7,7 @@
 // See docs/src/guide/nan-inf-handling.md for the user contract.
 
 import { describe, expect, it } from 'vitest';
-import { decode, encode, init, StreamingEncoder } from '../src/index.js';
+import { decode, encode, init, InvalidArgumentError, StreamingEncoder } from '../src/index.js';
 import { defaultMeta, makeDescriptor } from './helpers.js';
 
 describe('allow_nan / allow_inf bindings', () => {
@@ -135,6 +135,46 @@ describe('allow_nan / allow_inf bindings', () => {
       ),
     ).toThrow(/zstd/i);
   });
+
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53])(
+    'refuses smallMaskThresholdBytes %s',
+    async (smallMaskThresholdBytes) => {
+      await init();
+      const objects = [
+        { descriptor: makeDescriptor([3], 'float64'), data: new Float64Array([1, 2, 3]) },
+      ];
+      expect(() => encode(defaultMeta(), objects, { smallMaskThresholdBytes })).toThrow(
+        InvalidArgumentError,
+      );
+      expect(() => new StreamingEncoder(defaultMeta(), { smallMaskThresholdBytes })).toThrow(
+        InvalidArgumentError,
+      );
+    },
+  );
+
+  // WASM's `usize` is 32 bits wide: a larger threshold must not wrap around.
+  it.each([2 ** 32, Number.MAX_SAFE_INTEGER])(
+    'keeps every mask uncompressed below smallMaskThresholdBytes %s',
+    async (smallMaskThresholdBytes) => {
+      await init();
+      const data = new Float64Array([1, NaN, 3]);
+      const options = { allowNan: true, nanMaskMethod: 'rle', smallMaskThresholdBytes } as const;
+      const descriptor = makeDescriptor([3], 'float64');
+      const streaming = new StreamingEncoder(defaultMeta(), options);
+      streaming.writeObject(descriptor, data);
+      for (const msg of [
+        encode(defaultMeta(), [{ descriptor, data }], options),
+        streaming.finish(),
+      ]) {
+        const decoded = decode(msg);
+        const { masks } = decoded.objects[0].descriptor as {
+          masks?: { nan?: { method: string } };
+        };
+        expect(masks?.nan?.method).toBe('none');
+        decoded.close();
+      }
+    },
+  );
 
   it('StreamingEncoder honours allow_nan', async () => {
     await init();

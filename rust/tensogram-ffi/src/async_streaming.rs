@@ -29,7 +29,7 @@ use tensogram::types::DataObjectDescriptor;
 use tensogram::{AsyncStreamingEncoder, EncodeOptions};
 
 use crate::async_core::{TaskResult, TgmAsyncTask, TgmCancellationToken, spawn_or_set_error};
-use crate::{TgmError, set_last_error};
+use crate::{TgmError, c_arg_slice, set_last_error};
 
 /// Opaque async streaming-encoder handle.  Internally wraps an
 /// `AsyncStreamingEncoder<tokio::fs::File>` behind a `tokio::sync::Mutex`
@@ -206,7 +206,10 @@ fn write_object_dispatch(
     // Copy data into an owned Vec<u8> so the async task owns it for
     // the duration of the write.  The C caller's buffer must remain
     // valid only until this function returns.
-    let data_vec = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+    let data_vec = match unsafe { c_arg_slice(data, len, "data") } {
+        Ok(s) => s.to_vec(),
+        Err(code) => return code,
+    };
     let cancel_ref = if cancel.is_null() {
         None
     } else {

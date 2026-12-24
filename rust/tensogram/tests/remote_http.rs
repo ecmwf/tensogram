@@ -1881,3 +1881,143 @@ async fn test_remote_decode_range_out_of_range_object() -> Result<(), Box<dyn Er
     assert!(result.is_err());
     Ok(())
 }
+
+// ── Options of remote range reads ────────────────────────────────────────────
+
+fn verifying() -> DecodeOptions {
+    DecodeOptions {
+        verify_hash: true,
+        ..DecodeOptions::default()
+    }
+}
+
+/// Every remote way of reading a range of object `obj_idx` of message 0.
+async fn remote_ranges(
+    file: &TensogramFile,
+    obj_idx: usize,
+    options: &DecodeOptions,
+) -> Vec<(&'static str, tensogram::Result<Vec<Vec<u8>>>)> {
+    let ranges = [(0u64, 4u64)];
+    let results = vec![
+        (
+            "decode_range",
+            file.decode_range(0, obj_idx, &ranges, options)
+                .map(|(_, parts)| parts),
+        ),
+        (
+            "decode_range_batch",
+            file.decode_range_batch(&[0], obj_idx, &ranges, options)
+                .map(|mut batch| batch.remove(0).1),
+        ),
+    ];
+    #[cfg(feature = "async")]
+    let results = {
+        let mut results = results;
+        results.push((
+            "decode_range_async",
+            file.decode_range_async(0, obj_idx, &ranges, options)
+                .await
+                .map(|(_, parts)| parts),
+        ));
+        results.push((
+            "decode_range_batch_async",
+            file.decode_range_batch_async(&[0], obj_idx, &ranges, options)
+                .await
+                .map(|mut batch| batch.remove(0).1),
+        ));
+        results
+    };
+    results
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_range_reads_verify_hashes() -> Result<(), Box<dyn Error>> {
+    let mut msg = encode_multi_object_message(&[vec![8], vec![8]], &[1, 2])?;
+    let second = frames(&msg)
+        .into_iter()
+        .filter(|(_, (kind, _))| *kind == tensogram::FrameType::NTensorFrame)
+        .nth(1)
+        .map(|(offset, _)| offset)
+        .ok_or("no second object")?;
+    msg[second + tensogram::wire::FRAME_HEADER_SIZE] ^= 0xFF;
+    let server = MockServer::start(msg).await?;
+    let file = TensogramFile::open_source(server.url(), None)?;
+
+    for (name, result) in remote_ranges(&file, 1, &verifying()).await {
+        assert!(
+            matches!(
+                result,
+                Err(tensogram::TensogramError::HashMismatch {
+                    object_index: Some(1),
+                    ..
+                })
+            ),
+            "{name}: {result:?}"
+        );
+    }
+    for (name, result) in remote_ranges(&file, 0, &verifying()).await {
+        assert!(result.is_ok(), "{name}, intact object: {result:?}");
+    }
+    for (name, result) in remote_ranges(&file, 1, &DecodeOptions::default()).await {
+        assert!(result.is_ok(), "{name}, not asked to verify: {result:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_range_reads_report_a_missing_hash() -> Result<(), Box<dyn Error>> {
+    let desc = make_descriptor(vec![8]);
+    let data = vec![3u8; 32];
+    let unhashed = EncodeOptions {
+        hashing: false,
+        ..Default::default()
+    };
+    let msg = encode::encode(
+        &make_global_meta(),
+        &[(&desc, &data), (&desc, &data)],
+        &unhashed,
+    )?;
+    let server = MockServer::start(msg).await?;
+    let file = TensogramFile::open_source(server.url(), None)?;
+
+    for (name, result) in remote_ranges(&file, 1, &verifying()).await {
+        assert!(
+            matches!(
+                result,
+                Err(tensogram::TensogramError::MissingHash { object_index: 1 })
+            ),
+            "{name}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_range_reads_restore_non_finite() -> Result<(), Box<dyn Error>> {
+    let desc = make_descriptor(vec![4]);
+    let data: Vec<u8> = [1.0f32, f32::NAN, 3.0, 4.0]
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect();
+    let options = EncodeOptions {
+        allow_nan: true,
+        small_mask_threshold_bytes: 0,
+        ..Default::default()
+    };
+    let msg = encode::encode(&make_global_meta(), &[(&desc, &data)], &options)?;
+    let server = MockServer::start(msg).await?;
+    let file = TensogramFile::open_source(server.url(), None)?;
+    let second = |parts: &[Vec<u8>]| f32::from_ne_bytes(parts[0][4..8].try_into().unwrap());
+
+    for (name, result) in remote_ranges(&file, 0, &DecodeOptions::default()).await {
+        assert!(second(&result?).is_nan(), "{name}: NaN is restored");
+    }
+    let as_stored = DecodeOptions {
+        restore_non_finite: false,
+        ..DecodeOptions::default()
+    };
+    for (name, result) in remote_ranges(&file, 0, &as_stored).await {
+        assert_eq!(second(&result?), 0.0, "{name}: the stored value");
+    }
+    Ok(())
+}

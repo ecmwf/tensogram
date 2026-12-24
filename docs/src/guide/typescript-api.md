@@ -87,8 +87,32 @@ await init({ wasmInput: new URL('...', import.meta.url) });  // custom location
 | `metadata` | `GlobalMetadata` | Free-form metadata; only `base`, `_reserved_`, `_extra_` are library-interpreted. An empty `{}` is valid. The wire-format version lives in the preamble — see [`WIRE_VERSION`](#wire_version). |
 | `objects` | `Array<{ descriptor, data }>` | Each `data` is a `TypedArray` or `Uint8Array` |
 | `opts.hash` | `'xxh3' \| false` | Hash algorithm. Default `'xxh3'`. Pass `false` to disable. |
+| `opts.aggregateHash` | `AggregateHashPolicy` | Where the aggregate hash frame goes: `'auto'` (default; this buffered encoder writes a `HeaderHash` frame), `'none'`, `'header'`, `'footer'`, `'both'`. Ignored when `hash: false`. |
+| `opts.compressionBackend` | `CompressionBackend` | `'auto'` (default), `'ffi'`, `'pure'`. **No-op on WASM** — see below. |
 
 Returns: `Uint8Array` containing the complete wire-format message.
+
+`aggregateHash` decides where the redundant list of per-object digests is
+written; the per-frame inline hash slots stay authoritative either way.
+Use [`frames()`](#framesbuf) to observe the resulting placement.
+
+`compressionBackend` is accepted and validated (an unrecognised name
+throws `InvalidArgumentError`) but never changes behaviour here: this
+bundle is compiled with the pure-Rust codecs only, because there is no C
+library to link against in a browser or in Node's WASM sandbox. The knob
+exists for source symmetry with the Rust, Python, and C bindings — code
+written against one binding reads the same against another. The same
+accepted asymmetry applies to the core's `threads` knob, which the
+single-threaded WASM build does not expose at all.
+
+Both options are also accepted by `TensogramFile#append`. A
+`StreamingEncoder` takes `aggregateHash` only, and only `'auto'` (a
+`FooterHash` frame), `'footer'` or `'none'`: its header is written before
+any object, so `'header'` and `'both'` throw `EncodingError`.
+`encodePreEncoded` takes neither.
+
+**One thread.** The WASM build runs on one thread, so there are no
+`threads` or `parallelThresholdBytes` options.
 
 ### `decode(buf, opts?)`
 
@@ -96,6 +120,8 @@ Returns: `Uint8Array` containing the complete wire-format message.
 |-----------|------|-------------|
 | `buf` | `Uint8Array` | Raw message bytes |
 | `opts.verifyHash` | `boolean` | Default `false`. If `true`, throws `HashMismatchError` when a stored hash differs from the data, and `MissingHashError` when an object has no hash. |
+| `opts.nativeByteOrder` | `boolean` | Default `true`: payloads are converted to the host's byte order. `false` leaves them in the order the descriptor declares. |
+| `opts.restoreNonFinite` | `boolean` | Default `true`: NaN / ±Inf recorded in a mask are written back. See [NaN / Inf handling](nan-inf-handling.md). |
 
 Returns: `{ metadata: GlobalMetadata, objects: DecodedObject[], close() }`.
 
@@ -112,6 +138,66 @@ O(1) seek to object `index`, decoding only that object.
 Returns `Array<{ offset: number; length: number }>` for each
 Tensogram message found in a (potentially multi-message) buffer.
 Garbage between messages is silently skipped.
+
+`scanWithOptions(buf, opts?)` takes two options. `bidirectional`
+(default `true`) also walks from the end of the buffer; `false` walks
+forward only. `maxMessageSize` (default 4 GiB) is the largest length the
+backward walker believes; it is a non-negative safe integer, anything
+else throws `InvalidArgumentError`.
+
+### `frames(buf)`
+
+Returns `Frame[]` — one entry per frame of **one** message, in wire
+order, without decoding any payload or CBOR. The preamble and postamble
+are not frames and never appear.
+
+```ts
+for (const f of frames(msg)) {
+  f.frameType;      // 'HeaderMetadata' | 'HeaderIndex' | … | 'NTensorFrame'
+  f.frameTypeCode;  // the numeric wire code (1–3, 5–9)
+  f.version;
+  f.flags;          // bit 1 is HASH_PRESENT, surfaced as f.hasHash
+  f.offset;         // start of the frame, relative to `buf`
+  f.length;         // whole-frame span: frame header through `ENDF`
+  f.payload;        // content only: frame header + footer stripped
+  f.hasHash;
+}
+```
+
+The array is materialised eagerly — a message holds only a handful of
+frames, and the underlying WASM call already builds the whole walk, so a
+lazy generator would promise a laziness this binding cannot deliver. The
+consequence is that a cut or malformed message **throws** `FramingError`
+rather than returning a short array: a message that ends early, bytes
+between frames that are not alignment padding, and a frame without its
+`ENDF` marker are all errors. Each `payload` is a copy on the JS heap
+(never a view into WASM linear memory), so it stays valid across later
+WASM calls and can be mutated freely.
+
+For a multi-message buffer, slice with `scan()` first — frame offsets are
+relative to the message you pass in:
+
+```ts
+for (const { offset, length } of scan(fileBytes)) {
+  const chain = frames(fileBytes.subarray(offset, offset + length));
+}
+```
+
+### `messageHeader(buf)`
+
+Returns the `MessageHeader` of **one** message: `version`,
+`totalLength`, and eight `has*` predicates (`hasHeaderMetadata`,
+`hasFooterMetadata`, `hasHeaderIndex`, `hasFooterIndex`,
+`hasHeaderHashes`, `hasFooterHashes`, `hasPrecederMetadata`,
+`hasHashesPresent`). It parses 24 bytes and walks nothing, so it is the
+cheapest way to tell a random-access message (metadata / index / hashes
+in the *header*) from a streaming one (in the *footer*).
+
+The predicates are exact for a message produced by `encode()`. For one
+produced by `StreamingEncoder` they are advisory — only
+`frame present ⇒ flag set` holds, and `totalLength` may stay `0` — see
+[Frame Introspection](frame-introspection.md) for the full contract and
+`examples/typescript/21_frame_walker.ts` for a runnable tour.
 
 ### Large integers
 
@@ -322,6 +408,13 @@ const file = await TensogramFile.fromUrl('https://example.com/input.tgm');
 const file = TensogramFile.fromBytes(uint8ArrayFromSomewhere);
 ```
 
+The `DecodeOptions` of [`decode`](#decodebuf-opts) work the same on
+every kind of file, including the lazy HTTP one, where a single object is
+checked and converted from its own frame. `messageObjectRange` takes only
+`join`: it returns host byte order and has no option to verify hashes.
+Iterating a file (`for await`) decodes with
+the default options.
+
 All three factories produce an identical object:
 
 ```ts
@@ -397,6 +490,12 @@ is dynamic so browser bundlers can tree-shake this code path.
 | Option | Type | Description |
 |---|---|---|
 | `signal` | `AbortSignal` | Cancels the initial read. |
+| `bidirectional` | `boolean` | How messages are located, as in [`scanWithOptions`](#scanbuf), on open and after every `append`. Default `true`. |
+| `maxMessageSize` | `number` | Likewise. Default 4 GiB. |
+
+`path` is a file system path or a `file:` URL; any other URL throws
+`InvalidArgumentError` (use `fromUrl` for HTTP). `TensogramFile.create`
+takes the same arguments.
 
 ### `TensogramFile.fromUrl(url, opts?)` (any fetch-capable runtime)
 
@@ -411,11 +510,12 @@ Downloads the file over HTTPS using the ambient `globalThis.fetch`.
 | `bidirectional` | `boolean` | Bidirectional remote-scan walker on open.  See [Bidirectional scan](#bidirectional-scan) below.  Default `true`. |
 | `debug` | `boolean` | Emit `console.debug` events on every walker state transition.  Default `false`. |
 
-### `TensogramFile.fromBytes(bytes)`
+### `TensogramFile.fromBytes(bytes, opts?)`
 
 Wraps an already-loaded `Uint8Array`. The buffer is defensively
 copied, so later mutation of the caller's buffer is invisible to
-the `TensogramFile`.
+the `TensogramFile`. `opts` takes `bidirectional` and `maxMessageSize`,
+as `scanWithOptions` does.
 
 ### Range-based lazy access
 
@@ -715,6 +815,7 @@ See `examples/typescript/` in the repository for runnable scripts:
 - `12_streaming_encoder.ts` — frame-at-a-time encoder with preceders
 - `13_range_access.ts` — lazy `TensogramFile.fromUrl` over HTTP Range
 - `14_streaming_callback.ts` — `StreamingEncoder` with `onBytes` callback sink
+- `21_frame_walker.ts` — `frames()` / `messageHeader()` structural introspection
 
 Run them with:
 

@@ -9,19 +9,41 @@
 /**
  * Encode wrapper.
  *
- * Translates the ergonomic TS surface into the shape the wasm-bindgen
- * `encode()` export expects:
- *   `(metadata: any, objects: Array<{descriptor, data}>, hash?: boolean)`
+ * Translates the ergonomic TS surface into the positional argument list
+ * the wasm-bindgen `encode()` export expects: metadata, the
+ * `{descriptor, data}` array, then the option scalars (hash, the
+ * NaN / Inf mask knobs, aggregate-hash placement).
+ *
+ * Option names that the WASM side does not parse itself —
+ * `aggregateHash` and the platform-no-op `compressionBackend` — are
+ * validated here so a typo surfaces as an {@link InvalidArgumentError}
+ * naming the offending option rather than as a generic framing error
+ * from across the boundary.
  */
 
 import { rethrowTyped, InvalidArgumentError } from './errors.js';
 import { getWbg } from './init.js';
 import {
+  assertKnownName,
+  assertValidAggregateHash,
   assertValidDescriptor,
   assertValidMetadata,
+  smallMaskThresholdForWasm,
   toUint8View,
 } from './internal/validation.js';
-import type { EncodeInput, EncodeOptions, GlobalMetadata } from './types.js';
+import type {
+  CompressionBackend,
+  EncodeInput,
+  EncodeOptions,
+  GlobalMetadata,
+} from './types.js';
+
+/** Accepted {@link CompressionBackend} names.  See above for the shape. */
+const COMPRESSION_BACKENDS: Record<CompressionBackend, true> = {
+  auto: true,
+  ffi: true,
+  pure: true,
+};
 
 /**
  * Encode global metadata + a list of `(descriptor, data)` pairs into a
@@ -30,12 +52,16 @@ import type { EncodeInput, EncodeOptions, GlobalMetadata } from './types.js';
  * @param metadata - Global metadata (free-form CBOR; only `base`, `_reserved_`, and `_extra_` are library-interpreted)
  * @param objects  - Data objects; each `data` is any `ArrayBufferView`
  *                   (`TypedArray`, `DataView`, ...) in native byte order
- * @param options  - Optional hash selection and strict-finite flags
+ * @param options  - Optional hash selection, strict-finite flags, and
+ *                   aggregate-hash placement.  See {@link EncodeOptions}.
  * @returns Wire-format bytes as a `Uint8Array`
  * @throws {MetadataError} if metadata is malformed
  * @throws {EncodingError} if a pipeline stage rejects the input (e.g. NaN in simple_packing)
  *                         or if the strict-finite check catches a NaN/Inf
  * @throws {CompressionError} if a compression codec fails
+ * @throws {InvalidArgumentError} if `aggregateHash` or `compressionBackend`
+ *                         names an unknown value, or `smallMaskThresholdBytes`
+ *                         is not a non-negative safe integer
  */
 export function encode(
   metadata: GlobalMetadata,
@@ -44,6 +70,17 @@ export function encode(
 ): Uint8Array {
   assertValidMetadata(metadata);
   assertValidObjects(objects);
+  assertValidAggregateHash(options?.aggregateHash);
+  // Validated but deliberately NOT forwarded: the WASM bundle carries
+  // pure-Rust codecs only, so no value can change the bytes produced.
+  // See `EncodeOptions.compressionBackend` for the platform-no-op
+  // rationale — we still reject typos rather than swallow them.
+  assertKnownName(
+    options?.compressionBackend,
+    COMPRESSION_BACKENDS,
+    'compressionBackend',
+  );
+  const smallMaskThreshold = smallMaskThresholdForWasm(options?.smallMaskThresholdBytes);
 
   const wbg = getWbg();
   const objArray = objects.map((o) => ({
@@ -63,7 +100,8 @@ export function encode(
       options?.nanMaskMethod,
       options?.posInfMaskMethod,
       options?.negInfMaskMethod,
-      options?.smallMaskThresholdBytes,
+      smallMaskThreshold,
+      options?.aggregateHash,
     ),
   );
 }
