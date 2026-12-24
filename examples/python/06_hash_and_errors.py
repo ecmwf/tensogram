@@ -10,13 +10,15 @@
 
 Every frame carries an inline xxh3-64 hash slot.  When the preamble's
 ``HASHES_PRESENT`` flag is set (the default), those slots are populated
-at encode time and ``tensogram.validate(..., level='default')``
-recomputes the per-frame body hashes and compares them to the inline
-values.
+at encode time.  Two things check them:
 
-Importantly, ``tensogram.decode()`` is **not** the integrity surface.
-``verify_hash=True`` is accepted for API compatibility but does not
-perform integrity checking — use ``tensogram.validate()`` instead.
+* ``tensogram.decode(..., verify_hash=True)`` checks each data object it
+  decodes, and raises ``MissingHashError`` or ``HashMismatchError``.  Use it
+  when you want the data only if it is the data that was written.
+* ``tensogram.validate()`` checks a whole message and returns a report of
+  what it found.  A message without hashes gets a warning, not an error.
+
+``decode()`` does not look at the hashes unless ``verify_hash=True``.
 """
 
 import numpy as np
@@ -45,14 +47,26 @@ print(f"Hashed message:   {len(hashed)} bytes")
 unhashed = bytes(tensogram.encode(metadata, [(descriptor, data)], hash=None))
 print(f"Unhashed message: {len(unhashed)} bytes")
 
-# ── 3. Decode is hash-agnostic ───────────────────────────────────────────────
+# ── 3. Verification while decoding ──────────────────────────────────────────
 #
-# Both messages round-trip through ``decode``.  ``verify_hash=True`` is
-# accepted for API compatibility but does not perform integrity
-# checking — use ``tensogram.validate()`` for that.
+# By default ``decode`` ignores the hashes, so both messages decode.
+tensogram.decode(hashed)
+tensogram.decode(unhashed)
+print("\nBoth messages decode when no verification is requested.")
+
+# ``verify_hash=True`` checks every data object against its hash.
 tensogram.decode(hashed, verify_hash=True)
-tensogram.decode(unhashed, verify_hash=True)
-print("\nBoth messages decode cleanly (decode is hash-agnostic).")
+print("The hashed message passes verification.")
+
+# An unhashed message has nothing to check against.  Asking for verification
+# is then an error, on purpose: a silent success would let you believe the
+# data was checked.
+try:
+    tensogram.decode(unhashed, verify_hash=True)
+except tensogram.MissingHashError as e:
+    print(f"The unhashed message raises MissingHashError for object {e.object_index}.")
+else:
+    raise AssertionError("expected MissingHashError on an unhashed message")
 
 # ── 4. validate() at the default level checks inline hashes ─────────────────
 print("\n=== validate(clean, hashed) ===")
@@ -95,7 +109,9 @@ corrupted[mid] ^= 0xFF
 print(f"\n=== validate(corrupted at byte {mid}) ===")
 report = tensogram.validate(bytes(corrupted))
 for issue in report["issues"]:
-    print(f"  [{issue['severity']}/{issue['level']}] {issue['code']}: {issue['description']}")
+    print(
+        f"  [{issue['severity']}/{issue['level']}] {issue['code']}: {issue['description']}"
+    )
 # At 16 KiB the message midpoint lands deep inside the single data
 # object frame body, so the recomputed xxh3 must disagree with the
 # inline slot.  Assert the exact contract this example teaches.
@@ -104,12 +120,22 @@ assert any(i["code"] == "hash_mismatch" for i in report["issues"]), (
 )
 print("  -> inline xxh3 slot disagreed with recomputed body hash.")
 
+# The same corruption, caught while decoding.
+try:
+    tensogram.decode(bytes(corrupted), verify_hash=True)
+except tensogram.HashMismatchError as e:
+    print(
+        f"  -> decode(verify_hash=True) raises HashMismatchError for object {e.object_index}."
+    )
+else:
+    raise AssertionError("expected HashMismatchError on a payload-byte flip")
+
 # ── 6. Error handling for malformed input ───────────────────────────────────
 #
-# ``decode`` still raises on frankly malformed buffers (truncated
-# preamble, garbage magic, object index out of range, ...).  These are
-# not integrity failures but structural ones, and they continue to
-# surface as ``ValueError`` from the Python API.
+# ``decode`` raises on frankly malformed buffers (truncated preamble,
+# garbage magic, object index out of range, ...).  These are not
+# integrity failures but structural ones, and they surface as
+# ``ValueError`` from the Python API.
 
 print("\n=== Error handling ===")
 for label, call in [
@@ -126,7 +152,9 @@ for label, call in [
 
 nan_data = np.array([1.0, float("nan"), 3.0])
 try:
-    tensogram.compute_packing_params(nan_data, bits_per_value=16, decimal_scale_factor=0)
+    tensogram.compute_packing_params(
+        nan_data, bits_per_value=16, decimal_scale_factor=0
+    )
 except ValueError:
     print(f"  {'NaN in packing params':22s}: ValueError raised")
 else:

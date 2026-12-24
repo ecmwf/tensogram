@@ -9,7 +9,7 @@ Use only the subset of CBOR types that have direct JSON equivalents:
 | CBOR type | Rust / Python equivalent | Example |
 |-----------|--------------------------|---------|
 | **text string** | `String` / `str` | `"imaging"`, `"2026-01-12"` |
-| **integer** | `i64` / `int` | `850`, `-1`, `0` |
+| **integer** | `ciborium::value::Integer` / `int` ([range](#integer-range)) | `850`, `-1`, `0` |
 | **float** | `f64` / `float` | `3.14`, `-273.15` |
 | **boolean** | `bool` / `bool` | `true`, `false` |
 | **null** | `None` / `None` | (absence of a value) |
@@ -19,6 +19,20 @@ Use only the subset of CBOR types that have direct JSON equivalents:
 Map keys **must** be text strings. Nested arrays and maps are allowed and encoded recursively.
 
 On the wire, a float takes the shortest CBOR form that keeps its value exactly (16, 32 or 64 bits), so a reader must accept all three.
+
+## Integer Range
+
+CBOR integers go from -2⁶⁴ to 2⁶⁴ − 1. Not every reader has an integer type for
+all of them, so keep metadata integers within **-2⁶³ to 2⁶⁴ − 1**. The Python
+encoder writes these exactly and raises `ValueError` for any other integer;
+store such a number as text.
+
+| Reader | What it reads exactly |
+|--------|-----------------------|
+| Rust, Python | the whole CBOR range |
+| C, C++ | -2⁶³ to 2⁶³ − 1 with the signed accessor, 0 to 2⁶⁴ − 1 with the unsigned one. A signed getter such as `tgm_metadata_get_int` returns its default from 2⁶³ up |
+| Fortran | as C; the unsigned accessor returns the 64 bits in a signed `int64`, so values from 2⁶³ up look negative |
+| TypeScript | the whole CBOR range: a `number` from -(2⁵³ − 1) to 2⁵³ − 1, a `bigint` beyond. It writes a `bigint` from -2⁶³ to 2⁶⁴ − 1 and rejects any other with `MetadataError`; a `number` beyond ±(2⁵³ − 1) is already rounded and is written as a float |
 
 ## Forbidden Types
 

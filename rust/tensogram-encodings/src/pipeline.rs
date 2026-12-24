@@ -203,10 +203,16 @@ pub enum CompressionType {
         clevel: i32,
         typesize: usize,
     },
+    /// Lossy, float64 only: takes 8-byte elements with no encoding and no
+    /// filter, and reads them as float64.  The pipeline does not know the
+    /// dtype, so other 8-byte elements, such as int64, would be compressed
+    /// as if they were float64 and lost: the caller must not pass them.
     #[cfg(feature = "zfp")]
     Zfp {
         mode: ZfpMode,
     },
+    /// Lossy, float64 only, on the same terms as `Zfp`: 8-byte elements, no
+    /// encoding, no filter, read as float64.
     #[cfg(feature = "sz3")]
     Sz3 {
         error_bound: Sz3ErrorBound,
@@ -317,6 +323,9 @@ pub struct PipelineConfig {
     pub compression: CompressionType,
     pub num_values: usize,
     pub byte_order: ByteOrder,
+    /// Bytes per element (`0` for bitmask).  It is all the pipeline knows
+    /// about the element type: the ZFP and SZ3 codecs require `8` and read
+    /// those elements as float64.
     pub dtype_byte_width: usize,
     /// The size of the fundamental scalar component for byte-order swapping.
     /// Equal to `dtype_byte_width` for simple types.  For complex types the
@@ -443,6 +452,30 @@ fn build_zstd_compressor(
     }
 }
 
+/// Why ZFP and SZ3 cannot take what `config` would hand them, or `None` when
+/// they can.
+///
+/// Both read their input as float64 numbers, so anything but plain 8-byte
+/// elements would be compressed as wrong values.
+#[cfg(any(feature = "zfp", feature = "sz3"))]
+fn refused_float64_input(config: &PipelineConfig) -> Option<String> {
+    let given = if config.dtype_byte_width != 8 || config.swap_unit_size != 8 {
+        format!(
+            "element size {} with swap unit {}",
+            config.dtype_byte_width, config.swap_unit_size
+        )
+    } else if !matches!(config.encoding, EncodingType::None) {
+        format!("encoding {}", config.encoding)
+    } else if !matches!(config.filter, FilterType::None) {
+        "a shuffle filter".to_string()
+    } else {
+        return None;
+    };
+    Some(format!(
+        "input is read as float64 elements (size 8, no encoding, no filter), got {given}"
+    ))
+}
+
 /// Build a boxed compressor from a CompressionType variant.
 ///
 /// For szip and zstd, the `compression_backend` field in `PipelineConfig`
@@ -454,6 +487,9 @@ fn build_zstd_compressor(
 /// `TENSOGRAM_COMPRESSION_BACKEND` env values surface as
 /// [`PipelineError::InvalidConfig`] (rather than silently defaulting
 /// to FFI as earlier versions did).
+///
+/// Encoding and decoding both build their codec here, so a ZFP or SZ3
+/// configuration that is not plain float64 elements is refused for both.
 fn build_compressor(
     compression: &CompressionType,
     #[allow(unused_variables)] config: &PipelineConfig,
@@ -504,17 +540,27 @@ fn build_compressor(
             nthreads: config.intra_codec_threads,
         }))),
         #[cfg(feature = "zfp")]
-        CompressionType::Zfp { mode } => Ok(Some(Box::new(ZfpCompressor {
-            mode: mode.clone(),
-            num_values: config.num_values,
-            byte_order: config.byte_order,
-        }))),
+        CompressionType::Zfp { mode } => {
+            if let Some(reason) = refused_float64_input(config) {
+                return Err(CompressionError::Zfp(reason).into());
+            }
+            Ok(Some(Box::new(ZfpCompressor {
+                mode: mode.clone(),
+                num_values: config.num_values,
+                byte_order: config.byte_order,
+            })))
+        }
         #[cfg(feature = "sz3")]
-        CompressionType::Sz3 { error_bound } => Ok(Some(Box::new(Sz3Compressor {
-            error_bound: error_bound.clone(),
-            num_values: config.num_values,
-            byte_order: config.byte_order,
-        }))),
+        CompressionType::Sz3 { error_bound } => {
+            if let Some(reason) = refused_float64_input(config) {
+                return Err(CompressionError::Sz3(reason).into());
+            }
+            Ok(Some(Box::new(Sz3Compressor {
+                error_bound: error_bound.clone(),
+                num_values: config.num_values,
+                byte_order: config.byte_order,
+            })))
+        }
         CompressionType::Rle => Ok(Some(Box::new(crate::compression::RleCompressor))),
         CompressionType::Roaring => Ok(Some(Box::new(crate::compression::RoaringCompressor))),
     }
@@ -999,7 +1045,12 @@ pub(crate) fn try_clone_bytes(src: &[u8]) -> Result<Vec<u8>, PipelineError> {
     Ok(out)
 }
 
-fn bytes_to_f64(data: &[u8], byte_order: ByteOrder) -> Result<Vec<f64>, PipelineError> {
+/// Read float64 elements stored in `byte_order`.
+///
+/// Every stage that interprets the input as numbers reads it through this
+/// function, so that the declared byte order means the same thing to all of
+/// them.
+pub(crate) fn bytes_to_f64(data: &[u8], byte_order: ByteOrder) -> Result<Vec<f64>, PipelineError> {
     // Reject partial trailing bytes rather than silently truncating —
     // `chunks_exact(8)` would otherwise drop them, which on the encode
     // side (simple_packing) would feed a truncated value stream into
@@ -1029,7 +1080,11 @@ fn bytes_to_f64(data: &[u8], byte_order: ByteOrder) -> Result<Vec<f64>, Pipeline
     Ok(out)
 }
 
-fn f64_to_bytes(values: &[f64], byte_order: ByteOrder) -> Result<Vec<u8>, PipelineError> {
+/// Store float64 values in `byte_order`.
+pub(crate) fn f64_to_bytes(
+    values: &[f64],
+    byte_order: ByteOrder,
+) -> Result<Vec<u8>, PipelineError> {
     let bytes_len = values.len().checked_mul(8).ok_or_else(|| {
         PipelineError::Range(format!(
             "f64-to-byte output length overflows usize: {} values x 8 bytes",

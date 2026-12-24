@@ -148,6 +148,32 @@ struct CachedLayout {
     global_metadata: Option<GlobalMetadata>,
 }
 
+/// The bytes holding a message's footer frames, given the
+/// `first_footer_offset` of its postamble.  Fails unless they lie between the
+/// preamble and the postamble of that message.
+fn footer_region(msg_offset: u64, msg_len: u64, first_footer_offset: u64) -> Result<Range<u64>> {
+    if first_footer_offset < PREAMBLE_SIZE as u64 {
+        return Err(TensogramError::Remote(format!(
+            "first_footer_offset ({first_footer_offset}) is before preamble end ({PREAMBLE_SIZE})"
+        )));
+    }
+    let start = msg_offset.checked_add(first_footer_offset).ok_or_else(|| {
+        TensogramError::Remote(format!(
+            "first_footer_offset ({first_footer_offset}) overflows the file offset"
+        ))
+    })?;
+    let end = msg_offset
+        .checked_add(msg_len)
+        .and_then(|end| end.checked_sub(POSTAMBLE_SIZE as u64))
+        .ok_or_else(|| TensogramError::Remote("postamble offset overflow".to_string()))?;
+    if start >= end {
+        return Err(TensogramError::Remote(format!(
+            "first_footer_offset ({first_footer_offset}) points at or past postamble"
+        )));
+    }
+    Ok(start..end)
+}
+
 // ── Backward hop primitives ──────────────────────────────────────────────────
 
 /// Outcome of parsing the backward postamble fetch.  Pure — does not
@@ -1152,17 +1178,17 @@ impl RemoteBackend {
         if !(flags.has(MessageFlags::FOOTER_METADATA) && flags.has(MessageFlags::FOOTER_INDEX)) {
             return;
         }
-        if let Ok((metadata, index)) = Self::parse_footer_frames_into(footer_bytes) {
-            if let (Some(m), Some(i)) = (metadata, index) {
-                layout.global_metadata = Some(m);
-                layout.index = Some(i);
-                tracing::debug!(
-                    target: "tensogram::remote_scan",
-                    action = "footer_eager",
-                    offset = layout.offset,
-                    footer_bytes = footer_bytes.len(),
-                );
-            }
+        if let Ok((Some(mut m), Some(i))) = Self::parse_footer_frames_into(footer_bytes)
+            && framing::fit_base_to_objects(&mut m, i.offsets.len()).is_ok()
+        {
+            layout.global_metadata = Some(m);
+            layout.index = Some(i);
+            tracing::debug!(
+                target: "tensogram::remote_scan",
+                action = "footer_eager",
+                offset = layout.offset,
+                footer_bytes = footer_bytes.len(),
+            );
         }
     }
 
@@ -1306,23 +1332,8 @@ impl RemoteBackend {
         let pa_bytes = &suffix[suffix.len() - POSTAMBLE_SIZE..];
         let postamble = Postamble::read_from(pa_bytes)?;
 
-        if postamble.first_footer_offset < PREAMBLE_SIZE as u64 {
-            return Err(TensogramError::Remote(format!(
-                "first_footer_offset ({}) is before preamble end ({PREAMBLE_SIZE})",
-                postamble.first_footer_offset
-            )));
-        }
-
-        let footer_abs_start = msg_offset
-            .checked_add(postamble.first_footer_offset)
-            .ok_or_else(|| TensogramError::Remote("footer offset overflow".to_string()))?;
-        let footer_abs_end = msg_end - POSTAMBLE_SIZE as u64;
-
-        if footer_abs_start >= footer_abs_end {
-            return Err(TensogramError::Remote(
-                "first_footer_offset points at or past postamble".to_string(),
-            ));
-        }
+        let footer = footer_region(msg_offset, msg_len, postamble.first_footer_offset)?;
+        let (footer_abs_start, footer_abs_end) = (footer.start, footer.end);
 
         if footer_abs_start >= suffix_start {
             let local_start = (footer_abs_start - suffix_start) as usize;
@@ -1394,22 +1405,8 @@ impl RemoteBackend {
         let pa_bytes = self.get_range(pa_offset..pa_offset + POSTAMBLE_SIZE as u64)?;
         let postamble = Postamble::read_from(&pa_bytes)?;
 
-        if postamble.first_footer_offset < PREAMBLE_SIZE as u64 {
-            return Err(TensogramError::Remote(format!(
-                "first_footer_offset ({}) is before preamble end ({})",
-                postamble.first_footer_offset, PREAMBLE_SIZE
-            )));
-        }
-        let footer_start = msg_offset
-            .checked_add(postamble.first_footer_offset)
-            .ok_or_else(|| TensogramError::Remote("footer offset overflow".to_string()))?;
-        let footer_end = pa_offset;
-        if footer_start >= footer_end {
-            return Err(TensogramError::Remote(
-                "first_footer_offset points at or past postamble".to_string(),
-            ));
-        }
-        let footer_bytes = self.get_range(footer_start..footer_end)?;
+        let footer = footer_region(msg_offset, msg_len, postamble.first_footer_offset)?;
+        let footer_bytes = self.get_range(footer)?;
 
         Self::parse_footer_frames(state, msg_idx, &footer_bytes)
     }
@@ -1428,8 +1425,15 @@ impl RemoteBackend {
     }
 
     fn parse_header_frames(state: &mut RemoteState, msg_idx: usize, buf: &[u8]) -> Result<()> {
-        let min_frame_size = FRAME_HEADER_SIZE + FRAME_END.len();
+        let min_frame_size = FRAME_HEADER_SIZE + FRAME_COMMON_FOOTER_SIZE;
         let mut pos = PREAMBLE_SIZE;
+        // Header frames lie before the postamble.
+        let frames_end = state.layouts[msg_idx]
+            .length
+            .saturating_sub(POSTAMBLE_SIZE as u64);
+        let buf = &buf[..(buf.len() as u64).min(frames_end) as usize];
+        let mut header_metadata = None;
+        let mut header_index = None;
 
         while pos + FRAME_HEADER_SIZE <= buf.len() {
             if &buf[pos..pos + 2] != b"FR" {
@@ -1442,7 +1446,7 @@ impl RemoteBackend {
             })?;
 
             if frame_total < min_frame_size {
-                return Err(TensogramError::Remote(format!(
+                return Err(TensogramError::Framing(format!(
                     "frame total_length ({frame_total}) smaller than minimum ({min_frame_size})"
                 )));
             }
@@ -1461,12 +1465,10 @@ impl RemoteBackend {
 
             match fh.frame_type {
                 FrameType::HeaderMetadata => {
-                    let meta = metadata::cbor_to_global_metadata(payload)?;
-                    state.layouts[msg_idx].global_metadata = Some(meta);
+                    header_metadata = Some(metadata::cbor_to_global_metadata(payload)?);
                 }
                 FrameType::HeaderIndex => {
-                    let idx = metadata::cbor_to_index(payload)?;
-                    state.layouts[msg_idx].index = Some(idx);
+                    header_index = Some(metadata::cbor_to_index(payload)?);
                 }
                 FrameType::NTensorFrame | FrameType::PrecederMetadata => {
                     break;
@@ -1477,6 +1479,8 @@ impl RemoteBackend {
             let aligned = (frame_end.saturating_add(7)) & !7;
             pos = aligned.min(buf.len());
         }
+
+        Self::cache_layout(&mut state.layouts[msg_idx], header_metadata, header_index)?;
 
         if state.layouts[msg_idx].global_metadata.is_none() {
             return Err(TensogramError::Remote(
@@ -1493,6 +1497,25 @@ impl RemoteBackend {
         Ok(())
     }
 
+    /// Cache what was parsed, giving the metadata one `base` entry per
+    /// indexed object.  Nothing is cached when it has more entries than that.
+    fn cache_layout(
+        layout: &mut CachedLayout,
+        mut metadata: Option<GlobalMetadata>,
+        index: Option<IndexFrame>,
+    ) -> Result<()> {
+        if let (Some(m), Some(i)) = (&mut metadata, &index) {
+            framing::fit_base_to_objects(m, i.offsets.len())?;
+        }
+        if let Some(m) = metadata {
+            layout.global_metadata = Some(m);
+        }
+        if let Some(i) = index {
+            layout.index = Some(i);
+        }
+        Ok(())
+    }
+
     /// Walk a footer-region byte buffer and extract the
     /// `FooterMetadata` + `FooterIndex` frames (when present), without
     /// touching any backend state.  Used by both the lazy
@@ -1502,7 +1525,7 @@ impl RemoteBackend {
     fn parse_footer_frames_into(
         buf: &[u8],
     ) -> Result<(Option<GlobalMetadata>, Option<IndexFrame>)> {
-        let min_frame_size = FRAME_HEADER_SIZE + FRAME_END.len();
+        let min_frame_size = FRAME_HEADER_SIZE + FRAME_COMMON_FOOTER_SIZE;
         let mut metadata: Option<GlobalMetadata> = None;
         let mut index: Option<IndexFrame> = None;
         let mut pos = 0;
@@ -1520,7 +1543,7 @@ impl RemoteBackend {
             })?;
 
             if frame_total < min_frame_size {
-                return Err(TensogramError::Remote(format!(
+                return Err(TensogramError::Framing(format!(
                     "footer frame total_length ({frame_total}) smaller than minimum ({min_frame_size})"
                 )));
             }
@@ -1556,12 +1579,7 @@ impl RemoteBackend {
 
     fn parse_footer_frames(state: &mut RemoteState, msg_idx: usize, buf: &[u8]) -> Result<()> {
         let (metadata, index) = Self::parse_footer_frames_into(buf)?;
-        if let Some(m) = metadata {
-            state.layouts[msg_idx].global_metadata = Some(m);
-        }
-        if let Some(i) = index {
-            state.layouts[msg_idx].index = Some(i);
-        }
+        Self::cache_layout(&mut state.layouts[msg_idx], metadata, index)?;
 
         if state.layouts[msg_idx].global_metadata.is_none() {
             return Err(TensogramError::Remote(
@@ -2748,23 +2766,8 @@ impl RemoteBackend {
         let pa_bytes = &suffix[suffix.len() - POSTAMBLE_SIZE..];
         let postamble = Postamble::read_from(pa_bytes)?;
 
-        if postamble.first_footer_offset < PREAMBLE_SIZE as u64 {
-            return Err(TensogramError::Remote(format!(
-                "first_footer_offset ({}) is before preamble end ({PREAMBLE_SIZE})",
-                postamble.first_footer_offset
-            )));
-        }
-
-        let footer_abs_start = msg_offset
-            .checked_add(postamble.first_footer_offset)
-            .ok_or_else(|| TensogramError::Remote("footer offset overflow".to_string()))?;
-        let footer_abs_end = msg_end - POSTAMBLE_SIZE as u64;
-
-        if footer_abs_start >= footer_abs_end {
-            return Err(TensogramError::Remote(
-                "first_footer_offset points at or past postamble".to_string(),
-            ));
-        }
+        let footer = footer_region(msg_offset, msg_len, postamble.first_footer_offset)?;
+        let (footer_abs_start, footer_abs_end) = (footer.start, footer.end);
 
         if footer_abs_start >= suffix_start {
             let local_start = (footer_abs_start - suffix_start) as usize;
@@ -2911,23 +2914,8 @@ impl RemoteBackend {
             .await?;
         let postamble = Postamble::read_from(&pa_bytes)?;
 
-        if postamble.first_footer_offset < PREAMBLE_SIZE as u64 {
-            return Err(TensogramError::Remote(format!(
-                "first_footer_offset ({}) is before preamble end ({})",
-                postamble.first_footer_offset, PREAMBLE_SIZE
-            )));
-        }
-        let footer_start = msg_offset
-            .checked_add(postamble.first_footer_offset)
-            .ok_or_else(|| TensogramError::Remote("footer offset overflow".to_string()))?;
-        let footer_end = pa_offset;
-        if footer_start >= footer_end {
-            return Err(TensogramError::Remote(
-                "first_footer_offset points at or past postamble".to_string(),
-            ));
-        }
-
-        let footer_bytes = self.get_range_async(footer_start..footer_end).await?;
+        let footer = footer_region(msg_offset, msg_len, postamble.first_footer_offset)?;
+        let footer_bytes = self.get_range_async(footer).await?;
         let mut state = self.lock_state()?;
         if state.layouts[msg_idx].global_metadata.is_some()
             && state.layouts[msg_idx].index.is_some()
@@ -3297,20 +3285,9 @@ impl RemoteBackend {
                 } else {
                     let postamble = Postamble::read_from(bytes)?;
                     let layout = &state.layouts[msg_idx];
-                    let footer_start = layout
-                        .offset
-                        .checked_add(postamble.first_footer_offset)
-                        .ok_or_else(|| {
-                            TensogramError::Remote("footer offset overflow".to_string())
-                        })?;
-                    let pa_offset = layout
-                        .offset
-                        .checked_add(layout.length)
-                        .and_then(|end| end.checked_sub(POSTAMBLE_SIZE as u64))
-                        .ok_or_else(|| {
-                            TensogramError::Remote("postamble offset overflow".to_string())
-                        })?;
-                    footer_fetches.push((msg_idx, footer_start..pa_offset));
+                    let footer =
+                        footer_region(layout.offset, layout.length, postamble.first_footer_offset)?;
+                    footer_fetches.push((msg_idx, footer));
                 }
             }
         }
@@ -5433,7 +5410,9 @@ mod inmem_tests {
         let mut buf = vec![0u8; PREAMBLE_SIZE];
         buf.extend_from_slice(&meta_frame);
         let mut state = RemoteState::default();
-        state.layouts.push(dummy_layout(0, buf.len() as u64));
+        state
+            .layouts
+            .push(dummy_layout(0, (buf.len() + POSTAMBLE_SIZE) as u64));
         let err = RemoteBackend::parse_header_frames(&mut state, 0, &buf);
         assert!(err.is_err(), "header region without an index must error");
         // metadata WAS populated before the index check failed.
@@ -5450,6 +5429,110 @@ mod inmem_tests {
         let err = RemoteBackend::parse_footer_frames(&mut state, 0, &meta_frame);
         assert!(err.is_err(), "footer region without an index must error");
         assert!(state.layouts[0].global_metadata.is_some());
+    }
+
+    #[test]
+    fn parse_footer_frames_gives_every_indexed_object_a_base_entry() {
+        let index = crate::metadata::index_to_cbor(&IndexFrame {
+            offsets: vec![24, 80],
+            lengths: vec![48, 48],
+        })
+        .expect("index cbor");
+        let mut buf = build_frame(FrameType::FooterMetadata, &valid_metadata_cbor());
+        buf.resize(buf.len().next_multiple_of(8), 0);
+        buf.extend_from_slice(&build_frame(FrameType::FooterIndex, &index));
+        let mut state = RemoteState::default();
+        state.layouts.push(dummy_layout(0, 200));
+
+        RemoteBackend::parse_footer_frames(&mut state, 0, &buf).expect("parse footer");
+
+        let metadata = state.layouts[0].global_metadata.as_ref().expect("metadata");
+        assert_eq!(metadata.base.len(), 2);
+    }
+
+    /// A frame that declares `total_length` bytes and ends in `ENDF` where
+    /// that length says it does.
+    fn frame_of_length(frame_type: FrameType, total_length: usize) -> Vec<u8> {
+        let mut frame = Vec::new();
+        FrameHeader {
+            frame_type,
+            version: 1,
+            flags: 0,
+            total_length: total_length as u64,
+        }
+        .write_to(&mut frame);
+        frame.resize(32, 0);
+        if total_length >= FRAME_HEADER_SIZE + FRAME_END.len() {
+            frame[total_length - FRAME_END.len()..total_length].copy_from_slice(FRAME_END);
+        }
+        frame
+    }
+
+    #[test]
+    fn footer_frames_shorter_than_header_and_footer_are_framing_errors() {
+        for length in [0, 15, 16, 20, 27] {
+            let buf = frame_of_length(FrameType::FooterHash, length);
+            let result = RemoteBackend::parse_footer_frames_into(&buf);
+            assert!(
+                matches!(result, Err(TensogramError::Framing(_))),
+                "{length} bytes: {result:?}"
+            );
+        }
+        let buf = frame_of_length(FrameType::FooterHash, 28);
+        RemoteBackend::parse_footer_frames_into(&buf).expect("a minimal frame parses");
+    }
+
+    #[test]
+    fn header_frames_shorter_than_header_and_footer_are_framing_errors() {
+        let parse = |length: usize| {
+            let mut buf = vec![0u8; PREAMBLE_SIZE];
+            buf.extend_from_slice(&frame_of_length(FrameType::HeaderHash, length));
+            let mut state = RemoteState::default();
+            state
+                .layouts
+                .push(dummy_layout(0, (buf.len() + POSTAMBLE_SIZE) as u64));
+            RemoteBackend::parse_header_frames(&mut state, 0, &buf)
+        };
+        for length in [0, 15, 16, 20, 27] {
+            let result = parse(length);
+            assert!(
+                matches!(result, Err(TensogramError::Framing(_))),
+                "{length} bytes: {result:?}"
+            );
+        }
+        // The minimal frame is passed over; the region then lacks metadata.
+        let error = parse(28).expect_err("no metadata frame").to_string();
+        assert!(error.contains("metadata frame"), "{error}");
+    }
+
+    #[test]
+    fn header_frames_may_not_reach_into_the_postamble() {
+        let index = crate::metadata::index_to_cbor(&IndexFrame {
+            offsets: vec![],
+            lengths: vec![],
+        })
+        .expect("index cbor");
+        let mut buf = vec![0u8; PREAMBLE_SIZE];
+        buf.extend_from_slice(&build_frame(
+            FrameType::HeaderMetadata,
+            &valid_metadata_cbor(),
+        ));
+        buf.resize(buf.len().next_multiple_of(8), 0);
+        let index_start = buf.len();
+        buf.extend_from_slice(&build_frame(FrameType::HeaderIndex, &index));
+        buf.resize(buf.len().next_multiple_of(8), 0);
+        let frames_end = buf.len();
+        buf.resize(frames_end + POSTAMBLE_SIZE, 0);
+        // The index frame now ends, with `ENDF`, eight bytes into the postamble.
+        let length = (frames_end + 8 - index_start) as u64;
+        buf[index_start + 8..index_start + 16].copy_from_slice(&length.to_be_bytes());
+        buf[frames_end + 4..frames_end + 8].copy_from_slice(FRAME_END);
+        let mut state = RemoteState::default();
+        state.layouts.push(dummy_layout(0, buf.len() as u64));
+
+        let result = RemoteBackend::parse_header_frames(&mut state, 0, &buf);
+
+        assert!(result.is_err(), "the index frame runs past the frames");
     }
 
     // ── checked_frame_range / validate_index_access units ────────────────

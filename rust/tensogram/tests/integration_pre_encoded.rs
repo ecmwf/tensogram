@@ -358,15 +358,15 @@ fn test_encode_pre_encoded_roundtrip_blosc2() {
 #[cfg(feature = "zfp")]
 #[test]
 fn test_encode_pre_encoded_roundtrip_zfp_fixed_rate() {
-    let values: Vec<f32> = (0..1024).map(|i| (i as f32) * 0.01).collect();
-    let raw = f32_to_be_bytes(&values);
+    let values: Vec<f64> = (0..1024).map(|i| f64::from(i) * 0.01).collect();
+    let raw = f64_to_be_bytes(&values);
     let mut params = BTreeMap::new();
     params.insert(
         "zfp_mode".to_string(),
         ciborium::Value::Text("fixed_rate".to_string()),
     );
     params.insert("zfp_rate".to_string(), ciborium::Value::Float(8.0));
-    let desc = make_raw_desc(1024, Dtype::Float32, "zfp", params);
+    let desc = make_raw_desc(1024, Dtype::Float64, "zfp", params);
     let meta = GlobalMetadata::default();
     let opts = EncodeOptions::default();
 
@@ -390,15 +390,15 @@ fn test_encode_pre_encoded_roundtrip_zfp_fixed_rate() {
 #[cfg(feature = "sz3")]
 #[test]
 fn test_encode_pre_encoded_roundtrip_sz3_abs() {
-    let values: Vec<f32> = (0..1024).map(|i| 100.0 + (i as f32) * 0.1).collect();
-    let raw = f32_to_be_bytes(&values);
+    let values: Vec<f64> = (0..1024).map(|i| 100.0 + f64::from(i) * 0.1).collect();
+    let raw = f64_to_be_bytes(&values);
     let mut params = BTreeMap::new();
     params.insert(
         "sz3_error_bound_mode".to_string(),
         ciborium::Value::Text("abs".to_string()),
     );
     params.insert("sz3_error_bound".to_string(), ciborium::Value::Float(0.01));
-    let desc = make_raw_desc(1024, Dtype::Float32, "sz3", params);
+    let desc = make_raw_desc(1024, Dtype::Float64, "sz3", params);
     let meta = GlobalMetadata::default();
     let opts = EncodeOptions::default();
 

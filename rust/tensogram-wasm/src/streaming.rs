@@ -274,13 +274,13 @@ pub struct DecodedFrame {
 impl DecodedFrame {
     /// Object descriptor (shape, dtype, encoding, etc.) as a JS object.
     pub fn descriptor(&self) -> Result<JsValue, JsValue> {
-        to_js(&self.descriptor)
+        descriptor_to_js(&self.descriptor)
     }
 
     /// Per-object metadata entry from the base array (if available).
     pub fn base_entry(&self) -> Result<JsValue, JsValue> {
         match &self.base_entry {
-            Some(entry) => to_js(entry),
+            Some(entry) => to_js_exact(entry),
             None => Ok(JsValue::NULL),
         }
     }

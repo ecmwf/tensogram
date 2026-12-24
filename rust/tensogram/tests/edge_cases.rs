@@ -1332,33 +1332,67 @@ fn blosc2_unknown_codec_rejected() {
     );
 }
 
+/// The 100 float64 values the ZFP and SZ3 round trips compress.
+fn lossy_input() -> Vec<f64> {
+    (0..100)
+        .map(|i| 250.0 + 30.0 * (f64::from(i) * 0.05).sin())
+        .collect()
+}
+
+/// Round-trip [`lossy_input`] through `compression` and return what decodes.
+fn lossy_round_trip(compression: &str, params: &[(&str, ciborium::Value)]) -> Vec<f64> {
+    let params = params
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .collect();
+    let desc = make_compressed_descriptor(vec![100], Dtype::Float64, compression, params);
+    let data: Vec<u8> = lossy_input().iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let encoded = encode(
+        &make_global_meta(),
+        &[(&desc, &data)],
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
+    assert_eq!(objects[0].1.len(), data.len());
+    objects[0]
+        .1
+        .chunks_exact(8)
+        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn assert_within(decoded: &[f64], bound: f64) {
+    for (original, value) in lossy_input().into_iter().zip(decoded) {
+        assert!(
+            (original - value).abs() <= bound,
+            "got {value}, want {original} within {bound}"
+        );
+    }
+}
+
 #[test]
 fn zfp_fixed_rate_roundtrip() {
-    let mut params = BTreeMap::new();
-    params.insert(
-        "zfp_mode".to_string(),
-        ciborium::Value::Text("fixed_rate".to_string()),
+    // Fixed rate states no error bound; this one is far above what it loses here.
+    let decoded = lossy_round_trip(
+        "zfp",
+        &[
+            ("zfp_mode", ciborium::Value::Text("fixed_rate".to_string())),
+            ("zfp_rate", ciborium::Value::Float(16.0)),
+        ],
     );
-    params.insert("zfp_rate".to_string(), ciborium::Value::Float(16.0));
-    let desc = make_compressed_descriptor(vec![100], Dtype::Float64, "zfp", params);
-    let data: Vec<u8> = vec![0u8; 800]; // 100 * 8 bytes
-    let meta = make_global_meta();
-    let encoded = encode(&meta, &[(&desc, &data)], &EncodeOptions::default()).unwrap();
-    let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
-    // ZFP is lossy, so we just check it decodes without error and has the right size
-    assert_eq!(objects[0].1.len(), 800);
+    assert_within(&decoded, 0.05);
 }
 
 #[test]
 fn zfp_cross_endian_decode_produces_native_bytes() {
-    // ZFP with byte_order=Big: the compressor always reads input as native
-    // (per design: "always encode in the endianness of the caller"), so we
-    // provide native-endian bytes.  The descriptor declares byte_order=Big,
-    // which tells the ZFP decompressor to write output in big-endian.  The
-    // pipeline's byteswap step then converts to native.  This exercises the
-    // full cross-endian ZFP path.
+    // ZFP with byte_order=Big: the input bytes are big-endian, as the
+    // descriptor declares.  The compressor reads them in that order, the
+    // decompressor writes big-endian output, and the pipeline's byteswap
+    // step converts it to native.  This exercises the full cross-endian
+    // ZFP path.
     let values: Vec<f64> = (0..100).map(|i| (i as f64) * 0.5).collect();
-    let ne_data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let be_data: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
 
     let mut params = BTreeMap::new();
     params.insert(
@@ -1382,7 +1416,7 @@ fn zfp_cross_endian_decode_produces_native_bytes() {
     };
 
     let meta = make_global_meta();
-    let encoded = encode(&meta, &[(&desc, &ne_data)], &EncodeOptions::default()).unwrap();
+    let encoded = encode(&meta, &[(&desc, &be_data)], &EncodeOptions::default()).unwrap();
     let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
 
     // Decoded bytes should be native-endian.  Interpret with from_ne_bytes.
@@ -1403,37 +1437,32 @@ fn zfp_cross_endian_decode_produces_native_bytes() {
 
 #[test]
 fn zfp_fixed_precision_roundtrip() {
-    let mut params = BTreeMap::new();
-    params.insert(
-        "zfp_mode".to_string(),
-        ciborium::Value::Text("fixed_precision".to_string()),
+    let decoded = lossy_round_trip(
+        "zfp",
+        &[
+            (
+                "zfp_mode",
+                ciborium::Value::Text("fixed_precision".to_string()),
+            ),
+            ("zfp_precision", ciborium::Value::Integer(32.into())),
+        ],
     );
-    params.insert(
-        "zfp_precision".to_string(),
-        ciborium::Value::Integer(32.into()),
-    );
-    let desc = make_compressed_descriptor(vec![100], Dtype::Float64, "zfp", params);
-    let data = vec![0u8; 800];
-    let meta = make_global_meta();
-    let encoded = encode(&meta, &[(&desc, &data)], &EncodeOptions::default()).unwrap();
-    let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
-    assert_eq!(objects[0].1.len(), 800);
+    assert_within(&decoded, 1e-5);
 }
 
 #[test]
 fn zfp_fixed_accuracy_roundtrip() {
-    let mut params = BTreeMap::new();
-    params.insert(
-        "zfp_mode".to_string(),
-        ciborium::Value::Text("fixed_accuracy".to_string()),
+    let decoded = lossy_round_trip(
+        "zfp",
+        &[
+            (
+                "zfp_mode",
+                ciborium::Value::Text("fixed_accuracy".to_string()),
+            ),
+            ("zfp_tolerance", ciborium::Value::Float(0.01)),
+        ],
     );
-    params.insert("zfp_tolerance".to_string(), ciborium::Value::Float(0.01));
-    let desc = make_compressed_descriptor(vec![100], Dtype::Float64, "zfp", params);
-    let data = vec![0u8; 800];
-    let meta = make_global_meta();
-    let encoded = encode(&meta, &[(&desc, &data)], &EncodeOptions::default()).unwrap();
-    let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
-    assert_eq!(objects[0].1.len(), 800);
+    assert_within(&decoded, 0.01);
 }
 
 #[test]
@@ -1469,51 +1498,62 @@ fn zfp_unknown_mode_rejected() {
 
 #[test]
 fn sz3_abs_roundtrip() {
-    let mut params = BTreeMap::new();
-    params.insert(
-        "sz3_error_bound_mode".to_string(),
-        ciborium::Value::Text("abs".to_string()),
+    let decoded = lossy_round_trip(
+        "sz3",
+        &[
+            (
+                "sz3_error_bound_mode",
+                ciborium::Value::Text("abs".to_string()),
+            ),
+            ("sz3_error_bound", ciborium::Value::Float(0.001)),
+        ],
     );
-    params.insert("sz3_error_bound".to_string(), ciborium::Value::Float(0.001));
-    let desc = make_compressed_descriptor(vec![100], Dtype::Float64, "sz3", params);
-    let data = vec![0u8; 800];
-    let meta = make_global_meta();
-    let encoded = encode(&meta, &[(&desc, &data)], &EncodeOptions::default()).unwrap();
-    let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
-    assert_eq!(objects[0].1.len(), 800);
+    assert_within(&decoded, 0.001);
 }
 
 #[test]
 fn sz3_rel_roundtrip() {
-    let mut params = BTreeMap::new();
-    params.insert(
-        "sz3_error_bound_mode".to_string(),
-        ciborium::Value::Text("rel".to_string()),
+    let decoded = lossy_round_trip(
+        "sz3",
+        &[
+            (
+                "sz3_error_bound_mode",
+                ciborium::Value::Text("rel".to_string()),
+            ),
+            ("sz3_error_bound", ciborium::Value::Float(0.01)),
+        ],
     );
-    params.insert("sz3_error_bound".to_string(), ciborium::Value::Float(0.01));
-    let desc = make_compressed_descriptor(vec![100], Dtype::Float64, "sz3", params);
-    // Use non-zero data for relative error bound
-    let data = finite_f32_bytes(200);
-    let meta = make_global_meta();
-    let encoded = encode(&meta, &[(&desc, &data)], &EncodeOptions::default()).unwrap();
-    let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
-    assert_eq!(objects[0].1.len(), 800);
+    // The bound is relative to the range of the values.
+    assert_within(&decoded, 0.01 * value_range(&lossy_input()));
 }
 
 #[test]
 fn sz3_psnr_roundtrip() {
-    let mut params = BTreeMap::new();
-    params.insert(
-        "sz3_error_bound_mode".to_string(),
-        ciborium::Value::Text("psnr".to_string()),
+    let decoded = lossy_round_trip(
+        "sz3",
+        &[
+            (
+                "sz3_error_bound_mode",
+                ciborium::Value::Text("psnr".to_string()),
+            ),
+            ("sz3_error_bound", ciborium::Value::Float(40.0)),
+        ],
     );
-    params.insert("sz3_error_bound".to_string(), ciborium::Value::Float(40.0));
-    let desc = make_compressed_descriptor(vec![100], Dtype::Float64, "sz3", params);
-    let data = finite_f32_bytes(200);
-    let meta = make_global_meta();
-    let encoded = encode(&meta, &[(&desc, &data)], &EncodeOptions::default()).unwrap();
-    let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
-    assert_eq!(objects[0].1.len(), 800);
+    let original = lossy_input();
+    let mean_square_error = original
+        .iter()
+        .zip(&decoded)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        / original.len() as f64;
+    let psnr = 20.0 * value_range(&original).log10() - 10.0 * mean_square_error.log10();
+    assert!(psnr >= 40.0, "PSNR {psnr} is below the requested 40");
+}
+
+fn value_range(values: &[f64]) -> f64 {
+    let max = values.iter().copied().fold(f64::MIN, f64::max);
+    let min = values.iter().copied().fold(f64::MAX, f64::min);
+    max - min
 }
 
 #[test]

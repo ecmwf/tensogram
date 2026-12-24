@@ -38,13 +38,16 @@ import {
   InvalidArgumentError,
   IoError,
   ObjectError,
+  mapTensogramError,
   rethrowTyped,
 } from './errors.js';
 import { getWbg } from './init.js';
 import { fetchRange, type FetchRangeContext } from './internal/httpRange.js';
 import { errorMessage, withCause } from './internal/io.js';
 import {
+  cacheLayout,
   type FrameIndex,
+  indexedFrameRange,
   type MessageLayout,
   normaliseFrameFooter,
   normaliseFrameIndex,
@@ -725,8 +728,7 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
         'header chunk did not yield metadata + index (chunk too small or footer-indexed)',
       );
     }
-    layout.metadata = parsed.metadata;
-    layout.index = normaliseFrameIndex(parsed.index);
+    cacheLayout(layout, parsed.metadata, normaliseFrameIndex(parsed.index));
   }
 
   /**
@@ -792,8 +794,7 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
     if (!parsed.metadata || !parsed.index) {
       throw new IoError('footer chunk did not yield metadata + index');
     }
-    layout.metadata = parsed.metadata;
-    layout.index = normaliseFrameIndex(parsed.index);
+    cacheLayout(layout, parsed.metadata, normaliseFrameIndex(parsed.index));
   }
 
   /**
@@ -823,9 +824,9 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
   ): Promise<DataObjectDescriptor[]> {
     const idx = layout.index;
     if (!idx) throw new IoError('message has no index frame');
-    const tasks = idx.offsets.map((off, i) =>
-      this.#fetchOneDescriptor(b, layout.offset + off, idx.lengths[i]),
-    );
+    // Every entry is checked before the first request is made.
+    const frames = idx.offsets.map((_, i) => indexedFrameRange(layout, idx, i));
+    const tasks = frames.map((f) => this.#fetchOneDescriptor(b, f.start, f.end - f.start));
     return await Promise.all(tasks);
   }
 
@@ -907,23 +908,21 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
       return rethrowTyped(() => wbg.parse_descriptor_cbor(cborBytes) as DataObjectDescriptor);
     }
 
-    // CBOR precedes payload — fetch an 8 KB prefix and grow on EOF.
+    // CBOR precedes payload — fetch an 8 KB prefix and double it while it
+    // ends inside the CBOR, up to the footer.
     const maxCborLen = footerAbsStart - cborAbsStart;
     let prefixSize = Math.min(maxCborLen, DESCRIPTOR_PREFIX_INITIAL_BYTES);
-    // Up to 4 doublings covers 128 KB; that's larger than any realistic
-    // single-descriptor CBOR blob and also the cap in Rust's
-    // read_descriptor_only (prefix_size doubles to max_cbor_len).
     while (true) {
       const readEnd = Math.min(cborAbsStart + prefixSize, footerAbsStart);
       const prefixBytes = await b.limit(() =>
         fetchRange(lazyFetchContext(b), cborAbsStart, readEnd),
       );
       try {
-        return rethrowTyped(
-          () => getWbg().parse_descriptor_cbor(prefixBytes) as DataObjectDescriptor,
-        );
+        return getWbg().parse_descriptor_cbor(prefixBytes) as DataObjectDescriptor;
       } catch (err) {
-        if (prefixSize >= maxCborLen) throw err;
+        // Any other error would only repeat, after downloading payload.
+        const cutOff = (err as { cborIncomplete?: boolean }).cborIncomplete === true;
+        if (!cutOff || prefixSize >= maxCborLen) throw mapTensogramError(err);
         prefixSize = Math.min(prefixSize * 2, maxCborLen);
       }
     }
@@ -947,37 +946,19 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
         `descriptor fetch: cbor_offset (${footer.cborOffset}) below frame header size`,
       );
     }
-    const header = rethrowTyped(() =>
+    // Rejects a frame without a valid header.
+    rethrowTyped(() =>
       wbg.read_data_object_frame_header(frameBytes.subarray(0, DATA_OBJECT_FRAME_HEADER_BYTES)),
-    ) as { cbor_after_payload: boolean };
+    );
     const footerStart = frameBytes.byteLength - DATA_OBJECT_FRAME_FOOTER_BYTES;
     if (footer.cborOffset >= footerStart) {
       throw new IoError('descriptor fetch: cbor_offset past the frame footer');
     }
-    if (header.cbor_after_payload) {
-      const cbor = frameBytes.subarray(footer.cborOffset, footerStart);
-      return rethrowTyped(() => wbg.parse_descriptor_cbor(cbor) as DataObjectDescriptor);
-    }
-    // CBOR before payload — try the whole pre-footer region; if that
-    // can't be decoded, we have no way to know the exact length in
-    // isolation (we'd need the bytes the payload consumes).  But the
-    // full-frame path is only hit for small frames, so decoding the
-    // region up to the footer is fine: CBOR decoders stop at the end
-    // of a well-formed value and the rest is the encoded payload,
-    // which is binary garbage as CBOR — so we try the full slice and
-    // if that fails, shrink back to the 8 KB default.
-    const maxCborLen = footerStart - footer.cborOffset;
-    const full = frameBytes.subarray(footer.cborOffset, footerStart);
-    try {
-      return rethrowTyped(() => wbg.parse_descriptor_cbor(full) as DataObjectDescriptor);
-    } catch {
-      // Fall back: just parse the first prefix — CBOR is self-delimiting.
-      const prefix = frameBytes.subarray(
-        footer.cborOffset,
-        footer.cborOffset + Math.min(maxCborLen, DESCRIPTOR_PREFIX_INITIAL_BYTES),
-      );
-      return rethrowTyped(() => wbg.parse_descriptor_cbor(prefix) as DataObjectDescriptor);
-    }
+    // The region up to the footer holds the whole descriptor, whether it
+    // comes before or after the payload: CBOR is self-delimiting, so the
+    // parser ignores a payload that follows.
+    const cbor = frameBytes.subarray(footer.cborOffset, footerStart);
+    return rethrowTyped(() => wbg.parse_descriptor_cbor(cbor) as DataObjectDescriptor);
   }
 
   /**
@@ -1002,9 +983,8 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
     if (!layout.metadata) {
       throw new IoError('message metadata not populated after ensureLayout');
     }
-    const frameStart = layout.offset + idx.offsets[objectIndex];
-    const frameEnd = frameStart + idx.lengths[objectIndex];
-    const frameBytes = await b.limit(() => fetchRange(lazyFetchContext(b), frameStart, frameEnd));
+    const { start, end } = indexedFrameRange(layout, idx, objectIndex);
+    const frameBytes = await b.limit(() => fetchRange(lazyFetchContext(b), start, end));
     return await this.#wrapWasmDecodedObject(frameBytes, layout.metadata, options);
   }
 
@@ -1027,9 +1007,8 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
         `object index ${objectIndex} out of range (have ${idx.offsets.length})`,
       );
     }
-    const frameStart = layout.offset + idx.offsets[objectIndex];
-    const frameEnd = frameStart + idx.lengths[objectIndex];
-    const frameBytes = await b.limit(() => fetchRange(lazyFetchContext(b), frameStart, frameEnd));
+    const { start, end } = indexedFrameRange(layout, idx, objectIndex);
+    const frameBytes = await b.limit(() => fetchRange(lazyFetchContext(b), start, end));
     const flat = flattenRangePairs(ranges);
     const wbg = getWbg();
     const result = rethrowTyped(
@@ -1632,9 +1611,9 @@ async function tryForwardStep(
 /**
  * Populate `layout.metadata` and `layout.index` from a pre-fetched
  * footer chunk when (and only when) the just-validated preamble's
- * flags carry FOOTER_METADATA + FOOTER_INDEX.  Best-effort: any parse
- * failure is silently swallowed and the lazy `#ensureLayout` path
- * picks up the layout later.
+ * flags carry FOOTER_METADATA + FOOTER_INDEX.  Best-effort: a footer
+ * that does not parse, or has more `base` entries than objects, is
+ * not cached, and the lazy `#ensureLayout` path reports it later.
  *
  * Header-indexed messages with a footer hash frame may have a
  * non-empty footer region whose bytes the dispatcher fetched
@@ -1650,24 +1629,21 @@ function tryApplyEagerFooter(
   if (!(flags.hasFooterMetadata && flags.hasFooterIndex)) {
     return;
   }
-  let parsed: {
-    metadata: GlobalMetadata | null;
-    index: { offsets: BigUint64Array; lengths: BigUint64Array } | null;
-  };
   try {
-    parsed = getWbg().parse_footer_chunk(footerBytes) as typeof parsed;
+    const parsed = getWbg().parse_footer_chunk(footerBytes) as {
+      metadata: GlobalMetadata | null;
+      index: { offsets: BigUint64Array; lengths: BigUint64Array } | null;
+    };
+    if (!parsed.metadata || !parsed.index) return;
+    cacheLayout(layout, parsed.metadata, normaliseFrameIndex(parsed.index));
   } catch {
     return;
   }
-  if (parsed.metadata && parsed.index) {
-    layout.metadata = parsed.metadata;
-    layout.index = normaliseFrameIndex(parsed.index);
-    if (options.debug) {
-      console.debug('tensogram:scan:footer-eager', {
-        offset: layout.offset,
-        footerBytes: footerBytes.length,
-      });
-    }
+  if (options.debug) {
+    console.debug('tensogram:scan:footer-eager', {
+      offset: layout.offset,
+      footerBytes: footerBytes.length,
+    });
   }
 }
 

@@ -602,7 +602,8 @@ Common error scenarios and their messages:
 | `decode_range` failure | Falls back to `decode_object` | Warning logged at DEBUG level with file, message, object, and cause |
 | Incomplete hypercube in merge | `ValueError` | Which coordinate combination is missing |
 | Silent data loss in merge | `WARNING` log | Variable name and count of dropped objects |
-| Hash verification failure | `ValueError` | Object index and expected/actual hash |
+| Hash mismatch (`verify_hash=True`) | `tensogram.HashMismatchError` | Object index and expected/actual hash |
+| Object without a hash (`verify_hash=True`) | `tensogram.MissingHashError` | Object index |
 | Conflicting coordinate objects | `ValueError` | Dimension name and mismatch details |
 
 ### Hash Verification and Partial Reads

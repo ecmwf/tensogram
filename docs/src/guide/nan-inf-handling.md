@@ -3,7 +3,8 @@
 By default the Tensogram encoder **rejects** any NaN or ±Inf in
 float / complex payloads.  The encode call fails with
 `TensogramError::Encoding` (C FFI: `TgmError::Encoding`; Python:
-`EncodingError`; TypeScript: `EncodingError`; C++: `tensogram::encoding_error`)
+`ValueError`, with `EncodingError:` in the message; TypeScript:
+`EncodingError`; C++: `tensogram::encoding_error`)
 and names the element index, dtype, and a hint that points at the
 opt-in flags described below.
 
@@ -32,7 +33,8 @@ and the normative spec in
 | Situation | Flag to set |
 |---|---|
 | Finite data only, want hard failure on contamination | default (both off) |
-| NetCDF `_FillValue` → NaN, Zarr missing data, sensor gaps | `allow_nan=true` |
+| Zarr missing data, sensor gaps | `allow_nan=true` |
+| NetCDF conversion without `simple_packing` (NaN in the data, or from [fill values](convert-netcdf.md#packed-data)) | none: the importer turns `allow_nan` on itself |
 | Propagating numerical overflow as `±Inf` | `allow_inf=true` |
 | Mixed missing-value / overflow data | both `true` |
 
@@ -64,13 +66,15 @@ import numpy as np
 import tensogram
 
 data = np.array([1.0, np.nan, 3.0], dtype=np.float64)
+desc = {"type": "ntensor", "shape": [3], "dtype": "float64"}
 msg = tensogram.encode(
     {},
     [(desc, data)],
     allow_nan=True,
 )
 decoded = tensogram.decode(msg)
-# decoded.objects[0].data() → [1.0, nan, 3.0]
+# each object is a (descriptor, array) pair
+# decoded.objects[0][1] → [1.0, nan, 3.0]
 ```
 
 ### TypeScript
@@ -98,8 +102,35 @@ auto msg = tensogram::encode(metadata_json, objects, opts);
 
 ```bash
 $ tensogram --allow-nan reshuffle -o out.tgm input.tgm
-$ TENSOGRAM_ALLOW_NAN=1 tensogram convert-netcdf data.nc -o data.tgm
+$ TENSOGRAM_ALLOW_NAN=1 tensogram convert-grib data.grib2 -o data.tgm
 ```
+
+## GRIB and NetCDF conversion
+
+The two importers treat NaN differently:
+
+- **NetCDF**: the importer always turns `allow_nan` on (CLI, Python and
+  Rust). `simple_packing` still rejects NaN. ±Inf is rejected unless
+  `allow_inf` is set.
+- **GRIB**: the importer does not turn it on. NaN and ±Inf are rejected
+  unless the matching option is set. The importer does not turn missing
+  GRIB points into NaN: they keep the ecCodes `missingValue` number.
+
+The Python functions `convert_grib`, `convert_grib_buffer` and
+`convert_netcdf` have **no** `allow_nan` or `allow_inf` arguments. This
+is what works today:
+
+| Input | What to do from Python |
+|---|---|
+| NetCDF with NaN | Call `tensogram.convert_netcdf(path)`. NaN is restored on decode. |
+| NetCDF with ±Inf | The call raises `ValueError`. Use the CLI: `tensogram --allow-inf convert-netcdf data.nc -o data.tgm` |
+| GRIB with NaN values | The call raises `ValueError`. Use the CLI: `tensogram --allow-nan convert-grib data.grib2 -o data.tgm` |
+| GRIB with ±Inf values | The call raises `ValueError`. Use the CLI with `--allow-inf`. |
+
+The CLI must be built with `grib` / `netcdf` support. In all cases,
+`encoding="simple_packing"` rejects NaN and ±Inf, and no option changes
+that. Use `encoding="none"` for such data. In Rust, set `allow_nan` /
+`allow_inf` in `ConvertOptions::encode_options`.
 
 ## Decode-side reconstruction
 
@@ -111,7 +142,7 @@ the on-disk zero-substituted representation) by passing
 ```python
 # Get the 0.0-substituted payload without the NaN bits.
 raw = tensogram.decode(msg, restore_non_finite=False)
-# raw.objects[0].data() → [1.0, 0.0, 3.0]
+# raw.objects[0][1] → [1.0, 0.0, 3.0]
 ```
 
 The advanced `decode_with_masks` API (Rust + Python) returns both
@@ -162,7 +193,7 @@ Set per-kind methods via the matching options:
 
 ```python
 msg = tensogram.encode(
-    meta, [(desc, data)],
+    {}, [(desc, data)],   # desc and data as in the Python example above
     allow_nan=True, allow_inf=True,
     nan_mask_method='rle',
     pos_inf_mask_method='roaring',

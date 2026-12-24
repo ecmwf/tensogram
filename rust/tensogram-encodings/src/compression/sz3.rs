@@ -7,7 +7,7 @@
 // does it submit to any jurisdiction.
 
 use super::{CompressResult, CompressionError, Compressor};
-use crate::pipeline::{ByteOrder, Sz3ErrorBound};
+use crate::pipeline::{ByteOrder, Sz3ErrorBound, bytes_to_f64, f64_to_bytes};
 
 fn map_err(e: tensogram_sz3::SZ3Error) -> CompressionError {
     CompressionError::Sz3(format!("{e:?}"))
@@ -28,22 +28,33 @@ fn to_sz3_bound(bound: &Sz3ErrorBound) -> tensogram_sz3::ErrorBound {
 pub struct Sz3Compressor {
     pub error_bound: Sz3ErrorBound,
     pub num_values: usize,
-    /// Byte order to use when serialising decompressed f64 values back to
-    /// bytes.  Ensures decompressed output matches the wire byte order so
-    /// the pipeline's uniform native-endian byteswap step works for lossy
-    /// codecs the same as for lossless ones.
+    /// Byte order of the float64 bytes on both sides of the codec: the
+    /// input to `compress` is read in this order and the output of
+    /// `decompress` is written in it, as a lossless codec would hand the
+    /// bytes back.  It is the descriptor's `byte_order`; the compressed
+    /// stream itself does not depend on it.
     pub byte_order: ByteOrder,
 }
 
 impl Compressor for Sz3Compressor {
     fn compress(&self, data: &[u8]) -> Result<CompressResult, CompressionError> {
-        // Compress side: input bytes are always in the caller's native byte
-        // order (per design: "always encode in the endianness of the caller").
-        // This intentionally ignores `self.byte_order` — it only governs
-        // the decompress output format.  Using the declared byte_order here
-        // would produce garbage if the caller provides native-endian data
-        // (which is the contract for all encode paths).
-        let values = bytes_to_f64_native(data)?;
+        let values = bytes_to_f64(data, self.byte_order)
+            .map_err(|e| CompressionError::Sz3(e.to_string()))?;
+        if values.len() != self.num_values {
+            return Err(CompressionError::Sz3(format!(
+                "the input holds {} values, but the array has {}",
+                values.len(),
+                self.num_values
+            )));
+        }
+        // SZ3 has no dimension of length zero (its builder panics on one), so
+        // an empty array is an empty payload.
+        if values.is_empty() {
+            return Ok(CompressResult {
+                data: Vec::new(),
+                block_offsets: None,
+            });
+        }
         let dimensioned = tensogram_sz3::DimensionedData::<f64, _>::build(&values)
             .dim(values.len())
             .map_err(map_err)?
@@ -60,11 +71,28 @@ impl Compressor for Sz3Compressor {
     }
 
     fn decompress(&self, data: &[u8], _expected_size: usize) -> Result<Vec<u8>, CompressionError> {
+        match (self.num_values, data.is_empty()) {
+            (0, true) => return Ok(Vec::new()),
+            (0, false) | (_, true) => {
+                return Err(CompressionError::Sz3(format!(
+                    "a {}-byte sz3 stream cannot hold {} values (truncated or malformed payload)",
+                    data.len(),
+                    self.num_values
+                )));
+            }
+            _ => {}
+        }
         let (_config, dimensioned) = tensogram_sz3::decompress::<f64, _>(data).map_err(map_err)?;
         let values = dimensioned.into_data();
-        // Write in the wire byte order so the pipeline's byteswap step can
-        // uniformly convert wire → native without special-casing lossy codecs.
-        f64_to_bytes(&values, self.byte_order)
+        if values.len() != self.num_values {
+            return Err(CompressionError::Sz3(format!(
+                "the sz3 stream holds {} values, but {} were expected (malformed payload or \
+                 descriptor)",
+                values.len(),
+                self.num_values
+            )));
+        }
+        f64_to_bytes(&values, self.byte_order).map_err(|e| CompressionError::Sz3(e.to_string()))
     }
 
     fn decompress_range(
@@ -76,48 +104,6 @@ impl Compressor for Sz3Compressor {
     ) -> Result<Vec<u8>, CompressionError> {
         Err(CompressionError::RangeNotSupported)
     }
-}
-
-/// Interpret raw bytes as native-endian f64 values (used on the compress side
-/// where the caller always provides native-endian data).
-fn bytes_to_f64_native(data: &[u8]) -> Result<Vec<f64>, CompressionError> {
-    if !data.len().is_multiple_of(8) {
-        return Err(CompressionError::Sz3(format!(
-            "data length {} is not a multiple of 8",
-            data.len()
-        )));
-    }
-    Ok(data
-        .chunks_exact(8)
-        .map(|chunk| {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(chunk);
-            f64::from_ne_bytes(arr)
-        })
-        .collect())
-}
-
-/// Serialise f64 values to bytes in the specified byte order.
-fn f64_to_bytes(values: &[f64], byte_order: ByteOrder) -> Result<Vec<u8>, CompressionError> {
-    let bytes_len = values.len().checked_mul(8).ok_or_else(|| {
-        CompressionError::Sz3(format!(
-            "f64-to-byte output length overflows usize: {} values x 8 bytes",
-            values.len()
-        ))
-    })?;
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(bytes_len).map_err(|e| {
-        CompressionError::Sz3(format!(
-            "failed to reserve {bytes_len} bytes for sz3 output serialisation: {e}"
-        ))
-    })?;
-    for v in values {
-        out.extend_from_slice(&match byte_order {
-            ByteOrder::Big => v.to_be_bytes(),
-            ByteOrder::Little => v.to_le_bytes(),
-        });
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -165,8 +151,8 @@ mod tests {
 
     #[test]
     fn sz3_compress_rejects_misaligned_length() {
-        // 13 bytes is not a multiple of 8 (f64 width) — `bytes_to_f64_native`
-        // must return a structured Sz3 error rather than panicking.
+        // 13 bytes is not a multiple of 8 (f64 width) — a structured Sz3
+        // error, not a panic.
         let compressor = Sz3Compressor {
             error_bound: Sz3ErrorBound::Absolute(1e-4),
             num_values: 1,
@@ -183,9 +169,11 @@ mod tests {
 
     #[test]
     fn sz3_decompress_big_endian_output() {
-        // Drive the `ByteOrder::Big` arm of `f64_to_bytes`: encode native,
-        // decode requesting big-endian serialisation.
-        let data = smooth_data(256);
+        // Big-endian in, big-endian out.
+        let data: Vec<u8> = smooth_data(256)
+            .chunks_exact(8)
+            .flat_map(|c| f64::from_ne_bytes(c.try_into().unwrap()).to_be_bytes())
+            .collect();
         let tol = 1e-4;
         let compressor = Sz3Compressor {
             error_bound: Sz3ErrorBound::Absolute(tol),
@@ -196,12 +184,9 @@ mod tests {
         let decoded = compressor.decompress(&result.data, data.len()).unwrap();
         assert_eq!(decoded.len(), data.len());
 
-        // Parse the big-endian output and compare with the native-endian
-        // originals within tolerance — proves the Big branch serialised
-        // correctly.
         let orig: Vec<f64> = data
             .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .map(|c| f64::from_be_bytes(c.try_into().unwrap()))
             .collect();
         let dec: Vec<f64> = decoded
             .chunks_exact(8)

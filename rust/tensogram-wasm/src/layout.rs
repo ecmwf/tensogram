@@ -28,7 +28,7 @@
 //! TypeScript wrapper's error mapper sees a consistent shape.
 
 use crate::DecodedMessage;
-use crate::convert::{js_err, metadata_to_js, to_js};
+use crate::convert::{descriptor_to_js, js_err, metadata_to_js, to_js};
 use serde::Serialize;
 use tensogram::{
     self as core, DecodeOptions,
@@ -66,6 +66,18 @@ fn set_metadata_and_index(
     js_sys::Reflect::set(out, &JsValue::from_str("index"), &index_val)
         .map_err(|_| JsValue::from(js_sys::Error::new("internal: failed to set chunk.index")))?;
     Ok(())
+}
+
+/// Reject a frame too short to hold its header and the common footer, between
+/// which the payload lies.
+fn check_frame_length(total_length: usize) -> Result<(), JsValue> {
+    const MINIMUM: usize = FRAME_HEADER_SIZE + FRAME_COMMON_FOOTER_SIZE;
+    if total_length >= MINIMUM {
+        return Ok(());
+    }
+    Err(js_err(core::TensogramError::Framing(format!(
+        "frame total_length ({total_length}) smaller than minimum ({MINIMUM})"
+    ))))
 }
 
 // ── Return shapes ────────────────────────────────────────────────────────────
@@ -200,11 +212,7 @@ pub fn parse_header_chunk(chunk: &[u8]) -> Result<JsValue, JsValue> {
                 )));
             }
         };
-        if total < FRAME_HEADER_SIZE + FRAME_END.len() {
-            return Err(JsValue::from(js_sys::Error::new(
-                "frame total_length below minimum",
-            )));
-        }
+        check_frame_length(total)?;
         let frame_end = match pos.checked_add(total) {
             Some(e) => e,
             None => return Err(JsValue::from(js_sys::Error::new("frame end overflows"))),
@@ -284,11 +292,7 @@ pub fn parse_footer_chunk(chunk: &[u8]) -> Result<JsValue, JsValue> {
                 )));
             }
         };
-        if total < FRAME_HEADER_SIZE + FRAME_END.len() {
-            return Err(JsValue::from(js_sys::Error::new(
-                "footer frame total_length below minimum",
-            )));
-        }
+        check_frame_length(total)?;
         let frame_end = match pos.checked_add(total) {
             Some(e) if e <= chunk.len() => e,
             _ => break,
@@ -379,10 +383,32 @@ pub fn read_data_object_frame_footer(bytes: &[u8]) -> Result<JsValue, JsValue> {
 }
 
 /// Decode a `DataObjectDescriptor` from its raw CBOR bytes.
+///
+/// The bytes may run on past the descriptor.  When they end before it does,
+/// the thrown error also has `cborIncomplete: true`: only then can a longer
+/// read of the same frame succeed.
 #[wasm_bindgen]
 pub fn parse_descriptor_cbor(cbor_bytes: &[u8]) -> Result<JsValue, JsValue> {
-    let desc = cbor_to_object_descriptor(cbor_bytes).map_err(js_err)?;
-    to_js(&desc)
+    let desc = cbor_to_object_descriptor(cbor_bytes).map_err(|e| {
+        let err = js_err(e);
+        if ends_inside_cbor_value(cbor_bytes) {
+            // Setting a property of a new `Error` object cannot fail.
+            let _ = js_sys::Reflect::set(&err, &"cborIncomplete".into(), &true.into());
+        }
+        err
+    })?;
+    descriptor_to_js(&desc)
+}
+
+/// Whether `bytes` end before the CBOR value they start with does.
+///
+/// The core reports every parse failure as text, so ciborium is asked again
+/// for the kind.  Reading a slice, running out of input is its only I/O error.
+fn ends_inside_cbor_value(bytes: &[u8]) -> bool {
+    matches!(
+        ciborium::from_reader::<ciborium::Value, _>(bytes),
+        Err(ciborium::de::Error::Io(_))
+    )
 }
 
 // ── Single-frame decode ──────────────────────────────────────────────────────
@@ -432,8 +458,12 @@ pub fn decode_range_from_frame(
             .map_err(js_err)?;
 
     let result = js_sys::Object::new();
-    js_sys::Reflect::set(&result, &"descriptor".into(), &to_js(&descriptor)?)
-        .map_err(|_| JsValue::from(js_sys::Error::new("failed to set descriptor")))?;
+    js_sys::Reflect::set(
+        &result,
+        &"descriptor".into(),
+        &descriptor_to_js(&descriptor)?,
+    )
+    .map_err(|_| JsValue::from(js_sys::Error::new("failed to set descriptor")))?;
     let parts_js = js_sys::Array::new_with_length(parts.len() as u32);
     for (i, bytes) in parts.iter().enumerate() {
         parts_js.set(i as u32, js_sys::Uint8Array::from(bytes.as_slice()).into());

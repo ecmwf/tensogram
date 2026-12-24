@@ -363,10 +363,9 @@ fn bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>, SelfTestError> {
 
 /// Convert a `&[f64]` to a `Vec<u8>` in native byte order.
 ///
-/// Only used by the `simple_packing + szip` self-test (the only f64 path
-/// in the suite); gated to that feature to avoid a dead-code warning when
-/// szip is not compiled in.
-#[cfg(feature = "szip")]
+/// Used by the `simple_packing + szip`, `zfp` and `sz3` self-tests; gated to
+/// those features to avoid a dead-code warning when none is compiled in.
+#[cfg(any(feature = "szip", feature = "zfp", feature = "sz3"))]
 fn f64_to_bytes(data: &[f64]) -> Vec<u8> {
     data.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
@@ -439,37 +438,55 @@ fn round_trip_f32_none(data: &[f32]) -> Result<Vec<f32>, SelfTestError> {
     bytes_to_f32(&payload)
 }
 
-/// Encode a `&[f32]` through the given codec pipeline, decode it, and
-/// validate that the decoded payload has either 4 or 8 bytes per value
-/// (lossy codecs may promote f32 → f64 on round-trip).
+/// Encode a `&[f64]` with a lossy codec, decode it, and check that every
+/// value is back within `tolerance`.  Float64 only: ZFP and SZ3 refuse other
+/// dtypes.
 #[cfg(any(feature = "zfp", feature = "sz3"))]
-fn run_lossy_f32_pipeline(
-    data: &[f32],
-    encoding: &str,
-    filter: &str,
+fn run_lossy_f64_pipeline(
+    data: &[f64],
     compression: &str,
     params: Params,
+    tolerance: f64,
 ) -> Result<(), SelfTestError> {
     if data.is_empty() {
         return Err("input data is empty".into());
     }
     let desc = make_descriptor(
         data.len() as u64,
-        crate::Dtype::Float32,
-        encoding,
-        filter,
+        crate::Dtype::Float64,
+        "none",
+        "none",
         compression,
         params,
     );
-    let payload = encode_decode_one(&desc, &f32_to_bytes(data))?;
-    let total = payload.len();
-    let n = data.len();
-    if total != n * 4 && total != n * 8 {
+    let payload = encode_decode_one(&desc, &f64_to_bytes(data))?;
+    check_within(&payload, data, tolerance)
+}
+
+/// Check that `payload` holds, as native-endian float64, one value within
+/// `tolerance` of each of `expected`.
+#[cfg(any(feature = "zfp", feature = "sz3"))]
+fn check_within(payload: &[u8], expected: &[f64], tolerance: f64) -> Result<(), SelfTestError> {
+    if payload.len() != std::mem::size_of_val(expected) {
         return Err(format!(
-            "decoded payload {total} bytes does not match \
-             {n} values × 4 or 8 bytes/value"
+            "decoded payload is {} bytes, expected {}",
+            payload.len(),
+            std::mem::size_of_val(expected),
         )
         .into());
+    }
+    for (index, (bytes, &want)) in payload.chunks_exact(8).zip(expected).enumerate() {
+        let mut value = [0u8; 8];
+        value.copy_from_slice(bytes);
+        let got = f64::from_ne_bytes(value);
+        // Written so that a NaN fails the comparison.
+        let within = (got - want).abs() <= tolerance;
+        if !within {
+            return Err(format!(
+                "value {index} decoded as {got}, expected {want} within {tolerance}"
+            )
+            .into());
+        }
     }
     Ok(())
 }
@@ -691,13 +708,7 @@ fn run_codec_self_tests(out: &mut Vec<SelfTestResult>) {
     // Shared deterministic input for every f32 codec test.  Only bound
     // when at least one f32-using codec feature is on; otherwise every
     // call site is `cfg`-elided and the binding would be unused.
-    #[cfg(any(
-        feature = "zstd",
-        feature = "lz4",
-        feature = "blosc2",
-        feature = "zfp",
-        feature = "sz3",
-    ))]
+    #[cfg(any(feature = "zstd", feature = "lz4", feature = "blosc2"))]
     let f32_data: Vec<f32> = (0..16).map(|i| i as f32 * 1.5).collect();
 
     // simple_packing + szip — f64-only; tests both stages together.
@@ -759,7 +770,12 @@ fn run_codec_self_tests(out: &mut Vec<SelfTestResult>) {
         "feature 'blosc2' not built in",
     ));
 
-    // zfp fixed-rate — lossy, decoded element size may be 4 or 8 bytes.
+    // Input for the lossy codecs, which take float64 only.
+    #[cfg(any(feature = "zfp", feature = "sz3"))]
+    let lossy_data: Vec<f64> = (0..16).map(|i| 250.0 + f64::from(i) * 1.5).collect();
+
+    // zfp fixed-rate — lossy.  Fixed rate states no error bound; at 32 bits
+    // per value the error on this data is far below the tolerance used here.
     const ZFP_LABEL: &str = "pipeline       zfp (fixed-rate)";
     #[cfg(feature = "zfp")]
     {
@@ -768,10 +784,10 @@ fn run_codec_self_tests(out: &mut Vec<SelfTestResult>) {
             "zfp_mode".to_owned(),
             ciborium::Value::Text("fixed_rate".to_owned()),
         );
-        params.insert("zfp_rate".to_owned(), ciborium::Value::Float(16.0));
+        params.insert("zfp_rate".to_owned(), ciborium::Value::Float(32.0));
         out.push(into_result(
             ZFP_LABEL,
-            run_lossy_f32_pipeline(&f32_data, "none", "none", "zfp", params),
+            run_lossy_f64_pipeline(&lossy_data, "zfp", params, 1e-3),
         ));
     }
     #[cfg(not(feature = "zfp"))]
@@ -780,7 +796,7 @@ fn run_codec_self_tests(out: &mut Vec<SelfTestResult>) {
         "feature 'zfp' not built in",
     ));
 
-    // sz3 absolute error — lossy, decoded element size may be 4 or 8 bytes.
+    // sz3 absolute error — lossy.
     const SZ3_LABEL: &str = "pipeline       sz3 (absolute error)";
     #[cfg(feature = "sz3")]
     {
@@ -792,7 +808,7 @@ fn run_codec_self_tests(out: &mut Vec<SelfTestResult>) {
         params.insert("sz3_error_bound".to_owned(), ciborium::Value::Float(0.1));
         out.push(into_result(
             SZ3_LABEL,
-            run_lossy_f32_pipeline(&f32_data, "none", "none", "sz3", params),
+            run_lossy_f64_pipeline(&lossy_data, "sz3", params, 0.1),
         ));
     }
     #[cfg(not(feature = "sz3"))]
@@ -1066,18 +1082,35 @@ mod tests {
         let _ = err;
     }
 
-    /// Direct test of the gated `run_lossy_f32_pipeline` empty-input
+    /// Direct test of the gated `run_lossy_f64_pipeline` empty-input
     /// guard.  The test is itself feature-gated to match the helper
     /// because the helper is only compiled when zfp or sz3 is on.
     #[test]
     #[cfg(any(feature = "zfp", feature = "sz3"))]
-    fn run_lossy_f32_pipeline_returns_explicit_error_for_empty_data() {
-        let result = run_lossy_f32_pipeline(&[], "none", "none", "none", Params::new());
+    fn run_lossy_f64_pipeline_returns_explicit_error_for_empty_data() {
+        let result = run_lossy_f64_pipeline(&[], "none", Params::new(), 0.0);
         let err = result.expect_err("empty input must error");
         assert!(
             err.to_string().contains("empty"),
             "error should mention emptiness: {err}"
         );
+    }
+
+    /// A lossy self-test passes only when every value is back within the
+    /// tolerance; a payload of the right length is not enough.
+    #[test]
+    #[cfg(any(feature = "zfp", feature = "sz3"))]
+    fn lossy_self_test_compares_values_not_only_lengths() {
+        let data = [250.0_f64, 251.5];
+        let bytes =
+            |values: &[f64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_ne_bytes()).collect() };
+        assert!(check_within(&bytes(&[250.05, 251.5]), &data, 0.1).is_ok());
+        for wrong in [&[0.0, 251.5][..], &[250.0, f64::NAN], &[250.0]] {
+            assert!(
+                check_within(&bytes(wrong), &data, 0.1).is_err(),
+                "{wrong:?} must fail"
+            );
+        }
     }
 
     #[test]

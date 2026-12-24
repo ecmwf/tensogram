@@ -182,7 +182,8 @@ impl Default for DecodeOptions {
 ///     frame extends past the message bound.
 fn verify_data_object_frames(buf: &[u8], target_index: Option<usize>) -> Result<()> {
     use crate::wire::{
-        FRAME_HEADER_SIZE, FRAME_MAGIC, FrameHeader, POSTAMBLE_SIZE, PREAMBLE_SIZE, Preamble,
+        FRAME_COMMON_FOOTER_SIZE, FRAME_HEADER_SIZE, FRAME_MAGIC, FrameHeader, POSTAMBLE_SIZE,
+        PREAMBLE_SIZE, Preamble,
     };
 
     if buf.len() < PREAMBLE_SIZE {
@@ -247,6 +248,14 @@ fn verify_data_object_frames(buf: &[u8], target_index: Option<usize>) -> Result<
                 fh.total_length
             ))
         })?;
+        // A shorter `frame_total` is no frame, and zero would not advance
+        // `pos` at all.
+        if frame_total < FRAME_HEADER_SIZE + FRAME_COMMON_FOOTER_SIZE {
+            return Err(TensogramError::Framing(format!(
+                "frame at offset {pos} total_length {frame_total} smaller than header size \
+                 plus footer while verifying hashes"
+            )));
+        }
         let frame_end = pos.checked_add(frame_total).ok_or_else(|| {
             TensogramError::Framing(format!(
                 "frame total_length overflow at offset {pos} while verifying hashes"

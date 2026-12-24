@@ -39,12 +39,41 @@ println!("shape: {:?}, dtype: {}, bytes: {}", desc.shape, desc.dtype, data.len()
 pub fn decode_metadata(message: &[u8]) -> Result<GlobalMetadata>
 ```
 
-Reads only the CBOR section. Does not touch any payload bytes. Use this for filtering and listing.
+Reads only the metadata frames. It never decodes a payload. Use this for filtering and listing.
 
 ```rust
 let meta = decode_metadata(&message)?;
 println!("base entries: {}", meta.base.len());
 ```
+
+The result is the same metadata that `decode` returns. A streamed message has a
+metadata frame in its header, written before any object, and a complete one in
+its footer. The footer one wins, and per-object entries from preceder frames are
+included. To find it, `decode_metadata` steps over the data frames without
+reading their contents. A message with neither a footer metadata frame nor
+preceders is answered from its header alone.
+
+As with `decode`, `base` has one entry per object: missing entries are empty,
+and more entries than objects is an error. The number of objects comes from the
+header index, or from counting the data frames when there is no header index.
+
+> **Edge case:** If the bytes are only the start of a stream that is still being
+> written, you get the header metadata. Its `base` does not list the objects
+> yet. A damaged stream of unknown length cannot be told apart from an
+> unfinished one, so it gives the same result.
+
+`TensogramFile::decode_metadata` follows the same rules. For a remote file it
+reads the header or the footer with range requests instead of downloading the
+whole message. The first and last requests have a fixed size (up to 256 KiB), so
+they can include some payload bytes. When it reads the footer, it takes the
+per-object entries from the footer metadata frame and does not fetch preceder
+frames. The Tensogram encoder writes those entries into the footer frame too.
+
+A message with a header index and both a header and a footer metadata frame is
+not allowed by the format, and no Tensogram encoder writes it. A remote read
+returns its header metadata, while a read of the complete message returns the
+footer metadata. Remote reads need the metadata and the index on the same side:
+both in the header, or both in the footer.
 
 ### `decode_object` — single object by index
 
