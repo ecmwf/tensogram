@@ -3832,6 +3832,14 @@ impl PyAsyncTensogramFileIter {
 /// behind an async mutex (the underlying ``AsyncWrite`` is inherently
 /// serial), so drive it from one task at a time.
 ///
+/// **Cancellation.**  Cancelling an ``await`` stops the wait, not
+/// necessarily the operation: a write that waits for the encoder may still
+/// complete after Python has cancelled it.  The encoder stays usable and the
+/// message never holds part of an object, but whether a cancelled write is in
+/// it is unknown.  If the exact content matters, discard the encoder and its
+/// output.  After a cancelled ``finish()``, call it again: it returns the
+/// message, or raises ``RuntimeError`` if it had already run.
+///
 /// `Option` so `finish`/`finish_backfilled` can move the encoder out
 /// (they consume `self` in the core); `tokio::sync::Mutex` so the guard
 /// can be held across `.await`, matching the C FFI wrapper.  The sink is

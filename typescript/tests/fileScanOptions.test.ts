@@ -51,6 +51,22 @@ function damagedSecondMessage(): Uint8Array {
   return out;
 }
 
+/**
+ * {@link damagedSecondMessage} behind one more intact message.  Appending to it
+ * tells the walkers apart: the message is added after the damaged one, and the
+ * backward walker takes its second step only after the forward walker took its
+ * second one.
+ */
+function damagedBeforeAppend(): Uint8Array {
+  return new Uint8Array([...message(), ...damagedSecondMessage()]);
+}
+
+/** Append to a file holding {@link damagedBeforeAppend} and count its messages. */
+async function countAfterAppend(file: TensogramFile): Promise<number> {
+  await file.append(defaultMeta(), []);
+  return file.messageCount;
+}
+
 const FORWARD_ONLY: Array<[string, ScanOptions]> = [
   ['bidirectional: false', { bidirectional: false }],
   ['a small maxMessageSize', { maxMessageSize: 32 }],
@@ -75,11 +91,24 @@ describe('scan options of the file factories', () => {
 
   it('keeps the options for the scan that follows an append', async () => {
     const path = join(directory, 'append.tgm');
-    writeFileSync(path, damagedSecondMessage());
+    writeFileSync(path, damagedBeforeAppend());
+    expect(await countAfterAppend(await TensogramFile.open(path))).toBe(4);
+
+    writeFileSync(path, damagedBeforeAppend());
     const file = await TensogramFile.open(path, { bidirectional: false });
-    await file.append(defaultMeta(), []);
     // Forward only: the damaged message stays hidden, the new one is found.
-    expect(file.messageCount).toBe(2);
+    expect(await countAfterAppend(file)).toBe(3);
+  });
+
+  it('takes the options given to create, not later changes to them', async () => {
+    const path = join(directory, 'changed.tgm');
+    const options = { bidirectional: false };
+    const pending = TensogramFile.create(path, options);
+    options.bidirectional = true;
+    const file = await pending;
+
+    writeFileSync(path, damagedBeforeAppend());
+    expect(await countAfterAppend(file)).toBe(3);
   });
 
   it.each(INVALID_SIZES)('refuses maxMessageSize %s everywhere', async (maxMessageSize) => {

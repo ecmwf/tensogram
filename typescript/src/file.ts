@@ -237,6 +237,8 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
   ): Promise<TensogramFile> {
     assertLocalPath(path, 'TensogramFile.create');
     assertValidScanOptions(options);
+    // Copied before the first `await`, so that a later change is not seen.
+    const scanOptions = scanOptionsOf(options);
     let mkdir: typeof import('node:fs/promises').mkdir;
     let writeFile: typeof import('node:fs/promises').writeFile;
     try {
@@ -269,7 +271,7 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
       path,
       bytes: new Uint8Array(0),
       positions: [],
-      scanOptions: scanOptionsOf(options),
+      scanOptions,
     });
   }
 

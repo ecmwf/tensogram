@@ -24,6 +24,7 @@
 import { getWbg } from './init.js';
 import { InvalidArgumentError, rethrowTyped } from './errors.js';
 import { typedArrayFor } from './dtype.js';
+import { freeOnThrow } from './internal/wbgWrap.js';
 import type {
   DataObjectDescriptor,
   DecodedMaskedMessage,
@@ -91,7 +92,7 @@ export function decodeWithMasks(buf: Uint8Array, opts?: DecodeOptions): DecodedM
         opts?.nativeByteOrder ?? true,
       ) as unknown as WbgDecodedMaskedMessage,
   );
-  return wrapMaskedMessage(handle);
+  return freeOnThrow(handle, () => wrapMaskedMessage(handle));
 }
 
 // ── internals ──────────────────────────────────────────────────────────────

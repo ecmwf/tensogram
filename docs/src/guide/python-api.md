@@ -490,19 +490,29 @@ operation holds the encoder.
 
 ### Cancellation
 
-Cancelling an `await` stops the wait. It does not undo work that has started.
-Nothing deadlocks, and the file or encoder stays usable.
+Cancelling an `await` stops the wait. It may not stop the operation: one that
+is running goes on, and a write that waits for the encoder may still get its
+turn and complete, even after Python has cancelled it.
 
-| Cancelled | What is left |
-|---|---|
-| A read on `AsyncTensogramFile` | The file is unchanged. A decode already running on a worker thread finishes and its result is dropped. |
-| `write_object` (or another write) made while the encoder was free | The write completes: the object **is** in the message. |
-| A write still waiting for an earlier one | Nothing is written. |
-| `finish()` or `finish_backfilled()` made while the encoder was free | The encoder is finished and the message is lost. |
+You can rely on this:
 
-After a cancelled write, do not write the same object again without checking:
-once the next `await` on the encoder returns, `object_count()` says what is in
-the message.
+- Nothing deadlocks. Later calls on the same encoder or file work.
+- The message never holds part of an object.
+- A cancelled read on `AsyncTensogramFile` changes nothing. A decode that is
+  already running on a worker thread finishes, and its result is dropped.
+
+You cannot know this from the cancelled call:
+
+- **Whether a cancelled write is in the message.** This holds for
+  `write_object`, `write_object_pre_encoded` and `write_preceder`. Do not just
+  write it again: it could end up there twice. A preceder that was written
+  belongs to the next object. `object_count()` can still change while the
+  cancelled write has not ended. If the exact content matters, discard the
+  encoder and its output and start again; otherwise read the finished message
+  to see what it holds.
+- **Whether a cancelled `finish()` or `finish_backfilled()` ran.** Call it
+  again. It returns the message, or raises `RuntimeError` if the cancelled
+  call had already finished the encoder, and then the message is lost.
 
 ### Context manager and iteration
 

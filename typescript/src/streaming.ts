@@ -21,6 +21,7 @@
 import { getWbg } from './init.js';
 import { rethrowTyped, InvalidArgumentError } from './errors.js';
 import { typedArrayFor } from './dtype.js';
+import { freeOnThrow } from './internal/wbgWrap.js';
 import type {
   BaseEntry,
   DataObjectDescriptor,
@@ -86,20 +87,23 @@ export async function* decodeStream(
   const wbg = getWbg();
   const decoder = new wbg.StreamingDecoder() as unknown as WbgStreamingDecoder;
 
-  if (options.maxBufferBytes !== undefined) {
-    decoder.set_max_buffer(options.maxBufferBytes);
-  }
-
-  const reader = stream.getReader();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let lastReportedSkipCount = 0;
 
   // Cancel the reader if the external signal fires.
   const onAbort = (): void => {
-    reader.cancel(options.signal?.reason).catch(() => undefined);
+    reader?.cancel(options.signal?.reason).catch(() => undefined);
   };
-  options.signal?.addEventListener('abort', onAbort, { once: true });
 
+  // Everything that can throw is inside, so that the decoder is freed.
   try {
+    if (options.maxBufferBytes !== undefined) {
+      decoder.set_max_buffer(options.maxBufferBytes);
+    }
+    // Throws when the stream is already locked.
+    reader = stream.getReader();
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
     while (true) {
       options.signal?.throwIfAborted();
 
@@ -114,7 +118,7 @@ export async function* decodeStream(
       for (;;) {
         const handle = rethrowTyped(() => decoder.next_frame());
         if (handle === undefined) break;
-        yield buildFrame(handle);
+        yield freeOnThrow(handle, () => buildFrame(handle));
       }
     }
 
@@ -122,14 +126,14 @@ export async function* decodeStream(
     for (;;) {
       const handle = rethrowTyped(() => decoder.next_frame());
       if (handle === undefined) break;
-      yield buildFrame(handle);
+      yield freeOnThrow(handle, () => buildFrame(handle));
     }
 
     reportErrors(decoder, options.onError, lastReportedSkipCount);
   } finally {
     options.signal?.removeEventListener('abort', onAbort);
     try {
-      reader.releaseLock();
+      reader?.releaseLock();
     } catch {
       /* reader may already be in a locked-cancel state */
     }

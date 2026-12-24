@@ -47,7 +47,25 @@ const finalizationRegistry = new FinalizationRegistry<WbgDecodedMessage>((handle
 });
 
 /**
- * Wrap a wbg handle in the public DecodedMessage shape.
+ * Run `build`, which takes ownership of `handle` when it returns, and free
+ * the handle when it throws: the caller then gets nothing to `close()`.
+ */
+export function freeOnThrow<T>(handle: { free(): void }, build: () => T): T {
+  try {
+    return build();
+  } catch (err) {
+    try {
+      handle.free();
+    } catch {
+      // the error that stopped `build` is the one to report
+    }
+    throw err;
+  }
+}
+
+/**
+ * Wrap a wbg handle in the public DecodedMessage shape.  The result owns the
+ * handle; if wrapping throws, the handle is freed.
  *
  * `metadataOverride` lets callers (e.g. the lazy file backend's
  * `messageObject`) substitute the WASM handle's own metadata with the
@@ -61,6 +79,13 @@ const finalizationRegistry = new FinalizationRegistry<WbgDecodedMessage>((handle
 export function wrapWbgDecodedMessage(
   handle: WbgDecodedMessage,
   metadataOverride?: DecodedMessage['metadata'],
+): DecodedMessage {
+  return freeOnThrow(handle, () => buildMessage(handle, metadataOverride));
+}
+
+function buildMessage(
+  handle: WbgDecodedMessage,
+  metadataOverride: DecodedMessage['metadata'] | undefined,
 ): DecodedMessage {
   const metadata =
     metadataOverride ??
