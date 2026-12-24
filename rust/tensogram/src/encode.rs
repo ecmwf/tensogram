@@ -1000,11 +1000,13 @@ fn resolve_compression(
                 ))
             })?;
             let typesize = match (encoding, filter) {
+                // A constant field packs to 0 bits and an empty payload;
+                // blosc2 takes no element size below one byte.
                 (
                     EncodingType::SimplePacking(params)
                     | EncodingType::SimplePackingFloat32(params),
                     _,
-                ) => (params.bits_per_value as usize).div_ceil(8),
+                ) => (params.bits_per_value as usize).div_ceil(8).max(1),
                 (EncodingType::None, FilterType::Shuffle { .. }) => 1,
                 (EncodingType::None, FilterType::None) => dtype.byte_width(),
             };
@@ -1102,10 +1104,15 @@ fn resolve_compression(
 ///
 /// ZFP and SZ3 read their input as float64 numbers.  Any other dtype, and any
 /// encoding or filter that runs before them, would be stored as wrong values.
-/// Encoding, decoding (both through [`build_pipeline_config_with_backend`])
-/// and validation share this rule.
+/// For szip see [`unsupported_szip_input`].
+///
+/// Encoding (through [`build_pipeline_config_with_backend`]), decoding and
+/// validation (both through [`unreadable_codec_input`]) share this rule.
 pub(crate) fn unsupported_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<String> {
     let codec = desc.compression.as_str();
+    if codec == "szip" {
+        return unsupported_szip_input(desc, dtype);
+    }
     if !matches!(codec, "zfp" | "sz3") {
         return None;
     }
@@ -1123,6 +1130,85 @@ pub(crate) fn unsupported_codec_input(desc: &DataObjectDescriptor, dtype: Dtype)
          filter \"none\", got {given}: data stored this way cannot be read back correctly; \
          use zstd, lz4, blosc2, or szip after the shuffle filter instead"
     ))
+}
+
+/// Why szip cannot take the object `desc` describes, or `None` when it can.
+///
+/// szip reads every sample from a whole number of bytes, at most four.  A
+/// parameter that is missing or of the wrong type is left to the stage that
+/// reads it.
+fn unsupported_szip_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<String> {
+    let param = |key| {
+        get_u64_param(&desc.params, key)
+            .ok()
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    if let Some(reason) = param("szip_flags")
+        .and_then(pipeline::refused_szip_flags)
+        .or_else(|| param("szip_block_size").and_then(pipeline::refused_szip_block_size))
+    {
+        return Some(reason);
+    }
+    match (desc.encoding.as_str(), desc.filter.as_str()) {
+        ("simple_packing", _) => {
+            param("sp_bits_per_value").and_then(pipeline::refused_szip_packing_bits)
+        }
+        ("none", "none") => {
+            let bits = match dtype {
+                Dtype::Bitmask => 1,
+                _ => dtype.byte_width() * 8,
+            };
+            (!matches!(bits, 8 | 16 | 32)).then(|| {
+                format!(
+                    "compression \"szip\" cannot take {dtype} values of {bits} bits: it works \
+                     with samples of 8, 16, 24 or 32 bits only; use the shuffle filter before \
+                     szip, or compress with zstd, lz4 or blosc2 instead"
+                )
+            })
+        }
+        // The shuffle filter hands szip single bytes.
+        _ => None,
+    }
+}
+
+/// [`unsupported_codec_input`] for an object that already exists, saying what
+/// became of its values when an earlier version wrote it.
+pub(crate) fn unreadable_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<String> {
+    let reason = unsupported_codec_input(desc, dtype)?;
+    // Versions up to 0.24.0 wrote these bit counts without complaint.  They
+    // packed float64 only, so no float32 object comes from them.
+    let damaged = dtype == Dtype::Float64
+        && desc.compression == "szip"
+        && desc.encoding == "simple_packing"
+        && get_u64_param(&desc.params, "sp_bits_per_value")
+            .is_ok_and(|bits| (1..32).contains(&bits) && !bits.is_multiple_of(8));
+    if !damaged {
+        return Some(reason);
+    }
+    Some(format!(
+        "{reason}. The values of this object were damaged when it was written, in versions \
+         up to 0.24.0: they cannot be read back, and must be encoded again from the source"
+    ))
+}
+
+/// [`build_pipeline_config_with_backend`] for decoding an existing object.
+pub(crate) fn build_decode_pipeline_config(
+    desc: &DataObjectDescriptor,
+    num_values: usize,
+    dtype: Dtype,
+    compression_backend: pipeline::CompressionBackend,
+    intra_codec_threads: u32,
+) -> Result<PipelineConfig> {
+    if let Some(reason) = unreadable_codec_input(desc, dtype) {
+        return Err(TensogramError::Encoding(reason));
+    }
+    build_pipeline_config_with_backend(
+        desc,
+        num_values,
+        dtype,
+        compression_backend,
+        intra_codec_threads,
+    )
 }
 
 /// Build a pipeline config with an explicit compression backend override

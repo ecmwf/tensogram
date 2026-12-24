@@ -553,8 +553,10 @@ fn pack(
     // NaN / Inf scan.  When parallel, this is fused into the packing
     // loop below; sequential goes through the fast check so the
     // first-offender-index guarantee holds.
+    // With 0 bits there is no packing loop to fuse the check into.
     #[cfg(feature = "threads")]
-    let parallel = threads >= 2 && values.len() >= PARALLEL_MIN_VALUES;
+    let parallel =
+        threads >= 2 && values.len() >= PARALLEL_MIN_VALUES && params.bits_per_value != 0;
     #[cfg(not(feature = "threads"))]
     let parallel = false;
 
@@ -1158,6 +1160,18 @@ fn unpack_range(
     Ok(values)
 }
 
+/// The byte holding the bit at `bit_offset`.
+///
+/// Bit positions are kept in `u64`: on a 32-bit target they do not fit
+/// `usize` past 512 MiB of packed data, although the byte index does.
+#[inline]
+fn byte_of(bit_offset: u64) -> usize {
+    // Every caller has checked that its buffer holds the bits, so the
+    // conversion cannot fail; a position that did not fit would index out of
+    // bounds, never wrap round to another byte.
+    usize::try_from(bit_offset / 8).unwrap_or(usize::MAX)
+}
+
 /// Write `nbits` bits of `value` at `bit_offset` in `buf`, MSB-first.
 fn write_bits(buf: &mut [u8], bit_offset: u64, value: u64, nbits: u32) {
     if nbits == 0 {
@@ -1165,7 +1179,7 @@ fn write_bits(buf: &mut [u8], bit_offset: u64, value: u64, nbits: u32) {
     }
 
     if bit_offset.is_multiple_of(8) {
-        let idx = (bit_offset / 8) as usize;
+        let idx = byte_of(bit_offset);
         match nbits {
             8 => {
                 buf[idx] = value as u8;
@@ -1194,36 +1208,34 @@ fn write_bits(buf: &mut [u8], bit_offset: u64, value: u64, nbits: u32) {
     }
 
     let mut remaining = nbits;
-    let mut pos = bit_offset as usize;
+    let mut byte = byte_of(bit_offset);
+    let used = (bit_offset % 8) as u32;
     let mut val = value;
 
-    let first_avail = 8 - (pos % 8);
-    if remaining <= first_avail as u32 {
+    let first_avail = 8 - used;
+    if remaining <= first_avail {
         // Entire value fits in one byte
-        let byte_idx = pos / 8;
-        let shift = first_avail as u32 - remaining;
+        let shift = first_avail - remaining;
         let mask = ((1u64 << remaining) - 1) as u8;
-        buf[byte_idx] |= (val as u8 & mask) << shift;
+        buf[byte] |= (val as u8 & mask) << shift;
         return;
     }
 
     // Write partial first byte
-    if !pos.is_multiple_of(8) {
-        let bits_in_first = first_avail as u32;
-        let byte_idx = pos / 8;
-        let top_bits = (val >> (remaining - bits_in_first)) as u8;
-        let mask = (1u8 << bits_in_first) - 1;
-        buf[byte_idx] |= top_bits & mask;
-        remaining -= bits_in_first;
-        pos += bits_in_first as usize;
+    if used != 0 {
+        let top_bits = (val >> (remaining - first_avail)) as u8;
+        let mask = (1u8 << first_avail) - 1;
+        buf[byte] |= top_bits & mask;
+        remaining -= first_avail;
+        byte += 1;
         val &= (1u64 << remaining) - 1;
     }
 
     // Write full bytes
     while remaining >= 8 {
         remaining -= 8;
-        buf[pos / 8] = (val >> remaining) as u8;
-        pos += 8;
+        buf[byte] = (val >> remaining) as u8;
+        byte += 1;
         if remaining > 0 {
             val &= (1u64 << remaining) - 1;
         }
@@ -1232,7 +1244,7 @@ fn write_bits(buf: &mut [u8], bit_offset: u64, value: u64, nbits: u32) {
     // Write partial last byte
     if remaining > 0 {
         let shift = 8 - remaining;
-        buf[pos / 8] |= (val as u8) << shift;
+        buf[byte] |= (val as u8) << shift;
     }
 }
 
@@ -1242,40 +1254,38 @@ fn read_bits(buf: &[u8], bit_offset: u64, nbits: u32) -> u64 {
         return 0;
     }
     let mut remaining = nbits;
-    let mut pos = bit_offset as usize;
+    let mut byte = byte_of(bit_offset);
+    let used = (bit_offset % 8) as u32;
     let mut value: u64 = 0;
 
     // Bits available in the first byte
-    let first_avail = (8 - (pos % 8)) as u32;
+    let first_avail = 8 - used;
     if remaining <= first_avail {
         // Entire value in one byte
-        let byte_idx = pos / 8;
         let shift = first_avail - remaining;
         let mask = (1u64 << remaining) - 1;
-        return ((buf[byte_idx] >> shift) as u64) & mask;
+        return ((buf[byte] >> shift) as u64) & mask;
     }
 
     // Read partial first byte
-    if !pos.is_multiple_of(8) {
-        let bits_in_first = first_avail;
-        let byte_idx = pos / 8;
-        let mask = (1u8 << bits_in_first) - 1;
-        value = (buf[byte_idx] & mask) as u64;
-        remaining -= bits_in_first;
-        pos += bits_in_first as usize;
+    if used != 0 {
+        let mask = (1u8 << first_avail) - 1;
+        value = (buf[byte] & mask) as u64;
+        remaining -= first_avail;
+        byte += 1;
     }
 
     // Read full bytes
     while remaining >= 8 {
-        value = (value << 8) | buf[pos / 8] as u64;
+        value = (value << 8) | buf[byte] as u64;
         remaining -= 8;
-        pos += 8;
+        byte += 1;
     }
 
     // Read partial last byte
     if remaining > 0 {
         let shift = 8 - remaining;
-        value = (value << remaining) | ((buf[pos / 8] >> shift) as u64);
+        value = (value << remaining) | ((buf[byte] >> shift) as u64);
     }
 
     value

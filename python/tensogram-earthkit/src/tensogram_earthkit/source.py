@@ -8,9 +8,8 @@
 
 """earthkit-data source plugin — ``ekd.from_source("tensogram", …)``.
 
-The module exposes a ``source`` attribute at module scope, which is the
-hook earthkit-data's ``SourceLoader`` / ``EntryPointLoader`` grabs when
-it resolves ``earthkit.data.sources.tensogram``.
+The ``earthkit.data.sources.tensogram`` entry point names the module's
+``source`` attribute, the class earthkit-data instantiates.
 
 At its core the class is a :class:`FileSource` subclass that tells the
 earthkit-data reader machinery *which* reader callable to use, bypassing
@@ -128,5 +127,5 @@ class TensogramSource(FileSource):
             self._tmp_path = None
 
 
-# Module-level attribute that earthkit-data's SourceLoader picks up.
+# The attribute the entry point names.
 source = TensogramSource

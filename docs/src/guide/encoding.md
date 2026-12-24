@@ -165,6 +165,7 @@ Each descriptor independently specifies its own encoding, compression, dtype, an
 | `Encoding` | NaN or Inf when the library computes the simple_packing parameters, even with those options |
 | `Encoding` | simple_packing on a dtype other than `float64` |
 | `Encoding` | `sp_bits_per_value` above 64 (above `u32::MAX` it is a `Metadata` error) |
+| `Encoding` | A combination szip cannot take, such as simple_packing with other than 8, 16, 24 or 32 bits (see [What szip takes](../encodings/compression.md#what-szip-takes)) |
 | `Encoding` | Unknown encoding, filter or compression (or one not built in), or a compressor failure |
 | `Metadata` | Descriptor inconsistent with itself or with the data length |
 | `Metadata` | A required parameter is missing or has the wrong type |

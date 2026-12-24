@@ -28,11 +28,15 @@ everything else is skipped, so partial snippets never cause false failures):
 
 Rust blocks compile against the in-tree ``tensogram`` crate (path dependency)
 and are executed; Python blocks run under this interpreter (which must have the
-``tensogram`` binding importable — ``make doc-examples`` arranges that).
+``tensogram`` binding importable — ``make doc-examples`` arranges that).  A
+block whose optional package is not installed is skipped, among them the sister
+packages such as ``tensogram_earthkit``.  CI installs them all and passes
+``--no-skips``, so that every runnable block is run there.
 """
 
 from __future__ import annotations
 
+import argparse
 import ast
 import builtins
 import os
@@ -200,8 +204,10 @@ def _run(cmd: list[str], timeout: int) -> tuple[int, str]:
         return 124, f"timed out after {timeout}s"
 
 
-def run_python(blocks: list[Block]) -> list[tuple[Block, str]]:
+def run_python(blocks: list[Block]) -> tuple[list[tuple[Block, str]], list[tuple[Block, str]]]:
+    """Run each block; return the failures and those skipped for a missing package."""
     fails: list[tuple[Block, str]] = []
+    skips: list[tuple[Block, str]] = []
     with tempfile.TemporaryDirectory() as td:
         for i, b in enumerate(blocks):
             f = Path(td) / f"block_{i}.py"
@@ -213,15 +219,16 @@ def run_python(blocks: list[Block]) -> list[tuple[Block, str]]:
                 continue
             out = output.strip()
             # An optional doc dependency that isn't installed here is a skip,
-            # not a failure — keeps the gate robust as the docs grow. A broken
-            # `import tensogram` (or any logic error) still fails.
+            # not a failure — keeps the gate robust as the docs grow. A missing
+            # `tensogram` (or any logic error) still fails.
             mod = re.search(r"ModuleNotFoundError: No module named '([\w.]+)'", out)
-            if mod and not mod.group(1).startswith("tensogram"):
+            if mod and mod.group(1).split(".")[0] != "tensogram":
+                skips.append((b, out[-1500:]))
                 print(f"  skip  {tag}  (optional dep '{mod.group(1)}' absent)")
             else:
                 fails.append((b, out[-1500:]))
                 print(f"  FAIL  {tag}")
-    return fails
+    return fails, skips
 
 
 def run_rust(blocks: list[Block]) -> list[tuple[Block, str]]:
@@ -268,7 +275,15 @@ def run_rust(blocks: list[Block]) -> list[tuple[Block, str]]:
     return fails
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the runnable code examples in docs/src.")
+    parser.add_argument(
+        "--no-skips",
+        action="store_true",
+        help="fail if a runnable example is skipped because a package is missing",
+    )
+    args = parser.parse_args(argv)
+
     mds = sorted(DOCS_SRC.rglob("*.md"))
     all_blocks = [b for md in mds for b in iter_blocks(md)]
     rust = [b for b in all_blocks if b.lang == "rust" and is_runnable(b)]
@@ -279,16 +294,16 @@ def main() -> int:
     print(f"runnable: {len(rust)} Rust, {len(py)} Python (others skipped)\n")
 
     print("Python examples:")
-    py_fails = run_python(py) if py else []
+    py_fails, skips = run_python(py)
     print("\nRust examples:")
     rust_fails = run_rust(rust)
 
     fails = py_fails + rust_fails
+    ran = len(rust) + len(py) - len(skips)
     print("\n" + "=" * 60)
-    print(
-        f"ran {len(rust) + len(py)}, passed {len(rust) + len(py) - len(fails)}, "
-        f"failed {len(fails)}"
-    )
+    print(f"ran {ran}, passed {ran - len(fails)}, failed {len(fails)}, skipped {len(skips)}")
+    if args.no_skips:
+        fails += skips
     for b, log in fails:
         print(f"\n--- FAILED {b.path.relative_to(REPO_ROOT)}:{b.line} ---\n{log}")
     return 1 if fails else 0

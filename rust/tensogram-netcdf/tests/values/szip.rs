@@ -9,10 +9,10 @@
 //! `szip` takes samples of 32 bits at most: 8-byte variables that are not
 //! packed are shuffled before it.
 
-use crate::inputs::{NcFile, SPLITS, convert, messages, named, nc_file, objects_of};
+use crate::inputs::{NcFile, SPLITS, convert, messages, named, nc_file, objects_of, packing};
 use crate::packing::{assert_identical, assert_packed};
-use tensogram::{ValidateOptions, validate_message};
-use tensogram_netcdf::{ConvertOptions, DataPipeline};
+use tensogram::{Dtype, ValidateOptions, validate_message};
+use tensogram_netcdf::{ConvertOptions, DataPipeline, NetcdfError};
 
 const PACKED: &[&str] = &["t2m", "msl"];
 const EIGHT_BYTES: &[&str] = &["time", "lat", "lon", "msl", "count", "big", "reference"];
@@ -132,5 +132,68 @@ fn szip_keeps_the_filter_the_user_chose() {
     );
     for object in &objects {
         assert_eq!(object.desc.filter, "shuffle", "{}", object.name);
+    }
+}
+
+/// Float32 data along the record dimension, and nothing else.
+fn float32_file() -> NcFile {
+    nc_file(|f| {
+        f.add_unlimited_dimension("time").unwrap();
+        f.add_dimension("x", 8).unwrap();
+        let mut v = f.add_variable::<f32>("t2m", &["time", "x"]).unwrap();
+        let values: Vec<f32> = (0..16_u16).map(|i| 250.0 + f32::from(i) * 0.37).collect();
+        v.put_values(&values, (0..2, 0..8)).unwrap();
+    })
+}
+
+#[test]
+fn szip_refuses_other_bit_counts_before_anything_is_converted() {
+    for file in [mixed_types_file(), float32_file()] {
+        for split_by in SPLITS {
+            for (bits, filter) in [(12, "none"), (12, "shuffle"), (20, "none"), (40, "none")] {
+                let options = ConvertOptions {
+                    split_by: split_by.clone(),
+                    pipeline: DataPipeline {
+                        filter: filter.to_string(),
+                        compression: "szip".to_string(),
+                        ..packing(bits)
+                    },
+                    ..Default::default()
+                };
+                let what = format!("{split_by:?} split, {bits} bits, filter {filter}");
+                let Err(NetcdfError::InvalidData(message)) = messages(&file.path, &options) else {
+                    panic!("{what}: not refused as invalid settings");
+                };
+                for expected in [
+                    &format!("values of {bits} bits"),
+                    "8, 16, 24 or 32 bits",
+                    "zstd, lz4 or blosc2",
+                ] {
+                    assert!(message.contains(expected), "{what}: {message}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn szip_takes_float32_data_at_every_whole_byte_bit_count() {
+    for file in [mixed_types_file(), float32_file()] {
+        let plain = convert(&file.path, &ConvertOptions::default());
+        for bits in [8, 16, 24, 32] {
+            let options = ConvertOptions {
+                pipeline: DataPipeline {
+                    compression: "szip".to_string(),
+                    ..packing(bits)
+                },
+                ..Default::default()
+            };
+            let objects = convert(&file.path, &options);
+            let what = format!("{bits} bits");
+            let t2m = named(&objects, "t2m");
+            assert_eq!(t2m.desc.dtype, Dtype::Float32, "{what}");
+            assert_eq!(t2m.desc.compression, "szip", "{what}");
+            assert_packed(t2m, named(&plain, "t2m"), bits, &what);
+        }
     }
 }

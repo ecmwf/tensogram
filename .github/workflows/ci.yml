@@ -288,11 +288,11 @@ jobs:
           . .venv/bin/activate
           uv pip install maturin numpy
           cd python/bindings && maturin develop && cd ../..
-          # Optional deps used by some doc examples (xarray / zarr / dask);
-          # blocks needing an absent optional dep are skipped, not failed.
+          # Every optional package that a runnable example needs.
           uv pip install -e "python/tensogram-xarray/[dask]"
           uv pip install -e python/tensogram-zarr/
-          python scripts/test_doc_examples.py
+          uv pip install -e python/tensogram-earthkit/
+          python scripts/test_doc_examples.py --no-skips
 
       - name: sccache stats
         if: always() && env.RUSTC_WRAPPER != ''

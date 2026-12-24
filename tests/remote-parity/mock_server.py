@@ -35,6 +35,7 @@ log to extract request counters.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import pathlib
 import re
@@ -64,6 +65,12 @@ class RequestRecord(NamedTuple):
     response_bytes: int
 
 
+class _Answer(NamedTuple):
+    status: int
+    headers: tuple[tuple[str, str], ...]
+    body: bytes = b""
+
+
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: object) -> None:
         pass
@@ -91,90 +98,82 @@ class _Handler(BaseHTTPRequestHandler):
         self._serve(method="GET")
 
     def _serve(self, *, method: str) -> None:
+        arrival = self.server_state.next_arrival()
         parsed_path = urlsplit(self.path).path
         range_header = self.headers.get("Range")
         match = _RUN_ID_RE.match(parsed_path)
-        run_id = match.group("run_id") if match else None
-        status = 0
-        response_bytes = 0
+        answer = self._answer(method, match, range_header)
 
-        # try/finally so the request is always logged — even if the
-        # client closes the socket mid-write and `wfile.write()` raises
-        # BrokenPipeError. Otherwise the harness loses evidence of a
-        # request that actually reached the server.
-        try:
-            if not match:
-                status = 404
-                self._send_empty(status)
-                return
-
-            fixture_path = self.server_state.fixtures_dir / match.group("rest")
-            if not self._fixture_is_safe(fixture_path):
-                status = 404
-                self._send_empty(status)
-                return
-
-            try:
-                data = fixture_path.read_bytes()
-            except OSError:
-                # FileNotFoundError, IsADirectoryError, PermissionError,
-                # ENAMETOOLONG, ELOOP — anything that prevents reading
-                # the fixture is a clean 404 from the harness's point
-                # of view. Letting it bubble would skip the response
-                # send and leave the request logged with status=0.
-                status = 404
-                self._send_empty(status)
-                return
-
-            total = len(data)
-
-            if method == "HEAD":
-                status = 200
-                self.send_response(status)
-                self.send_header("Content-Length", str(total))
-                self.send_header("Accept-Ranges", "bytes")
-                self.end_headers()
-                return
-
-            if range_header is None:
-                status = 200
-                self.send_response(status)
-                self.send_header("Content-Length", str(total))
-                self.send_header("Accept-Ranges", "bytes")
-                self.end_headers()
-                # Set BEFORE the write so a mid-stream BrokenPipe still
-                # records the intended response size in the finally log.
-                response_bytes = total
-                self.wfile.write(data)
-                return
-
-            parsed_range = self._parse_range(range_header, total)
-            if parsed_range is None:
-                status = 416
-                self.send_response(status)
-                self.send_header("Content-Range", f"bytes */{total}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-
-            start, end_exclusive = parsed_range
-            chunk = data[start:end_exclusive]
-            status = 206
-            self.send_response(status)
-            self.send_header("Content-Range", f"bytes {start}-{end_exclusive - 1}/{total}")
-            self.send_header("Content-Length", str(len(chunk)))
-            self.end_headers()
-            response_bytes = len(chunk)
-            self.wfile.write(chunk)
-        finally:
-            self._record(
-                method,
-                parsed_path,
-                status,
-                response_bytes,
-                run_id=run_id,
+        # Log before the first byte goes out. A client sends its next request
+        # as soon as it has an answer, on a new connection and so on another
+        # thread: an entry written after the answer can come after that next
+        # request's entry. It also keeps the evidence of a request whose client
+        # closes the connection before the answer is written.
+        self.server_state.append(
+            match.group("run_id") if match else None,
+            arrival,
+            RequestRecord(
+                method=method,
+                path=parsed_path,
                 range_header=range_header,
+                status=answer.status,
+                response_bytes=len(answer.body),
+            ),
+        )
+
+        self.send_response(answer.status)
+        for name, value in answer.headers:
+            self.send_header(name, value)
+        self.end_headers()
+        if answer.body:
+            self.wfile.write(answer.body)
+
+    def _answer(
+        self, method: str, match: re.Match[str] | None, range_header: str | None
+    ) -> _Answer:
+        """Decide the whole answer to a HEAD or GET without sending any of it."""
+        not_found = _Answer(404, (("Content-Length", "0"),))
+        if not match:
+            return not_found
+
+        fixture_path = self.server_state.fixtures_dir / match.group("rest")
+        if not self._fixture_is_safe(fixture_path):
+            return not_found
+
+        try:
+            data = fixture_path.read_bytes()
+        except OSError:
+            # FileNotFoundError, IsADirectoryError, PermissionError,
+            # ENAMETOOLONG, ELOOP — anything that prevents reading
+            # the fixture is a clean 404 from the harness's point
+            # of view.
+            return not_found
+
+        total = len(data)
+        whole_file = (("Content-Length", str(total)), ("Accept-Ranges", "bytes"))
+
+        if method == "HEAD":
+            return _Answer(200, whole_file)
+
+        if range_header is None:
+            return _Answer(200, whole_file, data)
+
+        parsed_range = self._parse_range(range_header, total)
+        if parsed_range is None:
+            return _Answer(
+                416, (("Content-Range", f"bytes */{total}"), ("Content-Length", "0"))
             )
+
+        start, end_exclusive = parsed_range
+        chunk = data[start:end_exclusive]
+        return _Answer(
+            206,
+            (
+                ("Content-Range", f"bytes {start}-{end_exclusive - 1}/{total}"),
+                ("Content-Length", str(len(chunk))),
+            ),
+            chunk,
+        )
 
     def _send_log(self, run_id: str) -> None:
         records = self.server_state.snapshot(run_id)
@@ -238,45 +237,33 @@ class _Handler(BaseHTTPRequestHandler):
             return None
         return start, min(end_inclusive + 1, total)
 
-    def _record(
-        self,
-        method: str,
-        path: str,
-        status: int,
-        response_bytes: int,
-        *,
-        run_id: str | None = None,
-        range_header: str | None = None,
-    ) -> None:
-        self.server_state.append(
-            run_id,
-            RequestRecord(
-                method=method,
-                path=path,
-                range_header=range_header,
-                status=status,
-                response_bytes=response_bytes,
-            ),
-        )
-
 
 class _ServerState:
-    def __init__(self, fixtures_dir: pathlib.Path, *, log_requests: bool = True) -> None:
+    def __init__(
+        self, fixtures_dir: pathlib.Path, *, log_requests: bool = True
+    ) -> None:
         self.fixtures_dir = fixtures_dir
         self._log_requests = log_requests
         self._lock = threading.Lock()
-        self._log: dict[str, list[RequestRecord]] = {}
+        self._arrivals = itertools.count()
+        self._log: dict[str, list[tuple[int, RequestRecord]]] = {}
 
-    def append(self, run_id: str | None, record: RequestRecord) -> None:
+    def next_arrival(self) -> int:
+        """Number a request as it arrives; the log is listed in this order."""
+        with self._lock:
+            return next(self._arrivals)
+
+    def append(self, run_id: str | None, arrival: int, record: RequestRecord) -> None:
         if not self._log_requests:
             return
         key = run_id or "__untagged__"
         with self._lock:
-            self._log.setdefault(key, []).append(record)
+            self._log.setdefault(key, []).append((arrival, record))
 
     def snapshot(self, run_id: str) -> list[RequestRecord]:
         with self._lock:
-            return list(self._log.get(run_id, []))
+            entries = sorted(self._log.get(run_id, []), key=lambda entry: entry[0])
+        return [record for _arrival, record in entries]
 
     def reset(self) -> None:
         with self._lock:

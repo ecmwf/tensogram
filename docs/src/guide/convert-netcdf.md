@@ -62,7 +62,7 @@ tensogram convert-netcdf input.nc | tensogram info /dev/stdin
 | `--split-by MODE` | `file` | Grouping mode: `file`, `variable`, or `record`. See [Splitting modes](#splitting-modes). |
 | `--cf` | off | Extract the CF attribute allow-list into `base[i]["cf"]`. See [CF metadata mapping](reference/netcdf-cf-mapping.md). |
 | `--encoding ENC` | `none` | `none` or `simple_packing`. |
-| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64). Any other value is an error. |
+| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64); any other value is an error. With `--compression szip`: 8, 16, 24 or 32 only. |
 | `--filter FILTER` | `none` | `none` or `shuffle`. |
 | `--compression CODEC` | `none` | `none`, `zstd`, `lz4`, `blosc2`, or `szip`. |
 | `--compression-level N` | codec default | Level for `zstd` (1–22) and `blosc2` (0–9). |
@@ -268,13 +268,13 @@ wire format. They use the same names and semantics as `convert-grib`:
 | Compression | `--compression zstd --compression-level 3` | `zstd_level` defaults to 3. |
 | Compression | `--compression lz4` | No params. |
 | Compression | `--compression blosc2 --compression-level 9` | Uses `blosc2_codec=lz4` by default. |
-| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. See [`szip` and 8-byte variables](#szip-and-8-byte-variables). |
+| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. With `--encoding simple_packing`, only 8, 16 (the default), 24 or 32 bits: any other bit count is refused and nothing is written. See [`szip` and 8-byte variables](#szip-and-8-byte-variables). |
 
 The filter and the compression apply to every variable.
 
 With `simple_packing`, the settings are checked before the variables. A number
 of bits outside 1 to 64, or settings that the encoder refuses (such as `szip`
-with more than 32 bits), are an error even if no variable would be packed.
+with 12 bits), are an error even if no variable would be packed.
 
 ### Which variables are packed
 
@@ -366,7 +366,7 @@ records concerned are stored unpacked.
 
 ### `szip` and 8-byte variables
 
-`szip` takes at most 32 bits per value. If you ask for `--compression szip`
+`szip` takes samples of at most 32 bits, in whole bytes. If you ask for `--compression szip`
 without a filter, the importer uses the `shuffle` filter for every `double`,
 `int64` or `uint64` variable that is not packed, such as a time coordinate.
 `shuffle` is lossless. There is no warning; the object's `filter` says

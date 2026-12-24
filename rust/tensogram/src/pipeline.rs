@@ -52,6 +52,7 @@ use ciborium::Value as CborValue;
 use tensogram_encodings::simple_packing;
 
 use crate::Dtype;
+use crate::encode::unsupported_codec_input;
 use crate::types::DataObjectDescriptor;
 
 /// Default bit count for `simple_packing` when the caller did not
@@ -133,6 +134,8 @@ pub enum PackingValues<'a> {
 ///   `None`.
 /// - `simple_packing::compute_params` rejects the input (NaN, Inf,
 ///   `bits_per_value > 64`, or a range of values that no scale factor fits).
+/// - The compression cannot take the object: `szip` works with samples of
+///   8, 16, 24 or 32 bits only.
 ///
 /// Strict-input contract: this helper does not silently downgrade, which
 /// would hide data-quality and configuration mistakes from callers.
@@ -293,6 +296,12 @@ fn apply_stages(
                 "unknown compression '{other}'; expected one of: none, zstd, lz4, blosc2, szip"
             ));
         }
+    }
+
+    // Refuse here what encoding would refuse, so that a converter stops
+    // before it has written anything.
+    if let Some(reason) = unsupported_codec_input(desc, desc.dtype) {
+        return Err(format!("{var_label}: {reason}"));
     }
 
     Ok(())
@@ -717,7 +726,9 @@ mod tests {
 
     #[test]
     fn szip_sets_defaults() {
+        // szip takes no float64 values as they are.
         let mut desc = mk_desc();
+        desc.dtype = Dtype::Float32;
         let p = DataPipeline {
             compression: "szip".to_string(),
             ..Default::default()
