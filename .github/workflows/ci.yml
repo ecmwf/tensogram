@@ -560,7 +560,7 @@ jobs:
       - name: Run the examples that need no input
         run: |
           for e in 10_doctor 17_masks_scan_validate 25_async_decode_object_range 26_frame_walker; do
-            (cd "$TMPDIR" && "$GITHUB_WORKSPACE/build/examples_build/$e")
+            (cd "$TMPDIR" && "$GITHUB_WORKSPACE/build/bin/$e")
           done
 
       - name: Build and test with remote access

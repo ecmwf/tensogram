@@ -12,6 +12,7 @@ that reads an object or a range of it."""
 from __future__ import annotations
 
 import asyncio
+import inspect
 
 import numpy as np
 import pytest
@@ -178,8 +179,13 @@ def test_the_file_classes_take_the_same_arguments():
 
     sync, asynchronous = tensogram.TensogramFile, tensogram.AsyncTensogramFile
     for name in methods(sync) & methods(asynchronous):
-        expected = getattr(sync, name).__text_signature__
-        assert getattr(asynchronous, name).__text_signature__ == expected, name
+        # The same options and defaults.  The order may differ, because each
+        # class keeps the order it has had for positional calls.
+        expected = dict(inspect.signature(getattr(sync, name)).parameters)
+        found = dict(inspect.signature(getattr(asynchronous, name)).parameters)
+        assert {k: v.default for k, v in found.items()} == {
+            k: v.default for k, v in expected.items()
+        }, name
 
     # The Rust core has no asynchronous form of append, create and open_mmap.
     # It has one of message_layouts, which is a gap listed in plans/TODO.md.
@@ -191,3 +197,18 @@ def test_the_file_classes_take_the_same_arguments():
         "open_mmap",
     }
     assert methods(asynchronous) - methods(sync) == {"prefetch_layouts"}
+
+
+def test_the_fourth_position_of_the_async_read_is_still_verify_hash(tmp_path) -> None:
+    path = tmp_path / "unhashed.tgm"
+    descriptor = {"type": "ntensor", "shape": [2], "dtype": "float32"}
+    path.write_bytes(
+        tensogram.encode({"base": [{}]}, [(descriptor, np.ones(2, dtype=np.float32))], hash=None)
+    )
+
+    async def read() -> None:
+        file = await tensogram.AsyncTensogramFile.open(str(path))
+        await file.decode_message(0, True, 0, True)
+
+    with pytest.raises(tensogram.MissingHashError):
+        asyncio.run(read())
