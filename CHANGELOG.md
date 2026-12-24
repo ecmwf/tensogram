@@ -32,6 +32,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   transferred twice: the unused answer is cancelled. An open that was aborted
   during `HEAD` no longer goes on to the complete download.
 
+### Fixed — building with Rust 1.100 and later
+
+- The crates build with Rust 1.100 and later again. From crates.io, 0.19.0 to
+  0.24.0 do not: with the feature `szip` (on by default), the build script of
+  `tensogram-encodings` stops with "could not find `libaec.h`". With those
+  versions, either use Rust 1.99 or earlier, or, if you depend on `tensogram`
+  or `tensogram-encodings` directly, turn `szip` off: set
+  `default-features = false` and choose `szip-pure` and the other features you
+  need. `tensogram-cli` (also with `cargo install`) and `tensogram-ffi` always
+  turn `szip` on.
+- The oldest supported Rust is 1.88. The crates declared 1.87, which could not
+  compile `tensogram`.
+
 ### Changed — tensogram
 
 - `TensogramFile::decode_descriptors` on a local file reads only the
@@ -118,6 +131,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   At close zoom, so could two nearby windows.
 - A time series that is no longer wanted now stops decoding its remaining
   steps.
+- Selecting another level of a packed field could keep showing the previous
+  level.
+- A field, slice or file that took long to decode or open could replace what was
+  selected or opened after it, or show its error there.
+- The previous file stays usable while the next one opens, and also when that
+  open fails. Until now it looked open but every selection failed.
+- Playback does not move on while a step is still being decoded. It does not
+  wait for the map to draw it.
+- A step clicked under a level now selects that level too, so the highlight,
+  the point inspector and playback follow the map.
+- The animation controls show the step of the field that is selected, also when
+  it was selected in the sidebar.
+- A packed field without level names showed level 0 for every numbered level.
+- A file that is not a Tensogram file, or whose first field cannot be read, now
+  shows an error and leaves the open file as it was. Until now it emptied the
+  view.
+- The point inspector on the flat map could stop the viewer in an endless
+  update loop.
+- The cache of decoded fields holds 32 at most. Fields picked by hand were
+  added to it without a limit.
 
 ### Added — structural introspection of a message in every binding
 

@@ -16,6 +16,7 @@
         rust-check rust-build rust-test rust-lint rust-fmt rust-clippy \
         python-build python-dist python-dist-extras python-test python-lint python-fmt \
         earthkit-install earthkit-test earthkit-lint \
+        anemoi-install anemoi-test \
         cpp-build cpp-test \
         fortran-build fortran-test fortran-fpm-test fortran-f2008-check \
         cargo-c-build cargo-c-install cargo-c-test \
@@ -103,8 +104,8 @@ python-build: ## Build Python bindings via maturin (dev install into .venv)
 	# runs, cargo/maturin can leave a 0-byte, hardlinked libtensogram.so in
 	# target/ while cargo's fingerprint still reads "fresh", so cargo never
 	# relinks and the next develop aborts with "Object is too small".
-	# Removing the artifacts makes cargo relink a valid, unshared library.
-	rm -f python/bindings/target/release/libtensogram.so python/bindings/target/release/deps/libtensogram*.so
+	# Cleaning this one package makes cargo relink a valid, unshared library.
+	cargo clean --release --manifest-path python/bindings/Cargo.toml -p tensogram-python
 	rm -rf python/bindings/target/maturin
 	cd python/bindings && $(MATURIN) develop --release --uv
 	uv pip install ./python/tensogram-xarray
@@ -132,7 +133,8 @@ python-test: python-build ## Run all Python tests
 
 # The image scan's scripts and their tests, under scripts/.
 SCAN_PY = scripts/check_scan_exceptions.py scripts/scan_images.py scripts/tests/
-PY_LINT_PATHS = python/tests/ python/tensogram-xarray/ python/tensogram-zarr/ $(SCAN_PY)
+PY_LINT_PATHS = python/tests/ python/tensogram-xarray/ python/tensogram-zarr/ \
+	python/tensogram-anemoi/ $(SCAN_PY)
 
 python-lint: ## Run ruff check on Python code
 	$(RUFF) check --config $(RUFF_CFG) $(PY_LINT_PATHS)
@@ -154,6 +156,20 @@ earthkit-test: earthkit-install ## Run tensogram-earthkit tests
 earthkit-lint: ## Run ruff on the tensogram-earthkit package
 	$(RUFF) check python/tensogram-earthkit/
 	$(RUFF) format --check python/tensogram-earthkit/
+
+# ── anemoi-inference plugin ──────────────────────────────────────────────
+
+# anemoi-inference needs torch.  `--torch-backend=cpu` takes it from
+# https://download.pytorch.org/whl/cpu; the Linux wheel on PyPI would bring
+# several GB of CUDA packages.  The anemoi-inference range is the plugin's own
+# (python/tensogram-anemoi/pyproject.toml).  tensogram-xarray is installed for
+# the tests that open what the plugin writes.
+anemoi-install: ## Install the anemoi-inference plugin (editable, with dev extras, CPU torch)
+	if [ ! -d .venv ] ; then uv venv ; fi
+	uv pip install --torch-backend=cpu -e python/tensogram-xarray/ -e "python/tensogram-anemoi/[dev]"
+
+anemoi-test: anemoi-install ## Run tensogram-anemoi tests
+	$(PYTHON) -m pytest python/tensogram-anemoi/tests/ -v
 
 # ── C++ ───────────────────────────────────────────────────────────────────
 

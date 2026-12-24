@@ -19,7 +19,7 @@ function levelUnit(levtype: string): string {
 // ── Component ───────────────────────────────────────────────────────
 
 export function FieldSelector() {
-  const { fileIndex, selectedObject, coordinates, selectField, fetchSlice } = useAppStore();
+  const { fileIndex, selectedObject, coordinates, selectField } = useAppStore();
   const selectedLevel = useAppStore((s) => s.selectedLevel);
   const setSelectedLevel = useAppStore((s) => s.setSelectedLevel);
   const [filter, setFilter] = useState('');
@@ -75,7 +75,9 @@ export function FieldSelector() {
     setExpandedLevel(expandedLevel === level ? null : level);
   };
 
-  const handleClickStep = (_group: ParamGroup, entry: ParamEntry) => {
+  /** A step selects the level it is listed under, or none for a surface field. */
+  const handleClickStep = (entry: ParamEntry, level: number | null) => {
+    setSelectedLevel(level);
     selectField(entry.variable.msgIndex, entry.variable.objIndex);
   };
 
@@ -88,15 +90,7 @@ export function FieldSelector() {
     } else {
       // No levels -- select first step
       const entry = group.entries[0];
-      if (entry) selectField(entry.variable.msgIndex, entry.variable.objIndex);
-    }
-  };
-
-  /** Handle changing the level for packed-levels data via fetchSlice. */
-  const handleLevelSlice = (group: ParamGroup, level: number) => {
-    if (group.levelStrategy.kind === 'packed') {
-      const idx = group.levelStrategy.levels.indexOf(level);
-      if (idx >= 0) fetchSlice(group.levelStrategy.dim, idx);
+      if (entry) handleClickStep(entry, null);
     }
   };
 
@@ -190,10 +184,7 @@ export function FieldSelector() {
                             <button
                               key={`${v.msgIndex}-${v.objIndex}`}
                               className={`field-row field-row-nested ${isSelected ? 'field-row-selected' : ''}`}
-                              onClick={() => {
-                                handleClickStep(group, { step, marsLevel: lvl, variable: v });
-                                handleLevelSlice(group, lvl);
-                              }}
+                              onClick={() => handleClickStep({ step, marsLevel: lvl, variable: v }, lvl)}
                             >
                               <span className="field-row-name">T+{step}h</span>
                               <span className="field-row-meta">
@@ -220,7 +211,7 @@ export function FieldSelector() {
                       <button
                         key={`${v.msgIndex}-${v.objIndex}`}
                         className={`field-row ${isSelected ? 'field-row-selected' : ''}`}
-                        onClick={() => handleClickStep(group, { step, marsLevel: null, variable: v })}
+                        onClick={() => handleClickStep({ step, marsLevel: null, variable: v }, null)}
                       >
                         <span className="field-row-name">T+{step}h</span>
                         <span className="field-row-meta">

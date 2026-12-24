@@ -5,7 +5,7 @@ import {
   ImageryLayer,
   UrlTemplateImageryProvider,
   SingleTileImageryProvider,
-  GeoJsonDataSource,
+  type GeoJsonDataSource,
   Rectangle,
   Color,
   Cartesian2,
@@ -29,6 +29,7 @@ function markerPixelSize(gridSpacing: number | null | undefined): number {
   const s = gridSpacing ?? 2;
   return Math.min(Math.max(s * 4, 8), 28);
 }
+import { addLines } from './vectorLines';
 import 'cesium/Build/Cesium/Widgets/widgets.css';
 import './CesiumView.css';
 import type { FieldImage, ViewBounds } from './FieldOverlay';
@@ -165,27 +166,14 @@ export function CesiumView({
 
     // Borders and coastlines as ground-clamped GeoJSON polylines. They sit
     // in `dataSources`, which Cesium renders above all imagery layers.
-    GeoJsonDataSource.load(COASTLINES_URL, {
-      stroke: Color.WHITE.withAlpha(0.55),
-      strokeWidth: 1,
-      clampToGround: true,
-    }).then((ds) => {
-      coastlinesDsRef.current = ds;
-      ds.show = showLinesRef.current;
-      viewer.dataSources.add(ds);
-      viewer.scene.requestRender();
-    }).catch(() => { /* network error — degrade silently */ });
-
-    GeoJsonDataSource.load(BORDERS_URL, {
-      stroke: Color.WHITE.withAlpha(0.55),
-      strokeWidth: 1,
-      clampToGround: true,
-    }).then((ds) => {
-      bordersDsRef.current = ds;
-      ds.show = showLinesRef.current;
-      viewer.dataSources.add(ds);
-      viewer.scene.requestRender();
-    }).catch(() => { /* network error — degrade silently */ });
+    void addLines(viewer, COASTLINES_URL, (lines) => {
+      coastlinesDsRef.current = lines;
+      lines.show = showLinesRef.current;
+    });
+    void addLines(viewer, BORDERS_URL, (lines) => {
+      bordersDsRef.current = lines;
+      lines.show = showLinesRef.current;
+    });
 
     // Handle selected point marker position on globe
     const updateSelectedPointScreen = () => {
