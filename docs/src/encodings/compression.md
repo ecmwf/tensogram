@@ -7,7 +7,7 @@ Compression is the third stage of the encoding pipeline. It reduces the total by
 | Compressor | Type | Random Access | Notes |
 |---|---|---|---|
 | `none` | Pass-through | Yes (trivial) | No compression |
-| `szip` | Lossless | Yes (RSI blocks) | CCSDS 121.0-B-3 via libaec. Best for integer/packed data |
+| `szip` | Lossless | Yes (RSI blocks) | CCSDS 121.0-B-3 via libaec. Best for integer/packed data; takes samples of 8, 16, 24 or 32 bits only |
 | `zstd` | Lossless | No | Zstandard. Excellent ratio/speed tradeoff |
 | `lz4` | Lossless | No | Fastest decompression. Good for real-time pipelines |
 | `blosc2` | Lossless | Yes (chunks) | Multi-codec meta-compressor with chunk-level access |
@@ -53,6 +53,46 @@ Szip implements CCSDS 121.0-B-3, a lossless compressor designed for scientific d
 > - `simple_packing` → `szip` (lossy quantization to integers, then compress)
 > - `shuffle` → `szip` (byte rearrangement, then compress as uint8)
 
+#### What szip takes
+
+szip reads every sample from a whole number of bytes, at most four:
+
+| Input to szip | Accepted |
+|---|---|
+| `simple_packing` | `sp_bits_per_value` of 8, 16, 24 or 32 |
+| Unencoded, unfiltered elements | 1, 2 or 4 bytes each (`int8` to `float32`) |
+| Unencoded, unfiltered `float64`, `int64`, `uint64`, complex, `bitmask` | No |
+| Any dtype after the `shuffle` filter | Yes (szip sees single bytes) |
+
+Some parameters are refused too:
+
+- `szip_flags` must not contain `AEC_PAD_RSI` (32), because the values would
+  come back wrong, nor `AEC_RESTRICTED` (16), which is for samples of up to 4
+  bits. A flag libaec does not define, such as 128, has no effect.
+- `szip_block_size` is at most 64.
+
+Everything else is refused, with an error that says what to use instead:
+another bit count, or `zstd`, `lz4` or `blosc2`.
+
+- `encode`, `encode_pre_encoded`, the streaming encoders and the GRIB and
+  NetCDF converters write nothing.
+- Decoding such an object returns an error. Its descriptor can still be read.
+- `validate` reports it as `unsupported_codec_input` at the metadata level.
+
+> **Files written by versions up to 0.24.0.** Those versions accepted
+> `simple_packing` with szip at other bit counts, such as 10 or 12, and stored
+> **wrong values** without an error. The values in such files cannot be
+> recovered. Encode them again from the source. Files with 8, 16, 24 or 32 bits
+> written through libaec (the default on native builds) are correct.
+>
+> The pure-Rust `szip-pure` writer (WebAssembly, or
+> `TENSOGRAM_COMPRESSION_BACKEND=pure`) of those versions also stored wrong
+> values for some 32-bit data, both packed and unencoded, which cannot be
+> detected from the file. Check such files against their source. Their reader
+> could also return wrong values for some single-byte samples written by
+> libaec, and for signed 32-bit samples; those files are intact and read
+> correctly now.
+
 ### Zstd (Zstandard)
 
 General-purpose lossless compression with excellent ratio/speed tradeoff. Widely used and well-optimized.
@@ -85,6 +125,34 @@ A meta-compressor that splits data into independently-compressed chunks, then st
 
 ## Lossy Compressors
 
+ZFP and SZ3 work on numbers, not on bytes. They accept **`float64` only**, with
+`encoding: "none"` and `filter: "none"`. Anything else would be stored as wrong
+values, so it is refused:
+
+- `encode`, `encode_pre_encoded` and the streaming encoders return an encoding
+  error and write nothing for that object.
+- Decoding a message whose descriptor has such a combination returns an error.
+  Its descriptor can still be read.
+- `validate` reports it as `unsupported_codec_input` at the metadata level.
+
+For `float32` and other types use `zstd`, `lz4`, `blosc2`, or `szip` after the
+`shuffle` filter. To use ZFP or SZ3 on `float32` data, convert it to `float64`
+yourself first; the library never converts it for you.
+
+Both codecs read the descriptor's `byte_order`:
+
+- **Encoding**: the input is read as `float64` elements in `byte_order`,
+  which must be the order of the bytes you pass in.
+- **Decoding**: values come back in the machine's native byte order, or in
+  `byte_order` when `native_byte_order` is off. This also holds for
+  `decode_range`.
+- **Payload**: the compressed stream does not record the input order. The
+  same values given as big-endian and as little-endian input produce the same
+  payload.
+
+Lossless compressors return the bytes they were given, so byte order does not
+change what they store.
+
 ### ZFP
 
 Purpose-built compression for floating-point arrays. ZFP compresses data in blocks of 4 elements (1D) and supports three modes:
@@ -104,7 +172,7 @@ Purpose-built compression for floating-point arrays. ZFP compresses data in bloc
 | `zfp_precision` | uint | Bit planes to keep (only for `fixed_precision`) |
 | `zfp_tolerance` | float | Max absolute error (only for `fixed_accuracy`) |
 
-> **Important**: ZFP operates directly on floating-point data. Use `encoding: "none"` and `filter: "none"` — ZFP replaces both encoding and compression.
+> **Important**: ZFP operates directly on `float64` values. Use `encoding: "none"` and `filter: "none"` — ZFP replaces both encoding and compression.
 
 ### SZ3
 
@@ -122,7 +190,7 @@ Error bound modes:
 
 No random access — `decode_range` is not supported with SZ3.
 
-> **Important**: Like ZFP, SZ3 operates on floating-point data. Use `encoding: "none"` and `filter: "none"`.
+> **Important**: Like ZFP, SZ3 operates on `float64` values. Use `encoding: "none"` and `filter: "none"`.
 
 ## Choosing a Compressor
 
@@ -130,7 +198,7 @@ No random access — `decode_range` is not supported with SZ3.
 flowchart TD
     A{"Data type?"}
     A -->|"Integer / packed"| B{"Need random access?"}
-    A -->|"Float, lossy OK"| C{"Need random access?"}
+    A -->|"float64, lossy OK"| C{"Need random access?"}
     A -->|"Float, lossless"| D{"Speed priority?"}
 
     B -->|Yes| E["szip"]
@@ -154,12 +222,12 @@ flowchart TD
 
 | Use case | Recommended | Why |
 |---|---|---|
-| Quantised floats with partial-access support | `simple_packing` + `szip` | RSI-block random access; interoperable with GRIB 2 CCSDS packing |
+| Quantised floats with partial-access support | `simple_packing` (8, 16, 24 or 32 bits) + `szip` | RSI-block random access; interoperable with GRIB 2 CCSDS packing |
 | Real-time streaming | `lz4` | Fastest decompression, low latency |
 | Archival storage | `zstd` (level 9-15) | Best lossless ratio |
 | ML model weights | `blosc2` | Chunk random access, good for large tensors |
-| Float fields, lossy OK | `zfp` (fixed_rate) | Best lossy ratio with random access |
-| Error-bounded science | `sz3` (abs) | Guaranteed error bounds per element |
+| `float64` fields, lossy OK | `zfp` (fixed_rate) | Best lossy ratio with random access |
+| Error-bounded science (`float64`) | `sz3` (abs) | Guaranteed error bounds per element |
 | Exact integers | `none` or `lz4` | No information loss |
 
 ## Invalid Combinations
@@ -168,6 +236,9 @@ Some pipeline combinations are rejected at configuration time:
 
 | Combination | Rejected? | Reason |
 |---|---|---|
+| `szip` + `simple_packing` at other than 8, 16, 24 or 32 bits | Yes | szip reads whole bytes |
+| `szip` + unencoded 8- or 16-byte elements, or `bitmask`, without `shuffle` | Yes | szip samples are 1 to 4 bytes |
+| `zfp`/`sz3` + a dtype other than `float64` | Yes | Both read their input as `float64` values |
 | `zfp` + `shuffle` | Yes | ZFP operates on typed floats; shuffle rearranges bytes |
 | `zfp` + `simple_packing` | Yes | ZFP IS the encoding for floats |
 | `sz3` + `shuffle` | Yes | SZ3 operates on typed data |

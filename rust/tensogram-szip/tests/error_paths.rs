@@ -250,11 +250,24 @@ mod range_errors {
         assert!(result.is_err());
     }
 
+    /// Checked as a 64-bit number: converted first, an offset of 2^35 bits
+    /// would be byte 0 on a 32-bit target.
+    #[test]
+    fn block_offset_past_the_end_of_the_stream() {
+        let (compressed, _, _) = compress_ramp();
+        let end = compressed.len() as u64 * 8;
+        for offset in [end, end + 1, 1 << 35, u64::MAX] {
+            let error = aec_decompress_range(&compressed, &[offset], 0, 32, &default_params())
+                .expect_err("an offset past the end")
+                .to_string();
+            assert!(error.contains("past the end"), "{offset}: {error}");
+        }
+    }
+
     #[test]
     fn oversized_byte_range() {
         let (compressed, offsets, _) = compress_ramp();
-        // Request a range larger than one RSI (32 bytes per RSI at bps=8, bs=16, rsi=4→64 samples)
-        // but starting at pos 0. The range decoder decodes one RSI, so requesting more should error.
+        // Request one byte more than the 1024 samples the stream holds.
         let rsi_bytes = 64 * 16; // rsi=64 blocks × 16 samples = 1024 samples per RSI
         let result =
             aec_decompress_range(&compressed, &offsets, 0, rsi_bytes + 1, &default_params());

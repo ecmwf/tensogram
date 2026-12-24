@@ -779,6 +779,11 @@ Compression codecs split into two tiers:
   other dtype:
   `rle`, `roaring`.
 
+`szip` takes samples of 8, 16, 24 or 32 bits only: `simple_packing` at
+one of those bit counts, unfiltered elements of 1, 2 or 4 bytes, or the
+single bytes of the `shuffle` filter; anything else is refused.  So are
+`szip_flags` containing 16 or 32, and a `szip_block_size` above 64.
+
 The guard lives at pipeline-build time.  Attempting
 `compression = "rle"` or `"roaring"` on a non-bitmask dtype returns
 an `EncodingError("codec {codec} only supports dtype=bitmask, got
@@ -969,9 +974,11 @@ whether a slot carries a real digest.
 
 ### 11.1 Decode-time verification (`DecodeOptions::verify_hash`)
 
-When `verify_hash = true` is set on `decode` or `decode_object`
-(every binding's equivalent), the decoder verifies each
-*data-object* frame it materialises against the stored slot:
+When `verify_hash = true` is set on a decode function that has the whole
+message or the whole frame (`decode`, `decode_object`,
+`decode_with_masks`, `decode_range`, the object iterator and their
+equivalents in every binding), the decoder verifies each *data-object*
+frame it reads from against the stored slot:
 
 ```
 for each data-object frame F that decode touches:
@@ -991,12 +998,11 @@ verified by this path — that's `tensogram validate --checksum`'s
 responsibility (see §11.2).  The decode-time path is scoped to
 the data-object integrity that the user actually loads.
 
-`decode_range` does **not** carry a `verify_hash` flag in any
-binding.  The inline hash covers the whole post-encoding body of
-the source frame; verifying it requires reading every byte that
-range decode is designed to avoid.  When integrity matters, use
-`decode_object(buf, idx, { verify_hash: true })` — that path
-materialises the full body anyway, so verification is free.
+The inline hash covers the whole post-encoding body of the source
+frame, so a verified range read hashes all of it.  A reader that fetches
+the whole frame for a range read, as the file and indexed remote readers
+do, pays only that computation.  A range read from a bare payload
+(`decode_range_from_payload`) has no hash to compare with.
 
 ### 11.2 Fast integrity scan (`tensogram validate --checksum`)
 

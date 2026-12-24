@@ -306,6 +306,53 @@ fn crosscheck_block8_ffi_to_pure() {
     roundtrip_ffi_to_pure(&data, &params);
 }
 
+// ── Coding options that only some data selects ───────────────────────────────
+
+/// Small, rare steps make libaec code a reference block with the second
+/// extension, whose first pair starts at the reference position.
+#[test]
+fn crosscheck_second_extension_in_reference_block() {
+    let data: Vec<u8> = (0..4096).map(|i| 40 + u8::from(i % 7 == 3)).collect();
+    for block_size in [8, 16, 32, 64] {
+        let params = AecParams {
+            bits_per_sample: 8,
+            block_size,
+            rsi: 4,
+            flags: AEC_DATA_PREPROCESS,
+        };
+        roundtrip_ffi_to_pure(&data, &params);
+        roundtrip_pure_to_ffi(&data, &params);
+    }
+}
+
+/// Samples spread over the whole 32-bit range do not compress, so whole
+/// blocks are written as they are, 32 bits at a time.
+#[test]
+fn crosscheck_32bit_incompressible() {
+    let mut state = 0x9e37_79b9_u32;
+    let data: Vec<u8> = (0..4099)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()
+        })
+        .collect();
+    for flags in [0, AEC_DATA_PREPROCESS] {
+        let params = AecParams {
+            bits_per_sample: 32,
+            block_size: 16,
+            rsi: 128,
+            flags,
+        };
+        let (compressed, _) = tensogram_szip::aec_compress(&data, &params).unwrap();
+        let own = tensogram_szip::aec_decompress(&compressed, data.len(), &params).unwrap();
+        assert!(own == data, "pure→pure mismatch for flags={flags}");
+        roundtrip_pure_to_ffi(&data, &params);
+        roundtrip_ffi_to_pure(&data, &params);
+    }
+}
+
 // ── Range decode cross-check ─────────────────────────────────────────────────
 
 #[test]
@@ -421,7 +468,7 @@ fn crosscheck_16bit_signed() {
 
 #[test]
 fn crosscheck_32bit_signed_ramp() {
-    // Signed 32-bit ramp (small positive values to avoid bitstream overflow bug)
+    // Signed 32-bit ramp of small positive values
     let values: Vec<u32> = (0..1024).map(|i| i * 5).collect();
     let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let params = AecParams {
@@ -464,4 +511,303 @@ fn crosscheck_not_enforce_block12() {
     };
     roundtrip_pure_to_ffi(&data, &params);
     roundtrip_ffi_to_pure(&data, &params);
+}
+
+// ── Steps between the limits of the sample range ────────────────────────────
+
+/// Every ordered pair of the values at the limits of a `bits`-wide range, and
+/// around its middle, as samples in little-endian containers.  A signed range
+/// runs from `MIN` through -1, 0, 1 to `MAX`; an unsigned one from 0 to `MAX`.
+fn limit_steps(bits: u32, signed: bool) -> Vec<u8> {
+    let max = (1i64 << (bits - u32::from(signed))) - 1;
+    let values: [i64; 7] = if signed {
+        [-max - 1, -max, -1, 0, 1, max - 1, max]
+    } else {
+        [0, 1, max / 2, max / 2 + 1, max / 2 + 2, max - 1, max]
+    };
+    let width = bits as usize / 8;
+    let mut data = Vec::new();
+    for a in values {
+        for b in values {
+            for sample in [a, b, a, a, b] {
+                data.extend_from_slice(&sample.to_le_bytes()[..width]);
+            }
+        }
+    }
+    data
+}
+
+#[test]
+fn crosscheck_steps_between_the_limits() {
+    for bits in [8, 16, 24, 32] {
+        for signed in [false, true] {
+            let data = limit_steps(bits, signed);
+            for block_size in [8, 16, 32, 64] {
+                let mut flags = AEC_DATA_PREPROCESS;
+                if signed {
+                    flags |= AEC_DATA_SIGNED;
+                }
+                let params = AecParams {
+                    bits_per_sample: bits,
+                    block_size,
+                    rsi: 3,
+                    flags,
+                };
+                let context = format!("{bits} bits, signed={signed}, block={block_size}");
+                let (pure, _) = tensogram_szip::aec_compress(&data, &params).unwrap();
+                let (ffi, _) = ffi_compress(&data, &params);
+                for (writer, stream) in [("pure", &pure), ("libaec", &ffi)] {
+                    let own = tensogram_szip::aec_decompress(stream, data.len(), &params).unwrap();
+                    assert!(own == data, "{context}: {writer} → pure");
+                    assert!(
+                        ffi_decompress(stream, data.len(), &params) == data,
+                        "{context}: {writer} → libaec"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ── Block sizes ──────────────────────────────────────────────────────────────
+
+/// libaec holds one coded block in a buffer for 64 samples of 32 bits, so no
+/// larger block is accepted.
+#[test]
+fn block_sizes_above_64_are_rejected() {
+    for block_size in [66, 128, 4096, u32::MAX - 1] {
+        let params = AecParams {
+            bits_per_sample: 32,
+            block_size,
+            rsi: 1,
+            flags: AEC_DATA_PREPROCESS | AEC_NOT_ENFORCE,
+        };
+        for result in [
+            tensogram_szip::aec_compress(&[0; 64], &params).map(|_| ()),
+            tensogram_szip::aec_decompress(&[0; 64], 64, &params).map(|_| ()),
+            tensogram_szip::aec_decompress_range(&[0; 64], &[0], 0, 4, &params).map(|_| ()),
+        ] {
+            let error = result.expect_err("rejected").to_string();
+            assert!(error.contains("block_size"), "{block_size}: {error}");
+        }
+    }
+}
+
+/// Every block size that is accepted works in both implementations.
+#[test]
+fn crosscheck_every_even_block_size() {
+    let mut state = 0x9e37_79b9_u32;
+    let mut noise = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    for bits in [8u32, 16, 24, 32] {
+        let width = bits as usize / 8;
+        // Incompressible, then runs of equal and of nearly equal samples.
+        let data: Vec<u8> = (0..1500)
+            .flat_map(|i| {
+                let sample = match i / 500 {
+                    0 => noise(),
+                    1 => 7,
+                    _ => 40 + u32::from(i % 7 == 3),
+                };
+                sample.to_le_bytes()[..width].to_vec()
+            })
+            .collect();
+        for block_size in (2..=64).step_by(2) {
+            for (rsi, flags) in [
+                (1, 0),
+                (5, AEC_DATA_PREPROCESS),
+                (4096, AEC_DATA_PREPROCESS),
+            ] {
+                let params = AecParams {
+                    bits_per_sample: bits,
+                    block_size,
+                    rsi,
+                    flags: flags | AEC_NOT_ENFORCE,
+                };
+                roundtrip_ffi_to_pure(&data, &params);
+                roundtrip_pure_to_ffi(&data, &params);
+            }
+        }
+    }
+}
+
+// ── Ranges of the pure reader ───────────────────────────────────────────────
+
+/// A range in the last, partly filled reference sample interval, or across
+/// two intervals, is the same slice of the full decode.
+#[test]
+fn pure_range_decode_covers_any_range_of_the_stream() {
+    for bits in [8u32, 16, 24, 32] {
+        let width = bits as usize / 8;
+        for (samples, block_size, rsi) in [
+            (1, 8, 1),
+            (7, 16, 128),
+            (100, 8, 2),
+            (1000, 16, 4),
+            (1024, 8, 8),
+        ] {
+            for flags in [0, AEC_DATA_PREPROCESS] {
+                let data: Vec<u8> = (0..samples as u32)
+                    .flat_map(|i| (i * i % 251).to_le_bytes()[..width].to_vec())
+                    .collect();
+                let params = AecParams {
+                    bits_per_sample: bits,
+                    block_size,
+                    rsi,
+                    flags,
+                };
+                let interval = block_size as usize * rsi as usize * width;
+                let len = data.len();
+                let mut ranges = vec![
+                    (0, len),
+                    (0, width),
+                    (len - width, width),
+                    (len / 3, len / 2),
+                ];
+                for start in (interval..len).step_by(interval) {
+                    // Across the boundary, and up to the end from before it.
+                    ranges.push((start - width, 2 * width));
+                    ranges.push((start - width, len - start + width));
+                }
+                for (writer, (stream, offsets)) in [
+                    (
+                        "pure",
+                        tensogram_szip::aec_compress(&data, &params).unwrap(),
+                    ),
+                    ("libaec", ffi_compress(&data, &params)),
+                ] {
+                    for &(pos, size) in &ranges {
+                        let part = tensogram_szip::aec_decompress_range(
+                            &stream, &offsets, pos, size, &params,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("{writer}, {bits} bits, {samples} samples, ({pos}, {size}): {e}")
+                        });
+                        assert!(
+                            part == data[pos..pos + size],
+                            "{writer}, {bits} bits, {samples} samples, ({pos}, {size})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Signed samples narrower than their container ────────────────────────────
+
+/// `count` pseudo-random `bits`-wide samples, unused container bits clear.
+fn narrow_samples(bits: u32, count: usize, msb: bool) -> Vec<u8> {
+    let width = bits.div_ceil(8) as usize;
+    let mut state = 0x2545_f491_u32;
+    let mut data = Vec::new();
+    for i in 0..count {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        // Noise, then a run that takes the low-entropy options.
+        let sample = if i < count / 2 { state } else { u32::MAX } >> (32 - bits);
+        if msb {
+            data.extend_from_slice(&sample.to_be_bytes()[4 - width..]);
+        } else {
+            data.extend_from_slice(&sample.to_le_bytes()[..width]);
+        }
+    }
+    data
+}
+
+/// Where libaec extends the sign into the unused bits of a container, so does
+/// this crate: the bytes are the same for every width, 3-byte containers
+/// included, in full and in ranges.
+#[test]
+fn signed_output_is_the_same_as_libaec_at_every_width() {
+    for bits in 1..=32u32 {
+        for flags in [
+            AEC_DATA_SIGNED,
+            AEC_DATA_SIGNED | AEC_DATA_PREPROCESS,
+            AEC_DATA_SIGNED | AEC_DATA_PREPROCESS | AEC_DATA_MSB,
+        ] {
+            let data = narrow_samples(bits, 200, flags & AEC_DATA_MSB != 0);
+            let params = AecParams {
+                bits_per_sample: bits,
+                block_size: 8,
+                rsi: 4,
+                flags,
+            };
+            let width = bits.div_ceil(8) as usize;
+            for (stream, offsets) in [
+                tensogram_szip::aec_compress(&data, &params).unwrap(),
+                ffi_compress(&data, &params),
+            ] {
+                let expected = ffi_decompress(&stream, data.len(), &params);
+                let got = tensogram_szip::aec_decompress(&stream, data.len(), &params).unwrap();
+                assert!(got == expected, "bps={bits} flags={flags}");
+                let (pos, size) = (31 * width, 100 * width);
+                let part =
+                    tensogram_szip::aec_decompress_range(&stream, &offsets, pos, size, &params)
+                        .unwrap();
+                assert!(
+                    part == expected[pos..pos + size],
+                    "range, bps={bits} flags={flags}"
+                );
+            }
+        }
+    }
+}
+
+// ── Flags 16 and 128 ────────────────────────────────────────────────────────
+
+/// libaec's restricted set of coding options is flag 16, for samples of up to
+/// 4 bits; it defines no flag 128.
+#[test]
+fn crosscheck_restricted_coding_options() {
+    for bits in 1..=4u32 {
+        let data = narrow_samples(bits, 500, false);
+        for flags in [16, 16 | AEC_DATA_PREPROCESS, 128, 128 | AEC_DATA_PREPROCESS] {
+            let params = AecParams {
+                bits_per_sample: bits,
+                block_size: 8,
+                rsi: 4,
+                flags,
+            };
+            roundtrip_ffi_to_pure(&data, &params);
+            roundtrip_pure_to_ffi(&data, &params);
+        }
+    }
+}
+
+/// libaec ignores flag 128, so neither implementation writes another byte for
+/// it, and every writer and reader still agree.
+#[test]
+fn flag_128_has_no_effect_at_whole_byte_widths() {
+    for bits in [8u32, 16, 24, 32] {
+        let data = narrow_samples(bits, 2000, false);
+        for flags in [0, AEC_DATA_PREPROCESS] {
+            let params = |flags| AecParams {
+                bits_per_sample: bits,
+                block_size: 16,
+                rsi: 32,
+                flags,
+            };
+            let (without, with) = (params(flags), params(flags | 128));
+            assert!(
+                tensogram_szip::aec_compress(&data, &with).unwrap().0
+                    == tensogram_szip::aec_compress(&data, &without).unwrap().0,
+                "pure, {bits} bits"
+            );
+            assert!(
+                ffi_compress(&data, &with).0 == ffi_compress(&data, &without).0,
+                "libaec, {bits} bits"
+            );
+            roundtrip_ffi_to_pure(&data, &with);
+            roundtrip_pure_to_ffi(&data, &with);
+            assert!(ffi_decompress(&ffi_compress(&data, &with).0, data.len(), &with) == data);
+            let own = tensogram_szip::aec_compress(&data, &with).unwrap().0;
+            assert!(tensogram_szip::aec_decompress(&own, data.len(), &with).unwrap() == data);
+        }
+    }
 }

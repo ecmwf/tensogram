@@ -137,7 +137,7 @@ fn golden_simple_f32_decode() {
     let payload = f32_payload(&[1.0, 2.0, 3.0, 4.0]);
     let msg = encode_native(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
 
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 16);
@@ -168,7 +168,7 @@ fn golden_multi_object_decode() {
         ],
     );
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
 
     assert_eq!(decoded.object_count(), 3);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 8);
@@ -199,7 +199,7 @@ fn golden_mars_metadata_decode() {
     let payload = f64_payload(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let msg = encode_native(&meta, &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
 
     let meta_js = decoded.metadata().unwrap();
@@ -217,7 +217,7 @@ fn golden_2d_tensor_f32_decode() {
     let payload = f32_payload(&values);
     let msg = encode_native(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 48); // 12 * 4
     let raw: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
@@ -232,7 +232,7 @@ fn golden_3d_tensor_f64_decode() {
     let payload = f64_payload(&values);
     let msg = encode_native(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 192); // 24 * 8
 }
@@ -248,7 +248,7 @@ fn round_trip_f32_no_compression() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload, "round-trip f32 payload mismatch");
@@ -263,7 +263,7 @@ fn round_trip_f64_no_compression() {
     let payload = f64_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -274,7 +274,7 @@ fn round_trip_u8_no_compression() {
     let payload: Vec<u8> = (0..=255).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -285,7 +285,7 @@ fn round_trip_i8() {
     let payload: Vec<u8> = (-128..=127i8).map(|v| v as u8).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -297,7 +297,7 @@ fn round_trip_i32() {
     let payload = i32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -309,7 +309,7 @@ fn round_trip_i64() {
     let payload = i64_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -321,7 +321,7 @@ fn round_trip_u16() {
     let payload: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -333,7 +333,7 @@ fn round_trip_u32() {
     let payload: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -345,7 +345,7 @@ fn round_trip_u64() {
     let payload: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -357,7 +357,7 @@ fn round_trip_i16() {
     let payload: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -371,7 +371,7 @@ fn round_trip_with_hash_verification() {
     // Hashed message + verify_hash=true → succeeds.  The third
     // positional arg is `verify_hash`; passing `Some(true)`
     // exercises the verification path.
-    let decoded = tensogram_wasm::decode(&msg, None, Some(true)).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, Some(true), None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -390,7 +390,7 @@ fn round_trip_lz4_compression() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload, "lz4 round-trip payload mismatch");
 }
@@ -406,7 +406,7 @@ fn round_trip_lz4_large() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -420,7 +420,7 @@ fn round_trip_lz4_u8() {
     let payload: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -435,7 +435,7 @@ fn round_trip_lz4_f64() {
     let payload = f64_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -451,7 +451,7 @@ fn round_trip_lz4_constant_data() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -468,7 +468,7 @@ fn round_trip_lz4_with_hash_verification() {
 
     // Decode with hash verification — verifies that the hash is
     // computed over the compressed (post-encoding) bytes.
-    let decoded = tensogram_wasm::decode(&msg, None, Some(true)).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, Some(true), None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -498,7 +498,7 @@ fn round_trip_szip_pure() {
     let payload: Vec<u8> = (0..2048).map(|i| (i % 256) as u8).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload, "szip-pure round-trip mismatch");
 }
@@ -527,7 +527,7 @@ fn round_trip_szip_pure_constant_data() {
     let payload = vec![42u8; 4096];
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -544,7 +544,7 @@ fn round_trip_zstd_pure() {
     let payload: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload, "zstd-pure round-trip mismatch");
 }
@@ -562,7 +562,7 @@ fn round_trip_zstd_pure_f32() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload);
 }
@@ -585,7 +585,7 @@ fn round_trip_shuffle_plus_lz4() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload, "shuffle+lz4 round-trip mismatch");
 }
@@ -608,7 +608,7 @@ fn round_trip_shuffle_plus_zstd_pure() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw_vec: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw_vec, payload, "shuffle+zstd-pure round-trip mismatch");
 }
@@ -624,7 +624,7 @@ fn zero_copy_f32_view_values_correct() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let view = decoded.object_data_f32(0).unwrap();
 
     assert_eq!(view.length(), 4);
@@ -643,7 +643,7 @@ fn zero_copy_f64_view_values_correct() {
     let payload = f64_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let view = decoded.object_data_f64(0).unwrap();
 
     assert_eq!(view.length(), 3);
@@ -659,7 +659,7 @@ fn zero_copy_i32_view_values_correct() {
     let payload: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let view = decoded.object_data_i32(0).unwrap();
 
     assert_eq!(view.length(), 4);
@@ -675,7 +675,7 @@ fn safe_copy_f32_survives_independently() {
     let payload = f32_payload(&[42.0, 99.0]);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let copy = decoded.object_data_copy_f32(0).unwrap();
 
     assert_eq!(copy.length(), 2);
@@ -689,7 +689,7 @@ fn typed_array_wrong_alignment_returns_error() {
     let payload = vec![1u8, 2, 3]; // 3 bytes — not a multiple of 4 for f32
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     // f32 view should fail — 3 bytes not divisible by 4
     assert!(decoded.object_data_f32(0).is_err());
     // f64 view should also fail — 3 not divisible by 8
@@ -706,7 +706,7 @@ fn f32_view_on_5_byte_payload_errors() {
     let payload = vec![0u8; 5];
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert!(decoded.object_data_f32(0).is_err());
 }
 
@@ -717,7 +717,7 @@ fn f64_view_on_4_byte_payload_errors() {
     let payload = f32_payload(&[1.0]);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert!(decoded.object_data_f64(0).is_err());
     assert!(decoded.object_data_f32(0).is_ok());
 }
@@ -728,7 +728,7 @@ fn safe_copy_f32_on_misaligned_errors() {
     let payload = vec![1u8, 2, 3];
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert!(decoded.object_data_copy_f32(0).is_err());
 }
 
@@ -789,7 +789,7 @@ fn decode_object_by_index() {
     );
 
     // Decode only object 1
-    let decoded = tensogram_wasm::decode_object(&msg, 1, None, None).unwrap();
+    let decoded = tensogram_wasm::decode_object(&msg, 1, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 12);
 }
@@ -806,7 +806,7 @@ fn decode_object_first_index() {
     );
 
     // Decode object 0
-    let decoded = tensogram_wasm::decode_object(&msg, 0, None, None).unwrap();
+    let decoded = tensogram_wasm::decode_object(&msg, 0, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 8);
     let raw: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
@@ -819,7 +819,7 @@ fn decode_object_out_of_range_returns_error() {
     let payload = vec![0u8; 8];
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let result = tensogram_wasm::decode_object(&msg, 99, None, None);
+    let result = tensogram_wasm::decode_object(&msg, 99, None, None, None);
     assert!(result.is_err());
 }
 
@@ -830,7 +830,7 @@ fn decode_object_with_hash_verification() {
     let msg = encode_native(&default_metadata(), &[(&desc, &payload)]);
 
     // verify_hash is the fourth positional arg on decode_object.
-    let decoded = tensogram_wasm::decode_object(&msg, 0, None, Some(true)).unwrap();
+    let decoded = tensogram_wasm::decode_object(&msg, 0, None, Some(true), None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     let raw: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw, payload);
@@ -911,7 +911,7 @@ fn scan_garbage_prefix_skipped() {
 
 #[wasm_bindgen_test]
 fn decode_corrupt_data_returns_error() {
-    let result = tensogram_wasm::decode(b"this is not a tgm file", None, None);
+    let result = tensogram_wasm::decode(b"this is not a tgm file", None, None, None);
     assert!(result.is_err());
 }
 
@@ -922,26 +922,26 @@ fn decode_truncated_message_returns_error() {
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
     let truncated = &msg[..msg.len() / 2];
-    let result = tensogram_wasm::decode(truncated, None, None);
+    let result = tensogram_wasm::decode(truncated, None, None, None);
     assert!(result.is_err());
 }
 
 #[wasm_bindgen_test]
 fn decode_empty_buffer_returns_error() {
-    let result = tensogram_wasm::decode(&[], None, None);
+    let result = tensogram_wasm::decode(&[], None, None, None);
     assert!(result.is_err());
 }
 
 #[wasm_bindgen_test]
 fn decode_single_byte_returns_error() {
-    let result = tensogram_wasm::decode(&[0x42], None, None);
+    let result = tensogram_wasm::decode(&[0x42], None, None, None);
     assert!(result.is_err());
 }
 
 #[wasm_bindgen_test]
 fn decode_just_preamble_magic_returns_error() {
     // TENSOGRM = [0x54, 0x45, 0x4E, 0x53, 0x4F, 0x47, 0x52, 0x4D]
-    let result = tensogram_wasm::decode(b"TENSOGRM", None, None);
+    let result = tensogram_wasm::decode(b"TENSOGRM", None, None, None);
     assert!(result.is_err());
 }
 
@@ -963,7 +963,7 @@ fn object_index_out_of_bounds_returns_error() {
     let payload = vec![0u8; 8];
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert!(decoded.object_data_f32(99).is_err());
     assert!(decoded.object_descriptor(99).is_err());
     assert!(decoded.object_byte_length(99).is_err());
@@ -975,13 +975,13 @@ fn object_data_u8_oob_returns_error() {
     let payload = vec![0u8; 8];
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert!(decoded.object_data_u8(1).is_err());
 }
 
 #[wasm_bindgen_test]
 fn decode_object_corrupt_returns_error() {
-    let result = tensogram_wasm::decode_object(b"garbage data", 0, None, None);
+    let result = tensogram_wasm::decode_object(b"garbage data", 0, None, None, None);
     assert!(result.is_err());
 }
 
@@ -1222,7 +1222,7 @@ fn decode_zero_element_tensor() {
     let desc = make_descriptor(vec![0], Dtype::Float32);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &[])]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 0);
 }
@@ -1245,7 +1245,7 @@ fn decode_scalar_tensor() {
     let payload = 42.0f64.to_le_bytes().to_vec();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 8);
 }
@@ -1256,7 +1256,7 @@ fn decode_single_element_tensor() {
     let payload = f32_payload(&[99.5]);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 4);
     let raw: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
@@ -1292,7 +1292,7 @@ fn decode_large_metadata_survives() {
     let desc = make_descriptor(vec![1], Dtype::Uint8);
     let msg = encode_native_no_hash(&meta, &[(&desc, &[0u8])]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let meta_js = decoded.metadata().unwrap();
     assert!(meta_js.is_object(), "large metadata should be an object");
 
@@ -1318,7 +1318,7 @@ fn decode_unicode_metadata_keys() {
     let desc = make_descriptor(vec![1], Dtype::Uint8);
     let msg = encode_native_no_hash(&meta, &[(&desc, &[0u8])]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let meta_js = decoded.metadata().unwrap();
     assert!(meta_js.is_object());
 }
@@ -1331,7 +1331,7 @@ fn decode_many_objects() {
         (0..20).map(|_| (&desc, [0u8].as_slice())).collect();
     let msg = encode_native_no_hash(&default_metadata(), &pairs);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 20);
 
     // Verify every object is accessible
@@ -1363,7 +1363,7 @@ fn decode_mixed_dtype_objects() {
         ],
     );
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 4);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 8); // 2*f32
     assert_eq!(decoded.object_byte_length(1).unwrap(), 16); // 2*f64
@@ -1379,7 +1379,7 @@ fn decode_high_dimensional_tensor() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), 128); // 32 * 4
 }
@@ -1394,7 +1394,7 @@ fn api_metadata_returns_object() {
     let payload = vec![0u8; 8];
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let meta = decoded.metadata().unwrap();
 
     assert!(meta.is_object());
@@ -1408,7 +1408,7 @@ fn api_descriptor_returns_object_with_expected_keys() {
     let payload = vec![0u8; 48]; // 4*3*4
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let desc_js = decoded.object_descriptor(0).unwrap();
 
     assert!(
@@ -1448,7 +1448,7 @@ fn api_object_count_is_stable() {
         &[(&desc, &[1u8]), (&desc, &[2u8]), (&desc, &[3u8])],
     );
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     // Calling object_count() multiple times should return the same value
     assert_eq!(decoded.object_count(), 3);
     assert_eq!(decoded.object_count(), 3);
@@ -1460,7 +1460,7 @@ fn api_typed_array_length_matches_byte_length() {
     let payload = vec![0u8; 32]; // 8 * 4
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
 
     let byte_len = decoded.object_byte_length(0).unwrap();
     let f32_view = decoded.object_data_f32(0).unwrap();
@@ -1476,7 +1476,7 @@ fn api_metadata_version_field_accessible() {
     let desc = make_descriptor(vec![1], Dtype::Uint8);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &[0u8])]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let meta = decoded.metadata().unwrap();
 
     // Version should be accessible as a number
@@ -1497,7 +1497,7 @@ fn streaming_frame_data_matches_direct_decode() {
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
     // Direct decode
-    let direct = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let direct = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let direct_bytes: Vec<u8> = direct.object_data_u8(0).unwrap().to_vec();
 
     // Streaming decode
@@ -1518,7 +1518,7 @@ fn streaming_frame_descriptor_matches_direct() {
     let payload = vec![0u8; 96]; // 4*3*8
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let direct = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let direct = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let direct_desc: String = js_sys::JSON::stringify(&direct.object_descriptor(0).unwrap())
         .unwrap()
         .into();
@@ -1646,7 +1646,7 @@ fn decode_verify_hash_false_succeeds_on_hashed_message() {
 
     // verify_hash=false (third arg) is a no-op even on a hashed
     // message — the slot and per-frame flag are both ignored.
-    let decoded = tensogram_wasm::decode(&msg, None, Some(false)).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, Some(false), None).unwrap();
     assert_eq!(decoded.object_count(), 1);
 }
 
@@ -1660,7 +1660,7 @@ fn decode_verify_hash_true_errors_on_unhashed_message() {
 
     // verify_hash=true on a flag-clear frame must surface a
     // MissingHash error (TS routes this to `MissingHashError`).
-    let result = tensogram_wasm::decode(&msg, None, Some(true));
+    let result = tensogram_wasm::decode(&msg, None, Some(true), None);
     assert!(
         result.is_err(),
         "expected error on verify_hash=true with unhashed message"
@@ -1686,7 +1686,7 @@ fn metadata_extra_survives_round_trip() {
     let desc = make_descriptor(vec![1], Dtype::Uint8);
     let msg = encode_native_no_hash(&meta, &[(&desc, &[0u8])]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let meta_js = decoded.metadata().unwrap();
     let extra_js = js_sys::Reflect::get(&meta_js, &"_extra_".into()).unwrap();
     assert!(extra_js.is_object(), "_extra_ should survive encode→decode");
@@ -1743,7 +1743,7 @@ fn metadata_deep_nested_mars_keys() {
     let msg = encode_native_no_hash(&meta, &[(&desc, &payload)]);
 
     // Just verify it decodes without error — metadata fidelity
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     let meta_js = decoded.metadata().unwrap();
     assert!(meta_js.is_object());
@@ -1760,7 +1760,7 @@ fn metadata_empty_base_array() {
     let payload = f32_payload(&[1.0, 2.0]);
     let msg = encode_native_no_hash(&meta, &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
 }
 
@@ -1778,8 +1778,8 @@ fn encode_is_deterministic() {
     let msg1 = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
     let msg2 = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded1 = tensogram_wasm::decode(&msg1, None, None).unwrap();
-    let decoded2 = tensogram_wasm::decode(&msg2, None, None).unwrap();
+    let decoded1 = tensogram_wasm::decode(&msg1, None, None, None).unwrap();
+    let decoded2 = tensogram_wasm::decode(&msg2, None, None, None).unwrap();
 
     let d1: Vec<u8> = decoded1.object_data_u8(0).unwrap().to_vec();
     let d2: Vec<u8> = decoded2.object_data_u8(0).unwrap().to_vec();
@@ -1793,8 +1793,8 @@ fn decode_is_deterministic() {
     let payload = f32_payload(&[1.0, 2.0, 3.0, 4.0]);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded1 = tensogram_wasm::decode(&msg, None, None).unwrap();
-    let decoded2 = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded1 = tensogram_wasm::decode(&msg, None, None, None).unwrap();
+    let decoded2 = tensogram_wasm::decode(&msg, None, None, None).unwrap();
 
     let raw1: Vec<u8> = decoded1.object_data_u8(0).unwrap().to_vec();
     let raw2: Vec<u8> = decoded2.object_data_u8(0).unwrap().to_vec();
@@ -1813,7 +1813,7 @@ fn decode_100k_element_f32() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     assert_eq!(decoded.object_byte_length(0).unwrap(), n * 4);
 }
@@ -1829,7 +1829,7 @@ fn round_trip_lz4_100k_elements() {
     let payload = f32_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw, payload, "100K element lz4 round-trip mismatch");
 }
@@ -1846,14 +1846,14 @@ fn decode_then_reencode_produces_same_data() {
     let msg1 = encode_native_no_hash(&default_metadata(), &[(&desc, &original_payload)]);
 
     // Decode
-    let decoded = tensogram_wasm::decode(&msg1, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg1, None, None, None).unwrap();
     let decoded_payload: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
 
     // Re-encode with same descriptor and metadata
     let msg2 = encode_native_no_hash(&default_metadata(), &[(&desc, &decoded_payload)]);
 
     // Decode again
-    let decoded2 = tensogram_wasm::decode(&msg2, None, None).unwrap();
+    let decoded2 = tensogram_wasm::decode(&msg2, None, None, None).unwrap();
     let final_payload: Vec<u8> = decoded2.object_data_u8(0).unwrap().to_vec();
 
     assert_eq!(
@@ -1946,7 +1946,7 @@ fn round_trip_big_endian_f32_decoded_to_native() {
         .collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let view = decoded.object_data_f32(0).unwrap();
     assert_eq!(view.get_index(0), 1.0);
     assert_eq!(view.get_index(3), 4.0);
@@ -1959,7 +1959,7 @@ fn round_trip_little_endian_f32_bytes_identical() {
     let payload = f32_payload(&[1.0, 2.0, 3.0, 4.0]);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw, payload);
 }
@@ -1973,7 +1973,7 @@ fn round_trip_big_endian_f64_decoded_to_native() {
         .collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let view = decoded.object_data_f64(0).unwrap();
     assert_eq!(view.get_index(0), 1.1);
     assert_eq!(view.get_index(2), 3.3);
@@ -1985,7 +1985,7 @@ fn round_trip_little_endian_f64_bytes_identical() {
     let payload = f64_payload(&[1.1, 2.2, 3.3]);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw, payload);
 }
@@ -2100,7 +2100,7 @@ fn decode_zero_byte_payload_all_dtypes() {
     ] {
         let desc = make_descriptor(vec![0], dtype);
         let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &[])]);
-        let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+        let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
         assert_eq!(decoded.object_count(), 1);
         assert_eq!(decoded.object_byte_length(0).unwrap(), 0);
     }
@@ -2116,11 +2116,11 @@ fn decode_object_index_exactly_at_boundary() {
     );
 
     // Last valid index
-    let decoded = tensogram_wasm::decode_object(&msg, 2, None, None).unwrap();
+    let decoded = tensogram_wasm::decode_object(&msg, 2, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
 
     // First invalid index
-    assert!(tensogram_wasm::decode_object(&msg, 3, None, None).is_err());
+    assert!(tensogram_wasm::decode_object(&msg, 3, None, None, None).is_err());
 }
 
 #[wasm_bindgen_test]
@@ -2143,7 +2143,7 @@ fn typed_view_on_zero_length_payload() {
     let desc = make_descriptor(vec![0], Dtype::Float32);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &[])]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
 
     // Zero-length views should succeed (not error)
     let f32_view = decoded.object_data_f32(0).unwrap();
@@ -2158,7 +2158,7 @@ fn safe_copy_on_zero_length_payload() {
     let desc = make_descriptor(vec![0], Dtype::Float32);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &[])]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let copy = decoded.object_data_copy_f32(0).unwrap();
     assert_eq!(copy.length(), 0);
 }
@@ -2199,7 +2199,7 @@ fn encode_no_hash_round_trips() {
     let desc = make_descriptor(vec![4], Dtype::Float32);
     let payload = f32_payload(&[1.0, 2.0, 3.0, 4.0]);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
 }
 
@@ -2209,7 +2209,7 @@ fn encode_with_hash_round_trips() {
     let desc = make_descriptor(vec![4], Dtype::Float32);
     let payload = f32_payload(&[1.0, 2.0, 3.0, 4.0]);
     let msg = encode_native(&default_metadata(), &[(&desc, &payload)]);
-    let decoded = tensogram_wasm::decode(&msg, Some(true), None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, Some(true), None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
 }
 
@@ -2269,7 +2269,7 @@ fn streaming_frame_u8_view() {
 fn zero_length_f64_view() {
     let desc = make_descriptor(vec![0], Dtype::Float64);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &[])]);
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let view = decoded.object_data_f64(0).unwrap();
     assert_eq!(view.length(), 0);
 }
@@ -2278,7 +2278,7 @@ fn zero_length_f64_view() {
 fn zero_length_i32_view() {
     let desc = make_descriptor(vec![0], Dtype::Int32);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &[])]);
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let view = decoded.object_data_i32(0).unwrap();
     assert_eq!(view.length(), 0);
 }
@@ -2335,7 +2335,7 @@ fn round_trip_szip_pure_16bit() {
         .flat_map(|i| (i.wrapping_mul(7)).to_le_bytes())
         .collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw, payload, "szip-pure 16-bit round-trip mismatch");
 }
@@ -2353,7 +2353,7 @@ fn round_trip_zstd_pure_constant() {
     };
     let payload = vec![42u8; 4096]; // constant → high compression ratio
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let raw: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(raw, payload);
 }
@@ -2382,7 +2382,7 @@ fn streaming_frame_zero_length_views() {
 fn object_descriptor_oob_returns_error() {
     let desc = make_descriptor(vec![1], Dtype::Uint8);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &[0u8])]);
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     assert!(decoded.object_descriptor(1).is_err());
     assert!(decoded.object_descriptor(999).is_err());
 }
@@ -2399,7 +2399,7 @@ fn compressed_data_f64_view_correct() {
     let payload = f64_payload(&values);
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let view = decoded.object_data_f64(0).unwrap();
     assert_eq!(view.length(), 3);
     assert_eq!(view.get_index(0), 1.5);
@@ -2415,7 +2415,7 @@ fn compressed_data_i32_view_correct() {
     let payload: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
 
-    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
     let view = decoded.object_data_i32(0).unwrap();
     assert_eq!(view.length(), 4);
     assert_eq!(view.get_index(0), -10);
@@ -2639,7 +2639,7 @@ fn encode_pre_encoded_round_trip_uncompressed() {
 
     let msg = tensogram_wasm::encode_pre_encoded(meta_js, objects, Some(true)).unwrap();
     let msg_bytes = msg.to_vec();
-    let decoded = tensogram_wasm::decode(&msg_bytes, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg_bytes, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     let data: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(data, payload);
@@ -2710,6 +2710,7 @@ fn streaming_encoder_single_object_round_trip() {
         None,
         None,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(enc.object_count().unwrap(), 0);
@@ -2723,7 +2724,7 @@ fn streaming_encoder_single_object_round_trip() {
 
     let bytes = enc.finish().unwrap();
     let msg_vec = bytes.to_vec();
-    let decoded = tensogram_wasm::decode(&msg_vec, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&msg_vec, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     let got: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(got, payload);
@@ -2735,6 +2736,7 @@ fn streaming_encoder_finish_closes_handle() {
     let mut enc = tensogram_wasm::StreamingEncoder::new(
         meta_js,
         Some(false),
+        None,
         None,
         None,
         None,
@@ -2755,7 +2757,7 @@ fn streaming_encoder_finish_closes_handle() {
     );
     // And constructing a brand-new encoder still works.
     let mut enc2 = tensogram_wasm::StreamingEncoder::new(
-        meta_js2, None, None, None, None, None, None, None, None,
+        meta_js2, None, None, None, None, None, None, None, None, None,
     )
     .unwrap();
     assert_eq!(enc2.object_count().unwrap(), 0);
@@ -2769,6 +2771,7 @@ fn streaming_encoder_preceder_merges_into_base() {
     let mut enc = tensogram_wasm::StreamingEncoder::new(
         meta_js,
         Some(false),
+        None,
         None,
         None,
         None,
@@ -2790,7 +2793,7 @@ fn streaming_encoder_preceder_merges_into_base() {
         .unwrap();
 
     let bytes = enc.finish().unwrap().to_vec();
-    let decoded = tensogram_wasm::decode(&bytes, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&bytes, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     let meta = decoded.metadata().unwrap();
     assert!(meta.is_object());
@@ -2800,7 +2803,7 @@ fn streaming_encoder_preceder_merges_into_base() {
 fn streaming_encoder_consecutive_preceders_rejected() {
     let meta_js = serde_wasm_bindgen::to_value(&default_metadata()).unwrap();
     let mut enc = tensogram_wasm::StreamingEncoder::new(
-        meta_js, None, None, None, None, None, None, None, None,
+        meta_js, None, None, None, None, None, None, None, None, None,
     )
     .unwrap();
     let empty_js = serde_wasm_bindgen::to_value(&serde_json::json!({})).unwrap();
@@ -2859,6 +2862,7 @@ fn streaming_encoder_callback_mode_round_trip() {
         None,
         None,
         None,
+        None,
     )
     .unwrap();
 
@@ -2874,7 +2878,7 @@ fn streaming_encoder_callback_mode_round_trip() {
     assert_eq!(final_bytes.length(), 0);
 
     let streamed = flatten_chunks(&chunks);
-    let decoded = tensogram_wasm::decode(&streamed, None, None).unwrap();
+    let decoded = tensogram_wasm::decode(&streamed, None, None, None).unwrap();
     assert_eq!(decoded.object_count(), 1);
     let got: Vec<u8> = decoded.object_data_u8(0).unwrap().to_vec();
     assert_eq!(got, payload);
@@ -2891,6 +2895,7 @@ fn streaming_encoder_callback_invoked_during_construction() {
         meta_js,
         Some(false),
         Some(cb),
+        None,
         None,
         None,
         None,
@@ -2918,6 +2923,7 @@ fn streaming_encoder_bytes_written_tracks_callback_bytes() {
         meta_js,
         Some(false),
         Some(cb),
+        None,
         None,
         None,
         None,
@@ -2956,6 +2962,7 @@ fn streaming_encoder_callback_error_propagates() {
         None,
         None,
         None,
+        None,
     );
     assert!(result.is_err(), "throwing callback must propagate as error");
 }
@@ -2981,6 +2988,393 @@ fn streaming_encoder_rejects_non_function_callback() {
         None,
         None,
         None,
+        None,
     );
     assert!(enc.is_ok());
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Large integers in metadata — `BigInt` beyond the safe range, `number` within
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const MAX_SAFE: i128 = (1 << 53) - 1;
+
+/// Integers around every boundary of the safe, `i64`, `u64` and CBOR ranges.
+const BOUNDARY_INTEGERS: [i128; 13] = [
+    0,
+    MAX_SAFE,
+    MAX_SAFE + 1,
+    MAX_SAFE + 2,
+    i64::MAX as i128,
+    i64::MAX as i128 + 1,
+    u64::MAX as i128,
+    -MAX_SAFE,
+    -MAX_SAFE - 1,
+    -MAX_SAFE - 2,
+    i64::MIN as i128,
+    i64::MIN as i128 - 1,
+    -(1 << 64),
+];
+
+fn cbor_integer(value: i128) -> ciborium::Value {
+    ciborium::Value::Integer(ciborium::value::Integer::try_from(value).unwrap())
+}
+
+/// Assert that `value` is exactly `expected`, typed by whether it is safe.
+fn assert_js_integer(value: &wasm_bindgen::JsValue, expected: i128) {
+    if expected.unsigned_abs() <= MAX_SAFE as u128 {
+        assert_eq!(value.as_f64(), Some(expected as f64), "{expected}");
+    } else {
+        assert!(value.is_bigint(), "{expected} should be a BigInt");
+        let digits = js_sys::BigInt::from(value.clone()).to_string(10).unwrap();
+        assert_eq!(digits.as_string().unwrap(), expected.to_string());
+    }
+}
+
+fn get(value: &wasm_bindgen::JsValue, key: &str) -> wasm_bindgen::JsValue {
+    js_sys::Reflect::get(value, &key.into()).unwrap()
+}
+
+#[wasm_bindgen_test]
+fn metadata_integers_decode_exactly_over_the_cbor_range() {
+    let values =
+        ciborium::Value::Array(BOUNDARY_INTEGERS.iter().map(|&v| cbor_integer(v)).collect());
+    let nested = ciborium::Value::Map(vec![(ciborium::Value::Text("values".into()), values)]);
+    let meta = GlobalMetadata {
+        base: vec![BTreeMap::from([("nested".to_string(), nested.clone())])],
+        extra: BTreeMap::from([("nested".to_string(), nested)]),
+        ..Default::default()
+    };
+    let mut desc = make_descriptor(vec![1], Dtype::Float32);
+    desc.params
+        .insert("big".to_string(), cbor_integer(u64::MAX as i128));
+    let msg = encode_native(&meta, &[(&desc, &f32_payload(&[1.0]))]);
+
+    let meta_js = tensogram_wasm::decode_metadata(&msg).unwrap();
+    let entry = js_sys::Array::from(&get(&meta_js, "base")).get(0);
+    for section in [entry, get(&meta_js, "_extra_")] {
+        let values = js_sys::Array::from(&get(&get(&section, "nested"), "values"));
+        for (i, &expected) in BOUNDARY_INTEGERS.iter().enumerate() {
+            assert_js_integer(&values.get(i as u32), expected);
+        }
+    }
+
+    let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
+    let desc_js = decoded.object_descriptor(0).unwrap();
+    assert_js_integer(&get(&desc_js, "big"), u64::MAX as i128);
+    assert_js_integer(&get(&desc_js, "ndim"), 1);
+}
+
+/// A JS metadata object `{ base: [{ id: <value> }] }`.
+fn metadata_with_bigint(value: &str) -> wasm_bindgen::JsValue {
+    let entry = js_sys::Object::new();
+    let big = js_sys::BigInt::new(&value.into()).unwrap();
+    js_sys::Reflect::set(&entry, &"id".into(), &big).unwrap();
+    let meta = js_sys::Object::new();
+    js_sys::Reflect::set(&meta, &"base".into(), &js_sys::Array::of1(&entry)).unwrap();
+    meta.into()
+}
+
+fn streaming_encoder_new(
+    meta: wasm_bindgen::JsValue,
+) -> Result<tensogram_wasm::StreamingEncoder, wasm_bindgen::JsValue> {
+    tensogram_wasm::StreamingEncoder::new(
+        meta, None, None, None, None, None, None, None, None, None,
+    )
+}
+
+#[wasm_bindgen_test]
+fn bigint_metadata_is_written_exactly() {
+    for value in [u64::MAX as i128, i64::MIN as i128, MAX_SAFE + 2] {
+        let mut encoder = streaming_encoder_new(metadata_with_bigint(&value.to_string())).unwrap();
+        let desc = make_descriptor(vec![1], Dtype::Float32);
+        let desc_js = serde_wasm_bindgen::to_value(&desc).unwrap();
+        let data = js_sys::Float32Array::from(&[1.0f32][..]);
+        encoder.write_object(desc_js, data.into()).unwrap();
+        let msg = encoder.finish().unwrap().to_vec();
+
+        let meta = tensogram::decode_metadata(&msg).unwrap();
+        assert_eq!(meta.base[0]["id"], cbor_integer(value));
+    }
+}
+
+#[wasm_bindgen_test]
+fn bigint_outside_the_writable_range_names_its_key() {
+    for value in [u64::MAX as i128 + 1, i64::MIN as i128 - 1] {
+        let err = streaming_encoder_new(metadata_with_bigint(&value.to_string()))
+            .err()
+            .expect("the integer must be rejected");
+        let message = String::from(js_sys::Error::from(err).message());
+        assert!(
+            message.contains(&format!(
+                "integer at key 'base[0].id' is out of range: {value}."
+            )),
+            "{message}"
+        );
+    }
+}
+
+/// Whether two JS values have the same types and values, telling `-0` from
+/// `0` and matching `NaN` with `NaN`.
+fn same_js(a: &wasm_bindgen::JsValue, b: &wasm_bindgen::JsValue) -> bool {
+    if !a.is_object() || !b.is_object() {
+        return js_sys::Object::is(a, b);
+    }
+    let keys = |v: &wasm_bindgen::JsValue| js_sys::Object::keys(&v.clone().into());
+    let (a_keys, b_keys) = (keys(a), keys(b));
+    js_sys::Array::is_array(a) == js_sys::Array::is_array(b)
+        && a_keys.length() == b_keys.length()
+        && a_keys.iter().all(|key| {
+            let get = |v| js_sys::Reflect::get(v, &key).unwrap();
+            same_js(&get(a), &get(b))
+        })
+}
+
+#[wasm_bindgen_test]
+fn a_large_integer_changes_no_other_value() {
+    use ciborium::Value;
+    let text = |s: &str| Value::Text(s.to_string());
+    let values = Value::Map(vec![
+        (text("one"), Value::Float(1.0)),
+        (text("negative_zero"), Value::Float(-0.0)),
+        (text("nan"), Value::Float(f64::NAN)),
+        (text("none"), Value::Null),
+        (text("bytes"), Value::Bytes(vec![0, 1, 255])),
+        (text("small"), cbor_integer(-5)),
+        (
+            text("nested"),
+            Value::Map(vec![(text("list"), Value::Array(vec![Value::Float(2.0)]))]),
+        ),
+    ]);
+    let read = |large: Option<i128>| {
+        let mut extra = BTreeMap::from([("values".to_string(), values.clone())]);
+        let mut desc = make_descriptor(vec![1], Dtype::Float32);
+        desc.params.insert("values".to_string(), values.clone());
+        if let Some(large) = large {
+            extra.insert("large".to_string(), cbor_integer(large));
+            desc.params.insert("large".to_string(), cbor_integer(large));
+        }
+        let meta = GlobalMetadata {
+            extra,
+            ..Default::default()
+        };
+        let msg = encode_native(&meta, &[(&desc, &f32_payload(&[1.0]))]);
+        let meta_js = tensogram_wasm::decode_metadata(&msg).unwrap();
+        let decoded = tensogram_wasm::decode(&msg, None, None, None).unwrap();
+        [
+            get(&get(&meta_js, "_extra_"), "values"),
+            get(&decoded.object_descriptor(0).unwrap(), "values"),
+        ]
+    };
+
+    let plain = read(None);
+    let with_large = read(Some(u64::MAX as i128));
+    for (plain, with_large) in plain.iter().zip(&with_large) {
+        assert!(js_sys::Object::is(&get(plain, "one"), &1.0.into()));
+        assert!(js_sys::Object::is(
+            &get(plain, "negative_zero"),
+            &(-0.0).into()
+        ));
+        assert!(same_js(plain, with_large));
+    }
+}
+
+#[wasm_bindgen_test]
+fn descriptor_structural_integers_must_be_safe() {
+    let unsafe_integer = 1u64 << 53;
+    for (field, edit) in [("ndim", 0), ("shape[0]", 1), ("strides[0]", 2)] {
+        let mut desc = make_descriptor(vec![0], Dtype::Float32);
+        match edit {
+            0 => desc.ndim = unsafe_integer,
+            1 => desc.shape[0] = unsafe_integer,
+            _ => desc.strides[0] = unsafe_integer,
+        }
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&desc, &mut cbor).unwrap();
+
+        let err = tensogram_wasm::parse_descriptor_cbor(&cbor).unwrap_err();
+        let message = String::from(js_sys::Error::from(err).message());
+        assert!(
+            message.contains(&format!("descriptor field '{field}' is {unsafe_integer},")),
+            "{message}"
+        );
+    }
+}
+
+/// The `cborIncomplete` mark of the error from parsing `cbor` as a
+/// descriptor.
+fn descriptor_error_is_incomplete(cbor: &[u8]) -> bool {
+    let err = tensogram_wasm::parse_descriptor_cbor(cbor).expect_err("must be rejected");
+    js_sys::Reflect::get(&err, &"cborIncomplete".into())
+        .unwrap()
+        .as_bool()
+        .unwrap_or(false)
+}
+
+#[wasm_bindgen_test]
+fn a_cut_off_descriptor_is_marked_incomplete() {
+    use ciborium::Value;
+    let mut desc = make_descriptor(vec![3, 4], Dtype::Float32);
+    desc.params.insert(
+        "nested".to_string(),
+        Value::Map(vec![(
+            Value::Text("text".to_string()),
+            Value::Array(vec![
+                Value::Text("é€𝄞".repeat(2000)),
+                Value::Bytes(vec![7; 5000]),
+                Value::Float(0.1),
+                Value::Null,
+                cbor_integer(u64::MAX as i128),
+            ]),
+        )]),
+    );
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&desc, &mut cbor).unwrap();
+    tensogram_wasm::parse_descriptor_cbor(&cbor).expect("the whole descriptor parses");
+
+    for length in 0..cbor.len() {
+        assert!(
+            descriptor_error_is_incomplete(&cbor[..length]),
+            "{length} of {} bytes",
+            cbor.len()
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn other_descriptor_errors_are_not_marked_incomplete() {
+    // A reserved length, a break at the top level, a value that is no
+    // descriptor and a descriptor that cannot be represented.
+    assert!(!descriptor_error_is_incomplete(&[0xa1, 0x1c]));
+    assert!(!descriptor_error_is_incomplete(&[0xff]));
+    assert!(!descriptor_error_is_incomplete(&[0xa0]));
+
+    let mut desc = make_descriptor(vec![0], Dtype::Float32);
+    desc.shape[0] = 1 << 53;
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&desc, &mut cbor).unwrap();
+    assert!(!descriptor_error_is_incomplete(&cbor));
+}
+
+/// A hash frame that declares `total_length` bytes and ends in `ENDF` where
+/// that length says it does.
+fn frame_of_length(frame_type: u16, total_length: usize) -> Vec<u8> {
+    let mut frame = b"FR".to_vec();
+    frame.extend_from_slice(&frame_type.to_be_bytes());
+    frame.extend_from_slice(&[0, 1, 0, 0]);
+    frame.extend_from_slice(&(total_length as u64).to_be_bytes());
+    frame.resize(32, 0);
+    if total_length >= 20 {
+        frame[total_length - 4..total_length].copy_from_slice(b"ENDF");
+    }
+    frame
+}
+
+/// Frame lengths too short to hold the 16-byte header and 12-byte footer.
+const SHORT_FRAME_LENGTHS: [usize; 5] = [0, 15, 16, 20, 27];
+
+fn assert_framing_error(result: Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>, len: usize) {
+    let message = match result {
+        Ok(_) => panic!("{len} bytes: accepted"),
+        Err(err) => String::from(js_sys::Error::from(err).message()),
+    };
+    assert!(
+        message.starts_with("framing error: "),
+        "{len} bytes: {message}"
+    );
+}
+
+#[wasm_bindgen_test]
+fn header_chunk_rejects_frames_shorter_than_header_and_footer() {
+    let parse = |len: usize| {
+        let mut chunk = b"TENSOGRM".to_vec();
+        chunk.resize(24, 0);
+        chunk.extend_from_slice(&frame_of_length(3, len));
+        tensogram_wasm::parse_header_chunk(&chunk)
+    };
+    for len in SHORT_FRAME_LENGTHS {
+        assert_framing_error(parse(len), len);
+    }
+    parse(28).expect("a minimal frame is passed over");
+}
+
+#[wasm_bindgen_test]
+fn footer_chunk_rejects_frames_shorter_than_header_and_footer() {
+    let parse = |len: usize| tensogram_wasm::parse_footer_chunk(&frame_of_length(5, len));
+    for len in SHORT_FRAME_LENGTHS {
+        assert_framing_error(parse(len), len);
+    }
+    parse(28).expect("a minimal frame is passed over");
+}
+
+#[wasm_bindgen_test]
+fn scan_with_options_takes_only_non_negative_safe_integers_as_a_byte_count() {
+    let safe = js_sys::Number::MAX_SAFE_INTEGER;
+    for bad in [-1.0, 0.5, 1.5, safe + 1.0, f64::NAN, f64::INFINITY] {
+        let error = tensogram_wasm::scan_with_options(&[], None, Some(bad))
+            .expect_err(&format!("{bad}: accepted"));
+        let message = String::from(js_sys::Error::from(error).message());
+        assert!(
+            message.starts_with("max_message_size must be a non-negative safe integer"),
+            "{bad}: {message}"
+        );
+    }
+    for good in [0.0, 1.0, safe] {
+        tensogram_wasm::scan_with_options(&[], None, Some(good)).expect("accepted");
+    }
+}
+
+// -- offsets and positions beyond 32 bits ------------------------------------
+
+/// A damaged szip block offset of 2^35 bits is byte 0 once cut to 32 bits.
+#[wasm_bindgen_test]
+fn szip_block_offset_beyond_32_bits_is_an_error() {
+    let params = [
+        ("szip_rsi", 128),
+        ("szip_block_size", 16),
+        ("szip_flags", AEC_DATA_PREPROCESS as i64),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), ciborium::Value::Integer(v.into())))
+    .collect();
+    let desc = DataObjectDescriptor {
+        compression: "szip".to_string(),
+        params,
+        ..make_descriptor(vec![256], Dtype::Uint8)
+    };
+    let data: Vec<u8> = (0..=255).collect();
+    let message = encode_native(&default_metadata(), &[(&desc, &data)]);
+    let decoded = tensogram::framing::decode_message(&message).unwrap();
+    let (mut desc, payload) = (decoded.objects[0].0.clone(), decoded.objects[0].1);
+    desc.params.insert(
+        "szip_block_offsets".to_string(),
+        ciborium::Value::Array(vec![ciborium::Value::Integer((1u64 << 35).into())]),
+    );
+    let result = tensogram::decode::decode_range_from_payload(
+        &desc,
+        payload,
+        &[(0, 4)],
+        &tensogram::DecodeOptions::default(),
+    );
+    assert!(result.is_err(), "returned {result:?}");
+}
+
+/// Packed data of more than 512 MiB has bit positions beyond 32 bits.
+#[wasm_bindgen_test]
+fn simple_packing_reads_past_bit_position_2_to_the_32() {
+    use tensogram_encodings::simple_packing::{SimplePackingParams, decode_range};
+
+    // Two 32-bit values, the second starting at bit 2^32.
+    let second = 1usize << 29;
+    let mut packed = vec![0u8; second + 4];
+    packed[..4].copy_from_slice(&99u32.to_be_bytes());
+    packed[second..].copy_from_slice(&7u32.to_be_bytes());
+    let params = SimplePackingParams {
+        reference_value: 0.0,
+        binary_scale_factor: 0,
+        decimal_scale_factor: 0,
+        bits_per_value: 32,
+    };
+    let values = decode_range(&packed, u32::MAX as usize - 31, 2, &params).unwrap();
+    assert_eq!(values, [0.0, 7.0]);
 }

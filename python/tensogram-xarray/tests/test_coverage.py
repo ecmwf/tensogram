@@ -33,12 +33,11 @@ from tensogram_xarray.array import (
 )
 from tensogram_xarray.merge import (
     _extract_meta_keys,
-    _make_hashable,
     _partition_keys,
     _try_hypercube,
-    _unique_values,
     open_datasets,
 )
+from tensogram_xarray.outer import _make_hashable, _unique_values
 from tensogram_xarray.scanner import FileIndex, ObjectInfo, scan_file, scan_message
 from tensogram_xarray.store import TensogramDataStore, _to_numpy_dtype
 

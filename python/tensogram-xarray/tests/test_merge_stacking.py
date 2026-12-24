@@ -16,6 +16,7 @@ blocks) and checks the user-facing result.
 from __future__ import annotations
 
 import logging
+import pickle
 from pathlib import Path
 
 import numpy as np
@@ -261,6 +262,171 @@ class TestUnstructuredPoints:
         ds = _one(_write(tmp_path / "f.tgm", *msgs))
         assert ds["t"].dims == ("mars.step", "point")
         assert ds["latitude"].dims == ds["longitude"].dims == ("point",)
+
+
+def _packed(values: np.ndarray, pipeline: str) -> tuple[dict, np.ndarray]:
+    """Descriptor whose storage parameters depend on the values."""
+    desc = {"type": "ntensor", "shape": list(values.shape), "dtype": "float64"}
+    if pipeline == "simple_packing":
+        desc["encoding"] = "simple_packing"
+        desc.update(tensogram.compute_packing_params(values, 16, 0))
+    else:
+        desc.update(
+            compression="szip",
+            filter="shuffle",
+            shuffle_element_size=8,
+            szip_rsi=128,
+            szip_block_size=16,
+            szip_flags=8,
+        )
+    return desc, values
+
+
+class TestStorageParameters:
+    """How a payload is stored does not change what the object is."""
+
+    @pytest.mark.parametrize("pipeline", ["simple_packing", "szip"])
+    def test_blocks_are_joined_whatever_their_storage_parameters(self, tmp_path: Path, pipeline):
+        full = np.random.default_rng(0).uniform(200, 300, 3 * 4096)
+        msgs = [
+            tensogram.encode(
+                {"base": [{"name": "v", "chunk_offset": [start]}]},
+                [_packed(full[start : start + 4096], pipeline)],
+            )
+            for start in (0, 4096, 8192)
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["v"].shape == full.shape
+        np.testing.assert_allclose(ds["v"].values, full, atol=0.01)
+        assert not {"sp_reference_value", "szip_block_offsets"} & set(ds["v"].attrs)
+
+    def test_storage_parameters_are_never_dimensions(self, tmp_path: Path):
+        """Reference values and scale factors here form a 2 x 2 grid of their own."""
+        fields = [np.linspace(low, low + span, 64) for low in (0, 5) for span in (1, 1000)]
+        msgs = [
+            tensogram.encode(
+                {"base": [{"name": "v"}], "_extra_": {"step": step}},
+                [_packed(values, "simple_packing")],
+            )
+            for step, values in enumerate(fields)
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["v"].dims == ("step", "dim_0")
+        assert list(ds.coords) == ["step"]
+        assert ds["v"].attrs["sp_bits_per_value"] == 16  # shared by all: still an attribute
+
+
+class TestWhatIsNotShownIsNamed:
+    def test_the_warning_names_the_objects_left_out(self, tmp_path: Path, caplog):
+        msgs = [_message([({"name": "v"}, np.full(2, float(i)))]) for i in range(3)]
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            _one(_write(tmp_path / "f.tgm", *msgs))
+        assert "message 1 object 0, message 2 object 0" in caplog.text
+        assert "f.tgm" in caplog.text
+
+    def test_the_error_names_a_missing_combination(self, tmp_path: Path):
+        combos = [(0, 500), (6, 500), (0, 850), (0, 850)]
+        msgs = [
+            _message([({"name": "v", "step": step, "level": level}, np.ones(2))])
+            for step, level in combos
+        ]
+        with pytest.raises(ValueError, match="no object for level=850, step=6"):
+            open_datasets(_write(tmp_path / "f.tgm", *msgs))
+
+
+class TestNameClashes:
+    def test_a_metadata_key_named_like_a_variable(self, tmp_path: Path):
+        msgs = [
+            _message(
+                [({"name": "t", "u": label}, np.ones(2)), ({"name": "u"}, np.zeros(2))],
+                extra={"step": step},
+            )
+            for step, label in ((0, "p"), (6, "q"))
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert sorted(ds.data_vars) == ["t", "u"]
+        assert list(ds["u_t"].values) == ["p", "q"]
+
+    def test_an_outer_key_named_like_an_inner_dim(self, tmp_path: Path):
+        msgs = [
+            _message([({"name": "t", "dim_names": ["point"]}, np.ones(3))], extra={"point": p})
+            for p in (0, 1)
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["t"].dims == ("point_t", "point")
+
+
+class TestMergeObjects:
+    """``merge_objects=True`` puts everything in one Dataset when it fits."""
+
+    def _open(self, path: str) -> xr.Dataset:
+        return xr.open_dataset(path, engine="tensogram", merge_objects=True)
+
+    def test_variables_of_several_dtypes(self, tmp_path: Path):
+        msg = _message([({"name": "t"}, np.full(3, 1.5)), ({"name": "mask"}, np.arange(3))])
+        ds = self._open(_write(tmp_path / "f.tgm", msg))
+        assert sorted(ds.data_vars) == ["mask", "t"]
+        np.testing.assert_array_equal(ds["mask"].values, [0, 1, 2])
+
+    def test_variables_on_some_of_the_dims(self, tmp_path: Path):
+        msg = _message(
+            [
+                ({"name": "t", "dim_names": ["y", "x"]}, np.ones((3, 5))),
+                ({"name": "zonal", "dim_names": ["y"]}, np.zeros(3)),
+            ]
+        )
+        ds = self._open(_write(tmp_path / "f.tgm", msg))
+        assert ds["t"].dims == ("y", "x")
+        assert ds["zonal"].dims == ("y",)
+
+    def test_unnamed_dims_of_other_sizes_get_their_own_name(self, tmp_path: Path):
+        msgs = [
+            _message([({"name": "t"}, np.ones(3))], extra={"source": "s"}),
+            _message([({"name": "aux"}, np.zeros(7))], extra={"source": "s"}),
+        ]
+        ds = self._open(_write(tmp_path / "f.tgm", *msgs))
+        assert dict(ds.sizes) == {"t_dim_0": 3, "aux_dim_0": 7}
+        assert ds.attrs["source"] == "s"
+
+    def test_an_attribute_of_one_variable_only_is_not_a_dataset_attribute(self, tmp_path: Path):
+        msg = _message(
+            [({"name": "t", "a": 1}, np.ones(3)), ({"name": "n", "a": 2}, np.arange(3))]
+        )
+        ds = self._open(_write(tmp_path / "f.tgm", msg))
+        assert "a" not in ds.attrs
+        assert (ds["t"].attrs["a"], ds["n"].attrs["a"]) == (1, 2)
+
+    def test_one_name_with_two_shapes_raises(self, tmp_path: Path):
+        msgs = [_message([({"name": "t"}, np.ones(n))]) for n in (3, 5)]
+        with pytest.raises(ValueError, match=r"'t'.*open_datasets"):
+            self._open(_write(tmp_path / "f.tgm", *msgs))
+
+    def test_one_dim_with_other_labels_raises(self, tmp_path: Path):
+        msgs = [
+            _message([({"name": name}, np.ones(3, dtype=dtype))], extra={"step": step})
+            for name, dtype, steps in (("t", "float64", (0, 6)), ("n", "int32", (0, 12)))
+            for step in steps
+        ]
+        with pytest.raises(ValueError, match="open_datasets"):
+            self._open(_write(tmp_path / "f.tgm", *msgs))
+
+
+class TestHandles:
+    def test_a_merged_dataset_can_be_pickled(self, tmp_path: Path):
+        """Dask sends Datasets to other processes; the file is reopened there."""
+        msgs = [_message([({"name": "v", "step": s}, np.full(3, float(s)))]) for s in (0, 6)]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        copy = pickle.loads(pickle.dumps(ds))
+        np.testing.assert_array_equal(copy["v"].values, ds["v"].values)
+
+    def test_a_damaged_repeated_coordinate_is_reported_as_damaged(self, tmp_path: Path):
+        lat = np.array([46.25, 47.25, 48.25])
+        msg = _message([({"name": "latitude", "chunk_offset": [0]}, lat)])
+        damaged = bytearray(msg)
+        damaged[msg.find(lat.tobytes()) + 3] ^= 0xFF
+        path = _write(tmp_path / "f.tgm", msg, bytes(damaged))
+        with pytest.raises(tensogram.HashMismatchError):
+            open_datasets(path, verify_hash=True)
 
 
 class TestFeatureExtractionLayout:

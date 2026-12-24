@@ -193,7 +193,7 @@ fn async_completion_callback_fires() {
     let mut count_task: *mut TgmAsyncTask = ptr::null_mut();
     let _ = tgm_async_file_message_count(file, ptr::null_mut(), 0, &mut count_task);
 
-    let err = tgm_async_task_set_completion(count_task, cb, ptr::null_mut());
+    let err = tgm_async_task_set_completion(count_task, Some(cb), ptr::null_mut());
     assert!(matches!(err, TgmError::Ok));
 
     let mut n: u64 = 0;
@@ -228,7 +228,7 @@ fn async_double_completion_rejected() {
 
     extern "C" fn cb(_: *mut c_void) {}
 
-    let err = tgm_async_task_set_completion(task, cb, ptr::null_mut());
+    let err = tgm_async_task_set_completion(task, Some(cb), ptr::null_mut());
     assert!(matches!(err, TgmError::Ok));
 
     // Wait for the task to settle (either Ready or already callback-fired).
@@ -238,7 +238,7 @@ fn async_double_completion_rejected() {
 
     // Second registration must be rejected regardless of whether the
     // task is now Ready or the first callback has fired.
-    let err = tgm_async_task_set_completion(task, cb, ptr::null_mut());
+    let err = tgm_async_task_set_completion(task, Some(cb), ptr::null_mut());
     assert!(matches!(err, TgmError::InvalidArg));
 
     let mut file: *mut TgmAsyncFile = ptr::null_mut();
@@ -373,7 +373,7 @@ fn async_completion_runs_on_dispatcher_thread() {
 
     let mut task: *mut TgmAsyncTask = ptr::null_mut();
     let _ = tgm_async_file_open(path.as_ptr(), ptr::null_mut(), 0, &mut task);
-    let _ = tgm_async_task_set_completion(task, cb, ptr::null_mut());
+    let _ = tgm_async_task_set_completion(task, Some(cb), ptr::null_mut());
 
     // Drive the task to completion.
     let mut file: *mut TgmAsyncFile = ptr::null_mut();
@@ -470,7 +470,7 @@ fn tgm_error_string_covers_all_codes() {
         TgmError::Cancelled,
     ];
     for code in codes {
-        let p = tgm_error_string(code);
+        let p = tgm_error_string(code as i32);
         assert!(!p.is_null(), "tgm_error_string returned NULL for {code:?}");
         let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap();
         assert_ne!(
@@ -1333,5 +1333,120 @@ fn async_file_read_message_null_out_task_is_invalid_arg() {
 
     let err = tgm_async_file_read_message(file, 0, ptr::null_mut(), 0, ptr::null_mut());
     assert!(matches!(err, TgmError::InvalidArg));
+    tgm_async_file_close(file);
+}
+
+/// Assert that a launch was refused and that the reason names `argument`.
+fn assert_refused(err: TgmError, argument: &str) {
+    assert!(matches!(err, TgmError::InvalidArg), "got {err:?}");
+    let text = unsafe { std::ffi::CStr::from_ptr(tgm_last_error()) }
+        .to_str()
+        .unwrap();
+    assert!(text.contains(argument), "{text:?} should name {argument:?}");
+}
+
+#[test]
+fn async_file_decode_range_rejects_bad_range_arrays() {
+    let f = make_test_file();
+    let path = cstring(f.path().to_str().unwrap());
+    let mut task: *mut TgmAsyncTask = ptr::null_mut();
+    let _ = tgm_async_file_open(path.as_ptr(), ptr::null_mut(), 0, &mut task);
+    let mut file: *mut TgmAsyncFile = ptr::null_mut();
+    assert!(matches!(
+        tgm_async_task_join_async_file(task, &mut file),
+        TgmError::Ok
+    ));
+    tgm_async_task_free(task);
+
+    let storage = [0u64; 4];
+    let aligned = storage.as_ptr();
+    let misaligned = unsafe { aligned.cast::<u8>().add(1) }.cast::<u64>();
+    for (offsets, counts, n_ranges, argument) in [
+        (misaligned, aligned, 1, "offsets"),
+        (aligned, misaligned, 1, "counts"),
+        (aligned, aligned, usize::MAX, "offsets"),
+    ] {
+        let mut task: *mut TgmAsyncTask = ptr::null_mut();
+        let err = tgm_async_file_decode_range(
+            file,
+            0,
+            0,
+            offsets,
+            counts,
+            n_ranges,
+            false,
+            0,
+            ptr::null_mut(),
+            0,
+            &mut task,
+        );
+        assert_refused(err, argument);
+        assert!(task.is_null());
+    }
+    tgm_async_file_close(file);
+}
+
+#[cfg(feature = "async-remote")]
+#[test]
+fn async_file_open_remote_rejects_misaligned_storage_arrays() {
+    let url = cstring("s3://test/file.tgm");
+    let storage = [0u64; 4];
+    let aligned = storage.as_ptr().cast::<*const std::os::raw::c_char>();
+    let misaligned =
+        unsafe { storage.as_ptr().cast::<u8>().add(1) }.cast::<*const std::os::raw::c_char>();
+    let mut task: *mut TgmAsyncTask = ptr::null_mut();
+    let err = tgm_async_file_open_remote(
+        url.as_ptr(),
+        misaligned,
+        aligned,
+        1,
+        false,
+        ptr::null_mut(),
+        0,
+        &mut task,
+    );
+    assert_refused(err, "storage_keys");
+    assert!(task.is_null());
+}
+
+/// C may pass NULL as the callback.  It is refused and registers nothing, so
+/// the task still takes a real callback afterwards.
+#[test]
+fn async_completion_null_callback_rejected() {
+    extern "C" fn cb(userdata: *mut c_void) {
+        let fired = unsafe { &*userdata.cast::<AtomicBool>() };
+        fired.store(true, Ordering::SeqCst);
+    }
+
+    let f = make_test_file();
+    let path = cstring(f.path().to_str().unwrap());
+    let mut task: *mut TgmAsyncTask = ptr::null_mut();
+    let _ = tgm_async_file_open(path.as_ptr(), ptr::null_mut(), 0, &mut task);
+
+    assert_refused(
+        tgm_async_task_set_completion(task, None, ptr::null_mut()),
+        "cb",
+    );
+
+    // Outlives the callback: leaked for the lifetime of the test process.
+    let fired: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let userdata = std::ptr::from_ref(fired).cast_mut().cast::<c_void>();
+    let err = tgm_async_task_set_completion(task, Some(cb), userdata);
+    assert!(matches!(err, TgmError::Ok), "got {err:?}");
+
+    let mut file: *mut TgmAsyncFile = ptr::null_mut();
+    assert!(matches!(
+        tgm_async_task_join_async_file(task, &mut file),
+        TgmError::Ok
+    ));
+    for _ in 0..500 {
+        if fired.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(fired.load(Ordering::SeqCst), "the real callback must fire");
+
+    tgm_async_task_free(task);
     tgm_async_file_close(file);
 }

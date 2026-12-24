@@ -14,19 +14,36 @@ TypeScript), or returns an error code (C). No library code panics.
 | **Compression** | Decompression failure, unknown codec | `TensogramError::Compression` | `ValueError` | `compression_error` | `CompressionError` | `TGM_ERROR_COMPRESSION (4)` |
 | **Object** | Invalid descriptor, object index out of range | `TensogramError::Object` | `ValueError` | `object_error` | `ObjectError` | `TGM_ERROR_OBJECT (5)` |
 | **I/O** | File not found, permission denied, disk full | `TensogramError::Io` | `OSError` | `io_error` | `IoError` | `TGM_ERROR_IO (6)` |
-| **Hash Mismatch** | Payload integrity check fails on `verify_hash=True` | `TensogramError::HashMismatch` | `RuntimeError` | `hash_mismatch_error` | `HashMismatchError` | `TGM_ERROR_HASH_MISMATCH (7)` |
+| **Hash Mismatch** | Hash verification on decode: the stored hash differs from the data | `TensogramError::HashMismatch` | `tensogram.HashMismatchError` | `hash_mismatch_error` | `HashMismatchError` | `TGM_ERROR_HASH_MISMATCH (7)` |
+| **Missing Hash** | Hash verification on decode: the object was written without a hash | `TensogramError::MissingHash` | `tensogram.MissingHashError` | `missing_hash_error` | `MissingHashError` | `TGM_ERROR_MISSING_HASH (11)` |
 | **Invalid Arg** | NULL pointer or invalid argument at the API boundary | — | `ValueError` | `invalid_arg_error` | `InvalidArgumentError` | `TGM_ERROR_INVALID_ARG (8)` |
 | **Remote** | S3 / GCS / Azure / HTTP(S) object-store failure | `TensogramError::Remote` | `OSError` | `remote_error` | `RemoteError` | `TGM_ERROR_REMOTE (10)` |
 | **Streaming Limit** | `decodeStream` internal buffer exceeded the configured maximum | — | — | — | `StreamingLimitError` | — |
+
+Notes on the two hash errors:
+
+- Rust: the variants are `HashMismatch { object_index: Option<usize>,
+  expected: String, actual: String }` and `MissingHash { object_index:
+  usize }`.
+- Python: both classes are subclasses of `tensogram.IntegrityError`,
+  which derives directly from `Exception`. `except ValueError` and
+  `except RuntimeError` do **not** catch them. Both have
+  `e.object_index`; `HashMismatchError` also has `e.expected` and
+  `e.actual`.
+- C++: both classes derive from `tensogram::integrity_error`.
+- TypeScript: both classes extend `IntegrityError` and have
+  `err.objectIndex`; `HashMismatchError` also has `err.expected` and
+  `err.actual`.
+- Fortran: the status codes are `TGM_ERROR_HASH_MISMATCH` and
+  `TGM_ERROR_MISSING_HASH`.
+- CLI: check hashes with `tensogram validate` (see
+  [Hash Mismatch After Corruption](#hash-mismatch-after-corruption)).
 
 Notes on the TypeScript column:
 
 - All TypeScript errors extend the abstract `TensogramError` base class,
   so a single `catch (err) { if (err instanceof TensogramError) … }`
   handles every library-raised error.
-- `HashMismatchError` in TypeScript additionally carries parsed
-  `expected` and `actual` hex digests when the underlying Rust message
-  is in the canonical `"hash mismatch: expected X, got Y"` form.
 - `StreamingLimitError` is TS-specific and is raised only from
   `decodeStream` when the internal buffer would grow past
   `maxBufferBytes` (default 256 MiB).
@@ -74,8 +91,12 @@ Raw bytes
   ├─ Shape product overflow ──────► Metadata error
   ├─ Decompression failure ───────► Compression error
   ├─ Decoding pipeline failure ───► Encoding error
-  └─ Hash verification mismatch ──► HashMismatch error
+  ├─ Stored hash differs ─────────► HashMismatch error (only with verify_hash)
+  └─ Object has no hash ──────────► MissingHash error (only with verify_hash)
 ```
+
+With hash verification on, the hashes are checked first, before the
+CBOR descriptor is parsed.
 
 ### File Operations
 
@@ -102,19 +123,10 @@ StreamingEncoder
   ├─ finish() with pending prec ──► Framing error (dangling preceder)
   ├─ write_object invalid shape ──► Metadata error
   ├─ Encoding pipeline failure ───► Encoding error
-  ├─ Variable-length hash algo ───► Framing error (see below)
   └─ I/O write failure ───────────► I/O error
 ```
 
-The streaming path writes the frame header before the payload has been
-hashed, so it needs to know the final CBOR descriptor length up front.
-This works only when the configured `HashAlgorithm` produces a digest
-whose hex representation has a fixed length — currently only `Xxh3`
-(always 16 hex chars).  If a future hash algorithm with variable-length
-output is used, `StreamingEncoder::write_object` returns
-`TensogramError::Framing` **before writing any bytes**, so the caller's
-sink is never corrupted.  Use the buffered `encode()` API for such
-algorithms.
+After an I/O write failure, part of a frame may already be in the sink.
 
 ### CLI Operations
 
@@ -175,15 +187,13 @@ tensogram-netcdf errors (rust/tensogram-netcdf/src/error.rs)
   │         unreachable; if it fires the importer is buggy)
   │
   ├─ NetcdfError::Encode(String)
-  │     tensogram rejected the pipeline. Common cause:
-  │     szip on raw f64 (bits_per_sample=64 exceeds libaec's
-  │     32-bit cap). Fix: add --filter shuffle or --encoding
-  │     simple_packing first.
+  │     tensogram rejected the pipeline or the data, for
+  │     example NaN or Inf without the matching allow flag.
   │
   └─ NetcdfError::Io(std::io::Error)
-        Reserved for future use — the current importer reads
-        through libnetcdf and writes through the CLI wrapper, so
-        stdlib I/O errors don't currently reach this variant.
+        Used by to-netcdf when the finished file cannot be renamed
+        into place. The importer reads through libnetcdf, so its
+        file errors arrive as NetcdfError::Netcdf.
 ```
 
 Soft warnings (stderr, exit 0):
@@ -192,7 +202,6 @@ Soft warnings (stderr, exit 0):
 warning: {file}: sub-groups found; only root-group variables are converted
 warning: skipping variable '{name}': Char variables are not supported
 warning: skipping variable '{name}': complex type Compound(_) is not supported
-warning: skipping simple_packing for variable '{name}' (not a float64 payload)
 warning: variable '{name}': failed to read attribute '{attr}': {cause}
 warning: failed to read global attribute '{name}': {cause}
 ```
@@ -212,11 +221,13 @@ trace unexpected missing metadata.
 ```
 tensogram-grib errors (rust/tensogram-grib/src/error.rs)
   │
-  ├─ GribError::Eccodes(String) — ecCodes C library error
-  ├─ GribError::NoMessages — empty GRIB file
-  ├─ GribError::MissingKey — required ecCodes/MARS namespace key absent
-  ├─ GribError::InvalidShape — grid dimension mismatch
-  └─ GribError::Encode — tensogram encode failure
+  ├─ GribError::EcCodes(CodesError) — ecCodes C library error
+  ├─ GribError::NoMessages — no GRIB messages in the input
+  ├─ GribError::InvalidData(String) — bad grid dimension, bad pipeline
+  │     option, simple_packing failure; in to-grib, a message that cannot
+  │     be exported
+  ├─ GribError::Encode(String) — tensogram encode failure
+  └─ GribError::Io(std::io::Error) — I/O error (to-grib temporary file)
 ```
 
 ## Language-Specific Patterns
@@ -226,11 +237,15 @@ tensogram-grib errors (rust/tensogram-grib/src/error.rs)
 ```rust
 use tensogram::{decode, DecodeOptions, TensogramError};
 
-match decode(&buffer, &DecodeOptions::default()) {
+let options = DecodeOptions { verify_hash: true, ..Default::default() };
+
+match decode(&buffer, &options) {
     Ok((meta, objects)) => { /* use data */ }
     Err(TensogramError::Framing(msg)) => eprintln!("bad format: {msg}"),
-    Err(TensogramError::HashMismatch { expected, actual }) =>
-        eprintln!("integrity: {expected} ≠ {actual}"),
+    Err(TensogramError::HashMismatch { object_index, expected, actual }) =>
+        eprintln!("integrity, object {object_index:?}: {expected} ≠ {actual}"),
+    Err(TensogramError::MissingHash { object_index }) =>
+        eprintln!("object {object_index} has no hash"),
     Err(e) => eprintln!("error: {e}"),
 }
 ```
@@ -243,12 +258,15 @@ import tensogram
 # Decode errors
 try:
     msg = tensogram.decode(buf, verify_hash=True)
+except tensogram.HashMismatchError as e:
+    # The stored hash differs from the data
+    print(f"object {e.object_index}: expected {e.expected}, got {e.actual}")
+except tensogram.MissingHashError as e:
+    # The object was encoded without a hash (hash=None)
+    print(f"object {e.object_index} has no hash")
 except ValueError as e:
     # Framing, Metadata, Encoding, Compression, Object errors
     print(f"decode failed: {e}")
-except RuntimeError as e:
-    # Hash verification mismatch
-    print(f"integrity error: {e}")
 except OSError as e:
     # File I/O and Remote (S3/GCS/Azure/HTTP) errors
     print(f"I/O error: {e}")
@@ -278,14 +296,20 @@ except ValueError as e:
 ```cpp
 #include <tensogram.hpp>
 
+tensogram::decode_options opts;
+opts.verify_hash = true;
+
 try {
-    auto msg = tensogram::decode(buf, len);
+    auto msg = tensogram::decode(buf, len, opts);
 } catch (const tensogram::framing_error& e) {
     // Invalid message structure
     std::cerr << "framing: " << e.what() << " (code " << e.code() << ")\n";
 } catch (const tensogram::hash_mismatch_error& e) {
-    // Payload integrity failure
+    // The stored hash differs from the data
     std::cerr << "hash: " << e.what() << "\n";
+} catch (const tensogram::missing_hash_error& e) {
+    // The object was encoded without a hash
+    std::cerr << "no hash: " << e.what() << "\n";
 } catch (const tensogram::error& e) {
     // Any Tensogram error (base class)
     std::cerr << "error: " << e.what() << "\n";
@@ -300,12 +324,12 @@ try {
 tgm_message_t *msg = NULL;
 tgm_error rc = tgm_decode(buf, len,
                           /*native_byte_order=*/1, /*threads=*/0,
-                          /*verify_hash=*/0, &msg);
+                          /*verify_hash=*/1, &msg);
+/* A hash failure returns TGM_ERROR_HASH_MISMATCH or TGM_ERROR_MISSING_HASH. */
 if (rc != TGM_ERROR_OK) {
-    tgm_error code = tgm_last_error_code();
-    const char* message = tgm_last_error();
-    fprintf(stderr, "%s (%d): %s\n",
-            tgm_error_string(code), code, message);
+    const char *kind = tgm_error_string(rc);
+    const char *message = tgm_last_error();
+    fprintf(stderr, "%s (%d): %s\n", kind, (int)rc, message);
 }
 ```
 
@@ -317,7 +341,8 @@ if (rc != TGM_ERROR_OK) {
 Every error thrown by `@ecmwf.int/tensogram` is an instance of the abstract
 `TensogramError` base class. The concrete subclasses match the Rust
 variants one-to-one, plus a TS-specific `InvalidArgumentError` and
-`StreamingLimitError`.
+`StreamingLimitError`. The two hash errors share the abstract base
+`IntegrityError`.
 
 ```ts
 import {
@@ -325,6 +350,7 @@ import {
   TensogramError,
   FramingError,
   HashMismatchError,
+  MissingHashError,
   ObjectError,
   StreamingLimitError,
 } from '@ecmwf.int/tensogram';
@@ -334,8 +360,9 @@ try {
   // ...
 } catch (err) {
   if (err instanceof HashMismatchError) {
-    // Structured fields are parsed from the Rust-side message.
-    console.error('integrity failure:', err.expected, err.actual);
+    console.error('integrity failure:', err.objectIndex, err.expected, err.actual);
+  } else if (err instanceof MissingHashError) {
+    console.error('object has no hash:', err.objectIndex);
   } else if (err instanceof FramingError) {
     console.error('bad wire format:', err.message);
   } else if (err instanceof ObjectError) {
@@ -355,9 +382,8 @@ All concrete classes expose:
 - `err.message` — the human-readable message with the prefix stripped.
 - `err.name` — stable string name (`"FramingError"`, etc.).
 
-`HashMismatchError` additionally exposes parsed `expected` and `actual`
-hex digests when the underlying message follows the canonical
-`"hash mismatch: expected X, got Y"` form.
+`HashMismatchError` also exposes the `expected` and `actual` hex
+digests.
 
 Streaming decode does **not** throw on a single corrupt message — the
 iterator skips and continues. Register an `onError` callback to observe
@@ -398,15 +424,44 @@ The decoder looks for the 8-byte magic `TENSOGRM` and a matching terminator.
 
 ### Hash Mismatch After Corruption
 
-**v3 note.** Frame-level integrity moved from the decoder to the
-validator.  `verify_hash=True` (Python `DecodeOptions`) or
-`TGM_DECODE_VERIFY_HASH` (C) is retained for source compatibility
-but is a **no-op on the decode path** in v3.
+By default, decode does **not** check hashes. A corrupted payload can
+decode without an error. There are two ways to detect it.
 
-To detect corruption in a v3 message, run the message through
-`tensogram validate --checksum` (CLI), `validate_message` (Rust),
-`tgm_validate` (C), or the equivalent Python / TypeScript helpers.
-The validator:
+**1. Verify while decoding.** Turn the option on:
+
+| Language | Option |
+|----------|--------|
+| Rust | `DecodeOptions { verify_hash: true, .. }` |
+| Python | `verify_hash=True` |
+| C | the `verify_hash` argument of the decode functions, set to `1` |
+| C++ | `decode_options::verify_hash = true` |
+| Fortran | `verify_hash = .true.` |
+| TypeScript | `{ verifyHash: true }` |
+
+The decoder then checks every data object that it decodes. It fails with
+a hash mismatch error if the stored hash differs, and with a missing hash
+error if the object has no hash. It does not check header or footer
+frames.
+
+This holds for every decode function that has the whole message or the
+whole frame, `decode_with_masks` and the object iterators included. A
+range decode (`decode_range`) checks the whole object first, because the
+hash covers all of it. That costs the computation of the hash and nothing
+else: a range read from a file already has the whole frame, and a remote
+range read through the index fetches the whole frame of the object anyway.
+There is no second read or download. Two cases cannot check:
+
+- Rust `decode_range_from_payload` is given the payload alone, which holds
+  no hash. It ignores `verify_hash`.
+- The range functions of TypeScript and Fortran (and the C++ and C async
+  range reads) have no option to ask for it. To verify there, decode the
+  whole object, or use the validator below.
+
+**2. Validate the message.** Run it through `tensogram validate
+--checksum` (CLI), `validate_message` (Rust), `tgm_validate` (C), or the
+equivalent Python / TypeScript helpers. The validator reports problems
+in its result instead of raising a hash error; the CLI exits with code 1
+when validation fails. The validator:
 
 1. Walks every frame and recomputes the xxh3-64 of its body
    (payload + masks + CBOR; `cbor_offset`, the hash slot, and
@@ -424,12 +479,12 @@ The validator:
    still verified (they're authoritative); only the aggregate's
    algorithm identifier is advisory.
 
-Messages encoded with `hash_algorithm=None` clear the
-`HASHES_PRESENT` preamble flag and leave every inline slot at
-`0x00…00`.  On such messages, `validate --checksum` emits
-`NoHashAvailable` at warning level and cannot detect corruption
-beyond structural errors — re-encode with `hash_algorithm =
-Some(Xxh3)` to enable integrity checking.
+Messages encoded without hashing (`hashing: false` in Rust,
+`hash=None` in Python) clear the `HASHES_PRESENT` preamble flag and
+leave every inline slot at `0x00…00`.  On such messages, `validate
+--checksum` emits `NoHashAvailable` at warning level and cannot detect
+corruption beyond structural errors — re-encode with hashing on to
+enable integrity checking.
 
 ### Object Index Out of Range
 
@@ -468,8 +523,8 @@ Every descriptor-derived allocation on the decode path is fallible:
   drives `set_len`. The FFI backend additionally runs the same
   `AecParams` validation as the pure-Rust backend (rejects
   `bits_per_sample ∉ [1..=32]`, `block_size == 0`, invalid block sizes
-  without `AEC_NOT_ENFORCE`, `rsi ∉ [1..=4096]`, and `AEC_RESTRICTED`
-  with `bits_per_sample > 4`).
+  without `AEC_NOT_ENFORCE`, `block_size > 64`, `rsi ∉ [1..=4096]`, and
+  `AEC_RESTRICTED` with `bits_per_sample > 4`).
 - **simple_packing** decode: `try_reserve_exact` on the output
   `Vec<f64>` in both aligned and generic paths (sequential and
   rayon-parallel); `checked_mul` on `num_values × bits_per_value`
@@ -529,11 +584,11 @@ multi-input batch triggered it.
 
 ### NetCDF Importer — `simple_packing` on Mixed-dtype Files
 
-`--encoding simple_packing` is f64-only by design. Mixed files (a
-typical CF temperature file has `f32` lat/lon coordinates alongside
-`f64` data) are handled gracefully: non-f64 variables emit a stderr
-warning and pass through with `encoding="none"`, and the conversion
-overall succeeds.
+`--encoding simple_packing` is f64-only by design. It applies to every
+variable in the conversion, so a mixed file (for example `f32` lat/lon
+coordinates next to `f64` data) **fails**: the importer returns
+`NetcdfError::InvalidData("simple_packing requires float64 payload for
+{var}, ...")`. Convert such a file with `encoding="none"` instead.
 
 **NaN or Inf in a targeted f64 variable is now a hard error** (0.17+).
 The importer fails with
@@ -541,12 +596,12 @@ The importer fails with
 and a recovery hint, rather than silently downgrading the variable
 to `encoding="none"`. Pre-0.17 soft-downgrade hid data-quality
 problems; the new behaviour surfaces them at conversion time.
-Callers relying on the old fallback should either pick a
-non-simple_packing encoding up front, opt into the NaN / Inf
-bitmask companion via `--allow-nan` / `--allow-inf` (see
-[NaN / Inf Handling](nan-inf-handling.md)), pre-process NaN / Inf
-out of the data, or use `--split-by variable` and choose
-per-variable encodings.
+`--allow-nan` / `--allow-inf` do not change this: `simple_packing`
+rejects non-finite values in all cases. Callers relying on the old
+fallback should either pick a non-simple_packing encoding (NaN is then
+masked automatically; Inf needs `--allow-inf`, see
+[NaN / Inf Handling](nan-inf-handling.md)), or pre-process NaN / Inf
+out of the data.
 
 ### NetCDF Importer — Unknown Codec Name
 
@@ -557,21 +612,24 @@ immediately, before any data is read from disk.
 
 ### NetCDF Importer — szip on Raw f64
 
-libaec szip caps at 32 bits per sample, but raw `f64` gives
-`bits_per_sample = 64`, so `--compression szip` on unencoded f64
-produces a low-level `aec_encode_init failed` error from
-`tensogram` wrapped in `NetcdfError::Encode`. Fix:
+szip takes samples of 8, 16, 24 or 32 bits, but raw `f64` gives 64, so
+`--compression szip` on unencoded f64 is refused with
+`NetcdfError::InvalidData` and nothing is written. The same holds for
+`--encoding simple_packing` with another bit count than these four, and for
+`convert-grib`. Fix:
 
-- Combine with `--encoding simple_packing --bits N` (N ≤ 32), or
-- Combine with `--filter shuffle` (which makes the element size 8 bits).
+- Combine with `--encoding simple_packing --bits N` (N = 8, 16, 24 or 32), or
+- Combine with `--filter shuffle` (which makes the element size 8 bits), or
+- Use `zstd`, `lz4` or `blosc2`.
 
 ### Unknown Hash Algorithm (Forward Compatibility)
 
-When the decoder encounters a hash algorithm string it doesn't recognize
-(e.g. a future `"sha256"` hash), it logs a warning via `tracing::warn!`
-and **skips** verification rather than failing. This ensures forward
-compatibility: older decoders can still read messages produced by newer
-encoders that use new hash algorithms.
+The decoder does not read a hash algorithm name. With hash verification
+on, it always compares the inline slot of each data object with the
+xxh3-64 of the frame body. An unknown algorithm name in an aggregate
+`HashFrame` is reported only by the validator, as an
+`UnknownHashAlgorithm` warning. On the encode side, an unknown hash name
+is rejected with an error.
 
 ## No-Panic Guarantee
 
@@ -599,11 +657,6 @@ and `unimplemented!()` in non-test code paths. The library guarantees:
   `unwrap_or_default()` only for `CString::new()` (interior null fallback).
 - The scan functions (`scan`, `scan_file`) tolerate truncation of
   `total_length as usize` because the subsequent bounds check catches it.
-- The hash-while-encoding pipeline
-  (`PipelineConfig.compute_hash = true` plus the streaming encoder's
-  inline-hash path) verifies its CBOR-length invariant *before* writing
-  any bytes and surfaces a `TensogramError::Framing` if a
-  variable-length hash algorithm is ever configured — the caller's
-  sink is never left in a partial-write state on that specific failure
-  mode.  Internal debug assertions guard against non-deterministic CBOR
-  serialisation during development.
+- The streaming encoder computes each data object frame's length with
+  checked arithmetic *before* writing any bytes of the frame, and
+  returns `TensogramError::Framing` if it would overflow.

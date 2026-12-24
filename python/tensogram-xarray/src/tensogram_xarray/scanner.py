@@ -23,10 +23,17 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
+from tensogram_xarray.mapping import STRUCTURAL_META_KEYS
+
 # The ``_reserved_`` key in base entries is populated by the encoder
 # with tensor info (ndim, shape, strides, dtype).  It must be excluded
 # from application-level metadata used for grouping and variable naming.
 RESERVED_KEY = "_reserved_"
+
+#: Prefixes of the descriptor parameters that say how a payload is stored
+#: (``sp_reference_value``, ``szip_block_offsets``, …).  Their values depend
+#: on the data, so they never tell which array an object is.
+STORAGE_PARAM_PREFIXES = ("sp_", "szip_", "shuffle_", "blosc2_", "zfp_", "sz3_", "zstd_", "lz4_")
 
 
 @dataclass
@@ -41,6 +48,16 @@ class ObjectInfo:
     descriptor: Any  # tensogram.DataObjectDescriptor
     per_object_meta: dict[str, Any]  # from meta.base[i] (filtered)
     common_meta: dict[str, Any]  # from meta.extra
+    storage_keys: frozenset[str] = frozenset()  # keys of per_object_meta about storage
+
+    @property
+    def identity_meta(self) -> dict[str, Any]:
+        """:attr:`flat_meta` without structural hints and storage parameters.
+
+        This is what says which array, and which part of it, an object is.
+        """
+        skip = self.storage_keys | STRUCTURAL_META_KEYS
+        return {k: v for k, v in self.flat_meta.items() if k not in skip}
 
     @property
     def merged_meta(self) -> dict[str, Any]:
@@ -132,6 +149,12 @@ def _merge_per_object_meta(meta: Any, obj_index: int, desc: Any) -> dict[str, An
     return result
 
 
+def _storage_keys(meta: Any, obj_index: int, desc: Any) -> frozenset[str]:
+    """Keys that :func:`_merge_per_object_meta` took from the storage parameters."""
+    params = _desc_params(desc).keys() - _base_entry_from_meta(meta, obj_index).keys()
+    return frozenset(k for k in params if k.startswith(STORAGE_PARAM_PREFIXES))
+
+
 def _extra_from_meta(meta: Any) -> dict[str, Any]:
     """Extract message-level metadata from ``meta.extra``."""
     result: dict[str, Any] = {}
@@ -191,6 +214,7 @@ def scan_file(
                     descriptor=desc,
                     per_object_meta=per_obj,
                     common_meta=dict(extra),
+                    storage_keys=_storage_keys(meta, obj_idx, desc),
                 )
                 index.objects.append(info)
 
@@ -219,6 +243,7 @@ def scan_message(raw_msg: bytes) -> list[ObjectInfo]:
             descriptor=desc,
             per_object_meta=per_obj,
             common_meta=dict(extra),
+            storage_keys=_storage_keys(meta, obj_idx, desc),
         )
         result.append(info)
 

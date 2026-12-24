@@ -160,7 +160,10 @@ impl Blosc2Compressor {
 
         let chunk_bytes = effective_chunk_bytes(requested_chunk_bytes, self.typesize);
 
-        if data.len() <= chunk_bytes {
+        if data.is_empty() {
+            // Blosc2 cannot append an empty buffer.  A frame with no chunks
+            // is how it holds no data, and `decompress` reads it as such.
+        } else if data.len() <= chunk_bytes {
             // Fast path: inputs that fit in one chunk produce byte-identical
             // output to the pre-fix single-append codepath.
             schunk.append(data).map_err(map_err)?;

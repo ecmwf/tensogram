@@ -866,7 +866,8 @@ fn frame_phase(ft: FrameType) -> DecodePhase {
 /// Decode a complete message from a buffer.
 ///
 /// Validates that frames appear in the expected order:
-/// header frames first, then data objects, then footer frames.
+/// header frames first, then data objects, then footer frames, and that every
+/// frame ends before the postamble.
 pub fn decode_message(buf: &[u8]) -> Result<DecodedMessage<'_>> {
     let preamble = Preamble::read_from(buf)?;
 
@@ -980,59 +981,45 @@ pub fn decode_message(buf: &[u8]) -> Result<DecodedMessage<'_>> {
         // A pending preceder must be followed by a DataObject, not a footer
         // or another preceder.
         if pending_preceder.is_some() && !fh.frame_type.is_data_object() {
-            return Err(TensogramError::Framing(format!(
-                "PrecederMetadata must be followed by a data-object frame, got {:?}",
-                fh.frame_type
-            )));
+            return Err(preceder_without_object(fh.frame_type));
         }
 
         current_phase = phase;
         let frame_start = pos;
 
+        // Each frame reader is given the bytes up to `msg_end` only, so that
+        // no frame can reach into the postamble or a following message.
+
         match fh.frame_type {
             FrameType::HeaderMetadata | FrameType::FooterMetadata => {
-                let (_, payload, consumed) = read_frame(&buf[pos..])?;
+                let (_, payload, consumed) = read_frame(&buf[pos..msg_end])?;
                 let meta = metadata::cbor_to_global_metadata(payload)?;
                 global_metadata = Some(meta);
                 pos += consumed;
             }
             FrameType::HeaderIndex | FrameType::FooterIndex => {
-                let (_, payload, consumed) = read_frame(&buf[pos..])?;
+                let (_, payload, consumed) = read_frame(&buf[pos..msg_end])?;
                 let idx = metadata::cbor_to_index(payload)?;
                 index = Some(idx);
                 pos += consumed;
             }
             FrameType::HeaderHash | FrameType::FooterHash => {
-                let (_, payload, consumed) = read_frame(&buf[pos..])?;
+                let (_, payload, consumed) = read_frame(&buf[pos..msg_end])?;
                 let hf = metadata::cbor_to_hash_frame(payload)?;
                 hash_frame = Some(hf);
                 pos += consumed;
             }
             FrameType::PrecederMetadata => {
-                let (_, payload, consumed) = read_frame(&buf[pos..])?;
-                let preceder_meta = metadata::cbor_to_global_metadata(payload)?;
-                // Preceder base must have exactly one entry
-                let n = preceder_meta.base.len();
-                if n != 1 {
-                    return Err(TensogramError::Metadata(format!(
-                        "PrecederMetadata base must have exactly 1 entry, got {n}"
-                    )));
-                }
-                // Safe: we just checked len == 1
-                let mut entry = preceder_meta.base.into_iter().next().unwrap_or_default();
-                // Strip _reserved_ from preceder — it's library-managed and
-                // would collide with the encoder's auto-populated _reserved_.tensor.
-                // The decoder is permissive: strip rather than reject, since the
-                // data may come from a non-standard producer.
-                entry.remove(RESERVED_KEY);
-                pending_preceder = Some(entry);
+                let (_, payload, consumed) = read_frame(&buf[pos..msg_end])?;
+                pending_preceder = Some(parse_preceder(payload)?);
                 pos += consumed;
             }
             FrameType::NTensorFrame => {
                 // `decode_data_object_frame` returns the trimmed data
                 // payload and the (possibly empty) mask region slice.
                 // Frames without masks have an empty mask region.
-                let (desc, payload, mask_region, consumed) = decode_data_object_frame(&buf[pos..])?;
+                let (desc, payload, mask_region, consumed) =
+                    decode_data_object_frame(&buf[pos..msg_end])?;
                 objects.push((desc, payload, mask_region, frame_start));
                 // Consume the pending preceder (if any) for this object
                 preceder_payloads.push(pending_preceder.take());
@@ -1043,37 +1030,11 @@ pub fn decode_message(buf: &[u8]) -> Result<DecodedMessage<'_>> {
 
     // A preceder at the end of the stream with no following data-object frame is invalid
     if pending_preceder.is_some() {
-        return Err(TensogramError::Framing(
-            "dangling PrecederMetadata: no data-object frame followed".to_string(),
-        ));
+        return Err(dangling_preceder());
     }
 
-    let mut global_metadata = global_metadata.ok_or_else(|| {
-        TensogramError::Metadata("no metadata frame found in message".to_string())
-    })?;
-
-    // Merge preceder payloads into global_metadata.base (preceder wins).
-    // Key-level merge: preceder keys override footer keys on conflict,
-    // but footer-only keys (e.g. _reserved_.tensor) are preserved when
-    // absent from the preceder.
-    let obj_count = objects.len();
-    if global_metadata.base.len() > obj_count {
-        return Err(TensogramError::Metadata(format!(
-            "metadata base has {} entries but message contains {} objects",
-            global_metadata.base.len(),
-            obj_count
-        )));
-    }
-    if global_metadata.base.len() < obj_count {
-        global_metadata.base.resize_with(obj_count, BTreeMap::new);
-    }
-    for (i, preceder) in preceder_payloads.iter().enumerate() {
-        if let Some(prec_map) = preceder {
-            for (k, v) in prec_map {
-                global_metadata.base[i].insert(k.clone(), v.clone());
-            }
-        }
-    }
+    let mut global_metadata = global_metadata.ok_or_else(no_metadata_frame)?;
+    merge_preceders(&mut global_metadata, &preceder_payloads)?;
 
     Ok(DecodedMessage {
         preamble,
@@ -1085,12 +1046,109 @@ pub fn decode_message(buf: &[u8]) -> Result<DecodedMessage<'_>> {
     })
 }
 
+/// Parse a preceder frame's payload into the metadata map it carries for the
+/// next data object.
+fn parse_preceder(payload: &[u8]) -> Result<BTreeMap<String, ciborium::Value>> {
+    let preceder_meta = metadata::cbor_to_global_metadata(payload)?;
+    // Preceder base must have exactly one entry
+    let n = preceder_meta.base.len();
+    if n != 1 {
+        return Err(TensogramError::Metadata(format!(
+            "PrecederMetadata base must have exactly 1 entry, got {n}"
+        )));
+    }
+    // Safe: we just checked len == 1
+    let mut entry = preceder_meta.base.into_iter().next().unwrap_or_default();
+    // Strip _reserved_ from preceder — it's library-managed and
+    // would collide with the encoder's auto-populated _reserved_.tensor.
+    // The decoder is permissive: strip rather than reject, since the
+    // data may come from a non-standard producer.
+    entry.remove(RESERVED_KEY);
+    Ok(entry)
+}
+
+/// Give `meta` one `base` entry per data object.
+pub(crate) fn fit_base_to_objects(meta: &mut GlobalMetadata, object_count: usize) -> Result<()> {
+    if meta.base.len() > object_count {
+        return Err(TensogramError::Metadata(format!(
+            "metadata base has {} entries but message contains {object_count} objects",
+            meta.base.len()
+        )));
+    }
+    meta.base.resize_with(object_count, BTreeMap::new);
+    Ok(())
+}
+
+/// Overlay each data object's preceder entry on `meta`, one `preceders` item
+/// per object.
+///
+/// The merge is key by key: preceder keys win over the metadata frame's keys,
+/// while keys only the metadata frame has (such as `_reserved_.tensor`) stay.
+fn merge_preceders(
+    meta: &mut GlobalMetadata,
+    preceders: &[Option<BTreeMap<String, ciborium::Value>>],
+) -> Result<()> {
+    fit_base_to_objects(meta, preceders.len())?;
+    for (entry, preceder) in meta.base.iter_mut().zip(preceders) {
+        if let Some(preceder) = preceder {
+            entry.extend(preceder.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+    }
+    Ok(())
+}
+
+fn preceder_without_object(found: FrameType) -> TensogramError {
+    TensogramError::Framing(format!(
+        "PrecederMetadata must be followed by a data-object frame, got {found:?}"
+    ))
+}
+
+fn dangling_preceder() -> TensogramError {
+    TensogramError::Framing("dangling PrecederMetadata: no data-object frame followed".to_string())
+}
+
+fn no_metadata_frame() -> TensogramError {
+    TensogramError::Metadata("no metadata frame found in message".to_string())
+}
+
+/// Whether a stream of unknown length ends with the frame ending at
+/// `frame_end`: a postamble follows it, after at most its alignment padding,
+/// and closes `buf`.  The end magic alone would not do, as a payload may hold
+/// the same bytes.
+fn closes_stream(buf: &[u8], frame_end: usize) -> bool {
+    let Some(at) = buf.len().checked_sub(POSTAMBLE_SIZE) else {
+        return false;
+    };
+    (frame_end..=frame_end.next_multiple_of(8)).contains(&at)
+        && Postamble::read_from(&buf[at..]).is_ok_and(|postamble| {
+            (PREAMBLE_SIZE as u64..=at as u64).contains(&postamble.first_footer_offset)
+        })
+}
+
 /// Decode only global metadata from a message, skipping data frames.
+///
+/// The result is the metadata a full decode gives: a footer metadata frame
+/// wins over the header one, preceder entries are merged into `base`, and
+/// `base` gets one entry per data object (surplus entries are an error).
+///
+/// A message whose preamble declares neither a footer metadata frame nor
+/// preceders is answered from its header: the header index says how many
+/// objects there are.  Otherwise, and without a header index, the frame chain
+/// is followed, hopping over each data-object frame by its length.
+///
+/// `buf` may also hold only the start of a message, such as a stream still
+/// being written.  Until it holds a footer metadata frame or a header index,
+/// the header metadata is returned as it is.
+///
+/// A message of declared length is rejected if a frame read on the way runs
+/// past its end, but a damaged stream of unknown length cannot be told apart
+/// from an unfinished one and is read as such.
 pub fn decode_metadata_only(buf: &[u8]) -> Result<GlobalMetadata> {
     let preamble = Preamble::read_from(buf)?;
 
-    let mut pos = PREAMBLE_SIZE;
-    let msg_end = if preamble.total_length > 0 {
+    // Where the frames of a message of declared length end.  A stream of
+    // unknown length ends where the walk finds its postamble.
+    let frames_end = if preamble.total_length > 0 {
         // Safe: on 64-bit usize == u64; on 32-bit the message would already
         // fail to fit in memory, so this truncation is acceptable.
         let total_len = usize::try_from(preamble.total_length).map_err(|_| {
@@ -1099,26 +1157,37 @@ pub fn decode_metadata_only(buf: &[u8]) -> Result<GlobalMetadata> {
                 preamble.total_length
             ))
         })?;
-        total_len.checked_sub(POSTAMBLE_SIZE).ok_or_else(|| {
+        let frames_end = total_len.checked_sub(POSTAMBLE_SIZE).ok_or_else(|| {
             TensogramError::Framing(format!(
                 "total_length {} too small for postamble",
                 preamble.total_length
             ))
-        })?
+        })?;
+        Some(frames_end)
     } else {
-        buf.len().checked_sub(POSTAMBLE_SIZE).ok_or_else(|| {
-            TensogramError::Framing(format!(
-                "buffer too short for postamble: {} < {POSTAMBLE_SIZE}",
-                buf.len()
-            ))
-        })?
+        None
     };
+    // Whether `buf` holds the whole message.
+    let mut finished = frames_end.is_some() && buf.len() as u64 >= preamble.total_length;
+    let walk_end = frames_end.map_or(buf.len(), |end| end.min(buf.len()));
 
-    while pos < msg_end {
+    let header_is_final = !preamble.flags.has(MessageFlags::FOOTER_METADATA)
+        && !preamble.flags.has(MessageFlags::PRECEDER_METADATA);
+    let mut header_metadata: Option<GlobalMetadata> = None;
+    let mut preceders: Vec<Option<BTreeMap<String, ciborium::Value>>> = Vec::new();
+    let mut pending_preceder = None;
+
+    let mut pos = PREAMBLE_SIZE;
+    while pos < walk_end {
         if pos + 2 > buf.len() {
             break;
         }
         if &buf[pos..pos + 2] != b"FR" {
+            // Nothing bounds the walk of a stream of unknown length, so it
+            // stops at anything but padding: another message may follow.
+            if frames_end.is_none() && buf[pos] != 0 {
+                break;
+            }
             pos += 1;
             continue;
         }
@@ -1126,39 +1195,91 @@ pub fn decode_metadata_only(buf: &[u8]) -> Result<GlobalMetadata> {
             break;
         }
         let fh = FrameHeader::read_from(&buf[pos..])?;
+        let frame_total = usize::try_from(fh.total_length).map_err(|_| {
+            TensogramError::Framing(format!(
+                "frame total_length {} overflows usize",
+                fh.total_length
+            ))
+        })?;
+        // A zero or sub-header `frame_total` would not advance `pos` and
+        // could spin; anything shorter than header and footer is no frame.
+        let min_frame_size = FRAME_HEADER_SIZE + FRAME_COMMON_FOOTER_SIZE;
+        if frame_total < min_frame_size {
+            return Err(TensogramError::Framing(format!(
+                "frame at offset {pos} total_length {frame_total} smaller than header size \
+                 plus footer ({min_frame_size})"
+            )));
+        }
+        let frame_end = pos.saturating_add(frame_total);
+        if frames_end.is_some_and(|end| frame_end > end) {
+            return Err(TensogramError::Framing(format!(
+                "frame at offset {pos} total_length {frame_total} runs past the end of the \
+                 message's frames"
+            )));
+        }
+        // The rest of the frame is not here (yet).
+        if frame_end > buf.len() {
+            break;
+        }
+        // A frame that does not end where it says would lead the walk astray.
+        if !buf[..frame_end].ends_with(FRAME_END) {
+            if frames_end.is_some() {
+                return Err(TensogramError::Framing(format!(
+                    "frame at offset {pos} has no ENDF marker at its end"
+                )));
+            }
+            break;
+        }
+        if pending_preceder.is_some() && !fh.frame_type.is_data_object() {
+            return Err(preceder_without_object(fh.frame_type));
+        }
+
         match fh.frame_type {
-            FrameType::HeaderMetadata | FrameType::FooterMetadata => {
+            FrameType::HeaderMetadata => {
                 let (_, payload, _) = read_frame(&buf[pos..])?;
-                return metadata::cbor_to_global_metadata(payload);
+                header_metadata = Some(metadata::cbor_to_global_metadata(payload)?);
             }
-            _ => {
-                // Skip this frame
-                let frame_total = usize::try_from(fh.total_length).map_err(|_| {
-                    TensogramError::Framing(format!(
-                        "frame total_length {} overflows usize",
-                        fh.total_length
-                    ))
-                })?;
-                // A frame must be at least a header; a zero/sub-header
-                // `frame_total` would not advance `pos` and could spin.
-                // `saturating_add` also prevents an attacker-controlled
-                // `frame_total` near usize::MAX from overflowing `pos`
-                // into a panic — a saturated `pos` exceeds `msg_end` and
-                // ends the loop cleanly.
-                if frame_total < FRAME_HEADER_SIZE {
-                    return Err(TensogramError::Framing(format!(
-                        "frame at offset {pos} total_length {frame_total} smaller than header size"
-                    )));
+            FrameType::HeaderIndex if header_is_final => {
+                // The index counts the objects, so their frames need no walk.
+                if let Some(mut meta) = header_metadata.take() {
+                    let (_, payload, _) = read_frame(&buf[pos..])?;
+                    let index = metadata::cbor_to_index(payload)?;
+                    fit_base_to_objects(&mut meta, index.offsets.len())?;
+                    return Ok(meta);
                 }
-                pos = pos.saturating_add(frame_total);
-                pos = pos.saturating_add(7) & !7; // align
             }
+            FrameType::FooterMetadata => {
+                let (_, payload, _) = read_frame(&buf[pos..])?;
+                let mut meta = metadata::cbor_to_global_metadata(payload)?;
+                merge_preceders(&mut meta, &preceders)?;
+                return Ok(meta);
+            }
+            FrameType::PrecederMetadata => {
+                let (_, payload, _) = read_frame(&buf[pos..])?;
+                pending_preceder = Some(parse_preceder(payload)?);
+            }
+            FrameType::NTensorFrame => preceders.push(pending_preceder.take()),
+            FrameType::HeaderIndex
+            | FrameType::HeaderHash
+            | FrameType::FooterHash
+            | FrameType::FooterIndex => {}
+        }
+        // `frame_end <= buf.len()`, so aligning it up cannot overflow.
+        pos = frame_end.next_multiple_of(8);
+        if frames_end.is_none() && closes_stream(buf, frame_end) {
+            finished = true;
+            break;
         }
     }
 
-    Err(TensogramError::Metadata(
-        "no metadata frame found in message".to_string(),
-    ))
+    let mut meta = header_metadata.ok_or_else(no_metadata_frame)?;
+    if finished {
+        if pending_preceder.is_some() {
+            return Err(dangling_preceder());
+        }
+        merge_preceders(&mut meta, &preceders)?;
+    }
+    Ok(meta)
 }
 
 /// Walk the frame chain of a single message and collect the
@@ -1234,11 +1355,13 @@ pub fn data_object_inline_hashes(buf: &[u8]) -> Result<Vec<Option<u64>>> {
         // cannot overflow `pos + frame_total` into a panic, and require
         // at least the common-footer minimum so `frame_end - 12` (the
         // hash slot) cannot underflow.
-        let frame_end = pos.checked_add(frame_total).filter(|&e| e <= buf.len());
+        let frame_end = pos
+            .checked_add(frame_total)
+            .filter(|&e| e <= msg_end.min(buf.len()));
         let Some(frame_end) = frame_end else {
             return Err(TensogramError::Framing(format!(
-                "frame at offset {pos} extends past buffer end (total_length={frame_total}, \
-                 buffer={})",
+                "frame at offset {pos} extends past buffer end or the message's frames \
+                 (total_length={frame_total}, buffer={})",
                 buf.len()
             )));
         };

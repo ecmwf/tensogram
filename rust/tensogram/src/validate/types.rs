@@ -81,6 +81,9 @@ pub enum IssueCode {
     UnknownEncoding,
     UnknownFilter,
     UnknownCompression,
+    /// The compression cannot take the object's dtype, encoding, filter, bit
+    /// count or flags.
+    UnsupportedCodecInput,
     EmptyObjType,
     ReservedNotAMap,
     ReservedMissingTensor,

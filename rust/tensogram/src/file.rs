@@ -521,9 +521,10 @@ impl TensogramFile {
             Backend::Remote(remote) => remote.read_descriptors(msg_idx),
             _ => {
                 // Read the metadata, the index and each descriptor, not the
-                // payloads.  Anything this path does not handle, including a
-                // malformed message, goes through the full decode below, so
-                // results and errors stay those of `decode::decode_descriptors`.
+                // payloads.  A layout this path does not handle, or damage it
+                // finds, goes through the full decode below.  Damage in what
+                // it does not read (payloads, hash frames, the header metadata
+                // of a stream) goes unnoticed here, as with a remote file.
                 if let Ok(Some(found)) = self.read_local_descriptors(msg_idx) {
                     return Ok(found);
                 }
@@ -556,7 +557,22 @@ impl TensogramFile {
         }
         let mut read_at = self.local_reader()?;
 
-        let flags = Preamble::read_from(&read_at(msg_off, PREAMBLE_SIZE)?)?.flags;
+        let preamble = Preamble::read_from(&read_at(msg_off, PREAMBLE_SIZE)?)?;
+        let flags = preamble.flags;
+        let postamble = Postamble::read_from(&read_at(msg_off + body_end, POSTAMBLE_SIZE)?)?;
+        // The full decode reports lengths that disagree.
+        if preamble.total_length != 0
+            && postamble.total_length != 0
+            && postamble.total_length != preamble.total_length
+        {
+            return Ok(None);
+        }
+        // Where the footer frames start, or the postamble without them: the
+        // data object frames end here.
+        let objects_end = postamble.first_footer_offset;
+        if objects_end > body_end {
+            return Ok(None);
+        }
         // `decode_message` keeps the last metadata frame it meets, so with
         // metadata in both places (streamed messages) the footer's counts.
         let footer =
@@ -582,18 +598,11 @@ impl TensogramFile {
         };
         let data_start = region.end;
         if footer {
-            let pa = Postamble::read_from(&read_at(msg_off + body_end, POSTAMBLE_SIZE)?)?;
-            if pa.first_footer_offset < data_start || pa.first_footer_offset >= body_end {
+            if objects_end < data_start || objects_end >= body_end {
                 return Ok(None);
             }
-            let Some(footer_region) = walk_frames(
-                &mut read_at,
-                msg_off,
-                pa.first_footer_offset,
-                body_end,
-                false,
-                true,
-            )?
+            let Some(footer_region) =
+                walk_frames(&mut read_at, msg_off, objects_end, body_end, false, true)?
             else {
                 return Ok(None);
             };
@@ -649,6 +658,11 @@ impl TensogramFile {
                 framing::decode_data_object_frame(&frame)?.0
             };
             descriptors.push(desc);
+        }
+        // More than padding after the last object is a frame the index does
+        // not list, such as another object or a preceder without one.
+        if objects_end.checked_sub(prev_end).is_none_or(|gap| gap >= 8) {
+            return Ok(None);
         }
         // As in `framing::decode_message`: one base entry per object.
         meta.base.resize_with(n, Default::default);
@@ -2951,6 +2965,30 @@ mod tests {
         let file = TensogramFile::open(&path)?;
         assert!(file.read_local_descriptors(1)?.is_none());
         assert!(file.decode_descriptors(1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_descriptors_fall_back_on_objects_past_the_footer_start()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("footer_start.tgm");
+        write_descriptor_cases(&path)?;
+        // Point message 1's first_footer_offset, the first field of the
+        // postamble, before its data objects: they no longer end there.
+        let file = TensogramFile::open(&path)?;
+        file.read_message(1)?;
+        let (msg_off, msg_len) = file.checked_offsets(1)?;
+        let at = msg_off + msg_len - POSTAMBLE_SIZE;
+        let mut bytes = fs::read(&path)?;
+        bytes[at..at + 8].copy_from_slice(&(PREAMBLE_SIZE as u64).to_be_bytes());
+        fs::write(&path, bytes)?;
+
+        let file = TensogramFile::open(&path)?;
+        assert!(file.read_local_descriptors(1)?.is_none());
+        let full = decode::decode_descriptors(&file.read_message(1)?)?;
+        let got = file.decode_descriptors(1)?;
+        assert_eq!(format!("{got:?}"), format!("{full:?}"));
         Ok(())
     }
 }

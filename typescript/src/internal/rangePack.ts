@@ -31,7 +31,10 @@ export function flattenRangePairs(ranges: readonly RangePair[]): BigUint64Array 
     const pair = ranges[i];
     if (!Array.isArray(pair) || pair.length !== 2) {
       throw new InvalidArgumentError(
-        `ranges[${i}] must be a [offset, count] pair, got ${JSON.stringify(pair)}`,
+        // JSON.stringify throws on a bigint without a replacer.
+        `ranges[${i}] must be a [offset, count] pair, got ${JSON.stringify(pair, (_, v: unknown) =>
+          typeof v === 'bigint' ? `${v}n` : v,
+        )}`,
       );
     }
     out[2 * i] = toBigUint64(pair[0], i, 'offset');

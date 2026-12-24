@@ -31,7 +31,6 @@
 use std::path::PathBuf;
 
 use crate::decode::DecodeOptions;
-use crate::encode::build_pipeline_config;
 use crate::error::Result;
 use crate::framing;
 use crate::types::DataObjectDescriptor;
@@ -61,7 +60,15 @@ pub fn messages(buf: &[u8]) -> MessageIter<'_> {
 /// the iterator handle around long after the original buffer is
 /// freed.  Each `next()` call still decodes lazily through the full
 /// pipeline; the eager clone is just per-frame book-keeping.
+///
+/// With `options.verify_hash` every data-object frame is verified here,
+/// with the errors of [`crate::decode()`], so a damaged object gives no
+/// iterator at all.
 pub fn objects(buf: &[u8], options: DecodeOptions) -> Result<ObjectIter> {
+    // Checked here, on the frames: the iterator keeps only their parts.
+    if options.verify_hash {
+        crate::decode::verify_data_object_frames(buf, None)?;
+    }
     let msg = framing::decode_message(buf)?;
     let object_data: Vec<(DataObjectDescriptor, Vec<u8>, Vec<u8>)> = msg
         .objects
@@ -161,29 +168,31 @@ impl Iterator for ObjectIter {
         self.index += 1;
         let (desc, payload_bytes, mask_region) = &self.objects[i];
 
-        // v3: hash verification lives at the frame layer (see the
-        // inline slot in `plans/WIRE_FORMAT.md` §2.4).  An iter
-        // caller wanting integrity checks goes through
-        // `validate --checksum`.
-
-        let num_elements = match desc.num_elements() {
-            Ok(n) => n,
+        // One object at a time, so the whole thread budget goes to the
+        // codec, as in `decode_object`.
+        let budget = match crate::parallel::resolve_budget(self.options.threads) {
+            Ok(budget) => budget,
             Err(e) => return Some(Err(e)),
         };
-
-        let config = match build_pipeline_config(desc, num_elements, desc.dtype) {
-            Ok(c) => c,
-            Err(e) => return Some(Err(e)),
-        };
-
-        let mut decoded = match tensogram_encodings::pipeline::decode_pipeline(
-            payload_bytes,
-            &config,
-            self.options.native_byte_order,
-        ) {
-            Ok(d) => d,
-            Err(e) => return Some(Err(crate::error::TensogramError::Encoding(e.to_string()))),
-        };
+        let parallel = crate::parallel::should_parallelise(
+            budget,
+            payload_bytes.len(),
+            self.options.parallel_threshold_bytes,
+        );
+        let intra_codec_threads = if parallel { budget } else { 0 };
+        let mut decoded =
+            match crate::parallel::run_maybe_pooled(budget, parallel, intra_codec_threads, || {
+                crate::decode::decode_single_object_with_backend(
+                    desc,
+                    payload_bytes,
+                    &self.options,
+                    self.options.compression_backend,
+                    intra_codec_threads,
+                )
+            }) {
+                Ok(d) => d,
+                Err(e) => return Some(Err(e)),
+            };
 
         if self.options.restore_non_finite {
             let output_byte_order = if self.options.native_byte_order {

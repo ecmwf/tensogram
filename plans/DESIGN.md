@@ -114,6 +114,192 @@ Common options:
 `tensogram::pipeline::apply_pipeline`, so both converters produce
 byte-identical descriptors for the same options.
 
+## Cross-Language Interface Symmetry
+
+**Goal: every language binding exposes the same user-facing capabilities, with
+the Rust core (`rust/tensogram/src/lib.rs`) as the single reference.** A user
+should find the same features in Rust, C, C++, Python, TypeScript and Fortran,
+differing only in idiom (Python mappings, TypeScript promises, C out-params).
+Every difference must be written down here, with its class.
+
+This section is the one place that records the state of the bindings. Work
+that closes a gap is listed in `plans/TODO.md`, *Cross-language interface
+symmetry*.
+
+### Why the C ABI matters
+
+Python and TypeScript bind the Rust **core** directly (PyO3, wasm-bindgen), so
+they can expose anything the core has. C++ and Fortran go through the C ABI
+(`rust/tensogram-ffi`), so **they can only be as complete as the C ABI**.
+Closing a gap in the C family usually means widening the C ABI first and then
+wrapping it.
+
+### Classes of difference
+
+- **[O] Omission.** The layer the binding uses (the core for Python and
+  TypeScript, the C ABI for C++ and Fortran) has the function. The binding does
+  not expose it. Fix it in the binding.
+- **[B] Backend gap.** That layer does not have it either. For the C family,
+  widen the C ABI first.
+- **[L] Language limit.** The language or its runtime cannot express it.
+  Accepted.
+- **[A] Architecture decision.** Possible, but we decided not to do it.
+  Accepted.
+
+[O] and [B] are gaps to close. Only [L] and [A] are accepted differences.
+
+### Accepted differences
+
+| Class | Binding | Difference | Reason |
+|---|---|---|---|
+| [L] | Fortran | no async API | Fortran has no coroutines, futures or event loop. A caller could only block on a task, which is the synchronous API again. |
+| [L] | Fortran | no conversion to or from `float16`, `bfloat16` and unsigned arrays | Fortran has no half-precision type and no unsigned integers. The payloads pass as raw bytes. |
+| [L] | Fortran | the metadata builder writes only `base` entries | Fortran has no standard JSON library. Other keys are written as raw JSON. |
+| [L] | TypeScript | no thread budget or parallel threshold | The WASM build has one thread. |
+| [L] | TypeScript | `compressionBackend` is accepted and has no effect | The WASM build contains only the pure-Rust codecs. |
+| [L] | TypeScript | no memory-mapped open | JavaScript has no memory mapping. |
+| [L] | TypeScript, in a browser | remote files over HTTP(S) only, not `s3://`, `gs://` or `az://` | The `fetch` of a browser speaks only HTTP(S). AWS requests can be signed with `createAwsSigV4Fetch`. |
+| [A] | TypeScript, in Node | remote files over HTTP(S) only, as in a browser | The package is one WASM build for the browser and Node, which reads remote data through `fetch` and has no native object-store client. |
+| [A] | C, C++, TypeScript, Fortran | no GRIB or NetCDF conversion; it is in the command line and Python only | See below. |
+| [A] | Python | data types and byte order are text, not enums | Strings are the Python (and NumPy) idiom. |
+
+**GRIB and NetCDF conversion.** It lives in the crates `tensogram-grib` and
+`tensogram-netcdf`, which link the native libraries libeccodes, libnetcdf and
+libhdf5. Putting it into the C ABI would tie the self-contained C library to
+them: the C-API tarball would no longer stand alone, and every C-family build
+(`cargo-c`, `cpp`, `fortran`, `publish-ffi`) would need them. C and Fortran
+users who handle GRIB or NetCDF usually link ecCodes or netCDF already. The
+converters are behind Cargo features, so a build without them has stubs that
+report the missing feature. If a C-family user needs conversion, the way is a
+separate, optional `tensogram-convert-ffi` library (`plans/TODO.md`).
+
+Differences of idiom are not gaps. For example, C, C++ and Fortran read
+metadata through a typed value cursor, while Python and TypeScript return
+native objects.
+
+### Feature × language matrix
+
+● full · ◐ partial · ○ absent · — not in the core crate. A cell that is not
+full names the classes of what is missing. Async and remote access are Cargo
+features; a feature-gated function counts as present.
+
+| # | Capability | Rust | C | C++ | Python | TS | Fortran |
+|---|------------|:----:|:-:|:---:|:------:|:--:|:-------:|
+| 1 | Encode (buffer) | ● | ● | ● | ● | ● | ● |
+| 2 | Encode pre-encoded | ● | ● | ● | ● | ● | ● |
+| 3 | Encode options (hash, aggregate hash, backend, threads, byte order, masks, simple packing) | ● | ◐ B | ◐ B | ◐ O | ◐ L O | ◐ O B |
+| 4 | Decode (full) and its options | ● | ◐ B | ◐ B | ● | ◐ L | ◐ O B |
+| 5 | Decode variants (object, range, descriptors, masks, metadata) | ● | ◐ B | ◐ O B | ● | ◐ O | ◐ O B |
+| 6 | Metadata read (value cursor, dot path) | ● | ● | ● | ● | ● | ● |
+| 7 | Metadata build and write | ● | ● | ● | ● | ● | ◐ L |
+| 8 | Object access (shape, dtype, strides, byte order, hash) | ● | ● | ● | ● | ● | ● |
+| 9 | Data types, including `float16`, `bfloat16`, complex | ● | ● | ● | ● | ● | ◐ L O |
+| 10 | File API | ● | ◐ B | ◐ B | ● | ◐ L | ◐ O B |
+| 11 | Streaming encoder | ● | ◐ B | ◐ B | ● | ◐ O | ◐ O B |
+| 12 | Reading a source message by message | ● | ● | ● | ● | ● | ◐ O |
+| 13 | Async file reading and streaming encoder | ● | ◐ B | ◐ B | ◐ O | ◐ O | ○ L |
+| 14 | Iterators (messages, objects, object descriptors) | ● | ◐ B | ◐ B | ● | ● | ○ O B |
+| 15 | Scan (buffer, file, options, inline hashes) | ● | ● | ● | ● | ◐ O | ● |
+| 16 | Hash (compute, read inline hashes) | ● | ● | ● | ● | ● | ● |
+| 17 | Validate (message, file, buffer, typed report) | ● | ◐ B | ◐ B | ● | ● | ◐ B |
+| 18 | Doctor (diagnostics) | ● | ● | ● | ● | ● | ● |
+| 19 | Remote access | ● | ● | ● | ● | ◐ L A O | ◐ L |
+| 20 | Convert GRIB and NetCDF | — | ○ A | ○ A | ● | ○ A | ○ A |
+| 21 | Masks (encode, `decode_with_masks`) | ● | ● | ● | ● | ● | ● |
+| 22 | Version (wire and package) | ● | ● | ● | ● | ● | ● |
+| 23 | Typed errors, with the object index | ● | ● | ● | ● | ● | ◐ O |
+| 24 | Frame, envelope and file-layout introspection | ● | ◐ B | ◐ B | ● | ● | ◐ B |
+
+The package version is read through `doctor` in every language.
+
+### Gaps that remain
+
+Each line has an entry in `plans/TODO.md`, *Cross-language interface symmetry*.
+The numbers are matrix rows.
+
+- **3, C ABI [B]:** no parallel threshold for encode or decode (C, C++,
+  Fortran). The async streaming encoder takes no mask, aggregate-hash or
+  backend options.
+- **3, pre-encoded [B for C++ and Fortran, O for Python and TypeScript]:** no
+  function lets the caller choose the aggregate hash frame.
+- **3, Fortran [O]:** no thread budget, no computation of simple-packing
+  parameters.
+- **4, Fortran [O]:** no decode function has a thread budget or can turn off
+  the restoring of NaN and Inf.
+- **5, C ABI [B]:** no descriptors without decoding, no range decoding from a
+  bare payload. The async range read takes no `restore_non_finite` or
+  `verify_hash`.
+- **5, C++ [O]:** the async frontends take no decode options.
+- **5, TypeScript [O]:** no range decoding from a bare payload; `decodeRange`
+  has no byte-order, restore or `verify_hash` option.
+- **5, Fortran [O]:** `tensogram_decode_range` has no `verify_hash`.
+- **9, Fortran [O]:** the array generics cover 32-bit and 64-bit reals and
+  integers, not `int8`, `int16` or complex.
+- **10, C ABI [B]:** the synchronous file cannot decode the metadata,
+  descriptors, one object or a range; no batch decoding, message layouts or
+  memory-mapped open.
+- **10, Fortran [O]:** no file path, no raw append.
+- **11:** C, C++ and Fortran cannot back-fill the length, reuse the encoder or
+  read the byte count [B]. TypeScript cannot back-fill or reuse [O]. Fortran
+  has no preceder or pre-encoded writes [O].
+- **12 and 14, Fortran [O, B for descriptors]:** no message, file or object
+  iterators.
+- **13:** the async file of the C ABI has no descriptors, message layouts,
+  batch or prefetch [B]. Python's `AsyncTensogramFile` has no
+  `message_layouts` [O]. TypeScript has no async streaming encoder [O].
+- **14, C ABI [B]:** no iterator over object descriptors.
+- **15, TypeScript [O]:** a file cannot be scanned without reading it whole.
+- **17, C ABI [B]:** the report is JSON text, not a typed structure (C, C++,
+  Fortran).
+- **19, TypeScript [O]:** no `isRemoteUrl`.
+- **23, Fortran [O]:** the index of the object that failed a hash check is not
+  available.
+- **24, C ABI [B]:** no message layouts of a file (`scan_file` gives offsets
+  and lengths).
+- **Small helpers [O]:** Python and TypeScript have no
+  `verify_canonical_cbor` (`validate` with the canonical check covers whole
+  messages).
+
+### How to compare the bindings
+
+Read the interface code, not documents or docstrings.
+
+| Binding | What it exposes |
+|---|---|
+| Rust (reference) | the exports in `rust/tensogram/src/lib.rs`; the public methods of `TensogramFile`, `StreamingEncoder` and `AsyncStreamingEncoder` |
+| C | `rust/tensogram-ffi/tensogram.h` |
+| C++ | `cpp/include/` |
+| Python | the functions and classes registered at the end of `python/bindings/src/lib.rs` |
+| TypeScript | `typescript/src/index.ts`, the classes it exports, and `rust/tensogram-wasm/src/` below them |
+| Fortran | the `public ::` lists in `fortran/src/tensogram.F90` |
+
+- Compare options as well as functions. Every field of `EncodeOptions` and
+  `DecodeOptions` must reach every entry point that takes options. An option
+  that is accepted and has no effect is a defect, unless it is listed above.
+- A `tgm_*` function of the header that C++ or Fortran never names is a
+  candidate gap.
+- Compare the matrix again at each release.
+
+### How to add a function to all the bindings
+
+1. Rust core: implement it, test it and export it from `lib.rs`.
+2. C ABI: add it to `rust/tensogram-ffi/src/lib.rs`. The build writes
+   `tensogram.h`; commit it (`make cargo-c-header-check` finds drift). A new C
+   enum needs a guard script like those in `fortran/test/check_*_enum.sh`.
+3. C++: wrap it in `cpp/include/`, with a test in `cpp/tests/`.
+4. Fortran: wrap it in `fortran/src/tensogram.F90`, with a test in
+   `fortran/test/`. C++ and Fortran both build the C library, so build them
+   one after the other.
+5. Python: bind it in `python/bindings/src/lib.rs` and register it in the
+   module.
+6. TypeScript: export it from `rust/tensogram-wasm`, wrap it in
+   `typescript/src/` and export it from `index.ts`.
+7. Add an example in `examples/<lang>/` for each language, a guide section in
+   `docs/`, a `CHANGELOG.md` entry, and update the matrix.
+
+If a binding cannot follow in the same change, add it to *Gaps that remain*
+and to `plans/TODO.md` with its class.
+
 ## Key Design Decisions
 
 ### Per-Object Metadata
@@ -170,8 +356,8 @@ Each data object specifies an independent pipeline: **encode → filter → comp
 | `zstd` | Lossless | No (stream) | Excellent ratio/speed tradeoff |
 | `lz4` | Lossless | No (stream) | Fastest decompression |
 | `blosc2` | Lossless | Yes (SChunk random access) | Multi-codec meta-compressor |
-| `zfp` | Lossy | Yes (fixed-rate mode) | Purpose-built for floating-point |
-| `sz3` | Lossy | No (stream) | Error-bounded scientific compression |
+| `zfp` | Lossy | Yes (fixed-rate mode) | Purpose-built for floating-point; `float64` only |
+| `sz3` | Lossy | No (stream) | Error-bounded scientific compression; `float64` only |
 
 **Important limitation:** Shuffle and partial range decode do not compose. Byte rearrangement means RSI/chunk block boundaries don't correspond to contiguous sample ranges. Partial range decode works for: `simple_packing+szip`, `blosc2`, `zfp` (fixed-rate), and uncompressed data.
 
@@ -191,7 +377,7 @@ Each data object specifies an independent pipeline: **encode → filter → comp
   * `verify_hash=true` and `HASH_PRESENT` is set on object *i* but the slot disagrees with the recomputed digest → `TensogramError::HashMismatch { object_index: Some(i), expected, actual }`.
   * `verify_hash=false` (default) → no verification, decode is pure deserialisation; the per-frame flag and the slot value are both ignored.
 
-  **`decode_range` is unverified by construction.**  The inline hash covers the whole post-encoding payload of the source frame; verifying it would require reading every byte that the range-decode optimisation is designed to avoid.  No binding's `decode_range` accepts a `verify_hash` flag.  When integrity matters, use `decode_object(buf, idx, { verify_hash: true })` — that path materialises the full body anyway, so the verification is free.
+  **Every entry point that has the frame verifies it.**  This includes `decode_with_masks`, the object iterator and the range reads.  The inline hash covers the whole post-encoding payload of the source frame, so a verified range read hashes all of it.  File and indexed remote range reads fetch the whole frame anyway, so verification costs them only that computation, with no second read or download.  The one exception is `decode_range_from_payload`, which is given the payload alone and has no hash to compare with; the option reaches it only inside `DecodeOptions`, so it is documented there rather than refused.
 - **Threading invariant:** hashing runs in the calling thread *after* any intra-codec parallelism (axis B) has joined, and each object's hasher is owned by one thread (axis A).  Transparent codecs produce byte-identical hashes across thread counts; opaque codecs (blosc2, zstd with workers) hash their worker-completion-ordered output and round-trip losslessly.  This matches the determinism contract of the multi-threaded pipeline itself.
 
 ### Multi-Threaded Pipeline

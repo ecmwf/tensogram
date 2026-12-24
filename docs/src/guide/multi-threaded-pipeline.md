@@ -196,7 +196,7 @@ C FFI, C++ wrapper — with a sweep over `{0, 1, 2, 4, 8}`.
 ### Interaction with integrity hashing
 
 The xxh3-64 integrity hash attached to every data object
-(`EncodeOptions.hash_algorithm = Some(Xxh3)`, on by default) is a
+(`EncodeOptions.hashing = true`, on by default) is a
 pure function of the final encoded bytes.  Hashing runs in the
 calling thread *after* any intra-codec parallelism has joined;
 each object owns its own `Xxh3Default` hasher on the stack and the
@@ -210,9 +210,9 @@ bytes:
 | Transparent | Byte-identical                     | Byte-identical            |
 | Opaque      | May reorder compressed blocks      | May differ per-run        |
 
-For opaque codecs the hash is still *internally consistent* —
-`descriptor.hash == xxh3_64(encoded_payload)` always holds for the
-bytes that were actually written — it just may not match a hash
+For opaque codecs the hash is still *internally consistent* — the
+frame's inline slot always matches the xxh3-64 of the frame body that
+was actually written — it just may not match a hash
 computed at a different thread count.  `verify_hash` on decode
 always succeeds regardless of the `threads` value used at encode
 time.
@@ -244,7 +244,7 @@ mid-run has no effect.
 
 ## Interaction with free-threaded Python
 
-`threads` is orthogonal to Python threading.  For CPython 3.13+ built
+`threads` is orthogonal to Python threading.  For CPython 3.14+ built
 with `--disable-gil`, you can combine:
 
 - **Python threads** — run multiple Tensogram calls concurrently.

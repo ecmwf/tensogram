@@ -28,6 +28,27 @@ and refer to it by that name.
   - If a proper fix requires understanding unfamiliar code, read it first.
   - If you are unsure whether a fix is proper, ask before proceeding.
 
+- CRITICAL: The container image scan (`make image-scan`) is a required step of
+  every release. A red scan stops the release.
+  - First fix the image: newer base image, newer tool, package upgrade.
+  - An exception (`.trivyignore.yaml`) is only for a fix that cannot be taken
+    yet. It ALWAYS needs the approval of a maintainer (an owner on the `*` line
+    of `.github/CODEOWNERS`), a reason, and an end date at most 90 days ahead.
+  - AI agents NEVER add, change or extend an exception, or remove its limits, on
+    their own, and NEVER weaken the scan. Show the maintainer the finding, the
+    affected package and path, why the fix cannot be taken, how the code is
+    used, and the options. Write an entry only after a maintainer has clearly
+    approved it in the conversation.
+  - `make scan-exceptions-check` checks the form, the date and that the name is
+    a maintainer's. The name is only a record. GitHub requires a code-owner
+    approval of the pull request from someone other than its author, and that
+    reviewer must confirm that the approval is real. Organisation admins could
+    bypass the review: that part rests on people.
+  - When an exception ends, look at it again: take the fix, or ask a maintainer
+    for a new approval.
+  - How to read a red scan and what to do: `docs/src/dev/releasing.md`,
+    "The container image scan".
+
 - IMPORTANT: Don't worry about breaking compatibility or being backwards compatible.
     - neither for the API nor for the Wire Format
     - FTM this software has not been make public yet and there is no system using it. 
@@ -110,6 +131,31 @@ and refer to it by that name.
 
 Follow plans/DESIGN.md principles and the Code Style section of CONTRIBUTING.md in all code.
 
+## Cross-language interface symmetry (required)
+
+Every language binding (Rust, C, C++, Python, TypeScript, Fortran) MUST expose
+the **same user-facing capabilities**, differing only in idiom. **The Rust core
+(`rust/tensogram/src/lib.rs`) is the single reference** for names and semantics.
+See `plans/DESIGN.md` § *Cross-Language Interface Symmetry* for the authoritative
+feature × language matrix, the classes of difference, the accepted differences
+and how to add a function to all bindings.
+
+- When you **add or change a user-facing feature, mirror it across all bindings
+  in the same change** — or record the gap in DESIGN.md and `plans/TODO.md`,
+  classified as **[O]** omission (the backend has it, the binding doesn't — fix
+  in the binding) or **[B]** backend gap (the C ABI / core lacks it — widen
+  upstream first).
+- C, C++, and Fortran bind the **C ABI** (`rust/tensogram-ffi`). C++ and Fortran
+  can only be as complete as it is. Prefer **widening the C ABI** for any missing
+  capability — it unblocks all three C-family bindings at once.
+- Silent asymmetry is a bug. Only two classes of difference are accepted: **[L]**
+  language limits (the language or its runtime cannot express the feature) and
+  **[A]** architecture decisions (possible, but decided against). Each one is
+  listed in DESIGN.md with a concrete reason (not "not implemented yet"), and a
+  new [A] needs a maintainer's decision.
+- Do **not** trust docstrings/READMEs for parity claims — verify against the
+  interface code AND the backend it binds.
+
 # Build / lint / test (required before marking done)
 
 This project contains Rust, Python, C, C++, Fortran and TypeScript code. The
@@ -134,6 +180,7 @@ Useful focused targets (run `make help` for the complete list):
 | `make cpp-build` / `cpp-test` | C++ wrapper (CMake + GoogleTest) |
 | `make fortran-build` / `fortran-test` / `fortran-f2008-check` | Fortran binding |
 | `make wasm-test` / `doc-examples` / `docs-build` | WASM, runnable doc examples, mdBook |
+| `make image-scan` | Scan the three container images; required for every release (needs docker or podman) |
 | `make version-check` / `bump-version VERSION=X.Y.Z` | Version sync (see *Version control*) |
 
 - IMPORTANT: ALWAYS run `ruff check` and `ruff format` (via `make python-lint`
@@ -250,15 +297,19 @@ human-facing version of this list.
     4. `make release-check` — the release-only gates `make all` does NOT run
        (version-check, crate packaging + leaf-crate dry-run publish, the
        cargo-c header-drift diff, Python wheel + `twine` metadata, npm
-       wasm-blob guard). Requires `cargo-c`, `uv`, and Node on PATH.
+       wasm-blob guard, and the container image scan `make image-scan`).
+       Requires `cargo-c`, `uv`, Node, and docker or podman on PATH. A red scan
+       stops the release.
     5. Commit and push everything. STOP and warn the user if anything is
        uncommitted — a tag must point at a clean tree.
-    6. Optionally dispatch the `release-preflight` GitHub workflow — the
-       authoritative pre-tag gate, which additionally runs the grib/netcdf +
-       macOS matrices and real dry-run publishes on a clean checkout.
+    6. Dispatch the `release-preflight` GitHub workflow and wait until it is
+       green. This is required before the tag. It is the authoritative pre-tag
+       gate: it additionally runs GRIB and NetCDF and real dry-run publishes on
+       a clean Linux checkout (macOS: `ci.yml`), and scans the images again.
     7. `git tag X.Y.Z` (NO `v` prefix), push the tag, and create the GitHub
-       release. The tag push triggers the `publish-crates` / `publish-pypi` /
-       `publish-npm` / `publish-ffi` workflows.
+       release. The tag push triggers `publish-ffi`, `build-tensoscope` and
+       the docs site. Run `publish-crates`, `publish-pypi` and `publish-npm` by
+       hand from the tag (see `docs/src/dev/releasing.md`).
 
 - NOTE: SINGLE SOURCE OF TRUTH FOR VERSION — The `VERSION` file at the repo root is the
   canonical version for the ENTIRE project. ALL version strings everywhere MUST match it.
@@ -329,8 +380,15 @@ Create and maintain documentation under docs/.
 
 # Examples
 
-Create and maintain a sub-dir examples/<lang> 
-- 1 sub-dir per supported language of the caller Rust, C++, Python
-- Populate with examples of caller code showing how to use interfaces
-- examplify the most common cases
-- show how to use all API functions
+Maintain `examples/<lang>/` for every supported caller language: **Rust, C++,
+Python, TypeScript, Fortran** (plus `examples/jupyter/` notebooks).
+- Populate with caller code showing how to use the interfaces.
+- Exemplify the most common cases first.
+- **Cover the full public surface**: every capability a binding exposes should
+  be exercised by at least one example in that language. This is part of the
+  cross-language symmetry contract (see `plans/DESIGN.md` § *Cross-Language
+  Interface Symmetry*) — an example gap in one language while another has it is a
+  symptom of surface drift. The holes that remain are listed in `plans/TODO.md`;
+  new work must not widen them.
+- When a feature is added/mirrored across bindings, add/extend the matching
+  example in each language that supports it, in the same change.

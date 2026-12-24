@@ -324,8 +324,9 @@ This is expected for stream compressors and is not an error.
 | `open_dataset()` | `message_index` out of range | `ValueError` with index and count |
 | `open_dataset()` | `dim_names` length mismatch | `ValueError` with actual vs expected |
 | `open_dataset()` | Unsupported dtype | `TypeError` with dtype name |
-| `.compute()` | Decode failure | `ValueError` or `RuntimeError` from tensogram |
-| `.compute()` | Hash mismatch (with `verify_hash=True`) | `ValueError` with object index |
+| `.compute()` | Decode failure | `ValueError` or `OSError` from tensogram |
+| `.compute()` | Hash mismatch (with `verify_hash=True`) | `tensogram.HashMismatchError` with object index |
+| `.compute()` | Object without a hash (with `verify_hash=True`) | `tensogram.MissingHashError` with object index |
 | `.compute()` | File moved/deleted after open | `OSError` from OS |
 
 **Key design point:** errors in metadata (file not found, bad index, wrong
@@ -402,14 +403,9 @@ become scalar `xr.Variable` objects in the dataset.
 
 ### Hash Verification with Partial Reads
 
-When `verify_hash=True` is set, hash verification only runs on full
-object reads (via `decode_object()`).  Partial reads via
-`decode_range()` skip verification because only a subset of the payload
-is decoded.  This means:
-
-- Large slices (above `range_threshold`) trigger full decode with
-  hash verification.
-- Small slices use `decode_range()` without hash verification.
-
-This is by design.  If you need guaranteed hash verification on every
-access, set `range_threshold=0.0` to force full decodes.
+When `verify_hash=True` is set, every read is verified: full object
+reads and partial reads alike.  The hash covers the whole payload.  A
+partial read fetches the whole object anyway, so verification costs only
+the computation of the hash, with no second download.  It still decodes
+only the part asked for, except with `tensogram` 0.24.0, which cannot
+verify a partial read: there the whole object is decoded.

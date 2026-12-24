@@ -79,7 +79,7 @@ def prepare():
         "compression": "szip",
         "szip_rsi": 128,
         "szip_block_size": 16,
-        "szip_flags": 128,
+        "szip_flags": 8,  # AEC_DATA_PREPROCESS
         **params,
     }
     msg = tensogram.encode(meta, [(desc, values)])

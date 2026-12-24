@@ -9,7 +9,7 @@
 //! Level 1: Structure validation — raw byte walking.
 
 use crate::wire::{
-    self, DATA_OBJECT_FOOTER_SIZE, DataObjectFlags, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC,
+    self, DataObjectFlags, FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC,
     FrameHeader, FrameType, MAGIC, MessageFlags, POSTAMBLE_SIZE, PREAMBLE_SIZE, Postamble,
     Preamble,
 };
@@ -326,11 +326,7 @@ pub(crate) fn validate_structure<'a>(
             }
         };
 
-        let min_size = if fh.frame_type.is_data_object() {
-            FRAME_HEADER_SIZE + DATA_OBJECT_FOOTER_SIZE
-        } else {
-            FRAME_HEADER_SIZE + FRAME_END.len()
-        };
+        let min_size = FRAME_HEADER_SIZE + wire::footer_size_for(fh.frame_type);
         if frame_total < min_size {
             issues.push(err(
                 IssueCode::FrameTooSmall,
@@ -563,7 +559,11 @@ pub(crate) fn validate_structure<'a>(
                 obj_idx += 1;
             }
             _ => {
-                let payload = &buf[pos + FRAME_HEADER_SIZE..endf_offset];
+                // The CBOR ends where the common footer (hash slot, `ENDF`)
+                // begins: the slot's bytes must not complete a cut-off value.
+                // The minimum frame size above keeps this range in order.
+                let footer_start = frame_end - FRAME_COMMON_FOOTER_SIZE;
+                let payload = &buf[pos + FRAME_HEADER_SIZE..footer_start];
                 meta_frames.push((fh.frame_type, payload));
             }
         }

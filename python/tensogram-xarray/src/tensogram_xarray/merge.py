@@ -16,11 +16,13 @@ automatically split into separate Datasets.
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
+import re
 import threading
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from typing import Any
 
 import numpy as np
@@ -49,13 +51,12 @@ from tensogram_xarray.mapping import (
     resolve_variable_name,
     strip_structural_keys,
 )
-from tensogram_xarray.outer import (  # noqa: F401  (_make_hashable, _unique_values: used by tests)
+from tensogram_xarray.outer import (
     _coord_array,
     _make_hashable,
     _no_hypercube,
     _OuterPlan,
     _plan_outer,
-    _unique_values,
 )
 from tensogram_xarray.scanner import ObjectInfo, scan_file
 from tensogram_xarray.store import _to_numpy_dtype
@@ -115,7 +116,7 @@ def open_datasets(
     else:
         shared_file = tensogram.TensogramFile.open(path)
 
-    arrays = _join_chunks(file_index.objects, _object_reader(path, shared_file))
+    arrays = _join_chunks(file_index.objects, _object_reader(shared_file, verify_hash))
 
     lock = threading.Lock()
     all_backend_arrays: list[TensogramBackendArray] = []
@@ -191,19 +192,70 @@ def open_datasets(
     if not datasets:
         datasets = [xr.Dataset(coords=coord_vars, attrs={"source": path})]
 
-    if shared_file is not None:
-
-        def _close_shared():
-            nonlocal shared_file
-            for arr in all_backend_arrays:
-                arr._shared_file = None
-            all_backend_arrays.clear()
-            shared_file = None
-
-        for ds in datasets:
-            ds.set_close(_close_shared)
+    # A module-level function, not a closure: the Datasets must pickle.
+    close = functools.partial(_release_shared_file, all_backend_arrays)
+    for ds in datasets:
+        ds.set_close(close)
 
     return datasets
+
+
+def _release_shared_file(backend_arrays: list[TensogramBackendArray]) -> None:
+    """Drop the arrays' references to the file; a later read opens it again."""
+    for arr in backend_arrays:
+        arr._shared_file = None
+    backend_arrays.clear()
+
+
+# ---------------------------------------------------------------------------
+# One Dataset from all
+# ---------------------------------------------------------------------------
+
+#: A dimension name given when nothing names the axis.
+_UNNAMED_DIM = re.compile(r"dim_\d+")
+
+
+def _as_one_dataset(datasets: Sequence[xr.Dataset]) -> xr.Dataset | None:
+    """The Datasets of :func:`open_datasets` as one, or ``None`` when they do not fit.
+
+    They fit when no variable name occurs twice and every named dimension has
+    one size and one set of labels.  An unnamed dimension (``dim_0``) with
+    several sizes is renamed after a variable, so that nothing clashes.
+    """
+    if len(datasets) == 1:
+        return datasets[0]
+    names = [name for ds in datasets for name in ds.data_vars]
+    if len(set(names)) != len(names):
+        return None
+
+    sizes: dict[str, set[int]] = defaultdict(set)
+    for ds in datasets:
+        for dim, size in ds.sizes.items():
+            sizes[dim].add(size)
+    clashing = {dim for dim, found in sizes.items() if len(found) > 1}
+    if any(not _UNNAMED_DIM.fullmatch(dim) for dim in clashing):
+        return None
+    parts = [
+        ds.rename_dims({d: f"{next(iter(ds.data_vars))}_{d}" for d in ds.dims if d in clashing})
+        for ds in datasets
+    ]
+
+    # An attribute of the whole must hold for every part.
+    attrs = {
+        key: value
+        for key, value in parts[0].attrs.items()
+        if all(
+            key in ds.attrs and _make_hashable(ds.attrs[key]) == _make_hashable(value)
+            for ds in parts[1:]
+        )
+    }
+    try:
+        merged = xr.merge(parts, join="exact", compat="equals", combine_attrs="override")
+    except ValueError:  # one name with other labels or values
+        return None
+    merged.attrs = attrs
+    merged.set_close(datasets[0].close)  # the Datasets share what it releases
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -385,10 +437,11 @@ def _build_dataset_from_group(
             user_dim_names=dim_names,
             coord_vars=coord_vars,
         )
-        flats = [a.flat_meta for a in arrs]
-        plan = _plan_outer(flats)
+        # Storage parameters never tell objects apart: they are not stacked on.
+        identities = [a.identity_meta for a in arrs]
+        plan = _plan_outer(identities)
         if plan is None:
-            _no_hypercube(var_name, flats, file_path)
+            _no_hypercube(var_name, identities, file_path, [a.first for a in arrs[1:]])
             arrs = arrs[:1]
             plan = _OuterPlan([], [()])
         attrs, _ = _partition_keys(_extract_meta_keys(arrs))
@@ -400,8 +453,9 @@ def _build_dataset_from_group(
             continue
 
         renames = {}
+        taken = {*by_var, *inner_dims}
         for name, values in plan.dims:
-            renames[name] = _free_dim_name(name, var_name, values, coords)
+            renames[name] = _free_dim_name(name, var_name, values, coords, taken)
             coords[renames[name]] = xr.Variable((renames[name],), _coord_array(values))
         outer_shape = tuple(len(values) for _, values in plan.dims)
         slots: list[Any] = [None] * math.prod(outer_shape)
@@ -413,16 +467,23 @@ def _build_dataset_from_group(
             outer_dims + inner_dims, indexing.LazilyIndexedArray(stacked), attrs
         )
         for key, (dims, vals) in plan.coords.items():
-            cname = _free_coord_name(key, var_name, tuple(renames[d] for d in dims), vals, coords)
+            on = tuple(renames[d] for d in dims)
+            cname = _free_coord_name(key, var_name, on, vals, coords, by_var.keys())
             coords[cname] = xr.Variable(tuple(renames[d] for d in dims), vals)
 
     return xr.Dataset(data_vars, coords=coords, attrs=constant)
 
 
 def _free_dim_name(
-    name: str, var_name: str, values: list[Any], coords: Mapping[str, xr.Variable]
+    name: str,
+    var_name: str,
+    values: list[Any],
+    coords: Mapping[str, xr.Variable],
+    taken: Set[str],
 ) -> str:
-    """*name*, unless another variable already uses it with other values."""
+    """*name*, unless *taken* or another variable uses it with other values."""
+    if name in taken:
+        return f"{name}_{var_name}"
     existing = coords.get(name)
     if existing is None:
         return name
@@ -437,8 +498,11 @@ def _free_coord_name(
     dims: tuple[str, ...],
     vals: np.ndarray,
     coords: Mapping[str, xr.Variable],
+    taken: Set[str],
 ) -> str:
-    """*key*, unless another coordinate already uses it differently."""
+    """*key*, unless *taken* or another coordinate uses it differently."""
+    if key in taken:
+        return f"{key}_{var_name}"
     existing = coords.get(key)
     if existing is None:
         return key

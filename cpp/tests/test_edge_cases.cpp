@@ -412,3 +412,18 @@ TEST(EdgeCaseTest, ScanThenDecodeEach) {
         combined.data() + entries[2].offset, entries[2].length);
     EXPECT_EQ(msg2.object(0).element_count<float>(), 3u);
 }
+
+// ---------------------------------------------------------------------------
+// An empty range list is a valid request
+// ---------------------------------------------------------------------------
+
+TEST(EdgeCaseTest, DecodeRangeWithNoRangesYieldsNoBuffers) {
+    auto encoded = test_helpers::encode_simple_f32({1.0f, 2.0f, 3.0f});
+    EXPECT_TRUE(tensogram::decode_range(encoded.data(), encoded.size(), 0, {}).empty());
+}
+
+TEST(EdgeCaseTest, DecodeRangeJoinedWithNoRangesYieldsNoBytes) {
+    auto encoded = test_helpers::encode_simple_f32({1.0f, 2.0f, 3.0f});
+    EXPECT_TRUE(
+        tensogram::decode_range_joined(encoded.data(), encoded.size(), 0, {}).empty());
+}

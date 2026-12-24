@@ -12,9 +12,9 @@ pub fn encode(
 ) -> Result<Vec<u8>>
 ```
 
-- `global_metadata` — reference to message-level metadata (version, base entries, `_extra_` fields)
+- `global_metadata` — reference to message-level metadata (`base` entries, `_extra_` fields)
 - `descriptors` — a slice of `(descriptor, data)` pairs, one per object
-- `options` — controls hash algorithm and compression backend selection (the `emit_preceders` field is reserved for future buffered-mode support; preceders are currently only emitted via `StreamingEncoder::write_preceder`)
+- `options` — controls hashing, the compression backend, threading, NaN / Inf handling and the aggregate hash frame
 
 Returns a complete, self-contained message as a `Vec<u8>`.
 
@@ -22,49 +22,75 @@ Returns a complete, self-contained message as a `Vec<u8>`.
 
 ```rust
 pub struct EncodeOptions {
-    /// Hash algorithm to use. None disables hashing entirely.
-    pub hash_algorithm: Option<HashAlgorithm>,
-    /// Reserved — buffered `encode()` rejects `true`. Use
-    /// `StreamingEncoder::write_preceder()` instead.
-    pub emit_preceders: bool,
+    /// Compute an xxh3-64 hash of every frame body.
+    pub hashing: bool,
     /// Which backend to use for szip / zstd when both FFI and pure-Rust
     /// implementations are compiled in.
     pub compression_backend: CompressionBackend,
+    /// Thread budget. 0 = sequential (`TENSOGRAM_THREADS` can override).
+    pub threads: u32,
+    /// Payload size below which threads are not used. None = 64 KiB.
+    pub parallel_threshold_bytes: Option<usize>,
+    /// Accept NaN: store 0.0 and record the positions in a mask.
+    pub allow_nan: bool,
+    /// The same for +Inf and -Inf.
+    pub allow_inf: bool,
+    /// Compression method of each mask.
+    pub nan_mask_method: MaskMethod,
+    pub pos_inf_mask_method: MaskMethod,
+    pub neg_inf_mask_method: MaskMethod,
+    /// Masks of at most this many bytes are stored uncompressed.
+    pub small_mask_threshold_bytes: usize,
+    /// Where to put the frame that lists all object hashes.
+    pub aggregate_hash: AggregateHashPolicy,
 }
 
 impl Default for EncodeOptions {
     fn default() -> Self {
         Self {
-            hash_algorithm: Some(HashAlgorithm::Xxh3),
-            emit_preceders: false,
+            hashing: true,
             compression_backend: CompressionBackend::default(),
+            threads: 0,
+            parallel_threshold_bytes: None,
+            allow_nan: false,
+            allow_inf: false,
+            nan_mask_method: MaskMethod::default(), // Roaring
+            pos_inf_mask_method: MaskMethod::default(),
+            neg_inf_mask_method: MaskMethod::default(),
+            small_mask_threshold_bytes: 128,
+            aggregate_hash: AggregateHashPolicy::Auto, // header frame for encode()
         }
     }
 }
 ```
 
-The default applies xxh3 hashing to every object payload. Use `None` to skip hashing:
+The default hashes every frame with xxh3-64. Set `hashing: false` to skip hashing:
 
 ```rust
 let options = EncodeOptions {
-    hash_algorithm: None,
+    hashing: false,
     ..Default::default()
 };
 ```
 
+See [NaN / Inf Handling](nan-inf-handling.md) and [Multi-threaded Pipeline](multi-threaded-pipeline.md) for the related options.
+
 ## What Encode Does
 
-For each object, in order:
+For each object:
 
-1. **Validate** — checks that each pair has a descriptor and corresponding data
-2. **Run the encoding pipeline** — applies encoding, filter, compression from the object's `DataObjectDescriptor`
-3. **Hash** — if `hash_algorithm` is set, computes and stores the hash in the descriptor
-4. **Serialize CBOR** — encodes the `GlobalMetadata` and all `DataObjectDescriptor`s to canonical CBOR
-5. **Frame** — assembles preamble, header frames (metadata/index/hash), data object frames, and postamble
+1. **Validate** — checks that the descriptor is consistent (`ndim`, `shape`, `strides`) and, for `encoding: "none"`, that the data length matches it
+2. **Check for NaN / Inf** — an error by default; with `allow_nan` / `allow_inf`, they are replaced by zero and recorded in masks
+3. **Run the encoding pipeline** — applies encoding, filter, compression from the object's `DataObjectDescriptor`
+
+Then, for the whole message:
+
+4. **Complete the metadata** — adds the provenance in `_reserved_` and `_reserved_.tensor` in each `base` entry
+5. **Frame** — serializes the metadata and descriptors to canonical CBOR and assembles preamble, header frames (metadata/index/hash), data object frames, optional footer hash frame, and postamble. With `hashing`, each frame's hash goes in its frame footer, not in the descriptor
 
 ## Encoding with Simple Packing
 
-To use simple_packing, you need to compute the quantization parameters first, then put them in the `DataObjectDescriptor`:
+To use simple_packing, set `sp_bits_per_value` in the `DataObjectDescriptor`. If `sp_reference_value` and `sp_binary_scale_factor` are both absent, `encode()` computes them from the data. To set them yourself (for example, to use one reference value for many objects), compute them first:
 
 ```rust
 use tensogram_encodings::simple_packing;
@@ -95,7 +121,7 @@ let desc = DataObjectDescriptor {
     shape: vec![100, 200],
     strides: vec![200, 1],
     dtype: Dtype::Float64,
-    byte_order: ByteOrder::Big,
+    byte_order: ByteOrder::native(), // matches to_ne_bytes below
     encoding: "simple_packing".to_string(),
     filter: "none".to_string(),
     compression: "none".to_string(),
@@ -129,13 +155,19 @@ let message = encode(
 )?;
 ```
 
-Each descriptor independently specifies its own encoding, compression, dtype, and byte order. The encoder processes each pair in sequence.
+Each descriptor independently specifies its own encoding, compression, dtype, and byte order. Objects are stored in the order you pass them.
 
 ## Error Conditions
 
 | Error | Cause |
 |---|---|
-| `Encoding` | NaN in data when using simple_packing |
-| `Encoding` | bits_per_value out of range (0–64) |
-| `Compression` | Compressor-specific error (invalid params, unsupported dtype) |
+| `Encoding` | NaN or Inf in float or complex data, unless `allow_nan` / `allow_inf` is set |
+| `Encoding` | NaN or Inf when the library computes the simple_packing parameters, even with those options |
+| `Encoding` | simple_packing on a dtype other than `float64` |
+| `Encoding` | `sp_bits_per_value` above 64 (above `u32::MAX` it is a `Metadata` error) |
+| `Encoding` | A combination szip cannot take, such as simple_packing with other than 8, 16, 24 or 32 bits (see [What szip takes](../encodings/compression.md#what-szip-takes)) |
+| `Encoding` | Unknown encoding, filter or compression (or one not built in), or a compressor failure |
+| `Metadata` | Descriptor inconsistent with itself or with the data length |
+| `Metadata` | A required parameter is missing or has the wrong type |
+| `Metadata` | `_reserved_` set by the caller, or more `base` entries than objects |
 | `Metadata` | CBOR serialization failed |

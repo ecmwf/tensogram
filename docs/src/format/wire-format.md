@@ -48,6 +48,14 @@ optional but highly encouraged. By default, the encoder places
 them in the header when writing to a buffer, or in the footer when
 streaming.
 
+> **Where the Rust library differs today.** The specification puts
+> the footer frames in the order hash, index, metadata, and asks for
+> exactly one metadata frame. A streamed message from the Rust library
+> has them in the order metadata, hash, index, and has two metadata
+> frames, one in the header and one in the footer. Readers use the
+> footer one, both for a full decode and for `decode_metadata()`. The
+> header one is used only while the footer one has not been written yet.
+
 **Frame ordering:** The decoder enforces that frames appear in
 order: header frames, then data object frames, then footer frames.
 A header frame appearing after a data object frame, or a data
@@ -92,7 +100,7 @@ populated:
 | 4   | `HEADER_HASHES`  | A HeaderHash aggregate frame is present.           |
 | 5   | `FOOTER_HASHES`  | A FooterHash aggregate frame is present.           |
 | 6   | `PRECEDER_METADATA` | At least one PrecederMetadata frame is present. |
-| 7   | `HASHES_PRESENT` | Every frame's inline hash slot is populated with a non-zero xxh3-64 digest (new in v3). |
+| 7   | `HASHES_PRESENT` | Every frame has its `HASH_PRESENT` flag set, so every inline hash slot holds an xxh3-64 digest (new in v3). |
 
 Unused flag bits must be set to zero.
 
@@ -110,9 +118,14 @@ Offset  Size    Field
 0       2       Start marker: "FR" (ASCII)
 2       2       Frame type (uint16 BE)
 4       2       Frame version (uint16 BE)
-6       2       Reserved flags (uint16 BE)
+6       2       Frame flags (uint16 BE)
 8       8       Frame length — offset to end of frame (uint64 BE)
 ```
+
+Frame flag bit 1 (`HASH_PRESENT`) is common to all frame types: it
+says that the frame's inline hash slot holds a digest.  Bit 0
+depends on the frame type (see [Data Object
+Frames](#data-object-frames)).  The other bits are reserved.
 
 Frame versions are independent from the message version and from
 each other.
@@ -124,7 +137,7 @@ Every frame ends with this fixed-size tail:
 ```
 Offset (from frame end)  Size    Field
 ───────────────────────  ──────  ─────────────────────────────────
--12                      8       hash (uint64 BE) — xxh3-64 digest of the frame body, or 0x0000000000000000 when HASHES_PRESENT = 0
+-12                      8       hash (uint64 BE) — xxh3-64 digest of the frame body, or 0x0000000000000000 when the frame's HASH_PRESENT flag is clear
 -4                       4       End marker: "ENDF" (ASCII)
 ```
 
@@ -165,8 +178,8 @@ type, `NTensorFrame` (type 9).  The descriptor can go either
 **before** or **after** the payload — flag bit 0 in the frame
 header controls this.  The default is **after**, because when
 encoding the descriptor is sometimes only fully known once the
-payload has been written (e.g. after computing a hash or
-determining compressed size).
+payload has been written (e.g. after determining the compressed
+size or the `szip` block offsets).
 
 ### `NTensorFrame` (type 9) — v3 canonical layout
 
@@ -197,7 +210,7 @@ The **data-object footer** is 20 bytes: `[cbor_offset u64]
 descriptor's start relative to the frame's first byte.  The inline
 `hash` slot carries the xxh3-64 of the frame *body* (everything
 between the 16-byte header and this 20-byte footer) when the
-message's `HASHES_PRESENT` preamble flag is set; otherwise it is
+frame's `HASH_PRESENT` flag is set; otherwise it is
 `0x0000000000000000`.
 
 Hash scope includes payload + masks + CBOR.  It does NOT include
@@ -235,7 +248,7 @@ A Preceder Metadata Frame (type 8) optionally appears immediately before a Data 
 
 **Merge on decode:** Preceder keys override footer `base[i]` keys on conflict. Footer-only keys (e.g., auto-populated `_reserved_.tensor` with ndim, shape, strides, dtype) are preserved. The consumer sees a unified `GlobalMetadata.base` — the preceder/footer distinction is transparent.
 
-## Postamble (16 bytes)
+## Postamble (24 bytes)
 
 The postamble sits at the very end of every message.
 
@@ -243,8 +256,16 @@ The postamble sits at the very end of every message.
 Offset  Size    Field
 ──────  ──────  ─────────────────────────────────
 0       8       first_footer_offset (uint64 BE)
-8       8       End magic: "39277777" (ASCII)
+8       8       Total length (uint64 BE)
+16      8       End magic: "39277777" (ASCII)
 ```
+
+**Total length** repeats the preamble's value, so that a reader can
+find the start of a message from its end.  It is **zero** when a
+streaming encoder did not go back to fill it in.  The specification
+says a seekable output is filled in, but the Rust library does this
+only in `finish_with_backfill()` and
+`finish_and_reset_with_backfill()`, not in `finish()`.
 
 **`first_footer_offset`** is the byte offset (from the start of the message) to the first footer frame. This is **never zero**:
 
@@ -293,9 +314,8 @@ Multiple messages can be concatenated into a single `.tgm` file. To find message
 1. Scan forward for the `TENSOGRM` magic (8 bytes).
 2. Read `total_length` from the preamble.
    - If `total_length` is non-zero, advance by that many bytes to reach the next message.
-   - If `total_length` is zero (streaming mode), use the header index frame length if present.
-3. If neither total length nor header index is available, walk frame-by-frame — each frame header contains a length field — until the next `TENSOGRM` magic or EOF.
-4. Verify the `39277777` end magic at the expected position to confirm message integrity.
+   - If `total_length` is zero (streaming mode), search forward for the next `39277777` end magic. The message ends there.
+3. When `total_length` is non-zero, verify the `39277777` end magic at the expected position to confirm message integrity.
 
 ```mermaid
 flowchart TD
@@ -303,8 +323,8 @@ flowchart TD
     B -- No --> Z[End of scan]
     B -- Yes --> C[Read total_length at +16]
     C --> D{total_length > 0?}
-    D -- Yes --> E[Advance to offset + total_length]
-    D -- No --> F[Walk frame-by-frame to next magic]
+    D -- Yes --> E[Jump to offset + total_length]
+    D -- No --> F[Search forward for 39277777]
     E --> G[Verify 39277777 end magic]
     F --> G
     G -- Valid --> H[Record message]

@@ -84,6 +84,7 @@ pub struct AsyncStreamingEncoder<W: AsyncWrite + Unpin> {
     preceder_payloads: Vec<Option<BTreeMap<String, ciborium::Value>>>,
     intra_codec_threads: u32,
     parallel_threshold_bytes: Option<usize>,
+    compression_backend: pipeline::CompressionBackend,
     allow_nan: bool,
     allow_inf: bool,
     nan_mask_method: MaskMethod,
@@ -133,6 +134,7 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
             preceder_payloads: Vec::new(),
             intra_codec_threads,
             parallel_threshold_bytes: options.parallel_threshold_bytes,
+            compression_backend: options.compression_backend,
             allow_nan: options.allow_nan,
             allow_inf: options.allow_inf,
             nan_mask_method: options.nan_mask_method.clone(),
@@ -219,7 +221,7 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
             &final_desc,
             num_elements,
             desc.dtype,
-            tensogram_encodings::pipeline::CompressionBackend::default(),
+            self.compression_backend,
             intra,
         )?;
 
@@ -675,6 +677,46 @@ mod tests {
         let (_, objects) = decode(&result, &DecodeOptions::default()).unwrap();
         assert_eq!(objects.len(), 1);
         assert!(objects[0].0.params.contains_key("szip_block_offsets"));
+    }
+
+    /// The two zstd implementations compress the same input to different
+    /// bytes, so the payload shows which one ran.
+    #[cfg(all(feature = "zstd", feature = "zstd-pure"))]
+    #[tokio::test]
+    async fn payload_comes_from_the_requested_backend() {
+        use crate::CompressionBackend;
+
+        let meta = GlobalMetadata::default();
+        let mut desc = make_descriptor(vec![4096], Dtype::Float32);
+        desc.compression = "zstd".to_string();
+        let data: Vec<u8> = (0..4096u32)
+            .flat_map(|i| ((i % 97) as f32).to_ne_bytes())
+            .collect();
+        let payload = |message: &[u8]| {
+            crate::framing::decode_message(message).unwrap().objects[0]
+                .1
+                .to_vec()
+        };
+
+        for compression_backend in [CompressionBackend::Ffi, CompressionBackend::Pure] {
+            let options = EncodeOptions {
+                compression_backend,
+                ..Default::default()
+            };
+            let buffered = crate::encode(&meta, &[(&desc, &data)], &options).unwrap();
+
+            let mut enc = AsyncStreamingEncoder::new(Vec::new(), &meta, &options)
+                .await
+                .unwrap();
+            enc.write_object(&desc, &data).await.unwrap();
+            let streamed = enc.finish().await.unwrap();
+
+            assert_eq!(
+                payload(&streamed),
+                payload(&buffered),
+                "{compression_backend:?}"
+            );
+        }
     }
 
     /// `compose_payload_region` / `substitute_and_mask` error propagation:

@@ -6,7 +6,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation nor
 # does it submit to any jurisdiction.
 
-"""Example 19 — unstructured points and chunked arrays in xarray
+"""Example 22 — unstructured points and chunked arrays in xarray
 
 A feature-extraction result (a polygon cut out of a reduced Gaussian grid,
 say) is a cloud of points: every point has its own latitude and longitude.
@@ -56,7 +56,11 @@ def write_result(path: Path) -> None:
                 for name, level, values in arrays:
                     for start in range(0, N_POINTS, BLOCK):
                         block = values[start : start + BLOCK]
-                        base = {"name": name, "dim_names": ["point"], "chunk_offset": [start]}
+                        base = {
+                            "name": name,
+                            "dim_names": ["point"],
+                            "chunk_offset": [start],
+                        }
                         if level is not None:
                             base["mars"] = {"param": "130", "levelist": level}
                         desc = {
@@ -85,12 +89,19 @@ def main() -> None:
 
         # One field, across block boundaries: only the blocks touched are decoded.
         member = t.sel({"mars.number": 2, "mars.step": 3, "mars.levelist": 850})
-        print("points 350-450 of member 2, step 3, 850 hPa:", member[350:450].values[:3], "...")
+        print(
+            "points 350-450 of member 2, step 3, 850 hPa:",
+            member[350:450].values[:3],
+            "...",
+        )
 
         # A box on the points, as a mask on the point coordinates.
         box = (ds["latitude"] > 46.5) & (ds["longitude"] < 8.0)
         print("points in the box:", int(box.sum()))
-        print("box mean per (step, level):", t.where(box).mean(("mars.number", "point")).values)
+        print(
+            "box mean per (step, level):",
+            t.where(box).mean(("mars.number", "point")).values,
+        )
 
 
 if __name__ == "__main__":

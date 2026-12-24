@@ -11,14 +11,15 @@
 ///
 /// Every frame carries an inline xxh3-64 hash slot.  When the preamble's
 /// `HASHES_PRESENT` flag is set (the default), those slots are populated
-/// at encode time and `tensogram::validate` at the default level
-/// recomputes the per-frame body hashes and compares them to the inline
-/// values.
+/// at encode time.  Two things check them:
 ///
-/// Importantly, `tensogram::decode` is **not** the integrity surface:
-/// `decode_options::verify_hash = true` is accepted for API
-/// compatibility but does not perform integrity checking — use
-/// `tensogram::validate()` for that.
+///   * `tensogram::decode` with `decode_options::verify_hash = true` checks
+///     each data object it decodes, and throws `missing_hash_error` or
+///     `hash_mismatch_error`.
+///   * `tensogram::validate()` checks a whole message and returns a report.
+///     A message without hashes gets a warning, not an error.
+///
+/// `decode` does not look at the hashes unless `verify_hash` is set.
 ///
 /// Build:
 ///   cmake -S cpp -B build -DCMAKE_BUILD_TYPE=Release
@@ -63,19 +64,34 @@ int main() {
     std::printf("Hashed message:   %zu bytes\n", hashed.size());
     std::printf("Unhashed message: %zu bytes\n", unhashed.size());
 
-    // ── 2. decode is hash-agnostic ────────────────────────────────────────
+    // ── 2. Verification while decoding ────────────────────────────────────
     //
-    // The decode path is a pure deserialisation in v3 — per-frame
-    // integrity verification lives at the validation layer.  Use
-    // `tensogram::validate(...)` (see step 3 below) or the
-    // `tensogram validate --checksum` CLI subcommand for integrity
-    // checks.
+    // By default `decode` ignores the hashes, so both messages decode.
+    // `verify_hash = true` checks every data object against its hash.  An
+    // unhashed message has nothing to check against, so asking for
+    // verification throws `missing_hash_error` on purpose: a silent success
+    // would let you believe the data was checked.
+    tensogram::decode_options verify_opts;
+    verify_opts.verify_hash = true;
     {
         tensogram::decode_options opts;
         auto m1 = tensogram::decode(hashed.data(),   hashed.size(),   opts);
         auto m2 = tensogram::decode(unhashed.data(), unhashed.size(), opts);
-        std::printf("\nBoth messages decode cleanly (decode is hash-agnostic).\n");
+        std::printf("\nBoth messages decode when no verification is requested.\n");
         (void)m1; (void)m2;
+
+        auto m3 = tensogram::decode(hashed.data(), hashed.size(), verify_opts);
+        std::printf("The hashed message passes verification.\n");
+        (void)m3;
+
+        try {
+            auto m = tensogram::decode(unhashed.data(), unhashed.size(), verify_opts);
+            std::fprintf(stderr, "expected missing_hash_error, decoded %zu object(s)\n",
+                         m.num_objects());
+            return 1;
+        } catch (const tensogram::missing_hash_error& e) {
+            std::printf("The unhashed message throws missing_hash_error: %s\n", e.what());
+        }
     }
 
     // ── 3. validate() detects corruption ──────────────────────────────────
@@ -96,6 +112,16 @@ int main() {
     std::printf("\n=== validate(corrupted at byte %zu) ===\n%s\n",
                 mid,
                 tensogram::validate(corrupted.data(), corrupted.size()).c_str());
+
+    // The same corruption, caught while decoding.
+    try {
+        auto m = tensogram::decode(corrupted.data(), corrupted.size(), verify_opts);
+        std::fprintf(stderr, "expected hash_mismatch_error, decoded %zu object(s)\n",
+                     m.num_objects());
+        return 1;
+    } catch (const tensogram::hash_mismatch_error& e) {
+        std::printf("decode with verify_hash throws hash_mismatch_error: %s\n", e.what());
+    }
 
     // ── 4. Typed exception hierarchy for malformed input ──────────────────
     //

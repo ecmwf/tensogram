@@ -3,7 +3,7 @@
 // This software is licensed under the terms of the Apache Licence Version 2.0
 // which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
 //
-// Tests for the async/callback.hpp frontend (PR 4 of the cpp-async plan).
+// Tests for the async/callback.hpp frontend.
 
 #include <gtest/gtest.h>
 #include <tensogram/async/callback.hpp>

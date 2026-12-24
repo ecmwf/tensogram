@@ -21,6 +21,7 @@ import math
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 import numpy as np
@@ -74,9 +75,26 @@ class _Array:
     def common_meta(self) -> dict[str, Any]:
         return self.first.common_meta
 
-    @property
+    @cached_property
     def flat_meta(self) -> dict[str, Any]:
-        return {k: v for k, v in self.first.flat_meta.items() if k not in STRUCTURAL_META_KEYS}
+        """The flat metadata that holds for the whole array.
+
+        Storage parameters (a reference value, say) may differ from block to
+        block; only those that all blocks share describe the array.
+        """
+        flat = {k: v for k, v in self.first.flat_meta.items() if k not in STRUCTURAL_META_KEYS}
+        for _, obj in self.parts[1:]:
+            other = obj.flat_meta
+            flat = {
+                k: v
+                for k, v in flat.items()
+                if k in other and _make_hashable(other[k]) == _make_hashable(v)
+            }
+        return flat
+
+    @property
+    def identity_meta(self) -> dict[str, Any]:
+        return self.first.identity_meta
 
 
 def _chunk_offset(obj: ObjectInfo) -> tuple[int, ...] | None:
@@ -107,9 +125,9 @@ def _join_chunks(
     """Turn scanned objects into logical arrays, joining blocks of one array.
 
     Objects with a ``chunk_offset`` hint whose dtype, rank and remaining
-    metadata are equal are blocks of one array; they are joined when they
-    tile it exactly; blocks that do not tile it are an error.  Arrays keep
-    the order of their first block in the file.
+    metadata (storage parameters aside) are equal are blocks of one array;
+    they are joined when they tile it exactly; blocks that do not tile it are
+    an error.  Arrays keep the order of their first block in the file.
 
     A coordinate block with the offset, shape and values of an earlier one is
     a copy (a writer may repeat the coordinates in every message, as each
@@ -140,8 +158,7 @@ def _join_chunks(
         if offset is None:
             arrays.append(_Array([((0,) * len(obj.shape), obj)], obj.shape))
             continue
-        flat = {k: v for k, v in obj.flat_meta.items() if k not in STRUCTURAL_META_KEYS}
-        key = (obj.dtype, len(obj.shape), _make_hashable(flat))
+        key = (obj.dtype, len(obj.shape), _make_hashable(obj.identity_meta))
         if key not in blocks:
             blocks[key] = []
             arrays.append(_Array(blocks[key], ()))  # shape set below
@@ -181,16 +198,14 @@ def _same_values(a: np.ndarray, b: np.ndarray) -> bool:
         return bool(np.array_equal(a, b))
 
 
-def _object_reader(path: str, shared_file: Any) -> Callable[[ObjectInfo], np.ndarray]:
-    """Read one object's values, opening the file on first use."""
-    import tensogram
-
-    files: list[Any] = [shared_file] if shared_file is not None else []
+def _object_reader(shared_file: Any, verify_hash: bool) -> Callable[[ObjectInfo], np.ndarray]:
+    """A function that reads one object's values from the open file."""
 
     def read(obj: ObjectInfo) -> np.ndarray:
-        if not files:
-            files.append(tensogram.TensogramFile.open(path))
-        return np.asarray(files[0].file_decode_object(obj.msg_index, obj.obj_index)["data"])
+        result = shared_file.file_decode_object(
+            obj.msg_index, obj.obj_index, verify_hash=verify_hash
+        )
+        return np.asarray(result["data"])
 
     return read
 

@@ -25,6 +25,8 @@ from typing import Any
 
 import numpy as np
 
+from tensogram_xarray.scanner import ObjectInfo
+
 logger = logging.getLogger(__name__)
 
 
@@ -137,36 +139,52 @@ def _plan_outer(flats: Sequence[Mapping[str, Any]]) -> _OuterPlan | None:
     return plan
 
 
-def _no_hypercube(var_name: str, flats: Sequence[Mapping[str, Any]], file_path: str) -> None:
+def _no_hypercube(
+    var_name: str,
+    flats: Sequence[Mapping[str, Any]],
+    file_path: str,
+    dropped: Sequence[ObjectInfo],
+) -> None:
     """Handle the arrays of a variable that do not form a hypercube, as before.
 
     If every combination of the varying keys' values can hold one array but
     some are missing (and others repeated), raise; otherwise warn and keep
-    only the first array.
+    only the first array.  *dropped* holds the (first) object of each of the
+    other arrays, for the warning to name them.
     """
     n = len(flats)
     keys = sorted({k for f in flats for k in f})
-    cards = [len({_make_hashable(f.get(k)) for f in flats}) for k in keys]
-    varying = [k for k, c in zip(keys, cards) if c > 1]
-    if not varying:
-        logger.warning(
-            "variable %r: %d duplicate objects with no distinguishing "
-            "metadata, using only the first (dropping %d)",
-            var_name,
-            n,
-            n - 1,
+    values = {k: _unique_values([f.get(k) for f in flats]) for k in keys}
+    varying = [k for k in keys if len(values[k]) > 1]
+    if varying and n == math.prod(len(values[k]) for k in varying):
+        present = {tuple(_make_hashable(f.get(k)) for k in varying) for f in flats}
+        missing = next(
+            combo
+            for combo in itertools.product(*(values[k] for k in varying))
+            if tuple(map(_make_hashable, combo)) not in present
         )
-        return
-    if n == math.prod(c for c in cards if c > 1):
-        msg = f"variable {var_name!r}: hypercube has a missing entry over {varying} in {file_path}"
+        named = ", ".join(f"{k}={v!r}" for k, v in zip(varying, missing))
+        msg = (
+            f"variable {var_name!r}: hypercube has a missing entry over {varying} in "
+            f"{file_path}: no object for {named}"
+        )
         raise ValueError(msg)
+    left_out = ", ".join(f"message {o.msg_index} object {o.obj_index}" for o in dropped[:10])
+    if len(dropped) > 10:
+        left_out += f" and {len(dropped) - 10} more"
+    reason = (
+        f"objects cannot form a hypercube over {varying}"
+        if varying
+        else "duplicate objects with no distinguishing metadata"
+    )
     logger.warning(
-        "variable %r: %d objects cannot form a hypercube over %s, "
-        "using only the first object (dropping %d)",
+        "variable %r: %d %s, using only the first (dropping %d: %s) in %s",
         var_name,
         n,
-        varying,
+        reason,
         n - 1,
+        left_out,
+        file_path,
     )
 
 

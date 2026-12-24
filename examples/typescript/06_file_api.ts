@@ -15,6 +15,7 @@
  * 3. {@link TensogramFile.fromBytes} — from an in-memory buffer
  *
  * All three return the same shape, with O(1) random access to messages.
+ * `open` and `fromBytes` also take the scan options of `scanWithOptions`.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -115,7 +116,8 @@ async function sectionFromUrl(): Promise<void> {
 async function sectionFromBytes(): Promise<void> {
   console.log('\n─── 3. TensogramFile.fromBytes (in-memory) ──────────────');
   const bytes = buildMessage([42, 43, 44]);
-  const file = TensogramFile.fromBytes(bytes);
+  // Forward-only: locate the messages without walking from the end too.
+  const file = TensogramFile.fromBytes(bytes, { bidirectional: false });
   try {
     console.log(`  source:       ${file.source}`);
     console.log(`  messageCount: ${file.messageCount}`);

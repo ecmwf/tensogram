@@ -67,12 +67,12 @@ Compression reduces the total byte count. Seven compressors are implemented:
 | `"zstd"` | Lossless | No | Excellent ratio/speed tradeoff |
 | `"lz4"` | Lossless | No | Fastest decompression |
 | `"blosc2"` | Lossless | Yes | Multi-codec, chunk-level access |
-| `"zfp"` | Lossy | Yes (fixed-rate) | Floating-point arrays |
-| `"sz3"` | Lossy | No | Error-bounded scientific data |
+| `"zfp"` | Lossy | Yes (fixed-rate) | `float64` arrays |
+| `"sz3"` | Lossy | No | Error-bounded `float64` data |
 
 See [Compression](../encodings/compression.md) for full details on each compressor, including parameters and random access support.
 
-> **Note**: ZFP and SZ3 operate directly on typed floating-point data. Use them with `encoding: "none"` and `filter: "none"` -- they replace both encoding and compression.
+> **Note**: ZFP and SZ3 operate directly on `float64` values and refuse every other dtype. Use them with `encoding: "none"` and `filter: "none"` -- they replace both encoding and compression.
 
 ## Typical Combinations
 
@@ -115,7 +115,7 @@ All encoding parameters (reference_value, bits_per_value, szip_block_offsets, et
 
 ## Integrity Hashing
 
-Every frame ends with an **inline 8-byte hash slot** followed by the `ENDF` marker. For data object frames, the slot lives at `frame_end − 12`, and the hash covers the frame body (payload + any mask blobs + CBOR descriptor). Populating the slot is controlled message-wide via the `HASHES_PRESENT` preamble flag, set by `EncodeOptions.hash_algorithm = Some(HashAlgorithm::Xxh3)` (the default).
+Every frame ends with an **inline 8-byte hash slot** followed by the `ENDF` marker. For data object frames, the slot lives at `frame_end − 12`, and the hash covers the frame body (payload + any mask blobs + CBOR descriptor). Populating the slot is controlled message-wide via the `HASHES_PRESENT` preamble flag, set by `EncodeOptions.hashing = true` (the default).
 
 To verify integrity after decoding, run `tensogram validate --checksum`. The validator walks every frame and recomputes the xxh3-64 digest against the stored slot without parsing CBOR on the fast path.
 

@@ -262,34 +262,35 @@ class TensogramBackendArray(BackendArray):
 
     def _read_from_file(self, f, key: tuple, tensogram) -> np.ndarray:
         if self.supports_range and _is_contiguous_slice(key):
+            # Passed only when asked for: tensogram 0.24.0, which this
+            # package allows, has no `verify_hash` on a range read.
+            verification = {"verify_hash": True} if self.verify_hash else {}
             try:
                 flat_ranges, out_shape = _nd_slice_to_flat_ranges(self.shape, key)
                 total_requested = sum(c for _, c in flat_ranges)
                 total_elements = math.prod(self.shape)
 
                 if total_elements > 0 and total_requested / total_elements <= self.range_threshold:
-                    # Per the decode-time verification contract
-                    # (PLAN_DECODE_HASH_VERIFICATION §6, Q6): the
-                    # range-decode fast path does *not* verify
-                    # hashes — verifying a whole-frame hash would
-                    # require reading every byte the optimisation
-                    # is designed to avoid.  When `verify_hash` is
-                    # True, callers who care about integrity should
-                    # set ``range_threshold=0`` to force every read
-                    # through the full-decode path below.  We
-                    # *do* allow this fast path even under
-                    # ``verify_hash=True`` so the user keeps the
-                    # remote-fetch cost characteristics they
-                    # opted in to via ``range_threshold``; the
-                    # verification simply does not apply.
                     arr = f.file_decode_range(
                         self.msg_index,
                         obj_index=self.obj_index,
                         ranges=flat_ranges,
                         join=True,
                         native_byte_order=True,
+                        **verification,
                     )
                     return np.asarray(arr).reshape(out_shape)
+            except TypeError as exc:
+                # A tensogram that cannot verify a range: read the whole
+                # object below, which it can verify.
+                if "verify_hash" not in str(exc):
+                    raise
+                logger.debug(
+                    "no verified range read in this tensogram, reading msg=%d obj=%d of %s whole",
+                    self.msg_index,
+                    self.obj_index,
+                    self.file_path,
+                )
             except (ValueError, RuntimeError, OSError) as exc:
                 logger.debug(
                     "decode_range failed for %s msg=%d obj=%d, falling back to full decode: %s",

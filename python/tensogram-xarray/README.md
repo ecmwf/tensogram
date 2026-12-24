@@ -20,8 +20,8 @@ The `tensogram` native package is pulled in automatically.
 import xarray as xr
 
 ds = xr.open_dataset("forecast.tgm", engine="tensogram")
-print(ds)                    # coordinates, variables, CF attributes
-print(ds["temperature"])     # standard xarray DataArray
+print(ds)  # coordinates, variables, CF attributes
+print(ds["temperature"])  # standard xarray DataArray
 ```
 
 With Dask for out-of-core reads:
@@ -30,8 +30,11 @@ With Dask for out-of-core reads:
 ds = xr.open_dataset("forecast.tgm", engine="tensogram", chunks="auto")
 ```
 
-Multi-message files open as a single merged Dataset; coordinates and
-dimensions are inferred from CF-style metadata when present.
+`xr.open_dataset` reads one message of a file (`message_index`, default 0).
+With `merge_objects=True` it reads them all as one Dataset, or raises when
+they do not fit in one; `tensogram_xarray.open_datasets()` returns one
+Dataset per compatible group. Coordinates and dimensions are inferred from
+the metadata when present.
 
 ## Documentation
 

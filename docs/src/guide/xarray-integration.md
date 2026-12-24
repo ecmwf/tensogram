@@ -346,6 +346,9 @@ with tensogram.TensogramFile.create("multi.tgm") as f:
 
 Message-level (`_extra_`) and per-object (`base[i]`) metadata are combined
 key by key, and nested maps are flattened to dotted keys (`mars.step`).
+Descriptor parameters that say how a payload is stored (`sp_*`, `szip_*`,
+`zfp_*`, …) are never dimensions or coordinates: a parameter that all
+objects of a variable share is an attribute, the others are left out.
 For the objects of one variable:
 
 1. Keys that change together (`mars.step` and a running `coverage` index,
@@ -358,12 +361,24 @@ For the objects of one variable:
    object become the outer dimensions, slowest-varying first.  Other
    varying keys become coordinates on the dimensions that determine them
    (`mars.type` on `mars.number`).
-4. If the objects form no complete hypercube, the first is kept with a
-   warning; if their number fills the grid but a combination is missing,
-   `ValueError` is raised.
+4. If the objects form no complete hypercube, the first is kept, with a
+   warning that names the objects left out; if their number fills the grid
+   but a combination is missing, `ValueError` is raised.
+
+A dimension or coordinate whose name is already a variable's or an inner
+dimension's takes the variable's name as a suffix (`point_t`).
 
 Selecting a single value on an outer dimension drops that dimension, as in
 numpy.
+
+### All messages as one Dataset (`merge_objects=True`)
+
+`xr.open_dataset(..., merge_objects=True)` returns what `open_datasets()`
+finds as one Dataset.  Variables may differ in dtype, and in the dimensions
+they use.  Unnamed dimensions (`dim_0`) of different sizes are renamed after
+a variable (`counts_dim_0`).  A `ValueError` is raised when one variable name
+has two shapes or dtypes, or a named dimension has two sizes or two sets of
+labels; use `open_datasets()` then.
 
 ### Unstructured points
 
@@ -377,7 +392,8 @@ coordinates along `point`.
 A writer that bounds its message size can split an array into blocks, in
 one message or several.  Each block carries `base[i]["chunk_offset"]`, the
 index of its first element on every axis.  `open_datasets()` joins blocks
-with otherwise equal metadata into one array, read lazily block by block.
+with otherwise equal metadata (storage parameters aside) into one array,
+read lazily block by block.
 Blocks that overlap or leave a gap raise `ValueError`; a missing last block
 cannot be detected, as the size is taken from the blocks.  Coordinates may
 be repeated in every message: a copy is read once, other values raise
@@ -468,7 +484,7 @@ ds = xr.open_dataset(
 | `dim_names` | `list[str]` | Names for the innermost tensor axes (positional) |
 | `variable_key` | `str` | Dotted path in per-object metadata for variable naming |
 | `message_index` | `int` | Which message to open (default `0`) |
-| `merge_objects` | `bool` | If `True`, opens all messages with `open_datasets()`; raises `ValueError` when they form several Datasets |
+| `merge_objects` | `bool` | If `True`, opens all messages as one Dataset; raises `ValueError` when they do not fit in one |
 | `verify_hash` | `bool` | Verify xxh3 hashes during decode |
 | `drop_variables` | `list[str]` | Variables to exclude from the Dataset |
 | `range_threshold` | `float` | Fraction of total elements below which partial reads are used (default `0.5`) |
@@ -655,23 +671,19 @@ Common error scenarios and their messages:
 | `decode_range` failure | Falls back to `decode_object` | Warning logged at DEBUG level with file, message, object, and cause |
 | Incomplete hypercube in merge | `ValueError` | Which coordinate combination is missing |
 | Silent data loss in merge | `WARNING` log | Variable name and count of dropped objects |
-| Hash verification failure | `ValueError` | Object index and expected/actual hash |
+| Hash mismatch (`verify_hash=True`) | `tensogram.HashMismatchError` | Object index and expected/actual hash |
+| Object without a hash (`verify_hash=True`) | `tensogram.MissingHashError` | Object index |
 | Conflicting coordinate objects | `ValueError` | Dimension name and mismatch details |
 
 ### Hash Verification and Partial Reads
 
-When `verify_hash=True` is passed, xxh3 hash verification is performed on
-**full object reads** (`decode_object`) only.  Partial reads via
-`decode_range()` intentionally **skip** hash verification because:
-
-- Partial reads decode only a subset of the payload, so the full-object
-  hash cannot be validated.
-- The purpose of partial reads is to minimise I/O; verifying the hash
-  would require reading the entire payload, defeating the optimisation.
-
-This means that for lazily-loaded arrays, hash verification happens when
-a slice triggers a full-object decode (i.e. when the requested fraction
-exceeds `range_threshold`), but not when partial `decode_range()` is used.
+When `verify_hash=True` is passed, every read of a lazily-loaded array is
+checked against the object's xxh3 hash, whether it takes the whole object
+or a range of it.  The hash covers the whole payload.  A partial read
+fetches the whole object anyway, so verification costs only the computation
+of the hash, with no second download.  It still decodes only the part asked
+for, except with `tensogram` 0.24.0, which cannot verify a partial read:
+there the whole object is decoded.
 
 ### Logging
 

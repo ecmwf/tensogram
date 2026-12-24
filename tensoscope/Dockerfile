@@ -4,8 +4,11 @@
 # Or from within tensoscope/:
 #   podman build -f Dockerfile -t tensoscope:latest ..
 
+# Both base images are pinned to a version and a digest.  Dependabot proposes
+# the updates (.github/dependabot.yml).
+
 # ── Stage 1: build frontend ──────────────────────────────────────────────────
-FROM node:22-alpine AS builder
+FROM node:22.24.0-alpine3.24@sha256:c61d3350ca158f233d0089b94230c2225bbad04cf25d7c7b9f7dd1a113ff8a75 AS builder
 
 WORKDIR /workspace
 
@@ -36,7 +39,10 @@ RUN rm -rf node_modules/@ecmwf.int/tensogram && \
 RUN npm run build
 
 # ── Stage 2: serve with nginx ─────────────────────────────────────────────────
-FROM nginx:1.27-alpine
+FROM nginx:1.30.9-alpine3.24@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+
+# The pinned base image lags behind Alpine's security updates.
+RUN apk upgrade --no-cache
 
 # Replace the default nginx.conf — routes all temp dirs to /tmp so the
 # container works rootless (podman, non-root Docker, Kubernetes)

@@ -24,7 +24,24 @@ pip install tensogram-earthkit
 ```
 
 The package depends on `tensogram`, `tensogram-xarray`, and
-`earthkit-data`; they are pulled in automatically.
+`earthkit-data`; they are pulled in automatically.  It works with
+`earthkit-data` 1.0.2 and later 1.x releases.
+
+## Using the encoder by name
+
+`from_source("tensogram", ...)` needs no import.  Writing with
+`encoder="tensogram"` needs the plugin to be loaded, because
+`earthkit-data` 1.4 no longer finds third-party encoders through their
+entry points.  If your script has not read a tensogram source first,
+import the package:
+
+```python
+import tensogram_earthkit  # registers the "tensogram" encoder name
+```
+
+Without it, 1.4 reports `ValueError: Encoder 'tensogram' not found`.
+You can also pass the encoder itself:
+`encoder=tensogram_earthkit.TensogramEncoder()`.
 
 ## Two decoding paths
 
@@ -42,9 +59,9 @@ flowchart LR
 ```
 
 - **MARS path** — every object whose `base[i]` carries a non-empty
-  `mars` sub-map becomes one earthkit `Field` with the MARS keys
-  surfaced through the standard `metadata()`, `sel()`, `order_by()`
-  API.  Coordinate-only objects (no MARS) are skipped.
+  `mars` sub-map becomes one earthkit `Field`, used through the
+  standard `get()`, `sel()`, `order_by()` API.  The MARS keys are kept
+  under `labels.mars`.  Coordinate-only objects (no MARS) are skipped.
 - **xarray path** — non-MARS tensogram messages (or non-MARS objects
   inside a MARS message) are handed straight to the
   `tensogram-xarray` backend for coordinate auto-detection, dim-name
@@ -81,10 +98,11 @@ fl = ekd.from_source("tensogram", "mars.tgm").to_fieldlist()
 
 # Standard earthkit FieldList API
 print(len(fl))
-print(fl[0].metadata("param"))
+print(fl[0].get("parameter.variable"))   # "2t"
+print(fl[0].get("labels.mars"))          # the full MARS dict
 
 # Selection
-subset = fl.sel(param="2t")
+subset = fl.sel(**{"parameter.variable": "2t"})
 
 # Array-namespace interop via earthkit-utils
 values_np = fl[0].to_array(array_namespace="numpy")
@@ -102,24 +120,27 @@ Any earthkit FieldList — including ones loaded from GRIB, NetCDF, or
 another tensogram file — can be written out as a `.tgm` file:
 
 ```python
-fl = ekd.from_source("file", "/data/op.grib")
+import tensogram_earthkit
+
+fl = ekd.from_source("file", "/data/op.grib").to_fieldlist()
 fl.to_target("file", "out.tgm", encoder="tensogram")
 ```
 
 MARS keys survive the round-trip:
 
 ```python
-grib_fl = ekd.from_source("file", "op.grib")
+grib_fl = ekd.from_source("file", "op.grib").to_fieldlist()
 grib_fl.to_target("file", "out.tgm", encoder="tensogram")
 
 ek_fl = ekd.from_source("tensogram", "out.tgm").to_fieldlist()
-assert {f.metadata("param") for f in ek_fl} == {f.metadata("param") for f in grib_fl}
+assert {f.get("labels.mars")["param"] for f in ek_fl} == {f.get("metadata.param") for f in grib_fl}
 ```
 
 xarray Datasets can also be encoded — every data variable becomes one
 tensogram data object:
 
 ```python
+import tensogram_earthkit
 from earthkit.data.encoders import create_encoder
 
 enc = create_encoder("tensogram")
@@ -179,7 +200,7 @@ flowchart TB
     D[tensogram-xarray]
 
     A -- entry point<br/>sources.tensogram --> B
-    A -- entry point<br/>encoders.tensogram --> B
+    A -- encoder name<br/>tensogram --> B
     B -- decode /<br/>encode --> C
     B -- open_dataset --> D
     D -- TensogramFile --> C

@@ -1081,3 +1081,55 @@ fn create_with_explicit_threads_round_trips() {
     assert_eq!(objects.len(), 1);
     assert_eq!(objects[0].1.len(), 1024);
 }
+
+#[test]
+fn async_streaming_writes_reject_lengths_over_isize_max() {
+    let path = temp_path();
+    let path_str = cstring(path.to_str().unwrap());
+    let meta = cstring("{}");
+    let mut task: *mut TgmAsyncTask = ptr::null_mut();
+    let _ = tgm_async_streaming_encoder_create(
+        path_str.as_ptr(),
+        meta.as_ptr(),
+        ptr::null(),
+        0,
+        ptr::null_mut(),
+        0,
+        &mut task,
+    );
+    let mut enc: *mut TgmAsyncStreamingEncoder = ptr::null_mut();
+    assert!(matches!(
+        tgm_async_task_join_async_streaming_encoder(task, &mut enc),
+        TgmError::Ok
+    ));
+    tgm_async_task_free(task);
+
+    let descriptor = cstring(
+        r#"{"type":"ntensor","ndim":1,"shape":[4],"strides":[1],
+            "dtype":"float32","byte_order":"little","encoding":"none",
+            "filter":"none","compression":"none","params":{}}"#,
+    );
+    let data = [0u8; 16];
+    for write in [
+        tgm_async_streaming_encoder_write_object,
+        tgm_async_streaming_encoder_write_pre_encoded,
+    ] {
+        let mut task: *mut TgmAsyncTask = ptr::null_mut();
+        let err = write(
+            enc,
+            descriptor.as_ptr(),
+            data.as_ptr(),
+            isize::MAX as usize + 1,
+            ptr::null_mut(),
+            0,
+            &mut task,
+        );
+        assert!(matches!(err, TgmError::InvalidArg), "got {err:?}");
+        assert!(task.is_null());
+        let text = unsafe { std::ffi::CStr::from_ptr(tgm_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(text.contains("data"), "{text:?} should name the argument");
+    }
+    tgm_async_streaming_encoder_free(enc);
+}

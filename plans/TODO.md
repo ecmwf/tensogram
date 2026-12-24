@@ -68,8 +68,8 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
 
 - [ ] **cpp-async follow-up: close mutation-test gaps in
       `streaming_async.rs` and `tensogram-ffi/src/async_*.rs`**
-    The `Mutants (diff)` CI job for PR #115 surfaced ~150 MISSED
-    mutants concentrated in:
+    A mutation run over the remote async write changes surfaced ~150
+    MISSED mutants concentrated in:
     - `rust/tensogram/src/streaming_async.rs`: most accessor /
       finish / write helpers can be replaced with `Ok(())` or
       `Default::default()` and the existing round-trip tests still
@@ -90,14 +90,7 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
 
     Each individual fix is small (5-15 lines of test code per missed
     mutant), but the volume justifies a separate hardening PR rather
-    than blocking this one.  The current CI run is also constrained
-    by the `Mutants (diff)` job's 30-minute timeout — a large PR
-    diff plus serialised-by-design `MUTANTS_JOBS=2` runs through
-    only ~30 mutations before the budget elapses, so even if all
-    mutations were killed locally, the CI signal would remain
-    "cancelled".  Consider either bumping the timeout to 90 min for
-    feature-PR scope, or splitting future feature PRs so each
-    sits under the typical small-diff window.
+    than blocking this one.
 
 - [ ] **cpp-async follow-up: cross-language async parity test**
     The cross-language parity goal: a C++ async **producer**
@@ -139,13 +132,10 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
     consistency check. `fortran/fpm.toml` is on the VERSION-sync list. See
     the `CHANGELOG` for the delivered scope.
     Remaining, demand-driven follow-ups:
-    - **Async surface** — the C async path uses completion callbacks (the
-      hardest part to bind and the least in demand for blocking NWP codes).
-      Bind the blocking `tgm_async_task_join_*` variants before callbacks;
-      do not start without a real consumer.
-    - **Extra dtypes** — `int8`/`int16`/`complex`/`float16`. Fortran has no
-      native unsigned or half/complex-as-pair scalar mapping, so each needs a
-      deliberate representation decision.
+    - **Extra dtypes** — `int8`/`int16`/`complex` in the encode and decode
+      generics. Each needs a deliberate representation decision. (The async API,
+      half precision and unsigned integers are accepted language limits, see
+      `plans/DESIGN.md`.)
     - **Zero-copy non-contiguous input** via `CFI_cdesc_t` / TS 29113 — only
       worth it if a concrete need appears; the contiguous-gather path (a
       caller-side contiguous copy before the FFI call) covers today's usage.
@@ -188,6 +178,77 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
       (`zarr-js` reading a `.tgm`-backed store over HTTPS).
     - Standalone CI job; does not block the main `@ecmwf.int/tensogram`
       pipeline.
+
+  - [ ] **`tensogram-convert-ffi` — opt-in C ABI for GRIB/NetCDF convert**
+    (the way forward if the accepted convert difference has to end — see
+    `plans/DESIGN.md` § *Cross-Language Interface Symmetry*). Rationale: the core C ABI (`tensogram-ffi`) is
+    deliberately **lean — it links no system C libraries** — and lowering
+    `libeccodes` / `libnetcdf` / `libhdf5` into it would break the
+    self-contained C-API tarball and force native-lib linkage on every
+    C-family build (`cargo-c`, `cpp`, `fortran`, `publish-ffi`). Instead,
+    expose convert through a **separate, opt-in** cdylib + header that isolates
+    the native deps and leaves the default C API untouched.
+    - [ ] New feature-gated crate `rust/tensogram-convert-ffi` (own `capi`
+      cargo-c target, own `tensogram_convert.h`, own `tensogram_convert.pc`),
+      depending on `tensogram-grib` / `tensogram-netcdf`.
+    - [ ] C functions `tgm_convert_grib` / `tgm_to_grib` / `tgm_convert_netcdf`
+      / `tgm_to_netcdf`, with `ConvertOptions` / `SplitBy` / `Grouping` as C
+      structs or JSON-string options mirroring the CLI pipeline flags.
+    - [ ] Thin C++ (`tensogram/convert.hpp`) + Fortran wrappers, degrading
+      gracefully when the extra library is absent.
+    - [ ] A dedicated, separately-published release artifact
+      `tensogram-convert-ffi-<ver>-<plat>` that documents its
+      `libeccodes`/`libnetcdf`/`libhdf5` runtime requirement; the lean
+      `tensogram-ffi` tarball stays unchanged.
+    - **Trigger:** build this only if a concrete C/C++/Fortran convert consumer
+      appears; until then conversion stays in the command line and Python only,
+      which is an accepted difference.
+
+## Cross-language interface symmetry
+
+The matrix, the classes [O], [B], [L] and [A], and the way to add a function to
+all bindings are in `plans/DESIGN.md` § *Cross-Language Interface Symmetry*.
+Remove an entry here and update the matrix when a gap is closed.
+
+- [ ] **C ABI: decode functions** — descriptors without decoding
+  (`decode_descriptors`), range decoding from a bare payload
+  (`decode_range_from_payload`), then wrap them in C++ and Fortran.
+  `restore_non_finite` and `verify_hash` for the async range read.
+- [ ] **C++ async decode options** — the async frontends decode with fixed
+  options.
+- [ ] **C ABI: parallel threshold** — `parallel_threshold_bytes` for encode and
+  decode.
+- [ ] **C ABI: object descriptor iterator** — the counterpart of
+  `objects_metadata`, then in C++ and Fortran.
+- [ ] **C ABI: file functions** — on the synchronous file, decoding of the
+  metadata, descriptors, one object and a range, and batch decoding; message
+  layouts; memory-mapped open. On the async file, descriptors, message layouts,
+  batch and prefetch.
+- [ ] **Streaming encoder** — in the C ABI, and so in C++ and Fortran: finish
+  with back-fill, finish and reset, bytes written. In TypeScript: finish with
+  back-fill, finish and reset. In the C async streaming encoder: the mask,
+  aggregate-hash and backend options.
+- [ ] **Aggregate hash choice for pre-encoded encoding** — in C, C++, Python,
+  TypeScript and Fortran.
+- [ ] **Typed validation report** in C, C++ and Fortran, which return JSON text.
+- [ ] **Fortran: bind what the C ABI has** — the thread budget;
+  `restore_non_finite` and, for range reads, `verify_hash` (the
+  `_with_options` functions); message, file and object iterators; file path and raw append; preceder and pre-encoded writes of the
+  streaming encoder; the object index of a hash error
+  (`tgm_last_error_object_index`); computation of simple-packing parameters.
+- [ ] **TypeScript gaps** — an async streaming encoder (`onBytes` is
+  synchronous); scanning a file without reading it whole; range decoding from a
+  bare payload; byte-order, restore and `verifyHash` options of `decodeRange`;
+  `verifyCanonicalCbor`; `isRemoteUrl`.
+- [ ] **Python gaps** — `verify_canonical_cbor`;
+  `AsyncTensogramFile.message_layouts`.
+- [ ] **Examples for what is already there** — Rust: doctor, `float16`,
+  `bfloat16` and complex data, masks, scan options and files, metadata access by
+  path, `compute_common`. C++: `float16`, `bfloat16` and complex data,
+  `compute_common`. Python: doctor, `decode_with_masks`, metadata access by
+  path. TypeScript: doctor, `float16`, `bfloat16` and complex data,
+  `simplePackingComputeParams`. Fortran: doctor, the metadata value cursor,
+  remote open, range decoding.
 
 ## Integration with other software
 
@@ -338,22 +399,22 @@ Next (needs a design call — see below):
     Rust modules.  Process reference: `docs/src/dev/mutation-testing.md`;
     per-mutant exemptions live in `.cargo/mutants.toml`; the test-shape
     map is `plans/TEST.md`.  Remaining work:
-    - **Weekly sweep triage.** The sharded weekly full sweep
-      (`.github/workflows/mutants-weekly.yml`) opens auto-issues tagged
-      `mutation-testing` for surviving mutants; triage them (~7-day
-      target) — genuine survivors get a test, equivalent/cosmetic ones
-      get an `exclude_re` entry with a one-line rationale (no mass
-      suppression).
     - **Finish critical-path coverage.** The manual critical-path sweep
       covered `hash.rs`, `error.rs`, `wire.rs`, `metadata.rs`,
       `dtype.rs`, `validate/integrity.rs`, `decode.rs`; `framing.rs`
-      (frame ordering, scan recovery, `decode_message`) was deferred to
-      the weekly machinery rather than a manual pass — confirm it reaches
-      zero unexempted survivors there.
-    - **PR-time gate.** The non-blocking `make mutants-diff` CI job can
-      flip to required-for-merge once the config has stabilised; the job
-      is currently constrained by a 30-minute budget under serialised
-      `MUTANTS_JOBS=2`, so bump the timeout or keep feature PRs small.
+      (frame ordering, scan recovery, `decode_message`) is still to do.
+      Sweep it by hand until it has zero unexempted survivors: genuine
+      survivors get a test, equivalent/cosmetic ones get an `exclude_re`
+      entry with a one-line rationale (no mass suppression).
+
+## Compression codecs
+
+- [ ] **Native float32 support for ZFP and SZ3**:
+    Both codecs accept `float64` only; other dtypes are refused on encode and
+    decode. libzfp and SZ3 both compress `float32` natively. Add the typed
+    paths, keyed on the descriptor's `dtype`, for both byte orders and for
+    partial decoding, and define how a `float32` stream is told apart from the
+    refused data that older releases wrote with a `float32` descriptor.
 
 ## Viewer
 

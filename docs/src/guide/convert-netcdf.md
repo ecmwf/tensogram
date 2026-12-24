@@ -7,8 +7,8 @@ importer treats any NetCDF file the same way — the mapping is structural, not
 domain-specific.
 
 The crate is exposed through the CLI as `tensogram convert-netcdf` and through
-a thin Rust library API. Conversion is one-way: NetCDF → Tensogram. There is
-no Tensogram → NetCDF writer.
+a thin Rust library API. It can also write NetCDF back from the converted
+messages: see [Converting back to NetCDF](#converting-back-to-netcdf).
 
 ## System requirement
 
@@ -62,7 +62,7 @@ tensogram convert-netcdf input.nc | tensogram info /dev/stdin
 | `--split-by MODE` | `file` | Grouping mode: `file`, `variable`, or `record`. See [Splitting modes](#splitting-modes). |
 | `--cf` | off | Extract the CF attribute allow-list into `base[i]["cf"]`. See [CF metadata mapping](reference/netcdf-cf-mapping.md). |
 | `--encoding ENC` | `none` | `none` or `simple_packing`. |
-| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64). |
+| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64). With `--compression szip`: 8, 16, 24 or 32 only. |
 | `--filter FILTER` | `none` | `none` or `shuffle`. |
 | `--compression CODEC` | `none` | `none`, `zstd`, `lz4`, `blosc2`, or `szip`. |
 | `--compression-level N` | codec default | Level for `zstd` (1–22) and `blosc2` (0–9). |
@@ -109,9 +109,43 @@ conversion: the raw integer values are read, multiplied by the scale, offset
 applied, and the result stored as `Float64` regardless of the on-disk dtype.
 This matches the convention used by xarray and most netCDF tooling.
 
-The fill value (`_FillValue` or `missing_value`) is replaced with `NaN` in the
-unpacked output. The original sentinel is preserved under
-`base[i]["netcdf"]["_FillValue"]` so consumers can recover it.
+In an unpacked variable, points equal to the fill value are replaced with
+`NaN`. The fill value is `missing_value` if the importer recognises it,
+otherwise `_FillValue`. Variables that are not unpacked keep their fill values
+as they are.
+
+> **Warning: not every fill value, scale or offset is recognised.** The
+> importer reads `missing_value`, `_FillValue`, `scale_factor` and
+> `add_offset` only when the attribute is a **single value** of type `double`,
+> `float`, `int`, `short` or `int64`. It does not recognise `byte`, `ubyte`,
+> `ushort`, `uint`, `uint64`, `char` or `string` attributes, or attributes
+> with more than one value.
+>
+> - Points equal to an unrecognised fill value are **not** turned into `NaN`.
+>   They are scaled like data, so they look like ordinary numbers.
+> - Only one fill value is used. If `missing_value` and `_FillValue` are both
+>   recognised and differ, points equal to `_FillValue` are scaled like data.
+> - An unrecognised `scale_factor` or `add_offset` is not applied.
+>
+> In an unpacked variable the attribute is removed even when it was not used.
+> Check such variables before you use the result.
+
+The attributes that describe the packed form are **removed** from
+`base[i]["netcdf"]`, because they do not apply to the unpacked values:
+`scale_factor`, `add_offset`, `_FillValue`, `missing_value`, `valid_min`,
+`valid_max` and `valid_range`. (With `--cf`, the `cf` map is read from the
+source variable, so it still has `valid_min`, `valid_max` and `valid_range`
+in packed units.)
+
+**Exception:** with `--split-by record`, variables that use the unlimited
+dimension are **not** unpacked. They keep their on-disk dtype, packed values
+and all their attributes.
+
+Without `--encoding simple_packing`, the importer accepts NaN, so
+`--allow-nan` is not needed: NaN positions are stored in a bitmask and
+restored on decode. With `simple_packing`, NaN is refused. ±Inf is
+rejected unless you pass `--allow-inf`. See
+[NaN / Inf Handling](nan-inf-handling.md).
 
 ## Time coordinates
 
@@ -180,12 +214,12 @@ wire format. They use the same names and semantics as `convert-grib`:
 
 | Stage | Flag | Notes |
 |---|---|---|
-| Encoding | `--encoding simple_packing --bits N` | Lossy quantization. **Float64 only** — non-`f64` variables in the same file are skipped (with a warning) and pass through unencoded so mixed files convert cleanly. |
+| Encoding | `--encoding simple_packing --bits N` | Lossy quantization. **Float64 only** — the conversion fails if any variable in the file is not `f64` (after unpacking). |
 | Filter | `--filter shuffle` | Byte-shuffle filter, sets `shuffle_element_size` to the post-encoding byte width. |
 | Compression | `--compression zstd --compression-level 3` | `zstd_level` defaults to 3. |
 | Compression | `--compression lz4` | No params. |
 | Compression | `--compression blosc2 --compression-level 9` | Uses `blosc2_codec=lz4` by default. |
-| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. **Requires** preceding `simple_packing` or `shuffle` because libaec szip caps at 32 bits per sample (raw `f64` is 64 bits). |
+| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. **Requires** `--filter shuffle`, or `--encoding simple_packing` with 8, 16 (the default), 24 or 32 bits, for `double` variables: szip takes samples of at most 32 bits, in whole bytes. Variables of 1, 2 or 4 bytes need neither. A combination that does not fit is refused and nothing is written. |
 
 Variables that contain `NaN` or `±Inf` (typically from unpacked
 `_FillValue` / `missing_value` substitution or degenerate arithmetic
@@ -205,26 +239,21 @@ choose a different encoding (e.g. encoding="none").
 
 Recovery options, in order of effort:
 
-1. **Drop the `--encoding simple_packing` flag AND pass
-   `--allow-nan`.** The default pipeline (`encoding="none"`)
-   combined with the NaN bitmask companion frame preserves NaN
-   *positions*; decode restores a canonical quiet-NaN at each
-   position (specific NaN payloads are not preserved — see
-   [NaN / Inf Handling](nan-inf-handling.md)).
+1. **Drop the `--encoding simple_packing` flag.** With the default
+   `encoding="none"`, NaN is accepted without any flag: the importer
+   always turns on `allow_nan`. The positions of the NaN values are
+   stored in a bitmask, and decode restores a canonical quiet-NaN at
+   each position (specific NaN payloads are not preserved — see
+   [NaN / Inf Handling](nan-inf-handling.md)). ±Inf is still rejected;
+   pass `--allow-inf` for it.
 2. **Substitute non-finite values** with an in-band sentinel before
    conversion if you need simple_packing throughout.
-3. **Split the conversion** with `--split-by variable` and re-run
-   per-variable, using `--encoding simple_packing` only for the
-   variables you know are NaN-free.
 
 > **Prior behaviour (pre-0.17).** The importer used to soft-downgrade
 > NaN-bearing variables to `encoding="none"` with a stderr warning.
 > That silently hid data-quality problems from automated pipelines;
-> 0.17 surfaces them as hard errors and pairs the fix with the
-> `--allow-nan` bitmask opt-in (preferred over pre-processing).
-> The non-f64-payload branch (a structural mismatch rather than a
-> data-quality problem) keeps its stderr-warning + fallback
-> behaviour unchanged.
+> 0.17 surfaces them as hard errors. A non-f64 variable is also a hard
+> error when `simple_packing` is requested.
 
 ```bash
 # Pack temperature to 24-bit + zstd
@@ -249,28 +278,52 @@ base[0]:
     units: "K"
     long_name: "Air Temperature"
     standard_name: "air_temperature"
-    _FillValue: -32768
-    add_offset: 273.15
-    scale_factor: 0.01
     _global:
       Conventions: "CF-1.10"
       title: "..."
       institution: "..."
 ```
 
+A packed variable loses its packing attributes when it is unpacked (see
+[Packed data](#packed-data)).
+
 When `--cf` is set, an additional `cf` sub-map is added containing only the
 [16 CF allow-list attributes](reference/netcdf-cf-mapping.md). This duplicate
 copy makes CF-aware tooling cheaper because it can ignore the verbose
 `netcdf` map and rely on a stable, standardised key set.
 
+## Converting back to NetCDF
+
+```bash
+tensogram to-netcdf forecast.tgm -o forecast.nc
+```
+
+The input must be a `.tgm` file made by `convert-netcdf`. The only option of
+its own is `-o` / `--output PATH`, and it is required. The same is available
+from Python as `tensogram.to_netcdf(messages, path)`, where `messages` is a
+list of `bytes`, and from Rust as `tensogram_netcdf::to_netcdf` and
+`to_netcdf_messages`.
+
+- All messages go into **one** NetCDF-4 file. Both `--split-by file` and
+  `--split-by variable` output works. `--split-by record` output is not
+  supported: the writer does not join records.
+- Dimensions, variables, data, and variable and global attributes are
+  restored. NaN values come back from the bitmask.
+- Unpacked variables are written as `f64`, without packing attributes.
+- Not restored: the NetCDF classic format, chunking and compression, CF
+  packing, and anything the import skipped (sub-groups, `char`, `string` and
+  user-defined types).
+- The file is written to a temporary file and renamed, so a failure does not
+  leave a partial file.
+
 ## Limitations
 
-- **No NetCDF writer.** Conversion is one-way only.
+- **No exact round trip.** See [Converting back to NetCDF](#converting-back-to-netcdf).
 - **No string or char variables.** They are skipped with a warning.
 - **No NetCDF-4 enhanced types** (`compound`, `vlen`, `enum`, `opaque`).
 - **Root group only.** Sub-groups are skipped with a warning.
-- **`simple_packing` is `f64`-only.** Mixed-dtype files convert cleanly but
-  only `f64` variables get packed.
+- **`simple_packing` is `f64`-only.** A file with any non-`f64` variable
+  fails to convert with `--encoding simple_packing`.
 
 The importer is also available from Python via
 [`tensogram.convert_netcdf()`](python-api.md#convert_netcdfpath-options-listbytes)

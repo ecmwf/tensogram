@@ -270,7 +270,6 @@ mod pathological_data {
     }
 
     #[test]
-    #[ignore = "BUG: bitstream.rs shift overflow on 32-bit extreme values — see encode_uncomp"]
     fn alternating_min_max_32bit() {
         let data = make_alternating(256, 32, false);
         roundtrip(&data, &default_params(32, AEC_DATA_PREPROCESS));
@@ -300,7 +299,6 @@ mod pathological_data {
     }
 
     #[test]
-    #[ignore = "BUG: bitstream.rs shift overflow on 32-bit extreme values — see encode_uncomp"]
     fn random_noise_32bit() {
         let data = make_noise(1024, 32, 42, false);
         roundtrip(&data, &default_params(32, AEC_DATA_PREPROCESS));
@@ -429,7 +427,6 @@ mod large_input {
     }
 
     #[test]
-    #[ignore = "BUG: bitstream.rs shift overflow on 32-bit extreme values — see encode_uncomp"]
     fn roundtrip_large_noise_32bit() {
         let data = make_noise(32768, 32, 123, false);
         roundtrip(&data, &default_params(32, AEC_DATA_PREPROCESS));

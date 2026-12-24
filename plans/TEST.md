@@ -28,7 +28,7 @@ Repo: ecmwf/tensogram
 | `tensogram-zarr` | `python/tensogram-zarr/tests/*.py` | Zarr v3 store read + write, mapping, edge cases, remote |
 | `tensogram-earthkit` | `python/tensogram-earthkit/tests/*.py` | earthkit-data source + encoder plugins, MARS FieldList path, xarray non-MARS path, memory + stream + remote inputs, array-namespace interop |
 | `tensogram-benchmarks` | `tests/smoke.rs` + per-binary unit | Smoke coverage so benchmarks do not silently rot |
-| Mutation testing | `.cargo/mutants.toml`, `.github/workflows/mutants-weekly.yml` | Measurement layer over the existing Rust suite — see [`docs/src/dev/mutation-testing.md`](../docs/src/dev/mutation-testing.md) |
+| Mutation testing | `.cargo/mutants.toml`, `make mutants-*` targets | Measurement layer over the existing Rust suite — see [`docs/src/dev/mutation-testing.md`](../docs/src/dev/mutation-testing.md) |
 
 To see current counts, run `cargo test --workspace`, `cargo test` in
 each opt-in crate directory, and `pytest` / `ctest` for the other
@@ -40,13 +40,12 @@ languages — these numbers are the source of truth.
 to Python, C++, TypeScript, or WASM bindings (those rely on golden-file
 byte-parity tests).
 
-**Regimes:**
-- **PR-time** (`make mutants-diff`): non-blocking job in
-  `.github/workflows/ci.yml`; uploads `mutants.out/` as artifact.
-  Flip to required-for-merge after Phase-1 stabilises (see rollout plan).
-- **Weekly full sweep** (sharded 1/16..16/16): `.github/workflows/mutants-weekly.yml`,
-  Saturday + Sunday 09:00 UTC. Surviving mutants → auto-issue tagged
-  `mutation-testing`.
+**Run by hand** (no CI job or schedule runs it):
+- `make mutants-diff`: only the lines changed since `origin/main`.
+- `make mutants`: full sweep.
+- `make mutants-shard SHARD=N/M`: one part of a full sweep.
+
+Results are written to `mutants.out/`.
 
 **Config:** `.cargo/mutants.toml` at repo root. Excludes: `remote.rs` (I/O-driven),
 `doctor/**`, `tensogram-cli/**`, benchmarks, examples, `tensogram-sz3-sys`.
@@ -67,7 +66,7 @@ remaining rollout work is tracked in `TODO.md` (*Code Quality*).
 | 1.8 | `rust/tensogram/src/framing.rs` | Frame ordering, scan recovery, `decode_message` |
 
 **Agent decision rule:** if a change touches any of the 8 critical-path modules
-above, run `cargo mutants --in-diff origin/main..HEAD` and triage survivors
+above, run `make mutants-diff` and triage survivors
 before declaring the feature covered. Genuine survivors → write a test.
 Cosmetic survivors → add an `exclude_re` entry to `.cargo/mutants.toml` with
 a one-line rationale comment (no mass suppression).

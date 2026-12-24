@@ -12,13 +12,17 @@
 //! `wasm_bindgen::memory()` + byte offsets for zero-copy TypedArray
 //! views that avoid forming misaligned Rust references.
 //!
-//! Also hosts the shared helpers (`js_err`, `build_encode_options`,
-//! `extract_descriptor_data_pairs`) used by every WASM entrypoint
-//! that writes a message.
+//! Also hosts the shared helpers (`js_err`, `set_field`,
+//! `build_encode_options`, `extract_descriptor_data_pairs`) used by
+//! every WASM entrypoint that writes a message.
 
 use serde::Serialize;
-use tensogram::{self as core, EncodeOptions};
+use serde::de::DeserializeOwned;
+use tensogram::{self as core, AggregateHashPolicy, EncodeOptions};
 use wasm_bindgen::prelude::*;
+
+/// `Number.MAX_SAFE_INTEGER`: integers up to this are exact as a `number`.
+pub(crate) const MAX_SAFE_INTEGER: u64 = js_sys::Number::MAX_SAFE_INTEGER as u64;
 
 /// Convert a [`tensogram::TensogramError`] to a thrown JS error
 /// value for the WASM boundary.
@@ -93,6 +97,14 @@ fn attach_string_prop(err: &JsValue, key: &str, value: &str) {
     let _ = js_sys::Reflect::set(err, &key.into(), &value.into());
 }
 
+/// Set an own-property on a JS object, mapping the (practically
+/// unreachable) `Reflect::set` failure to a thrown JS error.
+pub(crate) fn set_field(obj: &js_sys::Object, key: &str, value: &JsValue) -> Result<(), JsValue> {
+    js_sys::Reflect::set(obj, &JsValue::from_str(key), value)
+        .map(|_| ())
+        .map_err(|_| JsValue::from(js_sys::Error::new(&format!("failed to set '{key}'"))))
+}
+
 /// Best-effort attach a numeric (`usize`-valued) own-property.
 fn attach_number_prop(err: &JsValue, key: &str, value: usize) {
     // JS Number is f64; up to 2^53 - 1 is exactly representable.
@@ -109,8 +121,30 @@ fn attach_number_prop(err: &JsValue, key: &str, value: usize) {
 /// [`build_encode_options_full`] directly.  Infallible — this form
 /// cannot carry user-supplied mask-method names.
 pub(crate) fn build_encode_options(hash: Option<bool>) -> EncodeOptions {
-    build_encode_options_full(hash, None, None, None, None, None, None)
+    build_encode_options_full(hash, None, None, None, None, None, None, None)
         .expect("build_encode_options_full with no method names cannot error")
+}
+
+/// Parse the JS `aggregateHash` option name into an
+/// [`AggregateHashPolicy`].
+///
+/// `None` (option omitted) means [`AggregateHashPolicy::Auto`], which
+/// the buffered encoder resolves to a `HeaderHash` frame and the
+/// streaming encoder to a `FooterHash` frame.  Unknown names are
+/// rejected with the full list of accepted values — no silent
+/// fallback, matching the mask-method contract above.
+fn parse_aggregate_hash(name: Option<&str>) -> Result<AggregateHashPolicy, JsValue> {
+    match name {
+        None | Some("auto") => Ok(AggregateHashPolicy::Auto),
+        Some("none") => Ok(AggregateHashPolicy::None),
+        Some("header") => Ok(AggregateHashPolicy::Header),
+        Some("footer") => Ok(AggregateHashPolicy::Footer),
+        Some("both") => Ok(AggregateHashPolicy::Both),
+        Some(other) => Err(JsValue::from(js_sys::Error::new(&format!(
+            "unknown aggregateHash policy '{other}', expected one of: \
+             auto, none, header, footer, both"
+        )))),
+    }
 }
 
 /// Build an [`EncodeOptions`] from the full JS kwargs set for the
@@ -126,6 +160,10 @@ pub(crate) fn build_encode_options(hash: Option<bool>) -> EncodeOptions {
 ///   names the offending value and the full list of accepted names
 ///   — no silent fallback.
 /// - `small_mask_threshold_bytes`: default `128`.
+/// - `aggregate_hash`: optional policy name (`"auto"` | `"none"` |
+///   `"header"` | `"footer"` | `"both"`) selecting where the aggregate
+///   hash frame is written.  `None` means `"auto"`.  See
+///   [`parse_aggregate_hash`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_encode_options_full(
     hash: Option<bool>,
@@ -135,6 +173,7 @@ pub(crate) fn build_encode_options_full(
     pos_inf_mask_method: Option<&str>,
     neg_inf_mask_method: Option<&str>,
     small_mask_threshold_bytes: Option<usize>,
+    aggregate_hash: Option<&str>,
 ) -> Result<EncodeOptions, JsValue> {
     use core::encode::MaskMethod;
 
@@ -154,12 +193,13 @@ pub(crate) fn build_encode_options_full(
         neg_inf_mask_method: parse(neg_inf_mask_method, defaults.neg_inf_mask_method.clone())?,
         small_mask_threshold_bytes: small_mask_threshold_bytes
             .unwrap_or(defaults.small_mask_threshold_bytes),
+        aggregate_hash: parse_aggregate_hash(aggregate_hash)?,
         ..defaults
     })
 }
 
 /// Pull a list of `{ descriptor, data }` pairs out of a JS array and
-/// deserialise each descriptor via `serde_wasm_bindgen`.  Used by
+/// deserialise each descriptor via [`from_js`].  Used by
 /// `encode` and `encode_pre_encoded` which share the same input shape.
 ///
 /// Returns `(descriptors, data_blobs)` — parallel vectors the caller
@@ -180,8 +220,7 @@ pub(crate) fn extract_descriptor_data_pairs(
         let data_val = js_sys::Reflect::get(&entry, &"data".into()).map_err(|_| {
             JsValue::from(js_sys::Error::new("each object must have a 'data' field"))
         })?;
-        let desc: core::DataObjectDescriptor =
-            serde_wasm_bindgen::from_value(desc_val).map_err(js_err_display)?;
+        let desc: core::DataObjectDescriptor = from_js(desc_val, "")?;
         let data_bytes = typed_array_or_u8_to_bytes(&data_val).ok_or_else(|| {
             JsValue::from(js_sys::Error::new(
                 "data must be a TypedArray, DataView, or Uint8Array",
@@ -199,16 +238,133 @@ pub(crate) fn extract_descriptor_data_pairs(
 /// Rust `BTreeMap` / `HashMap` values serialise as plain JS objects
 /// (not ES `Map`), which is the natural shape TypeScript consumers
 /// expect and what the high-level `@ecmwf.int/tensogram` wrapper relies
-/// on. Safe-range `u64` values come across as `number`; values that
-/// exceed `Number.MAX_SAFE_INTEGER` come across as `BigInt`.
-///
-/// The existing `wasm-bindgen-test` suite round-trips through
-/// `from_value`, which accepts both `Map` and plain object input,
-/// so this switch is backwards-compatible.
+/// on. Integers come across as `number`; one beyond
+/// `Number.MAX_SAFE_INTEGER` in either direction is an error.  Use this
+/// for library-defined structures, where such a value means a corrupt
+/// message, and [`to_js_exact`] for free-form CBOR.
 pub(crate) fn to_js<T: Serialize>(val: &T) -> Result<JsValue, JsValue> {
     let serializer = serde_wasm_bindgen::Serializer::json_compatible();
     val.serialize(&serializer)
         .map_err(|e| JsValue::from(js_sys::Error::new(&e.to_string())))
+}
+
+/// [`to_js`] for values that carry user-supplied CBOR: an integer beyond
+/// the safe range becomes a `BigInt` with the exact value.  Every other
+/// integer is a `number`.
+pub(crate) fn to_js_exact<T: Serialize>(val: &T) -> Result<JsValue, JsValue> {
+    // Such integers are rare, so the single-pass conversion is tried first.
+    to_js(val).or_else(|_| {
+        // The serializer can only turn *every* 64-bit integer into a
+        // `BigInt`; the ones a `number` holds are converted back.
+        let serializer = serde_wasm_bindgen::Serializer::json_compatible()
+            .serialize_large_number_types_as_bigints(true);
+        let js = val.serialize(&serializer).map_err(js_err_display)?;
+        narrow_safe_bigints(js)
+    })
+}
+
+/// Convert an object descriptor.  Every export that returns one goes
+/// through here.
+///
+/// The parameters are user-supplied CBOR and stay exact ([`to_js_exact`]).
+/// `ndim`, `shape` and `strides` are arithmetic inputs, typed `number` in
+/// TypeScript, so a value beyond the safe range is an error.  Only an empty
+/// tensor can have one; its `_reserved_.tensor` metadata stays readable.
+pub(crate) fn descriptor_to_js(desc: &core::DataObjectDescriptor) -> Result<JsValue, JsValue> {
+    let check = |field: std::fmt::Arguments<'_>, value: u64| {
+        if value <= MAX_SAFE_INTEGER {
+            return Ok(());
+        }
+        Err(js_err(core::TensogramError::Metadata(format!(
+            "descriptor field '{field}' is {value}, beyond Number.MAX_SAFE_INTEGER \
+             ({MAX_SAFE_INTEGER}), so it cannot be a JavaScript number"
+        ))))
+    };
+    check(format_args!("ndim"), desc.ndim)?;
+    for (i, &size) in desc.shape.iter().enumerate() {
+        check(format_args!("shape[{i}]"), size)?;
+    }
+    for (i, &stride) in desc.strides.iter().enumerate() {
+        check(format_args!("strides[{i}]"), stride)?;
+    }
+    to_js_exact(desc)
+}
+
+/// Replace each `BigInt` within the safe integer range with the equal
+/// `number`, walking arrays and plain objects in place.
+fn narrow_safe_bigints(value: JsValue) -> Result<JsValue, JsValue> {
+    if value.is_bigint() {
+        return Ok(match i64::try_from(value.clone()) {
+            Ok(i) if i.unsigned_abs() <= MAX_SAFE_INTEGER => JsValue::from_f64(i as f64),
+            _ => value,
+        });
+    }
+    if value.is_object() {
+        for key in js_sys::Object::keys(value.unchecked_ref::<js_sys::Object>()).iter() {
+            let item = js_sys::Reflect::get(&value, &key)?;
+            js_sys::Reflect::set(&value, &key, &narrow_safe_bigints(item)?)?;
+        }
+    }
+    Ok(value)
+}
+
+/// Deserialise caller input that may hold free-form CBOR.
+///
+/// A `BigInt` from -2^63 to 2^64 - 1 is read exactly; any other is an
+/// error naming its key.  `path` is where `value` sits in the caller's
+/// input (empty for the root).
+pub(crate) fn from_js<T: DeserializeOwned>(value: JsValue, path: &str) -> Result<T, JsValue> {
+    serde_wasm_bindgen::from_value(value.clone()).map_err(|e| {
+        // The deserializer does not say which value it rejected.
+        match find_integer_out_of_range(&value, path) {
+            Some((key, integer)) => integer_out_of_range(&key, &integer),
+            None => js_err_display(e),
+        }
+    })
+}
+
+/// The first `BigInt` in `value` that fits neither `i64` nor `u64`, with
+/// its key path (such as `base[0].mars.levels[2]`).
+fn find_integer_out_of_range(value: &JsValue, path: &str) -> Option<(String, js_sys::BigInt)> {
+    if value.is_bigint() {
+        let fits = i64::try_from(value.clone()).is_ok() || u64::try_from(value.clone()).is_ok();
+        return (!fits).then(|| (path.to_string(), value.clone().unchecked_into()));
+    }
+    if let Some(array) = value.dyn_ref::<js_sys::Array>() {
+        return array
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| find_integer_out_of_range(&item, &format!("{path}[{i}]")));
+    }
+    if !value.is_object() {
+        return None;
+    }
+    let entries = match value.dyn_ref::<js_sys::Map>() {
+        Some(map) => js_sys::Array::from(&map.entries()),
+        None => js_sys::Object::entries(value.unchecked_ref()),
+    };
+    entries.iter().find_map(|entry| {
+        let entry: js_sys::Array = entry.unchecked_into();
+        let key = entry.get(0).as_string()?;
+        let key_path = if path.is_empty() {
+            key
+        } else {
+            format!("{path}.{key}")
+        };
+        find_integer_out_of_range(&entry.get(1), &key_path)
+    })
+}
+
+fn integer_out_of_range(key: &str, value: &js_sys::BigInt) -> JsValue {
+    let digits = value
+        .to_string(10)
+        .ok()
+        .and_then(|s| s.as_string())
+        .unwrap_or_default();
+    js_err(core::TensogramError::Metadata(format!(
+        "integer at key '{key}' is out of range: {digits}. Metadata integers go from \
+         -2**63 to 2**64 - 1; store it as text, for example String(value)"
+    )))
 }
 
 /// Deserialize a JavaScript metadata object into a
@@ -257,7 +413,7 @@ pub(crate) fn metadata_from_js(
             JsValue::from(js_sys::Error::new("internal: Reflect.get('base') failed"))
         })? {
             v if v.is_undefined() => Vec::new(),
-            v => serde_wasm_bindgen::from_value(v).map_err(js_err_display)?,
+            v => from_js(v, "base")?,
         };
 
     // Reject `_reserved_` inside any `base[i]` entry for parity with
@@ -278,7 +434,7 @@ pub(crate) fn metadata_from_js(
             ))
         })? {
             v if v.is_undefined() => BTreeMap::new(),
-            v => serde_wasm_bindgen::from_value(v).map_err(js_err_display)?,
+            v => from_js(v, "_extra_")?,
         };
 
     // Everything else becomes a free-form `_extra_` entry.  Explicit
@@ -302,8 +458,7 @@ pub(crate) fn metadata_from_js(
                 "internal: Reflect.get for free-form key failed",
             ))
         })?;
-        let cbor: ciborium::Value =
-            serde_wasm_bindgen::from_value(value).map_err(js_err_display)?;
+        let cbor: ciborium::Value = from_js(value, &key)?;
         extra.insert(key, cbor);
     }
 
@@ -327,7 +482,7 @@ pub(crate) fn metadata_from_js(
 /// reachable via `metadata._extra_.version` — the synthetic top-level
 /// `version` is purely the wire-format answer.
 pub(crate) fn metadata_to_js(meta: &tensogram::GlobalMetadata) -> Result<JsValue, JsValue> {
-    let obj = to_js(meta)?;
+    let obj = to_js_exact(meta)?;
     // The serialised form is a plain JS object (via json_compatible
     // serializer).  Inject the synthetic `version` field in place so
     // callers always see it, regardless of whether the CBOR frame

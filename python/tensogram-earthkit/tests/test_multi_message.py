@@ -65,6 +65,23 @@ def test_xarray_options_apply_to_all_messages(steps_file: Path) -> None:
     assert ds["t"].chunks is not None
 
 
+def test_one_message_of_several_dtypes_and_shapes_opens_whole(tmp_path: Path) -> None:
+    """Reading all messages does not narrow what one message gives."""
+    path = tmp_path / "one.tgm"
+    arrays = {"t": np.zeros(3), "mask": np.zeros(3, dtype=np.int32), "aux": np.zeros(7)}
+    path.write_bytes(
+        tensogram.encode(
+            {"base": [{"name": name} for name in arrays]},
+            [
+                ({"type": "ntensor", "shape": list(a.shape), "dtype": str(a.dtype)}, a)
+                for a in arrays.values()
+            ],
+        )
+    )
+    ds = ekd.from_source("tensogram", str(path)).to_xarray()
+    assert sorted(ds.data_vars) == ["aux", "mask", "t"]
+
+
 def test_message_layout_does_not_depend_on_the_message_count(tmp_path: Path) -> None:
     """One message opens like each message of a file of several."""
     one = tmp_path / "one.tgm"

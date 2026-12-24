@@ -11,16 +11,9 @@
 The xarray backend re-exposes the upstream
 ``DecodeOptions::verify_hash`` flag via the ``open_dataset(...,
 verify_hash=True)`` keyword.  When the lazy backing arrays
-materialise data via ``file_decode_object`` /
-``decode_object``, the kwarg propagates and integrity errors
-(``MissingHashError`` / ``HashMismatchError``) bubble up to
-the caller's first read.
-
-Per Q6 in ``PLAN_DECODE_HASH_VERIFICATION.md``: the partial-
-range fast path silently does *not* verify (range decode
-does not accept ``verify_hash``).  Set ``range_threshold=0``
-to force every read through the full-decode path if you
-need uniform coverage.
+materialise data, through a whole object or a range of it, the
+kwarg propagates and integrity errors (``MissingHashError`` /
+``HashMismatchError``) bubble up to the caller's first read.
 """
 
 from __future__ import annotations
@@ -29,6 +22,7 @@ import numpy as np
 import pytest
 import tensogram
 import xarray as xr
+from tensogram_xarray.array import TensogramBackendArray
 
 
 def _build_unhashed_message(tmp_path) -> str:
@@ -96,7 +90,7 @@ class TestOpenDatasetVerifyHash:
             _build_hashed_message(tmp_path),
             engine="tensogram",
             verify_hash=True,
-            # Force the full-decode path so the verification fires.
+            # The full-decode path; see TestPartialReadVerifyHash for ranges.
             range_threshold=0.0,
         )
         arr = np.asarray(ds[next(iter(ds.data_vars))].values)
@@ -112,7 +106,7 @@ class TestOpenDatasetVerifyHash:
             _build_unhashed_message(tmp_path),
             engine="tensogram",
             verify_hash=True,
-            # Force the full-decode path so the verification fires.
+            # The full-decode path; see TestPartialReadVerifyHash for ranges.
             range_threshold=0.0,
         )
         try:
@@ -121,3 +115,78 @@ class TestOpenDatasetVerifyHash:
             assert excinfo.value.object_index == 0
         finally:
             ds.close()
+
+
+class TestPartialReadVerifyHash:
+    """A small slice takes the range-read path, which verifies too."""
+
+    def _first_value(self, path: str, **kwargs) -> float:
+        with xr.open_dataset(path, engine="tensogram", **kwargs) as ds:
+            return float(ds[next(iter(ds.data_vars))][:1].values[0])
+
+    def test_partial_read_succeeds_on_hashed_dataset(self, tmp_path):
+        path = _build_hashed_message(tmp_path)
+        assert self._first_value(path, verify_hash=True) == 1.0
+
+    def test_partial_read_raises_missing_hash_on_unhashed(self, tmp_path):
+        path = _build_unhashed_message(tmp_path)
+        assert self._first_value(path) == 1.0
+        with pytest.raises(tensogram.MissingHashError):
+            self._first_value(path, verify_hash=True)
+
+
+class _OldRangeSignature:
+    """A file handle whose range read is that of tensogram 0.24.0, which
+    this package allows: it has no ``verify_hash``."""
+
+    def __init__(self, file, range_reads: list) -> None:
+        self._file = file
+        self._range_reads = range_reads
+
+    def file_decode_range(
+        self, msg_index, obj_index, ranges, join=False, native_byte_order=True, threads=0
+    ):
+        self._range_reads.append(ranges)
+        return self._file.file_decode_range(
+            msg_index,
+            obj_index,
+            ranges,
+            join=join,
+            native_byte_order=native_byte_order,
+            threads=threads,
+        )
+
+    def __getattr__(self, name):
+        return getattr(self._file, name)
+
+
+class TestRangeReadOfAnOlderTensogram:
+    @pytest.fixture
+    def range_reads(self, monkeypatch) -> list:
+        """Read through the old signature; collect the ranges it serves."""
+        served: list = []
+        read = TensogramBackendArray._read_from_file
+
+        def through_old_file(array, file, key, module):
+            return read(array, _OldRangeSignature(file, served), key, module)
+
+        monkeypatch.setattr(TensogramBackendArray, "_read_from_file", through_old_file)
+        return served
+
+    def _first_value(self, path: str, **kwargs) -> float:
+        with xr.open_dataset(path, engine="tensogram", **kwargs) as ds:
+            return float(ds[next(iter(ds.data_vars))][:1].values[0])
+
+    def test_unverified_partial_read_is_a_range_read(self, tmp_path, range_reads):
+        assert self._first_value(_build_hashed_message(tmp_path)) == 1.0
+        assert len(range_reads) == 1
+
+    def test_verified_partial_read_reads_the_whole_object(self, tmp_path, range_reads):
+        path = _build_hashed_message(tmp_path)
+        assert self._first_value(path, verify_hash=True) == 1.0
+        assert range_reads == []
+
+    def test_verified_partial_read_still_verifies(self, tmp_path, range_reads):
+        path = _build_unhashed_message(tmp_path)
+        with pytest.raises(tensogram.MissingHashError):
+            self._first_value(path, verify_hash=True)

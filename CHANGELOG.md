@@ -10,11 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - `TensogramFile::decode_descriptors` on a local file reads only the
   metadata, the index and the descriptors, like the remote backend.
   Messages without an index or with preceder frames are still read whole.
+  Damage in what is not read (payloads, hash frames, the header metadata of
+  a stream) is no longer reported by this call, as for a remote file.
 
 ### Changed — tensogram-xarray (results differ from 0.24.0)
 
-- Nested metadata maps become dotted names (`mars.step`), in dimensions
-  and attributes.
+- With `open_datasets()` and `merge_objects=True`, nested metadata maps
+  become dotted names (`mars.step`), in dimensions and attributes.
 - Coordinates follow the `dim_names` hint, also in `xr.open_dataset`:
   point coordinates lie along `point`, not along a `latitude` dimension.
 - Objects with different names are separate variables, not stacked into
@@ -22,20 +24,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - Outer dimensions are ordered as they vary in the file, slowest first,
   not alphabetically.  Known axis keys (`number`, `step`, `levelist`,
   `date`, `time`) name a dimension before other keys that change with them.
+- Storage parameters (`sp_reference_value`, `szip_block_offsets`, …) are no
+  longer dimensions of `open_datasets()`.  Objects that only they told
+  apart are duplicates: the first is kept, with a warning.
 
 ### Fixed — tensogram-xarray
 
 - Objects whose varying keys change together (an index and its label)
   were all dropped but one, often without a warning; such keys now form
   one dimension.  Objects that form no hypercube keep the first object,
-  always with a warning.
+  always with a warning that names the objects left out.
 - Selecting one value on a stacked dimension kept the axis.
 - Of several coordinates with the size of an axis, the first one found
   was taken; the `dim_names` hint now decides.
 - A coordinate repeated in several messages with other values was
   replaced by the first one; this now raises `ValueError`.
 - `merge_objects=True` ignored `drop_variables` and returned only the
-  first of several Datasets; it now applies `drop_variables` and raises.
+  first of several Datasets; it now applies `drop_variables` and returns
+  them as one, or raises when they do not fit in one (one variable name
+  with two shapes or dtypes, a named dimension with two sizes).
 - Opening a local file read every message, and every lazy read opened the
   file again (scanning all messages).  Opening now reads only metadata and
   descriptors, and one file handle is shared.
@@ -50,6 +57,440 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - `base[i]["chunk_offset"]`: blocks of one array, in one message or
   several, are joined and read lazily.  Blocks that overlap or leave a gap
   raise `ValueError`.
+
+### Added — structural introspection of a message in every binding
+
+A message's *structure* can now be read without decoding a payload or a byte
+of CBOR, in **Rust, C, C++, Python, TypeScript, and Fortran**. Two entry
+points, both taking the bytes of one message: a **message header** that
+decodes the 24-byte preamble into typed values (wire version, `total_length`,
+and eight `has_*` predicates naming the optional frames — so a random-access
+layout is distinguishable from a streaming one after 24 bytes), and a **frame
+walk** that reports each frame's type, frame-header version and flags, its
+`offset` / `length` within the message, its content bytes, and whether its
+inline hash slot holds a real digest. The preamble and postamble are *not*
+frames and are never yielded; inter-frame alignment padding belongs to no
+frame. `payload` is the frame **content**, with the 16-byte frame header and
+the type-specific footer (20 bytes for the data-object type, 12 otherwise)
+stripped.
+
+- **Core (Rust)** — `tensogram::frames(message)`, a lazy `FrameIter` yielding
+  `FrameInfo { frame_type, version, flags, offset, length, payload }` plus
+  `has_hash()` (one `Err` item on a malformed chain, then it stops), and
+  `tensogram::message_header(message) -> MessageHeader`, both in the new
+  `frame_walk` module. Every binding mirrors this one.
+- **C** — the `tgm_frame_type` enum, the `TgmFrame` / `TgmMessageHeader` PODs,
+  `tgm_frame_iter_create` / `_next` / `_free`, `tgm_frame_has_hash`, and
+  `tgm_message_header`. `TgmFrame::payload` borrows the caller's message
+  buffer: nothing to free, valid for as long as that buffer lives, and
+  unaffected by later `_next` calls or by freeing the cursor.
+- **C++** — `enum class frame_type`, a `frame` value type, a lazy move-only
+  `frame_range` usable in a range-for, `frames()`, and
+  `read_message_header()`. Payload views borrow the buffer like the C ones; a
+  malformed chain throws `framing_error` from the increment that finds it,
+  after the intact frames have been yielded.
+- **Python** — `frames(buf) -> FrameIter` yielding `Frame` (`.frame_type`
+  name, `.frame_type_code`, `.version`, `.flags`, `.offset`, `.length`,
+  `.payload`, `.has_hash`, `.is_data_object`) and `message_header(buf) ->
+  MessageHeader`.
+- **TypeScript** — `frames(buf) -> Frame[]` and `messageHeader(buf) ->
+  MessageHeader`. The array is eager, so a malformed chain throws rather than
+  silently returning fewer frames.
+- **Fortran** — `tensogram_frames()` returning a non-copyable
+  `tensogram_frame_iterator` (`%next`), the `tensogram_frame` value type
+  (`%frame_type()`, `%offset()`, `%length()`, `%payload()`, `%has_hash()`),
+  and `tensogram_message_header_read()`.
+
+Python, TypeScript, and Fortran **copy** the payload bytes (Fortran also
+copies the whole message into the iterator), so frames there outlive both the
+walk and the caller's buffer. Both entry points describe exactly one message —
+use `scan()` to locate boundaries in a multi-message buffer and slice — and
+frame offsets are relative to that message (**1-based in Fortran**, 0-based
+elsewhere). One documented asymmetry: in *streaming* mode the encoder writes
+the preamble before the first object exists, so its flags only guarantee
+"frame present ⇒ flag set" (`PRECEDER_METADATA` is set advisorily) and
+`total_length` may stay `0`; for a buffered message the flags are exact. The
+contract is documented in the new *Frame Introspection* guide
+(`docs/src/guide/frame-introspection.md`), with runnable examples for C++,
+Python, TypeScript, and Fortran.
+
+### Added — synchronous remote access in C, C++, and Fortran
+
+Opening a remote `.tgm` (S3, GCS, Azure, HTTP) previously required the async C
+API. It is now available through the ordinary **blocking** file API:
+`tgm_file_open_remote(source, keys[], values[], n, opts, out)` returns a plain
+`tgm_file_t`, so the whole existing file surface — message count, raw read,
+decode, iterators — works unchanged against a remote source, and
+`tgm_file_close` closes it. Backend storage options (credentials, region,
+endpoint, …) are passed as parallel key / value arrays, and
+`TgmRemoteScanOptions { bidirectional }` configures the scan walker.
+`tgm_is_remote_url` tells the remote and local backends apart before opening.
+C++ adds `tensogram::is_remote_url` and
+`file::open_remote(source, storage_options, opts)`; Fortran adds
+`tensogram_is_remote_url` and `tensogram_file_open_remote` (with and without
+option arrays).
+
+This is an **opt-in `remote` Cargo feature** on `tensogram-ffi`, independent of
+`async`, and it is **not** part of the default published C-API tarballs — same
+model as the existing `async` feature. Build it with
+`cargo cinstall -p tensogram-ffi --features=remote`, or
+`cmake -S cpp -B build -DTENSOGRAM_REMOTE=ON` (default OFF) for the C++
+wrapper. Both symbols are exported either way, so consumers never hit an
+undefined symbol: a build without the feature answers `false` from
+`tgm_is_remote_url` for every input and `TGM_ERROR_REMOTE` from
+`tgm_file_open_remote`, with a message naming `--features=remote`. Argument
+validation runs *before* the feature check, so a genuine mistake is reported as
+`TGM_ERROR_INVALID_ARG` in either build.
+
+### Added — typed enums and the full encode-option set
+
+The C ABI gained four enums whose **zero value is the library default**, so a
+zero-initialised option struct requests exactly the previous behaviour:
+`tgm_dtype` (15 variants), `tgm_byte_order`, `tgm_aggregate_hash_policy`
+(auto / none / header / footer / both), and `tgm_compression_backend`
+(auto / ffi / pure). Two typed accessors —
+`tgm_object_dtype_enum` / `tgm_object_byte_order_enum` — join the existing
+string getters, which are unchanged and still supported; because an enum
+return has no spare code for failure, a bad index yields the zero variant plus
+a `tgm_last_error()` reason (the paired string getter returns NULL for exactly
+the same inputs). The new `TgmEncodeOptions` POD supersedes
+`TgmEncodeMaskOptions` (retained) by carrying the same six mask fields **plus**
+the hash algorithm, the aggregate-hash placement, and the codec backend, with
+one `*_with_encode_options` entry point per encode target (`NULL` ⇒ defaults).
+
+- **C++** — `enum class dtype` / `byte_order` / `aggregate_hash_policy` /
+  `compression_backend`, `decoded_object::dtype_enum()` /
+  `byte_order_enum()` (which raise on a bad index instead of returning a
+  plausible zero variant), and `encode_options::aggregate_hash` /
+  `::codec_backend`. Deliberately **no** `*_with_encode_options` overloads —
+  they would be signature-identical — so the existing entry points escalate to
+  the full C function automatically when either field is non-default; a caller
+  who sets neither keeps the exact previous call path and bytes.
+  `encode_pre_encoded()` has no full-option entry point in the C ABI and
+  therefore rejects both fields rather than ignoring them.
+- **Fortran** — `tensogram_object_dtype_enum` / `_byte_order_enum` (with an
+  optional `err`), the `TGM_DTYPE_*` / `TGM_BYTE_ORDER_*` /
+  `TGM_AGGREGATE_HASH_POLICY_*` / `TGM_COMPRESSION_BACKEND_*` /
+  `TGM_FRAME_TYPE_*` parameters, and `tensogram_encode_with_options` /
+  `tensogram_file_append_with_options` /
+  `tensogram_streaming_encoder_create_with_options`.
+- **Python** — `compression_backend=` on `encode`, `TensogramFile.append`,
+  `StreamingEncoder`, and `AsyncStreamingEncoder.create` (`aggregate_hash=`
+  already existed).
+- **TypeScript** — `aggregateHash` on `encode()` and `TensogramFile#append`.
+  `compressionBackend` is accepted and validated there but is a documented
+  **no-op on WASM**, which ships the pure-Rust codecs only; it exists for
+  source symmetry with the other bindings.
+
+Header-side aggregate-hash placements (`HEADER`, `BOTH`) are buffered-mode
+only: every streaming constructor rejects them, because a streaming writer
+emits its header before any data object exists.
+
+### Added — reading and checking functions in more bindings
+
+- **Scan**: the C ABI, C++, Python and Fortran have `scan_with_options`,
+  `scan_file` and `scan_file_with_options`, and TypeScript has
+  `scanWithOptions`. All of them can also read the inline hash of each object
+  (`data_object_inline_hashes`; `object_inline_hashes` in Python,
+  `dataObjectInlineHashes` in TypeScript). Fortran also gets `scan`.
+- **Validation**: C, C++, Python and Fortran have `validate_buffer`, for a
+  buffer with several messages. Fortran also gets `validate` and
+  `validate_file`.
+- **Iterators**: Python has `objects` and `objects_metadata`, and TypeScript
+  has `objects` and `objectsMetadata`.
+- **Decoding with masks**: `decode_with_masks` is now in the C ABI (with
+  `tgm_object_has_masks` and `tgm_object_mask`), C++, TypeScript
+  (`decodeWithMasks`) and Fortran.
+- **Async streaming in Python**: `AsyncStreamingEncoder` writes a message with
+  `await`.
+- **Python** also gets `compute_common`, `decode_range_from_payload`,
+  `TensogramFile.message_layouts` and `open_mmap`, and
+  `StreamingEncoder.write_preceder`, `object_count` and `bytes_written`.
+- **C and C++** also get `compute_common` and `verify_canonical_cbor`. C++
+  gets `doctor`, `compute_simple_packing_params`, and on the async side
+  `decode_object`, `decode_range`, the path of a file or encoder, and the
+  cancel and ready checks of a task.
+- **Fortran** also gets pre-encoded encoding, the decoding of one object, of a
+  range and of the metadata, more object accessors, `compute_hash`, `doctor`,
+  `compute_common` and `verify_canonical_cbor`.
+- **TypeScript** also gets `TensogramFile.create` and the `nativeByteOrder`
+  decode option.
+
+### Changed — `verify_hash` is honoured by every read of a whole frame
+
+`decode_with_masks`, the object iterator (`objects`) and the range reads
+(`decode_range`, `decode_range_from_frame`, `TensogramFile::decode_range` and
+the batches, local and remote) ignored `verify_hash`, so damaged data was
+returned without an error. They now check the hashes, with the errors of
+`decode`. A verified range read hashes the whole object; file and remote range
+reads fetch the whole frame already, so nothing more is read. Only
+`decode_range_from_payload`, which has no frame, cannot check.
+
+- Python takes `verify_hash` in `decode_with_masks`, `decode_range`,
+  `objects`, `file_decode_range` and `file_decode_range_batch`, and
+  TypeScript's `decodeWithMasks` passes `verifyHash` on.
+- The xarray backend with `verify_hash=True` verifies partial reads too.
+
+### Fixed — options that were ignored without an error
+
+- Range reads of a remote file returned `0.0` where a local file returns NaN
+  or Inf: they did not apply `restore_non_finite`.
+- C++ `decode_object`, `decode_range`, `decode_range_joined`,
+  `file::decode_message` and `object_iterator` now honour
+  `restore_non_finite = false`, and the iterator honours `threads`, as the
+  Rust object iterator now does. The C ABI gains
+  `tgm_decode_object_with_options`, `tgm_decode_range_with_options`,
+  `tgm_file_decode_message_with_options` and
+  `tgm_object_iter_create_with_options`.
+- C++ `encode_pre_encoded` throws `invalid_arg_error` when a mask field of
+  `encode_options` is set, instead of ignoring it.
+- Python `file_decode_object`, `file_decode_range` and the two batch methods
+  take `restore_non_finite`, on both file classes, and so does
+  `AsyncTensogramFile.decode_message`.
+- TypeScript `messageDescriptors` decoded every payload of an in-memory, local
+  or downloaded file. It now reads the descriptors only.
+
+### Added — more options in Python and TypeScript
+
+- **Python**: every function that takes `threads` also takes
+  `parallel_threshold_bytes`. The guide describes what a cancelled await on
+  `AsyncStreamingEncoder` or `AsyncTensogramFile` leaves behind.
+- **TypeScript**: `StreamingEncoder` takes `aggregateHash` (`'auto'`,
+  `'footer'` or `'none'`). `TensogramFile.open`, `create` and `fromBytes` take
+  the scan options `bidirectional` and `maxMessageSize`. The WASM build has
+  one thread, so it has no threading options.
+
+### Fixed — wrong values with szip
+
+All of these affect 0.24.0 and earlier. "Native" means the libaec library, the
+default; "pure-Rust" means `szip-pure` (WebAssembly and TypeScript, builds
+without libaec, or `TENSOGRAM_COMPRESSION_BACKEND=pure`).
+
+**Damaged files: encode them again from the source.**
+
+- `simple_packing` with `szip` stored wrong values, without an error, for most
+  bit counts. Only 8, 16, 24 and 32 bits round-trip. The values of other files
+  cannot be recovered.
+- The pure-Rust writer stored wrong values for 32-bit samples that do not
+  compress (packed, `int32`, `uint32` or `float32`). The file does not show it:
+  check such files against their source.
+- `szip_flags` with `AEC_PAD_RSI` (32) gave wrong values on reading.
+
+**Intact files that the pure-Rust reader read wrongly** now read correctly:
+some 8-bit and shuffled data written by libaec, and signed 32-bit samples
+(`AEC_DATA_SIGNED`) with large steps. Signed samples narrower than their
+container are now sign-extended, as by libaec.
+
+**Now refused**, when writing, reading and validating:
+
+- `simple_packing` at another bit count than 8, 16, 24 or 32; unencoded,
+  unshuffled elements of more than 4 bytes, or bitmasks.
+- `szip_flags` containing 16 (`AEC_RESTRICTED`) or 32. The pure-Rust writer
+  ignored 16. Such a file can hold the other errors listed here: encode it again
+  from the source. If you no longer have the source, read the file with 0.24.0
+  and the same library, and check the values before you use them.
+- `szip_block_size` above 64 (possible with `AEC_NOT_ENFORCE`): libaec wrote
+  past its buffer.
+
+**Also fixed**
+
+- `decode_range` of the pure-Rust reader failed in the last, partly filled
+  reference sample interval and across two intervals.
+- A damaged szip block offset beyond 32 bits made the pure-Rust reader on
+  32-bit targets (WebAssembly) return values of another part of the array.
+- On 32-bit targets, `simple_packing` data of more than 512 MiB was packed and
+  unpacked at wrong positions.
+- `decode_range` returned bytes that are not values for a range past the end of
+  the array, and, natively, for a truncated szip stream. Both are errors now.
+- An incomplete compressed stream from libaec is an error.
+- `tensogram-encodings`: `bits_per_sample` must match the width of the samples
+  (12 on 16-bit elements dropped four bits).
+- `tensogram-szip`: `AEC_RESTRICTED` is 16, as in libaec, and `AEC_ALLOW_K13`
+  is gone; 128 has no effect, as in libaec. A stream of 1 to 4 bit samples
+  that the former version wrote with 128 uses the restricted options: read it
+  with 16, or it can give wrong values without an error. `tensogram` wrote such
+  samples only for `simple_packing` with 1 to 4 bits, which it refuses now
+  because those values are damaged anyway.
+
+### Fixed — constant fields
+
+- A constant field (`simple_packing` at 0 bits) failed to write with `blosc2`.
+- At 0 bits, NaN and Inf were not rejected with two or more threads and 8192 or
+  more values.
+
+### Fixed — metadata-only reads of streamed messages
+
+`decode_metadata()` returned the header metadata of a streamed message, which
+lists no objects. It now returns the same metadata as a full decode: the footer
+metadata frame, with the entries from preceder frames. This also fixes the
+Python, C, C++, WASM and `TensogramFile` readers, and the CLI `ls`, `get`,
+`dump`, `copy` and `set` commands.
+
+Metadata-only reads, local and remote, now give `base` one entry per object, and
+reject surplus entries, as a full decode does. Malformed input that could panic
+or never return now gives an error: a remote frame shorter than its header and
+footer, a remote footer offset outside its message (in async batch reads), and
+a zero-length frame when `verify_hash` is set. A frame that runs past the end of
+its message is no longer accepted by metadata-only reads or
+`data_object_inline_hashes`. Full reads (`decode`, `decode_object`,
+`decode_range`, `decode_descriptors` and `objects`) reject such a frame too.
+
+### Fixed — ZFP and SZ3 data corruption
+
+- **ZFP and SZ3 now accept `float64` only, with `encoding: "none"` and
+  `filter: "none"`.** Other dtypes, `simple_packing` and `shuffle` could be
+  stored as wrong values without any error. Encoding them, including with
+  `encode_pre_encoded` and the streaming encoders, is now an error. So is
+  decoding a message that declares them, and `validate` reports
+  `unsupported_codec_input`. For `float32` use zstd, lz4, blosc2, or szip after
+  shuffle. Some data written this way may still be readable with an earlier
+  release: read it there, check the values, and encode it again.
+- ZFP and SZ3 now read their input in the descriptor's `byte_order`. Before,
+  they read it in the machine's own order, so big-endian input on a
+  little-endian machine was silently stored as wrong values. Encode such data
+  again from its source. A caller that declared a non-native `byte_order` but
+  passed native-order bytes must now declare the true order.
+- `doctor` tested ZFP and SZ3 on `float32` and checked only the output length,
+  so it reported them healthy. It now uses `float64` and compares values.
+- The `tensogram-encodings` pipeline refuses this too: ZFP and SZ3 take 8-byte
+  elements with no encoding and no filter. The pipeline does not know the dtype
+  and reads them as `float64`, so do not pass it `int64` or `uint64` data. For
+  these two codecs it also refuses input whose length does not match
+  `num_values`.
+
+### Fixed — empty arrays
+
+Writing an array with no elements panicked with `sz3` and failed with `blosc2`.
+Both now write and read it. Decoding an SZ3 stream that does not hold as many
+values as its descriptor says is now an error.
+
+### Fixed — validation of damaged frames
+
+- `validate` reports an error for a non-data frame shorter than 28 bytes, as
+  `decode` does. It accepted frames of 20 to 27 bytes.
+- `validate` no longer reads a frame's hash slot as part of its CBOR. Truncated
+  CBOR could pass, because the slot's bytes completed it.
+
+### Fixed — large integers in metadata
+
+- **Python** no longer rounds large integers in metadata or descriptor
+  parameters to floats. Integers from -2⁶³ to 2⁶⁴ − 1, NumPy integers included,
+  are written exactly, and Python now reads integers above 2⁶³ − 1 instead of
+  raising. Integers outside that range raise `ValueError`, which names the key
+  and the value.
+- **TypeScript**: an integer beyond ±(2⁵³ − 1) in metadata or a descriptor
+  parameter no longer makes the whole decode fail; it is returned as a `bigint`
+  with the exact value. Integers within that range are still `number`. Writing a
+  `bigint` outside -2⁶³ to 2⁶⁴ − 1 now throws a `MetadataError` that names the
+  key. The Tensoscope metadata panel and field search show and match such
+  values.
+- **TypeScript**: `ndim`, `shape` and `strides` are always `number`. A
+  descriptor with one beyond 2⁵³ − 1 (possible only in an empty tensor) throws a
+  `MetadataError` that names it; `decodeMetadata` still reads the message.
+
+### Fixed — damaged messages in the WASM and TypeScript readers
+
+- A header or footer frame shorter than 28 bytes is a framing error instead of a
+  crash.
+- Lazy remote reads reject index entries outside the message before any frame is
+  requested. `base` has one entry per object, and too many entries are an error.
+  Reading a descriptor that comes before a large payload no longer downloads the
+  entire payload when the descriptor is invalid; a longer range is requested only
+  when the descriptor was cut off.
+
+### Fixed — earthkit-data 1.4
+
+`tensogram-earthkit` works with `earthkit-data` 1.4. `from_source("tensogram", …)`
+no longer raises `TypeError`, and `encoder="tensogram"` is found again. With 1.4,
+a script that has not read a tensogram source must first
+`import tensogram_earthkit`.
+
+### Fixed — documentation
+
+The guides now name the Python exceptions for failed hash checks
+(`HashMismatchError` and `MissingHashError`, not `RuntimeError`), say that a
+message without hashes is an error with `verify_hash=True`, and no longer show
+`allow_nan` / `allow_inf` for the Python converters, which do not have them. The
+hash examples (Python, C++, Rust) show both errors, and the Python one runs to
+its end again.
+
+The format pages and the encoding and decoding guides now match the code (postamble size, `EncodeOptions`, `DecodeOptions`, error behaviour and other details).
+
+### Fixed — TypeScript and WASM bindings
+
+- `messageObject` and `messageObjectBatch` on a file opened with `fromUrl`
+  over HTTP Range ignored `verifyHash`, so corrupted data was returned without
+  an error. They now apply `verifyHash` and `nativeByteOrder` like every other
+  kind of file.
+- `TensogramFile.open` and `create` refuse a URL that is not `file:` with
+  `InvalidArgumentError` (`open` gave an `IoError`).
+- `scanWithOptions` takes only a non-negative safe integer as
+  `maxMessageSize`, and `encode` and `StreamingEncoder` take only one as
+  `smallMaskThresholdBytes`. A threshold above `0xffffffff` acts as
+  `0xffffffff`, which means the same: no mask in WASM can be that large, so
+  every mask stays uncompressed.
+- `TensogramFile.append` passed only `hash` to the encoder, so it refused NaN
+  and Inf values even with `allowNan` or `allowInf`. It now passes every
+  option.
+- The `objects` iterator frees each WASM handle before it yields, so a loop
+  that stops early keeps none.
+
+### Fixed — C, C++ and Fortran bindings
+
+- **C**: enum values, lengths and pointers passed in are checked, and a bad one
+  is `TGM_ERROR_INVALID_ARG` instead of undefined behaviour. Enum arguments and
+  option fields are `int32_t`. `tgm_async_task_set_completion` refuses a null
+  callback. `tgm_last_error_object_index()`, which the header documented but
+  did not define, exists.
+- **C, C++, Fortran**: the streaming encoders use the requested compression
+  backend. A message decoded without masks gives an empty mask.
+- **C++**: an empty list of ranges is accepted by `decode_range`. Negative
+  `bits_per_value` and negative timeouts are refused. A completion callback
+  that throws no longer ends the process: the exception is written to `stderr`
+  and discarded. C buffers and scan results are released when a result cannot
+  be converted, in the synchronous and the asynchronous calls.
+- **Fortran**: the lengths of the objects are checked against the data before
+  any address is taken, and a string with a NUL inside is refused instead of
+  being cut there.
+
+### Removed — free-threaded Python 3.13
+
+Free-threaded CPython 3.13 (3.13t) is no longer supported, because the security
+fix in PyO3 needs a version that drops it. Use 3.14t, or stay on tensogram
+0.24.0. Python 3.11 to 3.14 with the GIL is unchanged.
+
+### Security — dependency updates
+
+PyO3 0.29 (RUSTSEC-2026-0176, RUSTSEC-2026-0177); rustls and h2
+(RUSTSEC-2026-0285, RUSTSEC-2026-0258); zstd 1.6.0; ruzstd 0.9
+(RUSTSEC-2026-0344); serde_json, url, libz-sys and quinn. The npm packages of
+the TypeScript package and of Tensoscope are updated too, among them
+maplibre-gl 5.24.2 (GHSA-jrc7-96c5-q579). Existing files decode as before.
+
+### Changed — builds, packages and error messages
+
+The NetCDF converter builds with HDF5 2.x (netcdf crate 0.12.1). Tensoscope no
+longer installs the unused deck.gl packages. Python argument type errors are
+still `TypeError`, but are worded differently: the message no longer names the
+argument (it used to start with `argument 'buf':`); a note on the exception now
+says `while processing 'buf'`.
+
+### Changed — CI and release pipeline
+
+crates.io, PyPI and npm releases use trusted publishing instead of stored
+tokens. Actions are pinned to commit SHAs and updated by Dependabot. Pull
+requests from forks run on GitHub-hosted runners and no longer publish a
+documentation preview. The prebuilt macOS C library needs macOS 14 or later.
+Mutation testing is now run by hand (`make mutants-*`). See
+`docs/src/dev/releasing.md`.
+
+### Security — container image scan
+
+The three container images are now scanned for known security problems. A HIGH
+or CRITICAL finding with a fix stops a release and the image push, and only a
+maintainer can approve an exception. A green `release-preflight` is now required
+before a release tag. Tensoscope is now served by nginx 1.30, and its base
+images are pinned by version and digest.
 
 ## [0.24.0] - 2026-07-23
 

@@ -9,7 +9,7 @@ Use only the subset of CBOR types that have direct JSON equivalents:
 | CBOR type | Rust / Python equivalent | Example |
 |-----------|--------------------------|---------|
 | **text string** | `String` / `str` | `"imaging"`, `"2026-01-12"` |
-| **integer** | `i64` / `int` | `850`, `-1`, `0` |
+| **integer** | `ciborium::value::Integer` / `int` ([range](#integer-range)) | `850`, `-1`, `0` |
 | **float** | `f64` / `float` | `3.14`, `-273.15` |
 | **boolean** | `bool` / `bool` | `true`, `false` |
 | **null** | `None` / `None` | (absence of a value) |
@@ -18,16 +18,31 @@ Use only the subset of CBOR types that have direct JSON equivalents:
 
 Map keys **must** be text strings. Nested arrays and maps are allowed and encoded recursively.
 
+On the wire, a float takes the shortest CBOR form that keeps its value exactly (16, 32 or 64 bits), so a reader must accept all three.
+
+## Integer Range
+
+CBOR integers go from -2⁶⁴ to 2⁶⁴ − 1. Not every reader has an integer type for
+all of them, so keep metadata integers within **-2⁶³ to 2⁶⁴ − 1**. The Python
+encoder writes these exactly and raises `ValueError` for any other integer;
+store such a number as text.
+
+| Reader | What it reads exactly |
+|--------|-----------------------|
+| Rust, Python | the whole CBOR range |
+| C, C++ | -2⁶³ to 2⁶³ − 1 with the signed accessor, 0 to 2⁶⁴ − 1 with the unsigned one. A signed getter such as `tgm_metadata_get_int` returns its default from 2⁶³ up |
+| Fortran | as C; the unsigned accessor returns the 64 bits in a signed `int64`, so values from 2⁶³ up look negative |
+| TypeScript | the whole CBOR range: a `number` from -(2⁵³ − 1) to 2⁵³ − 1, a `bigint` beyond. It writes a `bigint` from -2⁶³ to 2⁶⁴ − 1 and rejects any other with `MetadataError`; a `number` beyond ±(2⁵³ − 1) is already rounded and is written as a float |
+
 ## Forbidden Types
 
-The following CBOR types are **not** allowed in Tensogram metadata:
+Do **not** use the following CBOR types in Tensogram metadata. The Rust library does not enforce this list; on decode it only rejects non-text keys at the top level and directly inside `base` entries, `_reserved_` and `_extra_`:
 
 | Type | Reason |
 |------|--------|
 | **byte strings** | Opaque blobs break cross-language interoperability; use base64 text instead |
 | **CBOR tags** | Tags (`#6.<n>`) are not parsed by most CBOR libraries and can change value semantics |
 | **undefined** | Only valid in streaming CBOR; never appears in map values |
-| **half-precision floats** (f16) | Not supported by many JSON bridges; use `f64` |
 | **non-string map keys** | Integer or binary keys are non-canonical and not searchable |
 
 ## The `base` Section
@@ -66,8 +81,8 @@ extract commonalities (e.g. for display), use the `compute_common()` utility in
 software after decoding.
 
 > **Note:** `base` describes the *collection* of objects at the message level.
-> Individual tensor encoding details (encoding pipeline, hash) remain in each
-> object's own `DataObjectDescriptor`. The `DataObjectDescriptor.params` field
+> Individual tensor encoding details (the encoding pipeline) remain in each
+> object's own `DataObjectDescriptor`, and the object's hash is in its frame footer. The `DataObjectDescriptor.params` field
 > is reserved for encoding parameters only — it does not carry application
 > metadata.
 

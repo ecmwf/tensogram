@@ -1,6 +1,7 @@
 /** Displays the full metadata JSON for the currently selected field. */
 
 import { useAppStore } from '../../store/useAppStore';
+import { formatMetadata } from './formatMetadata';
 
 export function MetadataPanel() {
   const { fileIndex, selectedObject } = useAppStore();
@@ -15,7 +16,7 @@ export function MetadataPanel() {
 
   if (!obj) return null;
 
-  const json = JSON.stringify(obj.metadata, null, 2);
+  const json = formatMetadata(obj.metadata, 2);
 
   return (
     <div className="metadata-panel">
