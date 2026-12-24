@@ -66,6 +66,33 @@ pub enum PackingError {
     /// so the library remains panic-free even on developer error.
     #[error("internal error: aligned packing does not support byte width {0}")]
     UnsupportedAlignedWidth(usize),
+    /// The pipeline was given elements that are neither float32 nor float64,
+    /// or whose size does not fit the type it was told to pack.
+    #[error(
+        "simple_packing supports only float32 (element size 4) and float64 (element size 8); \
+         configured for {expected}, got element size {element_size} with swap unit {swap_unit_size}"
+    )]
+    UnsupportedElements {
+        expected: &'static str,
+        element_size: usize,
+        swap_unit_size: usize,
+    },
+    /// Packing float32 elements would write a value that cannot be read back:
+    /// `value` would decode as `read_back`, which is not a finite float32.
+    #[error(
+        "simple_packing cannot store {value:e} as float32 with these parameters: it would be \
+         read back as {read_back:e}, outside the float32 range; use more bits per value, other \
+         parameters, or float64"
+    )]
+    OutsideFloat32Range { value: f64, read_back: f64 },
+    /// A decoded value is not a finite float32, so the data or its parameters
+    /// are not those of a float32 object.  `index` counts from the first
+    /// decoded value.
+    #[error(
+        "simple_packing: decoded value {index} is {value:e}, which is not a finite float32; \
+         the data or its sp_* parameters are damaged"
+    )]
+    NotFiniteAsFloat32 { index: usize, value: f64 },
 }
 
 /// Upper bound on `|binary_scale_factor|` that [`encode_with_threads`]
@@ -158,8 +185,8 @@ fn validate_sample(v: f64, i: usize) -> Result<(), PackingError> {
 /// index is whichever offending sample the first-to-fail worker saw —
 /// not necessarily the globally-first one.  Sequential mode preserves
 /// the first-offender guarantee.
-fn scan_min_max(
-    values: &[f64],
+fn scan_min_max<T: Copy + Into<f64> + Sync>(
+    values: &[T],
     #[allow(unused_variables)] threads: u32,
 ) -> Result<(f64, f64), PackingError> {
     #[cfg(feature = "threads")]
@@ -172,6 +199,7 @@ fn scan_min_max(
                 .try_fold(
                     || (f64::INFINITY, f64::NEG_INFINITY),
                     |(mn, mx), (i, &v)| {
+                        let v: f64 = v.into();
                         validate_sample(v, i)?;
                         Ok((mn.min(v), mx.max(v)))
                     },
@@ -187,6 +215,7 @@ fn scan_min_max(
     let mut min_val = f64::INFINITY;
     let mut max_val = f64::NEG_INFINITY;
     for (i, &v) in values.iter().enumerate() {
+        let v: f64 = v.into();
         validate_sample(v, i)?;
         if v < min_val {
             min_val = v;
@@ -233,14 +262,45 @@ pub fn compute_params_with_threads(
     values: &[f64],
     bits_per_value: u32,
     decimal_scale_factor: i32,
-    #[allow(unused_variables)] threads: u32,
+    threads: u32,
+) -> Result<SimplePackingParams, PackingError> {
+    params_for(values, bits_per_value, decimal_scale_factor, threads)
+}
+
+/// [`compute_params`] for float32 values, without a widened copy of them.
+///
+/// The parameters are those of the same values given as float64.
+pub fn compute_params_f32(
+    values: &[f32],
+    bits_per_value: u32,
+    decimal_scale_factor: i32,
+) -> Result<SimplePackingParams, PackingError> {
+    params_for(values, bits_per_value, decimal_scale_factor, 0)
+}
+
+/// Thread-aware variant of [`compute_params_f32`], on the same terms as
+/// [`compute_params_with_threads`].
+pub fn compute_params_f32_with_threads(
+    values: &[f32],
+    bits_per_value: u32,
+    decimal_scale_factor: i32,
+    threads: u32,
+) -> Result<SimplePackingParams, PackingError> {
+    params_for(values, bits_per_value, decimal_scale_factor, threads)
+}
+
+fn params_for<T: Copy + Into<f64> + Sync>(
+    values: &[T],
+    bits_per_value: u32,
+    decimal_scale_factor: i32,
+    threads: u32,
 ) -> Result<SimplePackingParams, PackingError> {
     if bits_per_value > 64 {
         return Err(PackingError::BitsPerValueTooLarge(bits_per_value));
     }
 
     if values.is_empty() || bits_per_value == 0 {
-        let reference_value = values.first().copied().unwrap_or(0.0);
+        let reference_value = values.first().map_or(0.0, |&v| v.into());
         return Ok(SimplePackingParams {
             reference_value,
             binary_scale_factor: 0,
@@ -278,6 +338,76 @@ pub fn compute_params_with_threads(
         decimal_scale_factor,
         bits_per_value,
     })
+}
+
+/// The largest packed integer of `bits_per_value` bits (at most 64).
+fn max_packed_int(bits_per_value: u32) -> u64 {
+    if bits_per_value >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits_per_value) - 1
+    }
+}
+
+/// `10^D * 2^-E`, from a difference to the reference value to a packed integer.
+fn packing_scale(params: &SimplePackingParams) -> f64 {
+    10f64.powi(params.decimal_scale_factor) * 2f64.powi(-params.binary_scale_factor)
+}
+
+/// `2^E * 10^-D`, from a packed integer to a difference to the reference value.
+fn unpacking_scale(params: &SimplePackingParams) -> f64 {
+    2f64.powi(params.binary_scale_factor) * 10f64.powi(-params.decimal_scale_factor)
+}
+
+/// `round((value - ref) * scale)`, kept within the packed width.
+#[inline]
+fn quantise(value: f64, refv: f64, scale: f64, max_packed: u64) -> u64 {
+    // The saturating f64→u64 cast handles negative differences (→ 0);
+    // `min` handles the rare +1 overshoot from rounding.
+    (((value - refv) * scale).round() as u64).min(max_packed)
+}
+
+/// The value that a packed integer stands for.
+#[inline]
+fn dequantise(packed_int: u64, refv: f64, inv_scale: f64) -> f64 {
+    refv + inv_scale * packed_int as f64
+}
+
+/// Pack values that will be read back as float32 elements.
+///
+/// The bytes are those of [`encode_with_threads`].  Parameters under which a
+/// value would not be read back as a finite float32 are refused: rounding to
+/// the packing grid can lift a value near `f32::MAX` above it, and given
+/// parameters can place the grid outside the float32 range.
+pub(crate) fn encode_for_float32(
+    values: &[f64],
+    params: &SimplePackingParams,
+    threads: u32,
+) -> Result<Vec<u8>, PackingError> {
+    let packed = encode_with_threads(values, params, threads)?;
+    if values.is_empty() {
+        return Ok(packed);
+    }
+    // The packed integer grows with the value, and the decoded value with the
+    // packed integer: the smallest and the largest value speak for them all.
+    let (smallest, largest) = scan_min_max(values, threads)?;
+    for value in [smallest, largest] {
+        let read_back = if params.bits_per_value == 0 {
+            params.reference_value
+        } else {
+            let packed_int = quantise(
+                value,
+                params.reference_value,
+                packing_scale(params),
+                max_packed_int(params.bits_per_value),
+            );
+            dequantise(packed_int, params.reference_value, unpacking_scale(params))
+        };
+        if !(read_back as f32).is_finite() {
+            return Err(PackingError::OutsideFloat32Range { value, read_back });
+        }
+    }
+    Ok(packed)
 }
 
 /// Encode f64 values to packed integer bytes (MSB-first bit packing).
@@ -333,13 +463,9 @@ pub fn encode_with_threads(
     let bpv = params.bits_per_value;
     // packed_int = round((value - ref) * 10^D / 2^E)
     //            = round((value - ref) * scale)
-    let scale = 10f64.powi(params.decimal_scale_factor) * 2f64.powi(-params.binary_scale_factor);
+    let scale = packing_scale(params);
     let refv = params.reference_value;
-    let max_packed: u64 = if bpv >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bpv) - 1
-    };
+    let max_packed = max_packed_int(bpv);
 
     if parallel {
         #[cfg(feature = "threads")]
@@ -421,9 +547,7 @@ fn encode_aligned<const N: usize>(
     }
 
     for (chunk, &v) in out.chunks_exact_mut(N).zip(values) {
-        // Saturating f64→u64 cast handles negative values (→ 0).
-        // u64::min handles the rare +1 overshoot from rounding.
-        let q = (((v - refv) * scale).round() as u64).min(max_packed);
+        let q = quantise(v, refv, scale, max_packed);
         splat_aligned::<N>(chunk, q);
     }
     Ok(out)
@@ -460,7 +584,7 @@ fn encode_aligned_par<const N: usize>(
         .zip(values.par_iter().enumerate())
         .try_for_each(|(chunk, (i, &v))| -> Result<(), PackingError> {
             validate_sample(v, i)?;
-            let q = (((v - refv) * scale).round() as u64).min(max_packed);
+            let q = quantise(v, refv, scale, max_packed);
             splat_aligned::<N>(chunk, q);
             Ok(())
         })?;
@@ -523,7 +647,7 @@ fn encode_generic_par(
                 // accept the doc'd non-determinism of the reported
                 // offender index.
                 validate_sample(value, local_i)?;
-                let packed = (((value - refv) * scale).round() as u64).min(max_packed);
+                let packed = quantise(value, refv, scale, max_packed);
                 write_bits(bchunk, bit_pos, packed, bpv);
                 bit_pos += bpv as u64;
             }
@@ -538,7 +662,7 @@ fn encode_generic_par(
         let mut bit_pos: u64 = 0;
         for (i, &value) in tail_values.iter().enumerate() {
             validate_sample(value, full_chunks * values_per_chunk + i)?;
-            let packed = (((value - refv) * scale).round() as u64).min(max_packed);
+            let packed = quantise(value, refv, scale, max_packed);
             write_bits(tail_bytes, bit_pos, packed, bpv);
             bit_pos += bpv as u64;
         }
@@ -580,7 +704,7 @@ fn encode_generic(
 
     let mut bit_pos: u64 = 0;
     for &value in values {
-        let packed = (((value - refv) * scale).round() as u64).min(max_packed);
+        let packed = quantise(value, refv, scale, max_packed);
         write_bits(&mut output, bit_pos, packed, bpv);
         bit_pos += bpv as u64;
     }
@@ -647,8 +771,7 @@ pub fn decode_with_threads(
 
     let refv = params.reference_value;
     // value = ref + 2^E * 10^(-D) * packed_int = ref + inv_scale * packed_int
-    let inv_scale =
-        2f64.powi(params.binary_scale_factor) * 10f64.powi(-params.decimal_scale_factor);
+    let inv_scale = unpacking_scale(params);
 
     #[cfg(feature = "threads")]
     let parallel = threads >= 2 && num_values >= PARALLEL_MIN_VALUES;
@@ -727,7 +850,7 @@ fn decode_aligned<const N: usize>(
     try_reserve_f64(&mut values, num_values)?;
     for chunk in packed[..num_values * N].chunks_exact(N) {
         let packed_int = gather_aligned::<N>(chunk);
-        values.push(refv + inv_scale * packed_int as f64);
+        values.push(dequantise(packed_int, refv, inv_scale));
     }
     Ok(values)
 }
@@ -750,7 +873,7 @@ fn decode_aligned_par<const N: usize>(
         .zip(packed[..num_values * N].par_chunks_exact(N))
         .for_each(|(out, chunk)| {
             let packed_int = gather_aligned::<N>(chunk);
-            *out = refv + inv_scale * packed_int as f64;
+            *out = dequantise(packed_int, refv, inv_scale);
         });
     Ok(values)
 }
@@ -789,7 +912,7 @@ fn decode_generic_par(
                 let mut bit_pos: u64 = 0;
                 for out in vchunk.iter_mut() {
                     let packed_int = read_bits(bchunk, bit_pos, bpv);
-                    *out = refv + inv_scale * packed_int as f64;
+                    *out = dequantise(packed_int, refv, inv_scale);
                     bit_pos += bpv as u64;
                 }
             });
@@ -804,7 +927,7 @@ fn decode_generic_par(
         let mut bit_pos: u64 = 0;
         for out in tail_values.iter_mut() {
             let packed_int = read_bits(tail_bytes, bit_pos, bpv);
-            *out = refv + inv_scale * packed_int as f64;
+            *out = dequantise(packed_int, refv, inv_scale);
             bit_pos += bpv as u64;
         }
     }
@@ -825,7 +948,7 @@ fn decode_generic(
 
     for _ in 0..num_values {
         let packed_int = read_bits(packed, bit_pos, bpv);
-        values.push(refv + inv_scale * packed_int as f64);
+        values.push(dequantise(packed_int, refv, inv_scale));
         bit_pos += bpv as u64;
     }
     Ok(values)
@@ -878,8 +1001,7 @@ pub fn decode_range(
         });
     }
 
-    let d_factor = 10f64.powi(-params.decimal_scale_factor);
-    let e_factor = 2f64.powi(params.binary_scale_factor);
+    let inv_scale = unpacking_scale(params);
 
     let mut values: Vec<f64> = Vec::new();
     try_reserve_f64(&mut values, num_values)?;
@@ -887,8 +1009,7 @@ pub fn decode_range(
 
     for _ in 0..num_values {
         let packed_int = read_bits(packed, bit_pos, bpv);
-        let value = params.reference_value + e_factor * d_factor * packed_int as f64;
-        values.push(value);
+        values.push(dequantise(packed_int, params.reference_value, inv_scale));
         bit_pos += bpv as u64;
     }
 

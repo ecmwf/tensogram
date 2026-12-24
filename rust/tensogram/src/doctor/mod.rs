@@ -527,8 +527,8 @@ fn run_lossless_f32_pipeline(
 }
 
 /// Encode a `&[f64]` through `simple_packing + szip`, decode it, and
-/// assert the decoded payload is 8 bytes per value (`simple_packing`
-/// always decodes back to f64).  szip itself requires the simple_packing
+/// assert the decoded payload is 8 bytes per value (the size of the float64
+/// dtype used here).  szip itself requires the simple_packing
 /// front-end so this is a single combined test.
 #[cfg(feature = "szip")]
 fn run_simple_packing_szip(data: &[f64]) -> Result<(), SelfTestError> {
@@ -711,7 +711,7 @@ fn run_codec_self_tests(out: &mut Vec<SelfTestResult>) {
     #[cfg(any(feature = "zstd", feature = "lz4", feature = "blosc2"))]
     let f32_data: Vec<f32> = (0..16).map(|i| i as f32 * 1.5).collect();
 
-    // simple_packing + szip — f64-only; tests both stages together.
+    // simple_packing + szip on float64 data; tests both stages together.
     const SZIP_LABEL: &str = "pipeline       simple_packing+szip";
     #[cfg(feature = "szip")]
     {

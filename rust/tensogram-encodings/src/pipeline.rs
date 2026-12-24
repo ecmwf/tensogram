@@ -133,17 +133,27 @@ pub enum PipelineError {
     },
 }
 
+/// The encoding stage.  A `simple_packing` variant also says which elements
+/// the pipeline reads and writes: the size in [`PipelineConfig`] cannot tell a
+/// float32 from a 32-bit integer.
 #[derive(Debug, Clone)]
 pub enum EncodingType {
     None,
+    /// `simple_packing` of float64 elements (size 8).
     SimplePacking(SimplePackingParams),
+    /// `simple_packing` of float32 elements (size 4).  The values are widened
+    /// to float64 and packed as float64 values are; decoded values are rounded
+    /// to the nearest float32.
+    SimplePackingFloat32(SimplePackingParams),
 }
 
 impl std::fmt::Display for EncodingType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EncodingType::None => write!(f, "none"),
-            EncodingType::SimplePacking(_) => write!(f, "simple_packing"),
+            EncodingType::SimplePacking(_) | EncodingType::SimplePackingFloat32(_) => {
+                write!(f, "simple_packing")
+            }
         }
     }
 }
@@ -323,9 +333,10 @@ pub struct PipelineConfig {
     pub compression: CompressionType,
     pub num_values: usize,
     pub byte_order: ByteOrder,
-    /// Bytes per element (`0` for bitmask).  It is all the pipeline knows
-    /// about the element type: the ZFP and SZ3 codecs require `8` and read
-    /// those elements as float64.
+    /// Bytes per element (`0` for bitmask).  Apart from the `simple_packing`
+    /// variants of [`EncodingType`], it is all the pipeline knows about the
+    /// element type: the ZFP and SZ3 codecs require `8` and read those
+    /// elements as float64.
     pub dtype_byte_width: usize,
     /// The size of the fundamental scalar component for byte-order swapping.
     /// Equal to `dtype_byte_width` for simple types.  For complex types the
@@ -476,6 +487,24 @@ fn refused_float64_input(config: &PipelineConfig) -> Option<String> {
     ))
 }
 
+/// Refuse elements that the configured `simple_packing` cannot read or write.
+fn check_packing_elements(config: &PipelineConfig) -> Result<(), PipelineError> {
+    let (expected, size) = match config.encoding {
+        EncodingType::None => return Ok(()),
+        EncodingType::SimplePacking(_) => ("float64", 8),
+        EncodingType::SimplePackingFloat32(_) => ("float32", 4),
+    };
+    if config.dtype_byte_width != size || config.swap_unit_size != size {
+        return Err(PackingError::UnsupportedElements {
+            expected,
+            element_size: config.dtype_byte_width,
+            swap_unit_size: config.swap_unit_size,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Build a boxed compressor from a CompressionType variant.
 ///
 /// For szip and zstd, the `compression_backend` field in `PipelineConfig`
@@ -508,7 +537,7 @@ fn build_compressor(
             // simple_packing output is MSB-first; tell the szip codec so its
             // predictor sees bytes in the correct significance order.
             // AEC_DATA_MSB = 4 in both libaec-sys and tensogram-szip.
-            if matches!(config.encoding, EncodingType::SimplePacking(_)) {
+            if !matches!(config.encoding, EncodingType::None) {
                 szip_flags |= 4; // AEC_DATA_MSB
             }
 
@@ -624,6 +653,7 @@ pub fn encode_pipeline(
     data: &[u8],
     config: &PipelineConfig,
 ) -> Result<PipelineResult, PipelineError> {
+    check_packing_elements(config)?;
     let mut hasher = config
         .compute_hash
         .then(xxhash_rust::xxh3::Xxh3Default::new);
@@ -634,6 +664,14 @@ pub fn encode_pipeline(
         EncodingType::SimplePacking(params) => {
             let values = bytes_to_f64(data, config.byte_order)?;
             Cow::Owned(simple_packing::encode_with_threads(
+                &values,
+                params,
+                config.intra_codec_threads,
+            )?)
+        }
+        EncodingType::SimplePackingFloat32(params) => {
+            let values = f32_bytes_to_f64(data, config.byte_order)?;
+            Cow::Owned(simple_packing::encode_for_float32(
                 &values,
                 params,
                 config.intra_codec_threads,
@@ -694,6 +732,7 @@ pub fn encode_pipeline_f64(
     values: &[f64],
     config: &PipelineConfig,
 ) -> Result<PipelineResult, PipelineError> {
+    check_packing_elements(config)?;
     let mut hasher = config
         .compute_hash
         .then(xxhash_rust::xxh3::Xxh3Default::new);
@@ -705,6 +744,9 @@ pub fn encode_pipeline_f64(
             params,
             config.intra_codec_threads,
         )?),
+        EncodingType::SimplePackingFloat32(params) => Cow::Owned(
+            simple_packing::encode_for_float32(values, params, config.intra_codec_threads)?,
+        ),
     };
 
     let filtered: Cow<'_, [u8]> = match &config.filter {
@@ -754,6 +796,8 @@ pub fn decode_pipeline(
     config: &PipelineConfig,
     native_byte_order: bool,
 ) -> Result<Vec<u8>, PipelineError> {
+    check_packing_elements(config)?;
+
     // Step 0: Reject descriptors whose claimed decoded size is
     // structurally inconsistent with the on-disk payload, before any
     // decompression runs.  No-op for filtered / compressed pipelines
@@ -794,7 +838,7 @@ pub fn decode_pipeline(
     // Step 3: Decode encoding
     let mut decoded = match &config.encoding {
         EncodingType::None => unfiltered.into_owned(),
-        EncodingType::SimplePacking(params) => {
+        EncodingType::SimplePacking(params) | EncodingType::SimplePackingFloat32(params) => {
             // simple_packing decodes to Vec<f64> in-register values (no byte
             // order) then serialises directly to the target byte order.
             let values = simple_packing::decode_with_threads(
@@ -803,7 +847,7 @@ pub fn decode_pipeline(
                 params,
                 config.intra_codec_threads,
             )?;
-            f64_to_bytes(&values, target_byte_order)?
+            unpacked_to_bytes(&values, &config.encoding, target_byte_order)?
         }
     };
 
@@ -843,6 +887,8 @@ pub fn decode_range_pipeline(
         ));
     }
 
+    check_packing_elements(config)?;
+
     // Reject a descriptor whose full-tensor decoded size is
     // structurally inconsistent with the payload before slicing.
     // No-op for compressed pipelines (random-access range decode runs
@@ -853,7 +899,7 @@ pub fn decode_range_pipeline(
 
     // Phase 1: Compute byte range needed from the (possibly compressed) stream
     let (byte_start, byte_size, bit_offset_in_chunk) = match &config.encoding {
-        EncodingType::SimplePacking(params) => {
+        EncodingType::SimplePacking(params) | EncodingType::SimplePackingFloat32(params) => {
             // Promote to u128 for the bit-position arithmetic so a hostile
             // `sample_offset` or `sample_count` cannot silently wrap.
             let bpv = params.bits_per_value as u128;
@@ -934,7 +980,7 @@ pub fn decode_range_pipeline(
             }
             Ok(result)
         }
-        EncodingType::SimplePacking(params) => {
+        EncodingType::SimplePacking(params) | EncodingType::SimplePackingFloat32(params) => {
             let count_usize = usize::try_from(sample_count).map_err(|_| {
                 PipelineError::Range(format!(
                     "sample_count {sample_count} exceeds usize on this target"
@@ -946,7 +992,7 @@ pub fn decode_range_pipeline(
                 count_usize,
                 params,
             )?;
-            f64_to_bytes(&values, target_byte_order)
+            unpacked_to_bytes(&values, &config.encoding, target_byte_order)
         }
     }
 }
@@ -977,7 +1023,7 @@ fn exact_decoded_bytes(config: &PipelineConfig) -> u128 {
                 (config.num_values as u128) * (config.dtype_byte_width as u128)
             }
         }
-        EncodingType::SimplePacking(params) => {
+        EncodingType::SimplePacking(params) | EncodingType::SimplePackingFloat32(params) => {
             let total_bits = (config.num_values as u128) * (params.bits_per_value as u128);
             total_bits.div_ceil(8)
         }
@@ -1078,6 +1124,73 @@ pub(crate) fn bytes_to_f64(data: &[u8], byte_order: ByteOrder) -> Result<Vec<f64
         });
     }
     Ok(out)
+}
+
+/// Read float32 elements stored in `byte_order`, widened (exactly) to float64.
+fn f32_bytes_to_f64(data: &[u8], byte_order: ByteOrder) -> Result<Vec<f64>, PipelineError> {
+    if !data.len().is_multiple_of(4) {
+        return Err(PipelineError::Range(format!(
+            "float32 input length {} is not a multiple of 4",
+            data.len()
+        )));
+    }
+    let n = data.len() / 4;
+    let mut out: Vec<f64> = Vec::new();
+    out.try_reserve_exact(n).map_err(|e| {
+        PipelineError::Range(format!(
+            "failed to reserve {} bytes for float32-to-f64 conversion: {e}",
+            n.saturating_mul(std::mem::size_of::<f64>()),
+        ))
+    })?;
+    for chunk in data.chunks_exact(4) {
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(chunk);
+        out.push(f64::from(match byte_order {
+            ByteOrder::Big => f32::from_be_bytes(arr),
+            ByteOrder::Little => f32::from_le_bytes(arr),
+        }));
+    }
+    Ok(out)
+}
+
+/// Round values to the nearest float32 and store them in `byte_order`.  A
+/// value that is not a finite float32 is an error, never an infinity.
+fn f64_to_f32_bytes(values: &[f64], byte_order: ByteOrder) -> Result<Vec<u8>, PipelineError> {
+    let bytes_len = values.len().checked_mul(4).ok_or_else(|| {
+        PipelineError::Range(format!(
+            "float32 output length overflows usize: {} values x 4 bytes",
+            values.len()
+        ))
+    })?;
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(bytes_len).map_err(|e| {
+        PipelineError::Range(format!(
+            "failed to reserve {bytes_len} bytes for f64-to-float32 conversion: {e}"
+        ))
+    })?;
+    for (index, &value) in values.iter().enumerate() {
+        let narrowed = value as f32;
+        if !narrowed.is_finite() {
+            return Err(PackingError::NotFiniteAsFloat32 { index, value }.into());
+        }
+        out.extend_from_slice(&match byte_order {
+            ByteOrder::Big => narrowed.to_be_bytes(),
+            ByteOrder::Little => narrowed.to_le_bytes(),
+        });
+    }
+    Ok(out)
+}
+
+/// Store unpacked values as the elements that `encoding` packed.
+fn unpacked_to_bytes(
+    values: &[f64],
+    encoding: &EncodingType,
+    byte_order: ByteOrder,
+) -> Result<Vec<u8>, PipelineError> {
+    match encoding {
+        EncodingType::SimplePackingFloat32(_) => f64_to_f32_bytes(values, byte_order),
+        EncodingType::SimplePacking(_) | EncodingType::None => f64_to_bytes(values, byte_order),
+    }
 }
 
 /// Store float64 values in `byte_order`.

@@ -100,13 +100,13 @@ impl Default for DataPipeline {
 /// Apply a [`DataPipeline`] to a [`DataObjectDescriptor`] by setting its
 /// `encoding` / `filter` / `compression` fields and populating `params`.
 ///
-/// `values` carries the float64 payload when available — `simple_packing`
-/// is a float64-only encoding, so this parameter is `Some(&[f64])` when
-/// the caller has typed f64 values and `None` otherwise (e.g. integer
-/// variables in a mixed NetCDF file). When `pipeline.encoding ==
-/// "simple_packing"` but `values` is `None`, the encoding stage is
-/// skipped with a stderr warning and the conversion continues with
-/// `encoding = "none"`.
+/// `values` carries, as float64 numbers, the data that `simple_packing`
+/// computes its parameters from; it is `None` when the caller has none (e.g.
+/// for an integer variable in a mixed NetCDF file).  When `pipeline.encoding
+/// == "simple_packing"` and `values` is `None`, this returns an error and
+/// leaves `desc` unchanged: nothing is skipped or downgraded here.  The
+/// descriptor's dtype is not checked here; the encoder accepts
+/// `simple_packing` for float32 and float64 only.
 ///
 /// `var_label` is embedded in error messages for human-readable
 /// diagnostics — typically the variable name (`"temperature"`) or
@@ -118,9 +118,9 @@ impl Default for DataPipeline {
 /// - `pipeline.encoding`, `pipeline.filter`, or `pipeline.compression`
 ///   is not one of the recognised values.
 /// - `pipeline.encoding == "simple_packing"` is requested but `values`
-///   is `None` (non-f64 payload).  Caller decides whether to fall back
-///   to `encoding = "none"` themselves and rerun, or to skip the
-///   variable entirely.
+///   is `None`.  Caller decides whether to fall back to
+///   `encoding = "none"` themselves and rerun, or to skip the variable
+///   entirely.
 /// - `simple_packing::compute_params` rejects the input (NaN, Inf, or
 ///   `bits_per_value > 64`).
 ///

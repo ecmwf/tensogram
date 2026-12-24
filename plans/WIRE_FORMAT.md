@@ -587,7 +587,7 @@ digest only when `HASH_PRESENT` is set in the frame header
 
   ; Encoding pipeline
   "byte_order": "big" | "little",           ; optional — absent ⇒ native
-  "encoding":   "none" | "simple_packing",
+  "encoding":   "none" | "simple_packing",  ; simple_packing: see §6.5.5
   "filter":     "none" | "shuffle",
   "compression":"none" | "szip" | "zstd" | "lz4" | "blosc2"
              |  "zfp"  | "sz3"
@@ -716,6 +716,62 @@ payload bits) are **not preserved** through an `allow_nan=true`
 encode.  Callers needing bit-exact NaN preservation must
 pre-process the payload and encode with `allow_nan=false`, then
 ship the semantics in their own data layer.
+
+#### 6.5.5 `simple_packing` — dtypes and arithmetic
+
+`encoding = "simple_packing"` quantises floating-point values to
+unsigned integers of `B` bits (GRIB-style).  It takes two dtypes,
+`float32` and `float64`; every other dtype is refused.  The
+descriptor's `dtype` stays that of the data, so shape, strides,
+masks and partial range decode count elements of 4 or 8 bytes.  The
+packed integers and parameters of `float32` data are those of the
+same values given as `float64`.
+
+| Key | Symbol | Value |
+|---|---|---|
+| `sp_reference_value` | `R` | finite float |
+| `sp_binary_scale_factor` | `E` | integer |
+| `sp_decimal_scale_factor` | `D` | integer |
+| `sp_bits_per_value` | `B` | 0 to 64 |
+
+All arithmetic is IEEE 754 `float64`.
+
+**Packing.**  A `float32` value is first widened to `float64`
+(exact).  Then, for each value `v`:
+
+```text
+q = round((v - R) * (10^D * 2^-E)), limited to 0 ..= 2^B - 1
+```
+
+`round` goes to the nearest integer, halves away from zero.  The
+payload holds the `q` of all `N` elements in order, `B` bits each,
+most significant bit first, with no gap between values; the unused
+bits of the last byte are zero.  It takes `ceil(N * B / 8)` bytes.
+`byte_order` does not apply to this bit stream: it is the byte order
+of the elements given to the encoder.
+
+**Unpacking.**
+
+```text
+y = R + (2^E * 10^-D) * q        (y = R when B = 0)
+```
+
+- `float64`: the value is `y`.
+- `float32`: the value is `y` rounded to the nearest `float32`, ties
+  to even.  If that is not a finite `float32`, the decoder reports an
+  error; it never returns an infinity for it.
+
+**The `float32` range.**  Rounding to the packing grid can lift a
+value near the largest `float32` above it (`[0, 3.4028235e38]` with
+`B = 1` gives `2^128`).  An encoder refuses parameters, computed or
+given, under which a value it packs would not be read back as a
+finite `float32`.  It cannot check a payload that the caller has
+already encoded.
+
+**NaN and infinity** cannot be packed.  They are refused unless
+masked (§6.5.1), and a masked position is packed as the value `0.0`.
+Computing `R` and `E` needs finite input, so masked input needs them
+given.
 
 ---
 
