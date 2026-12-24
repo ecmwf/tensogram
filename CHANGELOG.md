@@ -53,7 +53,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 - `TensogramFile::decode_descriptors` on a local file reads only the
   metadata, the index and the descriptors, like the remote backend.
-  Messages without an index or with preceder frames are still read whole.
+  It reads the preceder frames too and merges their keys, as a full decode
+  does. Messages without an index are still read whole.
   Damage in what is not read (payloads, masks, hash frames) is no longer
   reported by this call, as for a remote file.
 

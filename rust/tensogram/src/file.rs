@@ -6,6 +6,7 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -104,6 +105,32 @@ fn walk_frames(
         index,
         end: last_end,
     }))
+}
+
+/// The entry of the preceder frame that lies in `gap`, the bytes in front of
+/// a data object frame, alone but for alignment padding.  `None` when
+/// something else is there.
+fn preceder_in(gap: &[u8]) -> Result<Option<BTreeMap<String, ciborium::Value>>> {
+    let start = gap.iter().take_while(|&&byte| byte == 0).count();
+    if start >= 8 || gap.len() - start < FRAME_HEADER_SIZE {
+        return Ok(None);
+    }
+    let rest = &gap[start..];
+    let fh = FrameHeader::read_from(rest)?;
+    let Some(total) = usize::try_from(fh.total_length).ok().filter(|&total| {
+        (FRAME_HEADER_SIZE + FRAME_COMMON_FOOTER_SIZE..=rest.len()).contains(&total)
+    }) else {
+        return Ok(None);
+    };
+    let (frame, padding) = rest.split_at(total);
+    if fh.frame_type != FrameType::PrecederMetadata
+        || !frame.ends_with(FRAME_END)
+        || padding.len() >= 8
+        || padding.iter().any(|&byte| byte != 0)
+    {
+        return Ok(None);
+    }
+    framing::parse_preceder(&frame[FRAME_HEADER_SIZE..total - FRAME_COMMON_FOOTER_SIZE]).map(Some)
 }
 
 // ── Public layout shape ─────────────────────────────────────────────────────
@@ -508,8 +535,10 @@ impl TensogramFile {
     /// `msg_idx`, without decoding the payloads.
     ///
     /// Remote and local files read only the metadata and index frames and
-    /// the descriptor of each data object frame.  Local messages without
-    /// an index frame or with preceder metadata frames are read whole.
+    /// the descriptor of each data object frame; a local file also the
+    /// preceder metadata frames, whose keys are merged into `base` as a
+    /// full decode does.  Local messages without an index frame are read
+    /// whole.
     pub fn decode_descriptors(
         &self,
         msg_idx: usize,
@@ -533,13 +562,14 @@ impl TensogramFile {
     }
 
     /// Global metadata and descriptors of a local message, read from its
-    /// metadata and index frames and from the descriptor of each data
-    /// object frame.
+    /// metadata and index frames, its preceder frames and the descriptor of
+    /// each data object frame.
     ///
-    /// Returns `Ok(None)` for layouts it leaves to the full decode: no
-    /// index (e.g. a message without objects), preceder frames, or
-    /// anything unexpected in the frames it reads.  The preamble's flags are
-    /// not consulted: the frames themselves say what the message holds.
+    /// Returns `Ok(None)` or an error for what it leaves to the full decode:
+    /// no index (e.g. a message without objects), anything but one preceder
+    /// and padding between two data object frames, or anything unexpected in
+    /// the frames it reads.  The preamble's flags are not consulted: the
+    /// frames themselves say what the message holds.
     fn read_local_descriptors(
         &self,
         msg_idx: usize,
@@ -599,21 +629,31 @@ impl TensogramFile {
         }
         let min_frame = (FRAME_HEADER_SIZE + DATA_OBJECT_FOOTER_SIZE) as u64;
         let mut descriptors = Vec::with_capacity(n);
-        // End of the previous frame.  Anything between it and the next data
-        // object frame other than alignment padding, such as a preceder
-        // metadata frame (whose keys `decode_message` merges into `base`),
-        // sends the message to the full decode.
+        let mut preceders = Vec::with_capacity(n);
+        // End of the previous frame.
         let mut prev_end = data_start;
         for (&off, &len) in index.offsets.iter().zip(&index.lengths) {
             if off < prev_end
-                || off - prev_end >= 8
                 || len < min_frame
                 || off.checked_add(len).is_none_or(|end| end > body_end)
             {
                 return Ok(None);
             }
+            // What lies in front of the object, padding or its preceder, and
+            // the object's frame header, in one read.
+            let gap = to_usize(off - prev_end)?;
+            let head = read_at(msg_off + prev_end, gap + FRAME_HEADER_SIZE)?;
+            let (in_front, header) = head.split_at(gap);
+            preceders.push(if in_front.len() < 8 {
+                None
+            } else {
+                let Some(entry) = preceder_in(in_front)? else {
+                    return Ok(None);
+                };
+                Some(entry)
+            });
             let start = msg_off + off;
-            let fh = FrameHeader::read_from(&read_at(start, FRAME_HEADER_SIZE)?)?;
+            let fh = FrameHeader::read_from(header)?;
             let total = fh.total_length;
             if !fh.frame_type.is_data_object() || total < min_frame || total > len {
                 return Ok(None);
@@ -645,8 +685,9 @@ impl TensogramFile {
         if objects_end.checked_sub(prev_end).is_none_or(|gap| gap >= 8) {
             return Ok(None);
         }
-        // As in `framing::decode_message`: one base entry per object.
-        meta.base.resize_with(n, Default::default);
+        // As in `framing::decode_message`: one base entry per object, the
+        // preceder's keys over the metadata frame's.
+        framing::merge_preceders(&mut meta, &preceders)?;
         Ok(Some((meta, descriptors)))
     }
 
@@ -2818,7 +2859,7 @@ mod tests {
 
     /// A file of: a message without objects, a buffered message with three
     /// objects (one with a NaN mask), a streamed message and a streamed
-    /// message with a preceder frame.
+    /// message with caller metadata in a preceder.
     fn write_descriptor_cases(path: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut bytes = Vec::new();
 
@@ -2893,7 +2934,7 @@ mod tests {
         assert!(file.read_local_descriptors(0)?.is_none(), "no index frame");
         assert!(file.read_local_descriptors(1)?.is_some(), "header index");
         assert!(file.read_local_descriptors(2)?.is_some(), "footer index");
-        assert!(file.read_local_descriptors(3)?.is_none(), "preceder frame");
+        assert!(file.read_local_descriptors(3)?.is_some(), "caller metadata");
 
         let (meta, descs) = file.decode_descriptors(1)?;
         assert_eq!(descs.len(), 3);
@@ -2924,6 +2965,190 @@ mod tests {
         let path = dir.path().join("descriptors.tgm");
         write_descriptor_cases(&path)?;
         check_local_descriptors(&TensogramFile::open_mmap(&path)?)
+    }
+
+    type Entry = BTreeMap<String, ciborium::Value>;
+
+    fn units(value: &str) -> Entry {
+        BTreeMap::from([("units".to_string(), text(value))])
+    }
+
+    /// A message laid out as a stream: each object behind a preceder with the
+    /// `base` entries given for it, if any, then a preceder of its own when
+    /// `dangling`, then the footer metadata, holding `footer_base`, and the
+    /// footer index.
+    fn preceded_message(
+        preceders: &[Vec<Entry>],
+        footer_base: Vec<Entry>,
+        dangling: bool,
+        declared_length: bool,
+    ) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let frame = |kind, payload: &[u8]| crate::streaming::build_frame(kind, 1, 0, payload, true);
+        let metadata_frame = |kind, base: Vec<Entry>| -> Result<Vec<u8>> {
+            let meta = GlobalMetadata {
+                base,
+                ..Default::default()
+            };
+            Ok(frame(kind, &metadata::global_metadata_to_cbor(&meta)?))
+        };
+        fn push(out: &mut Vec<u8>, frame: &[u8]) {
+            out.extend_from_slice(frame);
+            out.resize(out.len().next_multiple_of(8), 0);
+        }
+        let object =
+            framing::encode_data_object_frame(&make_descriptor(vec![4]), &[0; 16], false, true)?;
+
+        let mut out = vec![0; PREAMBLE_SIZE];
+        push(
+            &mut out,
+            &metadata_frame(FrameType::HeaderMetadata, vec![])?,
+        );
+        let mut index = IndexFrame {
+            offsets: vec![],
+            lengths: vec![],
+        };
+        for entries in preceders {
+            if !entries.is_empty() {
+                let preceder = metadata_frame(FrameType::PrecederMetadata, entries.clone())?;
+                push(&mut out, &preceder);
+            }
+            index.offsets.push(out.len() as u64);
+            index.lengths.push(object.len() as u64);
+            push(&mut out, &object);
+        }
+        if dangling {
+            let preceder = metadata_frame(FrameType::PrecederMetadata, vec![units("K")])?;
+            push(&mut out, &preceder);
+        }
+        let first_footer_offset = out.len() as u64;
+        push(
+            &mut out,
+            &metadata_frame(FrameType::FooterMetadata, footer_base)?,
+        );
+        let index = metadata::index_to_cbor(&index)?;
+        push(&mut out, &frame(FrameType::FooterIndex, &index));
+
+        let total_length = match declared_length {
+            true => (out.len() + POSTAMBLE_SIZE) as u64,
+            false => 0,
+        };
+        Postamble {
+            first_footer_offset,
+            total_length,
+        }
+        .write_to(&mut out);
+        let mut flags = wire::MessageFlags::default();
+        for flag in [
+            wire::MessageFlags::HEADER_METADATA,
+            wire::MessageFlags::FOOTER_METADATA,
+            wire::MessageFlags::FOOTER_INDEX,
+            wire::MessageFlags::PRECEDER_METADATA,
+        ] {
+            flags.set(flag);
+        }
+        let mut preamble = Vec::new();
+        Preamble {
+            version: wire::WIRE_VERSION,
+            flags,
+            reserved: 0,
+            total_length,
+        }
+        .write_to(&mut preamble);
+        out[..PREAMBLE_SIZE].copy_from_slice(&preamble);
+        Ok(out)
+    }
+
+    /// Write `message` twice to a file and check that both copies give what a
+    /// full decode gives, error included, and whether the payloads were left
+    /// unread.
+    fn assert_descriptors_like_full_decode(
+        case: &str,
+        message: &[u8],
+        fast: bool,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("preceders.tgm");
+        fs::write(&path, [message, message].concat())?;
+        let file = TensogramFile::open(&path)?;
+        assert_eq!(file.message_count()?, 2, "{case}");
+        for i in 0..2 {
+            let full = decode::decode_descriptors(&file.read_message(i)?);
+            let got = file.decode_descriptors(i);
+            assert_eq!(format!("{got:?}"), format!("{full:?}"), "{case}");
+            let read = file.read_local_descriptors(i);
+            assert_eq!(matches!(read, Ok(Some(_))), fast, "{case}: {read:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_descriptors_merge_preceders_like_the_full_decode()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut with_reserved = units("K");
+        with_reserved.insert(crate::metadata::RESERVED_KEY.to_string(), text("rogue"));
+        let both = || vec![units("C"), units("C")];
+        // The preceder entries of each object, the footer `base`, whether a
+        // preceder dangles, and whether the payloads can stay unread.
+        let cases = [
+            (
+                "every object",
+                [vec![units("K")], vec![units("m")]],
+                both(),
+                false,
+                true,
+            ),
+            (
+                "over the footer's keys",
+                [vec![with_reserved], vec![]],
+                both(),
+                false,
+                true,
+            ),
+            (
+                "not in the footer",
+                [vec![units("K")], vec![units("m")]],
+                vec![],
+                false,
+                true,
+            ),
+            (
+                "before one object only",
+                [vec![], vec![units("m")]],
+                both(),
+                false,
+                true,
+            ),
+            (
+                "two entries",
+                [vec![units("K"), units("m")], vec![]],
+                both(),
+                false,
+                false,
+            ),
+            ("dangling", [vec![units("K")], vec![]], both(), true, false),
+        ];
+        for (case, preceders, footer_base, dangling, fast) in cases {
+            for declared_length in [true, false] {
+                let message =
+                    preceded_message(&preceders, footer_base.clone(), dangling, declared_length)?;
+                assert_descriptors_like_full_decode(case, &message, fast)?;
+            }
+        }
+
+        // The preceder's keys are the ones read.
+        let message = preceded_message(&[vec![units("K")]], vec![units("C")], false, true)?;
+        let (meta, _) = decode::decode_descriptors(&message)?;
+        assert_eq!(meta.base[0].get("units"), Some(&text("K")));
+
+        // A preceder without its end marker.
+        let mut damaged = preceded_message(&[vec![units("K")]], vec![], false, true)?;
+        let preceder = crate::frames(&damaged)?
+            .filter_map(Result::ok)
+            .find(|f| f.frame_type == FrameType::PrecederMetadata)
+            .map(|f| f.offset + f.length)
+            .ok_or("no preceder")?;
+        damaged[preceder - FRAME_END.len()..preceder].copy_from_slice(b"XXXX");
+        assert_descriptors_like_full_decode("damaged", &damaged, false)
     }
 
     #[test]
