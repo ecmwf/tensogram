@@ -924,6 +924,10 @@ jobs:
         working-directory: tensoscope
         run: npm ci || npm install --no-audit --no-fund
 
+      - name: Lint (eslint)
+        working-directory: tensoscope
+        run: npm run lint
+
       - name: npm audit (tensoscope)
         working-directory: tensoscope
         run: npm audit --audit-level=moderate

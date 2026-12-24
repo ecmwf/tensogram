@@ -14,6 +14,7 @@ import type {
   BaseEntry,
   CborValue,
 } from '@ecmwf.int/tensogram';
+import { arrayIdentity, setArraySource } from './arrayIdentity';
 
 /**
  * Cap on the per-batch prefetch size.  We chunk through the message
@@ -94,6 +95,9 @@ export async function ensureInit(): Promise<void> {
 // ── Viewer handle ───────────────────────────────────────────────────────
 
 export class Tensoscope {
+  private static opened = 0;
+  /** Names this opened file in the identities of the arrays decoded from it. */
+  private readonly sourceName = `file ${++Tensoscope.opened}`;
   private file: TensogramFile;
   private _source: string;
   private _index: FileIndex | null = null;
@@ -230,6 +234,7 @@ export class Tensoscope {
       const data = typed instanceof Float32Array
         ? typed
         : new Float32Array(typed as unknown as ArrayLike<number>);
+      setArraySource(data, `${this.sourceName} message ${msgIdx} object ${objIdx}`);
       const stats = computeStats(data);
       return { data, shape: [...obj.descriptor.shape], stats };
     } finally {
@@ -241,6 +246,7 @@ export class Tensoscope {
   async decodeFieldSlice(msgIdx: number, objIdx: number, dim: number, idx: number): Promise<DecodedField> {
     const full = await this.decodeField(msgIdx, objIdx);
     const sliced = sliceArray(full.data, full.shape, dim, idx);
+    setArraySource(sliced, `${arrayIdentity(full.data)} slice ${idx} of dimension ${dim}`);
     const stats = computeStats(sliced);
     const newShape = [...full.shape];
     newShape.splice(dim, 1);
@@ -301,6 +307,9 @@ export class Tensoscope {
 
     const expanded = expandAxesIfRectangularGrid(latAxis, lonAxis, msgVariables);
     const coords = expanded ?? { lat: latAxis, lon: lonAxis };
+    // Decodes that run at once each build their own arrays, all the same grid.
+    setArraySource(coords.lat, `${this.sourceName} message ${msgIdx} latitude`);
+    setArraySource(coords.lon, `${this.sourceName} message ${msgIdx} longitude`);
     this._coords.set(msgIdx, coords);
     return coords;
   }

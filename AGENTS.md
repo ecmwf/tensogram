@@ -172,7 +172,7 @@ Useful focused targets (run `make help` for the complete list):
 |--------|--------------|
 | `make check` | Compile the Rust workspace (default + `--no-default-features`) |
 | `make test` | `rust-test` + `python-test` + `ts-test` |
-| `make lint` | `rust-lint` + `python-lint` + `python-fmt` + `ts-typecheck` |
+| `make lint` | `rust-lint` + `python-lint` + `python-fmt` + `ts-typecheck` + `tensoscope-lint` |
 | `make fmt` | Check Rust + Python formatting |
 | `make rust-test` / `rust-lint` / `rust-fmt` | Rust only |
 | `make python-build` / `python-test` / `python-lint` / `python-fmt` | Python (maturin into `.venv`) |

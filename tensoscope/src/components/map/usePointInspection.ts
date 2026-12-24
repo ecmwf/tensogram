@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import type { CoordinateData, DecodedField, FileIndex, Tensoscope } from '../../tensogram';
 import type { AnimationFrame } from '../animation/useAnimationSequence';
 import { decideSliceDim } from '../../store/useAppStore';
@@ -78,6 +78,7 @@ export function buildLevelSliceIndex(
 /**
  * Decodes each animation frame at `pointIndex` and returns the value series.
  * Frames are decoded sequentially to respect remote concurrency limits.
+ * Once `signal` is aborted, no further frame is decoded.
  */
 export async function fetchTimeSeries(
   viewer: Tensoscope,
@@ -86,11 +87,13 @@ export async function fetchTimeSeries(
   frames: AnimationFrame[],
   pointIndex: number,
   selectedLevel: number | null,
+  signal?: AbortSignal,
 ): Promise<TimeSeriesEntry[]> {
   const results: TimeSeriesEntry[] = [];
   const coordLength = coordinates.lat.length;
 
   for (const frame of frames) {
+    if (signal?.aborted) break;
     const varInfo = fileIndex.variables.find(
       (v) => v.msgIndex === frame.msgIdx && v.objIndex === frame.objIdx,
     );
@@ -129,44 +132,73 @@ export interface UsePointInspectionParams {
 
 export function usePointInspection(params: UsePointInspectionParams): InspectionData | null {
   const { point, coordinates, fieldData, viewer, fileIndex, frames, selectedLevel } = params;
-  const [result, setResult] = useState<InspectionData | null>(null);
 
-  useEffect(() => {
-    if (!point || !coordinates || coordinates.lat.length === 0) {
-      setResult(null);
-      return;
-    }
-
+  const nearest = useMemo(() => {
+    if (!point || !coordinates || coordinates.lat.length === 0) return null;
     const pointIndex = findNearestPointIndex(
       coordinates.lat,
       coordinates.lon,
       point.lat,
       point.lon,
     );
-    const pointLat = coordinates.lat[pointIndex];
     const rawLon = coordinates.lon[pointIndex];
-    const pointLon = rawLon > 180 ? rawLon - 360 : rawLon < -180 ? rawLon + 360 : rawLon;
+    return {
+      pointIndex,
+      pointLat: coordinates.lat[pointIndex],
+      pointLon: rawLon > 180 ? rawLon - 360 : rawLon < -180 ? rawLon + 360 : rawLon,
+    };
+  }, [point, coordinates]);
 
-    if (frames.length <= 1) {
+  const hasSeries = frames.length > 1;
+
+  // What the time series is decoded from. The displayed field is not part of
+  // it: each animation step changes that field but not the series.
+  const request = useMemo(() => {
+    if (!hasSeries || !nearest || !coordinates || !viewer || !fileIndex) return null;
+    return { nearest, coordinates, viewer, fileIndex, frames, selectedLevel };
+  }, [hasSeries, nearest, coordinates, viewer, fileIndex, frames, selectedLevel]);
+
+  const [series, setSeries] = useState<
+    { request: typeof request; entries: TimeSeriesEntry[] } | null
+  >(null);
+
+  useEffect(() => {
+    if (!request) return;
+    const abort = new AbortController();
+    const finish = (entries: TimeSeriesEntry[]) => {
+      if (!abort.signal.aborted) setSeries({ request, entries });
+    };
+    fetchTimeSeries(
+      request.viewer,
+      request.fileIndex,
+      request.coordinates,
+      request.frames,
+      request.nearest.pointIndex,
+      request.selectedLevel,
+      abort.signal,
+    )
+      .then(finish)
+      .catch(() => finish([]));
+    return () => { abort.abort(); };
+  }, [request]);
+
+  return useMemo(() => {
+    if (!nearest) return null;
+    const { pointIndex, pointLat, pointLon } = nearest;
+    if (!hasSeries) {
       const raw = fieldData ? fieldData[pointIndex] : NaN;
       const singleValue = Number.isNaN(raw) ? null : raw;
-      setResult({ pointLat, pointLon, entries: [], singleValue, loading: false });
-      return;
+      return { pointLat, pointLon, entries: [], singleValue, loading: false };
     }
-
-    if (!viewer || !fileIndex) return;
-    setResult({ pointLat, pointLon, entries: [], singleValue: null, loading: true });
-
-    let cancelled = false;
-    fetchTimeSeries(viewer, fileIndex, coordinates, frames, pointIndex, selectedLevel)
-      .then((entries) => {
-        if (!cancelled) setResult({ pointLat, pointLon, entries, singleValue: null, loading: false });
-      })
-      .catch(() => {
-        if (!cancelled) setResult({ pointLat, pointLon, entries: [], singleValue: null, loading: false });
-      });
-    return () => { cancelled = true; };
-  }, [point, coordinates, fieldData, viewer, fileIndex, frames, selectedLevel]);
-
-  return result;
+    if (!request) return null;
+    // A series decoded for an earlier request is never shown for this one.
+    const current = series?.request === request;
+    return {
+      pointLat,
+      pointLon,
+      entries: current ? series.entries : [],
+      singleValue: null,
+      loading: !current,
+    };
+  }, [nearest, hasSeries, fieldData, request, series]);
 }

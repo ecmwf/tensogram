@@ -79,6 +79,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   several, are joined and read lazily.  Blocks that overlap or leave a gap
   raise `ValueError`.
 
+### Fixed — Tensoscope could show an outdated or wrong field
+
+- A render that finished late could replace the field on screen: an earlier
+  step or colour range came back, or the high-resolution layer reappeared after
+  it had been removed.
+- The point inspector no longer shows the previous point's values for a moment
+  after a new click, and no longer reloads the time series when only the
+  displayed field changes within one message.
+- Two different fields, or two grids, could show each other's cached picture.
+  At close zoom, so could two nearby windows.
+- A time series that is no longer wanted now stops decoding its remaining
+  steps.
+
 ### Added — structural introspection of a message in every binding
 
 A message's *structure* can now be read without decoding a payload or a byte

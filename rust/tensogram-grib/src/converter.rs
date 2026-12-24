@@ -108,7 +108,7 @@ pub fn convert_grib_file(path: &Path, options: &ConvertOptions) -> Result<Vec<Ve
 ///
 /// # Errors
 ///
-/// - [`GribError::CodesError`] — `fmemopen` failed, the buffer is not
+/// - [`GribError::EcCodes`] — `fmemopen` failed, the buffer is not
 ///   parseable GRIB, or an ecCodes call failed during message iteration.
 /// - [`GribError::NoMessages`] — the buffer contained zero valid GRIB
 ///   messages (empty buffer, junk, or unrelated format).

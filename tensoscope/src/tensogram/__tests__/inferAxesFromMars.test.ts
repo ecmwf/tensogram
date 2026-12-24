@@ -132,8 +132,6 @@ describe('inferAxesFromMarsGrid', () => {
   });
 
   it('picks the first 2-D regular_ll variable and ignores the rest', () => {
-    const lat = new Float32Array([1, 2]);
-    const lon = new Float32Array([10, 20, 30]);
     const variables = [
       makeVar([5, 2, 3], { grid: 'regular_ll' }),
       makeVar([73, 144], { grid: 'regular_ll' }),
