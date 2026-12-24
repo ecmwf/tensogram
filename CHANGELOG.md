@@ -101,6 +101,19 @@ and Inf.
 `to-netcdf` no longer fails with "buffer size mismatch" when the first variable
 it writes along the unlimited dimension has two or more dimensions.
 
+### Fixed — Tensoscope could show an outdated or wrong field
+
+- A render that finished late could replace the field on screen: an earlier
+  step or colour range came back, or the high-resolution layer reappeared after
+  it had been removed.
+- The point inspector no longer shows the previous point's values for a moment
+  after a new click, and no longer reloads the time series when only the
+  displayed field changes within one message.
+- Two different fields, or two grids, could show each other's cached picture.
+  At close zoom, so could two nearby windows.
+- A time series that is no longer wanted now stops decoding its remaining
+  steps.
+
 ### Added — structural introspection of a message in every binding
 
 A message's *structure* can now be read without decoding a payload or a byte
@@ -524,6 +537,15 @@ requests from forks run on GitHub-hosted runners and no longer publish a
 documentation preview. The prebuilt macOS C library needs macOS 14 or later.
 Mutation testing is now run by hand (`make mutants-*`). See
 `docs/src/dev/releasing.md`.
+
+### Changed — version bump
+
+`make bump-version` now updates the project's own entries in the committed
+Cargo and npm lock files, and with `RANGES=1` rewrites the dependency ranges on
+tensogram packages to `>=X.Y.0,<X.(Y+1)`. `make version-check` also checks the
+lock entries and fails on a range that does not admit the version, naming file
+and line; `release-preflight` runs the same check. The Jupyter
+`environment.yml`, still at `<0.16`, is corrected.
 
 ### Security — container image scan
 

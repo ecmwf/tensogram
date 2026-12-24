@@ -12,11 +12,12 @@
  * and as a background fallback on the flat map).
  */
 
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { getPaletteLUT } from './colormaps';
 import type { CustomStop } from './colormaps';
 import RegridWorker from './regrid.worker?worker';
 import { getNumBands } from './contourUtils';
+import { arrayIdentity } from '../../tensogram/arrayIdentity';
 
 export interface ViewBounds {
   west: number;
@@ -122,8 +123,8 @@ function computeGridParams(
 
 // ── Image cache ──────────────────────────────────────────────────────
 //
-// Stores raw RGBA + grid params, not dataUrls. The dataUrl is regenerated
-// on every render (~5 ms for 2K×1K, negligible compared to the worker
+// Stores raw RGBA + grid params, not dataUrls. The dataUrl is encoded once
+// for each image shown (~5 ms for 2K×1K, negligible compared to the worker
 // pass) so the exclude-mask can be re-applied cheaply when excludeBounds
 // changes without re-running the worker.
 
@@ -138,18 +139,21 @@ interface CacheEntry {
 const IMAGE_CACHE_SIZE = 64;
 const imageCache: CacheEntry[] = [];
 
-function dataFingerprint(data: Float32Array): string {
-  const n = data.length;
-  if (n === 0) return '0';
-  const a = data[0];
-  const b = data[n >> 2];
-  const c = data[n >> 1];
-  const d = data[n - 1];
-  return `${n}:${a}:${b}:${c}:${d}`;
+/**
+ * Rounds a window edge so that pan jitter still finds the cached picture. The
+ * step is 0.5° and, for windows under 16°, a power of two no larger than 1/32
+ * of the window: at close zoom, another window needs another picture.
+ */
+function roundEdge(edge: number, span: number): number {
+  const step = Math.min(0.5, 2 ** Math.floor(Math.log2(Math.max(span, 1e-6) / 32)));
+  return Math.round(edge / step) * step;
 }
 
+/** Names everything that changes the picture. */
 function cacheKey(
   data: Float32Array,
+  lat: Float32Array,
+  lon: Float32Array,
   colorMin: number,
   colorMax: number,
   palette: string,
@@ -167,9 +171,18 @@ function cacheKey(
   const palKey = palette
     + (paletteReversed ? ':r' : '')
     + (palette === 'custom' && customStops ? ':' + JSON.stringify(customStops) : '');
-  // Quantise bounds to 0.5° so minor pan jitter doesn't bust the cache
-  const q = (v: number) => (Math.round(v * 2) / 2).toFixed(1);
-  return `${dataFingerprint(data)}:${colorMin}:${colorMax}:${palKey}:${gridW}x${gridH}:${q(lonMin)},${q(lonMax)},${q(latMin)},${q(latMax)}:${renderMode}:${mapProjection}`;
+  const window = [
+    roundEdge(lonMin, lonMax - lonMin), roundEdge(lonMax, lonMax - lonMin),
+    roundEdge(latMin, latMax - latMin), roundEdge(latMax, latMax - latMin),
+  ].join(',');
+  return [
+    arrayIdentity(data), arrayIdentity(lat), arrayIdentity(lon),
+    colorMin, colorMax, palKey, `${gridW}x${gridH}`, window, renderMode, mapProjection,
+  ].join('|');
+}
+
+function isCached(key: string): boolean {
+  return imageCache.some((e) => e.key === key);
 }
 
 function getCached(key: string): CacheEntry | null {
@@ -351,120 +364,139 @@ function resolveBounds(
 
 // ── React hook ────────────────────────────────────────────────────────
 
-interface RawRender {
-  rgba: Uint8ClampedArray;
-  width: number;
-  height: number;
-  coords: FieldImage['coordinates'];
+/** Everything one render needs; a new object whenever the image must change. */
+interface RenderRequest {
+  key: string;
+  data: Float32Array;
+  lat: Float32Array;
+  lon: Float32Array;
+  colorMin: number;
+  colorMax: number;
+  palette: string;
+  paletteReversed: boolean;
+  customStops: CustomStop[] | undefined;
+  renderMode: 'heatmap' | 'contours';
   params: GridParams;
 }
 
+/** Colormaps the request in the worker. */
+async function renderInWorker(request: RenderRequest): Promise<CacheEntry> {
+  const {
+    key, data, lat, lon, colorMin, colorMax, palette,
+    paletteReversed, customStops, renderMode, params,
+  } = request;
+  const lut = getPaletteLUT(palette, { reversed: paletteReversed, customStops });
+  const numBands = getNumBands(palette, customStops);
+  const result = await requestRegrid(lat, lon, data, lut, colorMin, colorMax, params, renderMode, numBands);
+  return { key, rgba: result.rgba, width: result.width, height: result.height, params };
+}
+
+/** The request's RGBA, from the cache or else drawn and then cached. */
+function draw(request: RenderRequest): Promise<CacheEntry> {
+  const cached = getCached(request.key);
+  if (cached) return Promise.resolve(cached);
+  return renderInWorker(request).then((raw) => {
+    putCache(raw);
+    return raw;
+  });
+}
+
+/**
+ * The overlay covers the window the RGBA was rendered for. A cached image may
+ * come from slightly different bounds (the cache key quantises to 0.5°), so the
+ * coordinates are taken from its own grid to keep it aligned.
+ */
+function toFieldImage(raw: CacheEntry, excl: ViewBounds | null): FieldImage {
+  const { lonMin, lonMax, latMin, latMax } = raw.params;
+  const rgba = excl ? applyExcludeMask(raw.rgba, raw.params, excl) : raw.rgba;
+  return {
+    dataUrl: rgbaToDataUrl(rgba, raw.width, raw.height),
+    coordinates: [
+      [lonMin, latMax],
+      [lonMax, latMax],
+      [lonMax, latMin],
+      [lonMin, latMin],
+    ],
+    width: raw.width,
+    height: raw.height,
+  };
+}
+
 export function useFieldImage(props: FieldOverlayProps | null): { image: FieldImage | null; isRendering: boolean } {
-  const [image, setImage] = useState<FieldImage | null>(null);
-  const [isRendering, setIsRendering] = useState(false);
-  const requestIdRef = useRef(0);
-  // Stores the last unmasked render result so the exclude mask can be
-  // re-applied cheaply when the viewport bounds change without re-running
-  // the worker.
-  const rawRef = useRef<RawRender | null>(null);
+  const given: Partial<FieldOverlayProps> = props ?? {};
+  const {
+    data, lat, lon, colorMin, colorMax, palette,
+    paletteReversed = false, customStops, renderMode,
+    mapProjection = 'mercator', viewportWidth, viewportHeight,
+  } = given;
+  // Callers build the bounds objects anew on every render, so depend on the
+  // numbers in them.
+  const { west, east, south, north } = given.bounds ?? {};
+  const {
+    west: exclWest, east: exclEast, south: exclSouth, north: exclNorth,
+  } = given.excludeBounds ?? {};
 
-  const applyAndSet = useCallback((raw: RawRender, excl: ViewBounds | null | undefined) => {
-    const rgba = excl ? applyExcludeMask(raw.rgba, raw.params, excl) : raw.rgba;
-    setImage({
-      dataUrl: rgbaToDataUrl(rgba, raw.width, raw.height),
-      coordinates: raw.coords,
-      width: raw.width,
-      height: raw.height,
-    });
-  }, []);
-
-  const render = useCallback(async () => {
-    if (!props || !props.data || props.data.length === 0) {
-      setImage(null);
-      setIsRendering(false);
-      rawRef.current = null;
-      return;
+  const request = useMemo((): RenderRequest | null => {
+    if (
+      !data || data.length === 0 || !lat || !lon || !renderMode
+      || colorMin === undefined || colorMax === undefined || palette === undefined
+    ) {
+      return null;
     }
-    const {
-      data, lat, lon, colorMin, colorMax, palette,
-      paletteReversed = false, customStops, renderMode,
-      mapProjection = 'mercator', excludeBounds,
-    } = props;
-    const numBands = getNumBands(palette, customStops);
-
+    const bounds = west === undefined || east === undefined || south === undefined || north === undefined
+      ? undefined
+      : { west, east, south, north };
     const { lonMin, lonMax, latMin, latMax, vw, vh } = resolveBounds(
-      mapProjection, props.bounds, props.viewportWidth, props.viewportHeight,
+      mapProjection, bounds, viewportWidth, viewportHeight,
     );
-
     const params = computeGridParams(data.length, mapProjection, lonMin, lonMax, latMin, latMax, vw, vh);
     const key = cacheKey(
-      data, colorMin, colorMax, palette,
+      data, lat, lon, colorMin, colorMax, palette,
       params.width, params.height,
       lonMin, lonMax, latMin, latMax,
       paletteReversed, customStops, renderMode, mapProjection,
     );
-
-    const coords: FieldImage['coordinates'] = [
-      [lonMin, params.latMax],
-      [lonMax, params.latMax],
-      [lonMax, params.latMin],
-      [lonMin, params.latMin],
-    ];
-
-    const cached = getCached(key);
-    if (cached) {
-      // Use coords derived from cached.params so the overlay bounds match the
-      // RGBA that was actually rendered (the cache key quantises to 0.5°, so
-      // the rendered window may differ slightly from the current un-quantised
-      // bounds; mixing them would misalign the image).
-      const cachedCoords: FieldImage['coordinates'] = [
-        [cached.params.lonMin, cached.params.latMax],
-        [cached.params.lonMax, cached.params.latMax],
-        [cached.params.lonMax, cached.params.latMin],
-        [cached.params.lonMin, cached.params.latMin],
-      ];
-      const raw: RawRender = {
-        rgba: cached.rgba, width: cached.width, height: cached.height,
-        coords: cachedCoords, params: cached.params,
-      };
-      rawRef.current = raw;
-      setIsRendering(false);
-      applyAndSet(raw, excludeBounds);
-      return;
-    }
-
-    const reqId = ++requestIdRef.current;
-    setIsRendering(true);
-    // Do not clear image state here -- keep previous image visible while the
-    // new render runs (double-buffer: no blank frame on bounds/zoom change).
-    const lut = getPaletteLUT(palette, { reversed: paletteReversed, customStops });
-
-    const result = await requestRegrid(lat, lon, data, lut, colorMin, colorMax, params, renderMode, numBands);
-    if (reqId !== requestIdRef.current) return;
-
-    setIsRendering(false);
-    const raw: RawRender = { rgba: result.rgba, width: result.width, height: result.height, coords, params };
-    rawRef.current = raw;
-    putCache({ key, rgba: result.rgba, width: result.width, height: result.height, params });
-    applyAndSet(raw, excludeBounds);
+    return {
+      key, data, lat, lon, colorMin, colorMax, palette,
+      paletteReversed, customStops, renderMode, params,
+    };
   }, [
-    props?.data, props?.lat, props?.lon,
-    props?.colorMin, props?.colorMax, props?.palette,
-    props?.paletteReversed, props?.customStops, props?.renderMode, props?.mapProjection,
-    props?.viewportWidth, props?.viewportHeight,
-    props?.bounds?.west, props?.bounds?.east, props?.bounds?.south, props?.bounds?.north,
-    applyAndSet,
+    data, lat, lon, colorMin, colorMax, palette,
+    paletteReversed, customStops, renderMode, mapProjection,
+    viewportWidth, viewportHeight, west, east, south, north,
   ]);
 
-  useEffect(() => { render(); }, [render]);
+  // The last finished image. It stays on screen while the next one renders
+  // (double-buffer: no blank frame on bounds/zoom change).
+  const [shown, setShown] = useState<{ request: RenderRequest; image: FieldImage } | null>(null);
+  // A removed layer must not show its old image when it comes back.
+  if (!request && shown) setShown(null);
 
-  // Re-mask the last render when excludeBounds changes (e.g. user pans the
-  // viewport) without re-running the expensive worker.
-  const excl = props?.excludeBounds;
+  // The draw of the latest request, kept so that a change of the exclude
+  // bounds masks and encodes it again without another draw.
+  const drawing = useRef<{ request: RenderRequest; raw: Promise<CacheEntry> } | null>(null);
+
   useEffect(() => {
-    if (!rawRef.current) return;
-    applyAndSet(rawRef.current, excl ?? null);
-  }, [excl?.west, excl?.east, excl?.south, excl?.north, applyAndSet]);
+    if (!request) return;
+    if (drawing.current?.request !== request) {
+      drawing.current = { request, raw: draw(request) };
+    }
+    const excl = exclWest === undefined || exclEast === undefined
+      || exclSouth === undefined || exclNorth === undefined
+      ? null
+      : { west: exclWest, east: exclEast, south: exclSouth, north: exclNorth };
+    // Set once a newer run of this effect replaces this one, or none is left:
+    // a late result must not overwrite what is shown by then.
+    let superseded = false;
+    void drawing.current.raw.then((raw) => {
+      // Encoded here and not while rendering, which React may repeat.
+      if (!superseded) setShown({ request, image: toFieldImage(raw, excl) });
+    });
+    return () => { superseded = true; };
+  }, [request, exclWest, exclEast, exclSouth, exclNorth]);
+
+  const image = request && shown ? shown.image : null;
+  const isRendering = request !== null && shown?.request !== request && !isCached(request.key);
 
   return { image, isRendering };
 }
