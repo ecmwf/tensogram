@@ -247,9 +247,9 @@ def parse_array_zarr_json(zarr_meta: dict[str, Any]) -> dict[str, Any]:
     Returns a dict with keys: ``shape``, ``dtype``, ``byte_order``,
     ``encoding``, ``filter``, ``compression``, ``attrs``.
 
-    Raises ``ValueError`` for a ``transpose`` codec that changes the order of
-    the axes: the store keeps chunk bytes as they are, so the values would be
-    written in another order than that of ``shape``.
+    Raises ``ValueError`` when the ``transpose`` codecs, taken together, change
+    the order of a chunk's values: the store keeps chunk bytes as they are, so
+    the values would be written in another order than that of ``shape``.
     """
     shape = zarr_meta["shape"]
     zarr_dtype = zarr_meta["data_type"]
@@ -257,16 +257,26 @@ def parse_array_zarr_json(zarr_meta: dict[str, Any]) -> dict[str, Any]:
 
     # Try to recover byte order from codecs
     byte_order = "little"
+    axes = list(range(len(shape)))  # the axes of the chunk as the codecs leave them
     for codec in zarr_meta.get("codecs", []):
         if codec.get("name") == "bytes":
             byte_order = codec.get("configuration", {}).get("endian", "little")
         if codec.get("name") == "transpose":
             order = list(codec.get("configuration", {}).get("order", []))
-            if order != list(range(len(shape))):
-                raise ValueError(
-                    "TensogramStore cannot write an array with a transpose codec "
-                    f"(order {order}): remove it from the array's filters"
-                )
+            if sorted(order) != list(range(len(shape))):
+                raise ValueError(f"transpose order {order} does not fit shape {shape}")
+            axes = [axes[i] for i in order]
+
+    # The values keep their order in C-ordered bytes exactly when the axes longer
+    # than 1 keep theirs (an empty chunk has no values).
+    chunk_grid = zarr_meta.get("chunk_grid", {})
+    chunk_shape = chunk_grid.get("configuration", {}).get("chunk_shape", shape)
+    long_axes = [axis for axis in axes if chunk_shape[axis] != 1]
+    if 0 not in chunk_shape and long_axes != sorted(long_axes):
+        raise ValueError(
+            "TensogramStore cannot write an array whose transpose codecs reorder its values "
+            f"(combined order {axes}): remove them from the array's filters"
+        )
 
     # Work on a copy to avoid mutating the caller's dict
     attrs = dict(zarr_meta.get("attributes", {}))

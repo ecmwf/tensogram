@@ -183,21 +183,58 @@ class TestWriteMemoryOrder:
             _meta, [(_desc, stored)] = file.decode_message(0)
         np.testing.assert_array_equal(stored, data)
 
-    def test_transpose_codec_is_refused(self, output_path: str):
+    @pytest.mark.parametrize(
+        ("shape", "orders"),
+        [
+            ((3, 4), [(1, 0)]),
+            ((2, 3, 4), [(1, 0, 2), (0, 2, 1)]),
+            ((3, 1, 4), [(2, 1, 0)]),
+        ],
+    )
+    def test_transpose_that_reorders_the_values_is_refused(
+        self, output_path: str, shape: tuple, orders: list
+    ):
         """The store writes chunk bytes as they are: transposed ones would be wrong."""
-        data = np.arange(12, dtype=np.float32).reshape(3, 4)
-
-        def write() -> None:
-            with TensogramStore(output_path, mode="w") as store:
-                array = zarr.open_group(store=store, mode="w").create_array(
-                    "x",
-                    shape=data.shape,
-                    dtype=data.dtype,
-                    chunks=data.shape,
-                    compressors=None,
-                    filters=[zarr.codecs.TransposeCodec(order=(1, 0))],
-                )
-                array[:] = data
+        data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
 
         with pytest.raises(ValueError, match="transpose"):
-            write()
+            _write_transposed(output_path, data, orders)
+
+    @pytest.mark.parametrize(
+        ("shape", "orders"),
+        [
+            # two transposes that cancel each other
+            ((3, 4), [(1, 0), (1, 0)]),
+            ((2, 3, 4), [(1, 2, 0), (2, 0, 1)]),
+            # only axes of length 1 move
+            ((1, 3, 4), [(1, 0, 2)]),
+            ((3, 1, 4), [(0, 2, 1)]),
+            ((1, 5), [(1, 0)]),
+            ((1, 2, 3), [(1, 0, 2), (0, 2, 1)]),
+        ],
+    )
+    def test_transpose_that_keeps_the_values_in_order_is_written(
+        self, output_path: str, shape: tuple, orders: list
+    ):
+        data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+
+        _write_transposed(output_path, data, orders)
+
+        with tensogram.TensogramFile.open(output_path) as file:
+            _meta, [(_desc, stored)] = file.decode_message(0)
+        np.testing.assert_array_equal(stored, data)
+
+
+def _write_transposed(path: str, data: np.ndarray, orders: list) -> None:
+    """Write ``data`` through a store, with a transpose codec for each of ``orders``."""
+    with TensogramStore(path, mode="w") as store:
+        array = zarr.open_group(store=store, mode="w").create_array(
+            "x",
+            shape=data.shape,
+            dtype=data.dtype,
+            chunks=data.shape,
+            compressors=None,
+            filters=[zarr.codecs.TransposeCodec(order=order) for order in orders],
+            attributes={"name": "x"},
+        )
+        array[:] = data

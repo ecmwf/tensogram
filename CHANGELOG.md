@@ -45,10 +45,17 @@ Now every array is stored in the order of its shape. What else changes:
 - `encode_pre_encoded` and `write_object_pre_encoded` accept, of the NumPy
   arrays, only one-dimensional `uint8` ones. Other 1-D integer arrays were taken
   as one byte per element.
-- `tensogram-zarr`: writing an array with a `transpose` codec that reorders the
-  axes raises a `ValueError`. The store wrote the transposed values under the
-  untransposed shape. To repair such a file, with `order` the codec's order:
-  `x.ravel().reshape([x.shape[i] for i in order]).transpose(np.argsort(order))`.
+- `tensogram-zarr`: writing an array whose `transpose` codecs together change
+  the order of its values raises a `ValueError`. The store wrote the transposed
+  values under the untransposed shape. To repair such a file, combine the orders
+  of the codecs, first to last, into one:
+
+  ```python
+  order = list(range(x.ndim))
+  for codec_order in orders:  # one for each transpose codec, as in `filters`
+      order = [order[i] for i in codec_order]
+  fixed = x.ravel().reshape([x.shape[i] for i in order]).transpose(np.argsort(order))
+  ```
 
 ### Fixed — building with Rust 1.100 and later
 

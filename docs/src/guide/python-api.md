@@ -48,9 +48,9 @@ msg = tensogram.encode(
 
 An array is stored in the order of its shape (C order) whatever its memory
 layout, so `a.T`, `np.asfortranarray(a)`, `a[:, ::2]` or `a[::-1]` need no
-`np.ascontiguousarray` first; only an array that is not C-contiguous is copied.
-It must be in native byte order. The same holds for `append` and the streaming
-encoders.
+`np.ascontiguousarray` first; only an array that is not already C-contiguous
+and aligned is copied. It must be in native byte order. The same holds for
+`append` and the streaming encoders.
 
 ### Descriptor keys
 
