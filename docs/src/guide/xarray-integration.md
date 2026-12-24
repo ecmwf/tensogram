@@ -399,8 +399,9 @@ For the objects of one variable:
    but a combination is missing, `ValueError` is raised.
 
 A dimension made this way, and a label on it, never takes a name that is
-already in use: a variable's, any variable's own (inner) dimension, or a
-coordinate's dimension.  It gets the variable's name as a suffix (`point_t`).
+already in use: a variable's, any variable's own (inner) dimension, a
+coordinate's dimension, or another dimension of the same variable.  It gets
+the variable's name as a suffix (`point_t`).
 
 Stacked objects must name their own dimensions alike: each object's
 `dim_names`, else its message's, else nothing (which agrees with any name).
@@ -431,7 +432,9 @@ A writer that bounds its message size can split an array into blocks, in
 one message or several.  Each block carries `base[i]["chunk_offset"]`, the
 index of its first element on every axis.  `open_datasets()` joins blocks
 with the same hinted dimension names and otherwise equal metadata (storage
-parameters aside) into one array, read lazily block by block.
+parameters aside) into one array, read lazily block by block.  A
+`{size: name}` hint of any block that names the joined size names the array;
+two such names raise `ValueError`.
 Blocks that overlap or leave a gap raise `ValueError`; a missing last block
 cannot be detected, as the size is taken from the blocks.  Coordinates may
 be repeated in every message: a copy is read once, other values or other

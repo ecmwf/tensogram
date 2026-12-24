@@ -50,7 +50,6 @@ from tensogram_xarray.mapping import (
     coord_dims,
     describe_objects,
     dim_sizes,
-    hinted_dim_names,
     parse_per_object_dim_names,
     resolve_dims_for_axes,
     resolve_variable_name,
@@ -154,6 +153,7 @@ def open_datasets(
             arr.per_object_meta,
             arr.common_meta.get(EXTRA_DIM_NAMES_KEY),
             shapes[first.msg_index],
+            names=arr.hinted_dims,
         )
         if name in coord_vars:
             existing = coord_vars[name]
@@ -550,9 +550,13 @@ def _build_dataset_from_group(
             )
             continue
 
-        renames = {}
+        renames: dict[str, str] = {}
+        keys = {name for name, _ in plan.dims}
         for name, values in plan.dims:
-            renames[name] = _free_dim_name(name, var_name, values, coords, reserved)
+            # A name given to another axis of this variable is taken, whatever
+            # its labels; so is another axis's own key, which keeps it.
+            taken = reserved | set(renames.values()) | (keys - {name})
+            renames[name] = _free_dim_name(name, var_name, values, coords, taken)
             coords[renames[name]] = xr.Variable((renames[name],), _coord_array(values))
         outer_shape = tuple(len(values) for _, values in plan.dims)
         slots: list[Any] = [None] * math.prod(outer_shape)
@@ -565,7 +569,9 @@ def _build_dataset_from_group(
         )
         for key, (dims, vals) in plan.coords.items():
             on = tuple(renames[d] for d in dims)
-            cname = _free_coord_name(key, var_name, on, vals, coords, reserved)
+            # Nor may a label take the name that one of these axes was given.
+            given = {new for old, new in renames.items() if new != old}
+            cname = _free_coord_name(key, var_name, on, vals, coords, reserved | given)
             coords[cname] = xr.Variable(on, vals)
 
     return xr.Dataset(data_vars, coords=coords, attrs=constant)
@@ -657,12 +663,9 @@ def _resolve_inner_dims(
     by_hint: dict[tuple[str | None, ...], list[_Array]] = defaultdict(list)
     sources: set[str] = set()
     for arr in arrays:
-        obj = arr.first
-        hints = hinted_dim_names(
-            inner_shape, obj.per_object_meta, obj.common_meta.get(EXTRA_DIM_NAMES_KEY)
-        )
+        hints = arr.hinted_dims
         if any(hints):
-            own = parse_per_object_dim_names(len(inner_shape), obj.per_object_meta)
+            own = parse_per_object_dim_names(len(inner_shape), arr.per_object_meta)
             sources.add("per-object" if own is not None else "_extra_")
         bound = tuple(
             None if hint is None else bind_hint(hint, size, coord_dim_sizes, axes)
@@ -708,7 +711,7 @@ def _resolve_inner_dims(
         per_object_meta=None,
         extra_dim_names_hint=None,
         coord_axes=axes,
-        hints=agreed,
+        bound_hints=agreed,
     )
     if user_dim_names is None:
         for axis in disagreeing:

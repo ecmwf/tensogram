@@ -194,7 +194,7 @@ def resolve_dims_for_axes(
     per_object_meta: Mapping[str, Any] | None,
     extra_dim_names_hint: Any,
     coord_axes: Mapping[str, str] | None = None,
-    hints: Sequence[str | None] | None = None,
+    bound_hints: Sequence[str | None] | None = None,
 ) -> list[tuple[str, bool]]:
     """Return ``(name, is_generic_fallback)`` per axis using the full priority chain.
 
@@ -210,8 +210,10 @@ def resolve_dims_for_axes(
        so the caller can disambiguate on collision.
 
     A hint may name a coordinate instead of its dimension (see
-    :func:`bind_hint`).  *hints*, one per axis, replaces steps 2 and 3 when
-    the caller has settled them over several objects.
+    :func:`bind_hint`).  *bound_hints*, one per axis, replaces steps 2 and 3
+    when the caller has settled them over several objects: it names
+    dimensions already, and is not bound again (a dimension may itself be an
+    alias of another coordinate).
 
     Only axes from step 5 are flagged generic; all earlier sources count as
     user-visible hints and are never auto-renamed.  A hinted-name collision
@@ -222,18 +224,20 @@ def resolve_dims_for_axes(
     if user_dim_names is not None:
         return [(name, False) for name in resolve_dim_names(ndim, user_dim_names)]
 
-    coord_axes = coord_axes or {}
-    if hints is None:
-        hints = hinted_dim_names(shape, per_object_meta, extra_dim_names_hint)
+    if bound_hints is None:
+        bound_hints = [
+            None if hint is None else bind_hint(hint, size, coord_dim_sizes, coord_axes or {})
+            for hint, size in zip(
+                hinted_dim_names(shape, per_object_meta, extra_dim_names_hint), shape
+            )
+        ]
 
     dims: list[tuple[str, bool]] = []
     used: set[str] = set()
-    for axis, (axis_size, hint) in enumerate(zip(shape, hints)):
+    for axis, (axis_size, hint) in enumerate(zip(shape, bound_hints)):
         name: str | None = None
-        if hint is not None:
-            candidate = bind_hint(hint, axis_size, coord_dim_sizes, coord_axes)
-            if candidate not in used:
-                name = candidate
+        if hint is not None and hint not in used:
+            name = hint
         if name is None:
             name = next(
                 (c for c, size in coord_dim_sizes.items() if size == axis_size and c not in used),
@@ -253,6 +257,7 @@ def coord_dims(
     obj_meta: Mapping[str, Any] | None,
     extra_dim_names_hint: Any,
     shapes: Sequence[tuple[int, ...]],
+    names: tuple[str | None, ...] | None = None,
 ) -> tuple[str, ...]:
     """Dimensions of a coordinate object.
 
@@ -262,10 +267,12 @@ def coord_dims(
     ``_extra_["dim_names"]`` applies; its list form names axes by position,
     so only when all the objects of that rank in the coordinate's message
     (*shapes* holds every object's) have one shape.  Else a 1-d coordinate
-    is its own dimension, named after it.
+    is its own dimension, named after it.  *names*, one per axis, are the
+    hinted names when the caller has them from all blocks of the coordinate.
     """
     ndim = len(shape)
-    names = hinted_dim_names(shape, obj_meta, extra_dim_names_hint)
+    if names is None:
+        names = hinted_dim_names(shape, obj_meta, extra_dim_names_hint)
     by_position = parse_per_object_dim_names(ndim, obj_meta) is None and isinstance(
         extra_dim_names_hint, list
     )

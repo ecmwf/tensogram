@@ -682,6 +682,56 @@ class TestStackedObjectsAgreeOnDims:
         assert ds["t"].dims == ("dim_0",)
 
 
+def test_two_outer_dims_of_one_variable_never_share_a_name(tmp_path: Path):
+    """``step`` is another variable's axis; its suffix ``step_t`` is a key of ``t`` too."""
+    msgs = [
+        _message([({"name": "t", "step": i, "step_t": j}, np.full(3, 10.0 * i + j))])
+        for i in (0, 1)
+        for j in (0, 1)
+    ]
+    msgs.append(_message([({"name": "u", "dim_names": ["step"]}, np.zeros(3))]))
+    ds = _merged(_write(tmp_path / "f.tgm", *msgs))
+    assert ds["t"].dims == ("step_t_t", "step_t", "dim_0")
+    assert float(ds["t"].sel(step_t_t=1, step_t=0)[0]) == 10.0
+    assert ds["u"].dims == ("step",)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ({}, {"dim_names": {"6": "station"}}),  # names the joined size, later block only
+        ({"dim_names": {"3": "station"}}, {"dim_names": {"3": "station"}}),  # the blocks' size
+    ],
+)
+def test_the_hints_of_every_block_name_the_joined_array(tmp_path: Path, first, second):
+    blocks = [
+        _message([({"name": "v", "step": 0, "chunk_offset": [start]}, np.ones(3))], extra=extra)
+        for start, extra in ((0, first), (3, second))
+    ]
+    alone = _one(_write(tmp_path / "alone.tgm", *blocks))
+    assert alone["v"].dims == ("station",)
+
+    other = _message([({"name": "v", "step": 6, "dim_names": ["point"]}, np.ones(6))])
+    with pytest.raises(ValueError, match="dimensions differently"):
+        open_datasets(_write(tmp_path / "f.tgm", *blocks, other))
+
+
+def test_a_hint_is_bound_to_a_coordinate_once(tmp_path: Path):
+    """``latitude`` lies along ``lon``, itself an alias of the ``longitude`` coordinate."""
+    msgs = [
+        _message(
+            [
+                ({"name": "latitude", "dim_names": ["lon"]}, np.arange(3.0)),
+                ({"name": "longitude", "dim_names": ["point"]}, np.arange(3.0)),
+                ({"name": "f", "step": step, "dim_names": ["latitude"]}, np.full(3, float(step))),
+            ]
+        )
+        for step in (0, 6)
+    ]
+    ds = _one(_write(tmp_path / "f.tgm", *msgs))
+    assert ds["f"].dims == ("step", "lon")
+
+
 def test_a_size_to_name_hint_is_not_metadata(tmp_path: Path):
     """``{size: name}`` is a map, and must not be flattened into ``dim_names.3``."""
     msgs = [

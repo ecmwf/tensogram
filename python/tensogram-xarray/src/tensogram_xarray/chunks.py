@@ -101,6 +101,34 @@ class _Array:
     def identity_meta(self) -> dict[str, Any]:
         return self.first.identity_meta
 
+    @cached_property
+    def hinted_dims(self) -> tuple[str | None, ...]:
+        """Per axis of the whole array, the name the hints of its blocks give it.
+
+        A hint may name the joined size (a ``{size: name}`` map of any one
+        block's message), or the size of the blocks, which is the same in all
+        of them.  The former wins; blocks that name an axis of the joined
+        array differently are a ``ValueError``.
+        """
+        whole = [
+            hinted_dim_names(self.shape, o.per_object_meta, o.common_meta.get(EXTRA_DIM_NAMES_KEY))
+            for _, o in self.parts
+        ]
+        found = [set(names) - {None} for names in zip(*whole)]
+        for names in found:
+            if len(names) > 1:
+                msg = (
+                    f"blocks of {self.per_object_meta.get('name', '')!r} name their "
+                    f"dimensions differently ({sorted(names)}; first at "
+                    f"msg_index={self.first.msg_index}, obj_index={self.obj_index})"
+                )
+                raise ValueError(msg)
+        named = {name for names in found for name in names}
+        return tuple(
+            next(iter(names)) if names else (None if block in named else block)
+            for names, block in zip(found, _dim_hint(self.first))
+        )
+
 
 def _chunk_offset(obj: ObjectInfo) -> tuple[int, ...] | None:
     """The object's valid ``chunk_offset`` hint, or ``None``."""
@@ -129,29 +157,6 @@ def _dim_hint(obj: ObjectInfo) -> tuple[str | None, ...]:
     return hinted_dim_names(
         obj.shape, obj.per_object_meta, obj.common_meta.get(EXTRA_DIM_NAMES_KEY)
     )
-
-
-def _check_whole_axis_names(
-    parts: Sequence[tuple[tuple[int, ...], ObjectInfo]], shape: tuple[int, ...]
-) -> None:
-    """Refuse blocks whose hints name an axis of the joined array differently.
-
-    A ``{size: name}`` message hint for the joined size does not show on the
-    blocks' own shapes, so it can only be compared here.
-    """
-    hints = [
-        hinted_dim_names(shape, o.per_object_meta, o.common_meta.get(EXTRA_DIM_NAMES_KEY))
-        for _, o in parts
-    ]
-    for names in zip(*hints):
-        if len(set(names) - {None}) > 1:
-            first = parts[0][1]
-            msg = (
-                f"blocks of {first.per_object_meta.get('name', '')!r} name their dimensions "
-                f"differently ({sorted(set(names) - {None})}; first at "
-                f"msg_index={first.msg_index}, obj_index={first.obj_index})"
-            )
-            raise ValueError(msg)
 
 
 def _join_chunks(
@@ -212,8 +217,9 @@ def _join_chunks(
             max(off[d] + obj.shape[d] for off, obj in parts) for d in range(len(parts[0][1].shape))
         )
         if _tiles(parts, shape):
-            _check_whole_axis_names(parts, shape)
-            result.append(_Array(parts, shape))
+            joined = _Array(parts, shape)
+            _ = joined.hinted_dims  # blocks that name an axis differently raise now
+            result.append(joined)
         else:
             first = parts[0][1]
             name = first.per_object_meta.get("name", "")
