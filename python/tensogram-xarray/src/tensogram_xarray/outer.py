@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from tensogram_xarray.mapping import describe_objects
 from tensogram_xarray.scanner import ObjectInfo
 
 logger = logging.getLogger(__name__)
@@ -149,8 +150,8 @@ def _no_hypercube(
 
     If every combination of the varying keys' values can hold one array but
     some are missing (and others repeated), raise; otherwise warn and keep
-    only the first array.  *dropped* holds the (first) object of each of the
-    other arrays, for the warning to name them.
+    only the first array.  *dropped* holds every object of the other arrays,
+    for the warning to name them.
     """
     n = len(flats)
     keys = sorted({k for f in flats for k in f})
@@ -169,21 +170,19 @@ def _no_hypercube(
             f"{file_path}: no object for {named}"
         )
         raise ValueError(msg)
-    left_out = ", ".join(f"message {o.msg_index} object {o.obj_index}" for o in dropped[:10])
-    if len(dropped) > 10:
-        left_out += f" and {len(dropped) - 10} more"
     reason = (
         f"objects cannot form a hypercube over {varying}"
         if varying
         else "duplicate objects with no distinguishing metadata"
     )
     logger.warning(
-        "variable %r: %d %s, using only the first (dropping %d: %s) in %s",
+        "variable %r: %d %s, using only the first (dropping %d: %s) in %s; "
+        "open one message with message_index=, or read an object with tensogram.decode_object()",
         var_name,
         n,
         reason,
         n - 1,
-        left_out,
+        describe_objects((o.msg_index, o.obj_index) for o in dropped),
         file_path,
     )
 

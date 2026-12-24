@@ -1387,8 +1387,8 @@ class TestMetaDimNames:
         ds = xr.open_dataset(path, engine="tensogram")
         assert ds["field"].dims == ("dim_0", "dim_1")
 
-    def test_coord_takes_priority_over_dict_hint(self, tmp_path):
-        """Coord-based matching (step 2) takes priority over dict hints."""
+    def test_dict_hint_takes_priority_over_coord_size(self, tmp_path):
+        """A dict hint names the axis; a coord of that size does not override it."""
         lat = np.linspace(-90, 90, 5, dtype=np.float64)
         data = np.ones((5, 8), dtype=np.float32)
         meta = {
@@ -1410,11 +1410,9 @@ class TestMetaDimNames:
             )
 
         ds = xr.open_dataset(path, engine="tensogram")
-        dims = ds["field"].dims
-        # Axis 0 (size 5): coord "latitude" wins over hint "rows"
-        assert dims[0] == "latitude"
-        # Axis 1 (size 8): no coord match, dict hint "cols" used
-        assert dims[1] == "cols"
+        assert ds["field"].dims == ("rows", "cols")
+        # The dict names axes by size, so it places the coordinate too.
+        assert ds["latitude"].dims == ("rows",)
 
     def test_explicit_dim_names_override_meta(self, tmp_path):
         """User-supplied dim_names (step 1) override everything."""
@@ -1569,8 +1567,9 @@ class TestUnhashableMetadataConstant:
 
 class TestMergePathDimResolution:
     """``open_datasets()`` / ``merge_objects=True`` honours the same priority
-    chain as ``open_dataset()``:  user kwarg > coord match > per-object
-    ``base[i]["dim_names"]`` > ``_extra_["dim_names"]`` > generic fallback.
+    chain as ``open_dataset()``:  user kwarg > per-object
+    ``base[i]["dim_names"]`` > ``_extra_["dim_names"]`` > coord match >
+    generic fallback.
 
     Closes a pre-existing divergence where ``merge.py`` silently ignored
     ``_extra_["dim_names"]`` list and dict hints.
@@ -1620,7 +1619,7 @@ class TestMergePathDimResolution:
         assert datasets[0]["field"].dims == ("row", "col")
 
     def test_coord_match_outranks_extra_list(self, tmp_path):
-        """Coord size-match beats ``_extra_`` list format on matching axes."""
+        """The ``_extra_`` list names the axes, whatever coords have their sizes."""
         path = str(tmp_path / "coord_vs_extra_list.tgm")
         lat = np.linspace(-90, 90, 5, dtype=np.float64)
         data = np.ones((5, 8), dtype=np.float32)
@@ -1640,8 +1639,8 @@ class TestMergePathDimResolution:
 
         datasets = open_datasets(path)
         ds = datasets[0]
-        assert ds["field"].dims[0] == "latitude"
-        assert ds["field"].dims[1] == "cols"
+        assert ds["field"].dims == ("rows", "cols")
+        assert ds["latitude"].dims == ("latitude",)
 
     def test_dim_names_not_a_hypercube_outer_dim(self, tmp_path):
         """Varying ``dim_names`` across messages must not become an outer dim.

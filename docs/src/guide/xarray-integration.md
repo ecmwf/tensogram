@@ -178,6 +178,34 @@ The following names are recognized (case-insensitive):
 | `frequency` | `frequency` |
 | `step` | `step` |
 
+The name alone decides.  It is the object's `base[i]` entry `name`, else
+`param`, else `mars.param`.  An object with a name from the table is a
+coordinate whatever its shape, units or meaning: a surface `pressure` field,
+or a field called `level`, `step`, `height` or `depth`, is a coordinate, not
+a data variable.  `variable_key` does not change that; to keep such a field
+as data, give it a name that is not in the table.
+
+A coordinate lies along these dimensions:
+
+- its own `dim_names` hint, if it has one;
+- else the message's `_extra_["dim_names"]` — the list form only when all
+  objects of that rank have one shape, since it names axes by position;
+- else, for one dimension, a dimension of its own name (`latitude`).
+
+A coordinate of several dimensions (the 2-D latitude of a curvilinear grid,
+or a 2-D field named `pressure`) needs a name for every axis from those
+hints.  Without them, opening raises `ValueError`.
+
+### Two objects of one name
+
+A Dataset holds one variable per name.  Copies of a coordinate with the same
+dimensions and values are one coordinate.  Otherwise, when one message has
+several data objects of a name, or several different coordinates of a name,
+the first is used and a warning names the others (`message 0, objects 1-2`).
+Read those with `tensogram.decode_object()`, or tell data objects apart with
+`variable_key`.  Coordinates that differ between messages make
+`open_datasets()` raise `ValueError`.
+
 If no matching coordinate objects are found and no `dim_names` are provided,
 dimensions fall back to `dim_0`, `dim_1`, ... per variable.  When two
 variables of different shapes would claim the same generic name, the
@@ -218,13 +246,18 @@ Dimension names are resolved per data variable using this chain
 (highest priority first):
 
 1. `dim_names=[...]` kwarg passed to `xr.open_dataset`.
-2. Coord size-match — an existing coordinate variable whose size
-   equals the axis size.
-3. Per-object `base[i]["dim_names"]` — validated axis-ordered list.
-4. Message-level `_extra_["dim_names"]` — list (axis-ordered) or
+2. Per-object `base[i]["dim_names"]` — validated axis-ordered list.
+3. Message-level `_extra_["dim_names"]` — list (axis-ordered) or
    `{size: name}` dict.
+4. Coord size-match — an existing coordinate variable whose size
+   equals the axis size.
 5. Generic `dim_{axis}` fallback — eligible for per-object
    disambiguation on collision.
+
+A hint always wins over a coordinate that merely has the size of the axis.
+A hint may also name a 1-d coordinate (`lat`, say, for a `latitude` that
+lies along `point`); the axis then takes that coordinate's dimension.  To
+attach a coordinate to a hinted dimension, give it the same `dim_names`.
 
 The same chain applies in the merge path (`open_datasets` and
 `xr.open_dataset(..., merge_objects=True)`) to keep behaviour
@@ -392,12 +425,12 @@ coordinates along `point`.
 A writer that bounds its message size can split an array into blocks, in
 one message or several.  Each block carries `base[i]["chunk_offset"]`, the
 index of its first element on every axis.  `open_datasets()` joins blocks
-with otherwise equal metadata (storage parameters aside) into one array,
-read lazily block by block.
+with the same hinted dimension names and otherwise equal metadata (storage
+parameters aside) into one array, read lazily block by block.
 Blocks that overlap or leave a gap raise `ValueError`; a missing last block
 cannot be detected, as the size is taken from the blocks.  Coordinates may
-be repeated in every message: a copy is read once, other values raise
-`ValueError`.
+be repeated in every message: a copy is read once, other values or other
+dimension names raise `ValueError`.
 
 ```python
 for start in range(0, n, block):

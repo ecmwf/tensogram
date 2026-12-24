@@ -879,8 +879,8 @@ class TestPerObjectDimNames:
         ds = xr.open_dataset(path, engine="tensogram", dim_names=["user_x", "user_y"])
         assert ds["field"].dims == ("user_x", "user_y")
 
-    def test_coord_match_overrides_per_object_hint(self, tmp_path: Path):
-        """Detected coord wins over per-object hint on the matching axis."""
+    def test_per_object_hint_wins_over_coord_of_the_same_size(self, tmp_path: Path):
+        """A coord that only has the size of an axis does not rename it."""
         path = str(tmp_path / "po_vs_coord.tgm")
         lat = np.linspace(-90, 90, 5, dtype=np.float64)
         data = np.ones((5, 7), dtype=np.float32)
@@ -901,7 +901,8 @@ class TestPerObjectDimNames:
             )
 
         ds = xr.open_dataset(path, engine="tensogram")
-        assert ds["field"].dims == ("latitude", "col")
+        assert ds["field"].dims == ("row", "col")
+        assert ds["latitude"].dims == ("latitude",)
 
     def test_hint_picks_among_coords_of_the_same_size(self, tmp_path: Path):
         """Two coords of one size (3 steps of 3 points): each axis takes the one its hint names."""

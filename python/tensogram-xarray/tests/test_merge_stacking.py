@@ -321,7 +321,7 @@ class TestWhatIsNotShownIsNamed:
         msgs = [_message([({"name": "v"}, np.full(2, float(i)))]) for i in range(3)]
         with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
             _one(_write(tmp_path / "f.tgm", *msgs))
-        assert "message 1 object 0, message 2 object 0" in caplog.text
+        assert "messages 1-2, object 0" in caplog.text
         assert "f.tgm" in caplog.text
 
     def test_the_error_names_a_missing_combination(self, tmp_path: Path):
@@ -427,6 +427,197 @@ class TestHandles:
         path = _write(tmp_path / "f.tgm", msg, bytes(damaged))
         with pytest.raises(tensogram.HashMismatchError):
             open_datasets(path, verify_hash=True)
+
+
+def _single(path: str, **kwargs) -> xr.Dataset:
+    return xr.open_dataset(path, engine="tensogram", **kwargs)
+
+
+def _merged(path: str) -> xr.Dataset:
+    return _single(path, merge_objects=True)
+
+
+class TestHintsWinOverSizes:
+    """A coordinate of the same size does not rename a hinted axis."""
+
+    VALUES = np.arange(3.0)
+    LATITUDE = ({"name": "latitude", "dim_names": ["point"]}, VALUES + 40)
+
+    @pytest.mark.parametrize("open_", [_single, _merged])
+    @pytest.mark.parametrize(
+        ("own", "extra"),
+        [
+            ({"dim_names": ["station"]}, {}),
+            ({}, {"dim_names": ["station"]}),
+            ({}, {"dim_names": {"3": "station"}}),
+        ],
+    )
+    def test_the_hinted_name_is_used(self, tmp_path: Path, open_, own, extra):
+        msg = _message([self.LATITUDE, ({"name": "f", **own}, self.VALUES)], extra=extra)
+        ds = open_(_write(tmp_path / "f.tgm", msg))
+        assert ds["f"].dims == ("station",)
+        assert ds["latitude"].dims == ("point",)
+
+    def test_a_hint_naming_a_coordinate_by_an_alias_shares_its_dim(self, tmp_path: Path):
+        msg = _message(
+            [
+                ({"name": "latitude"}, self.VALUES),
+                ({"name": "f", "dim_names": ["lat"]}, self.VALUES),
+            ]
+        )
+        ds = _single(_write(tmp_path / "f.tgm", msg))
+        assert ds["f"].dims == ("latitude",)
+
+    @pytest.mark.parametrize("open_", [_single, _merged])
+    def test_a_message_hint_names_coordinates_too(self, tmp_path: Path, open_):
+        msg = _message(
+            [({"name": "latitude"}, self.VALUES + 40), ({"name": "f"}, self.VALUES)],
+            extra={"dim_names": ["values"]},
+        )
+        ds = open_(_write(tmp_path / "f.tgm", msg))
+        assert ds["f"].dims == ds["latitude"].dims == ("values",)
+
+    @pytest.mark.parametrize("open_", [_single, _merged])
+    def test_one_message_name_for_several_sizes_does_not_clash(self, tmp_path: Path, open_):
+        """The list names the axis of every 1-d object, but they differ in size."""
+        msg = _message(
+            [
+                ({"name": "latitude"}, self.VALUES),
+                ({"name": "level"}, np.arange(5.0)),
+                ({"name": "f"}, self.VALUES),
+            ],
+            extra={"dim_names": ["values"]},
+        )
+        ds = open_(_write(tmp_path / "f.tgm", msg))
+        assert ds["f"].dims == ("values",)
+        assert ds["latitude"].dims == ("latitude",)
+        assert ds["level"].dims == ("level",)
+
+    def test_blocks_on_other_dims_are_not_joined(self, tmp_path: Path):
+        msgs = [
+            _message([({"name": "f", "chunk_offset": [start], "dim_names": [dim]}, self.VALUES)])
+            for start, dim in ((0, "station"), (3, "point"))
+        ]
+        with pytest.raises(ValueError, match=r"dim_names \('point',\).*do not tile"):
+            open_datasets(_write(tmp_path / "f.tgm", *msgs))
+
+    def test_blocks_agreeing_through_the_message_hint_are_joined(self, tmp_path: Path):
+        msgs = [
+            _message([({"name": "f", "chunk_offset": [0], "dim_names": ["p"]}, np.ones(3))]),
+            _message(
+                [({"name": "f", "chunk_offset": [3]}, np.ones(2))], extra={"dim_names": ["p"]}
+            ),
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["f"].shape == (5,)
+
+    def test_repeated_coordinates_on_other_dims_raise(self, tmp_path: Path):
+        msgs = [
+            _message(
+                [
+                    ({"name": "latitude", "dim_names": [dim]}, self.VALUES),
+                    ({"name": "f", "dim_names": [dim]}, self.VALUES + step),
+                ],
+                extra={"step": step},
+            )
+            for step, dim in ((0, "point"), (1, "station"))
+        ]
+        with pytest.raises(ValueError, match=r"'latitude' lies along \('station',\)"):
+            open_datasets(_write(tmp_path / "f.tgm", *msgs))
+
+
+class TestOneNameTwiceInAMessage:
+    """The first object is shown; the others are named, not silently replaced."""
+
+    @pytest.mark.parametrize("kwargs", [{}, {"message_index": 0}])
+    def test_variables(self, tmp_path: Path, caplog, kwargs):
+        msg = _message([({"name": "t"}, np.full(3, float(i))) for i in range(3)])
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            ds = _single(_write(tmp_path / "f.tgm", msg), **kwargs)
+        np.testing.assert_array_equal(ds["t"].values, [0, 0, 0])
+        assert "message 0, objects 1-2" in caplog.text
+        assert "decode_object" in caplog.text
+        assert "variable_key" in caplog.text
+
+    def test_variable_key_tells_them_apart(self, tmp_path: Path, caplog):
+        msg = _message([({"name": "t", "id": f"t{i}"}, np.full(3, float(i))) for i in range(2)])
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            ds = _single(_write(tmp_path / "f.tgm", msg), variable_key="id")
+        assert sorted(ds.data_vars) == ["t0", "t1"]
+        assert not caplog.records
+
+    def test_coordinates_with_other_values(self, tmp_path: Path, caplog):
+        msg = _message(
+            [
+                ({"name": "latitude"}, np.arange(3.0)),
+                ({"name": "lat"}, np.arange(3.0) + 1),
+                ({"name": "t"}, np.ones(3)),
+            ]
+        )
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            ds = _single(_write(tmp_path / "f.tgm", msg))
+        np.testing.assert_array_equal(ds["latitude"].values, [0, 1, 2])
+        assert "coordinate 'latitude'" in caplog.text
+        assert "message 0, object 1" in caplog.text
+
+    def test_identical_copies_of_a_coordinate_are_one(self, tmp_path: Path, caplog):
+        lat = ({"name": "latitude"}, np.arange(3.0))
+        msg = _message([lat, lat, ({"name": "t"}, np.ones(3))])
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            ds = _single(_write(tmp_path / "f.tgm", msg))
+        assert list(ds.coords) == ["latitude"]
+        assert not caplog.records
+
+    def test_dropped_variables_are_not_reported(self, tmp_path: Path, caplog):
+        msg = _message([({"name": "t"}, np.ones(3)), ({"name": "t"}, np.zeros(3))])
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            ds = _single(_write(tmp_path / "f.tgm", msg), drop_variables=["t"])
+        assert not ds.data_vars
+        assert not caplog.records
+
+
+class TestEveryOmittedObjectIsNamed:
+    def test_more_than_ten_objects_over_several_messages(self, tmp_path: Path, caplog):
+        msgs = [_message([({"name": "t"}, np.ones(2)) for _ in range(20)]) for _ in range(3)]
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            _one(_write(tmp_path / "f.tgm", *msgs))
+        assert "message 0, objects 1-19; messages 1-2, objects 0-19" in caplog.text
+
+    def test_every_block_of_an_omitted_array(self, tmp_path: Path, caplog):
+        """Two arrays that only their dimensions tell apart, each in two blocks."""
+        msgs = [
+            _message(
+                [
+                    ({"name": "t", "chunk_offset": [start], "dim_names": [dim]}, np.ones(2))
+                    for start in (0, 2)
+                ]
+            )
+            for dim in ("p", "q")
+        ]
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            _one(_write(tmp_path / "f.tgm", *msgs))
+        assert "message 1, objects 0-1" in caplog.text
+
+
+class TestCoordinateNames:
+    """An object named ``pressure``, ``level``, … is a coordinate, whatever its shape."""
+
+    def test_several_dimensions_need_names(self, tmp_path: Path):
+        msg = _message([({"name": "pressure"}, np.ones((2, 3))), ({"name": "t"}, np.ones((2, 3)))])
+        with pytest.raises(ValueError, match=r"'pressure' is taken as a coordinate.*dim_names"):
+            _single(_write(tmp_path / "f.tgm", msg))
+
+    def test_several_named_dimensions(self, tmp_path: Path):
+        hint = {"dim_names": ["y", "x"]}
+        msg = _message(
+            [
+                ({"name": "pressure", **hint}, np.ones((2, 3))),
+                ({"name": "t", **hint}, np.ones((2, 3))),
+            ]
+        )
+        ds = _single(_write(tmp_path / "f.tgm", msg))
+        assert list(ds.coords) == ["pressure"]
+        assert ds["pressure"].dims == ("y", "x")
 
 
 class TestFeatureExtractionLayout:

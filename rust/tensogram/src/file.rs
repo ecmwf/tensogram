@@ -19,8 +19,8 @@ use crate::metadata;
 use crate::types::{DataObjectDescriptor, DecodedObject, GlobalMetadata, IndexFrame};
 use crate::wire::{
     self, DATA_OBJECT_FOOTER_SIZE, DataObjectFlags, FRAME_COMMON_FOOTER_SIZE, FRAME_END,
-    FRAME_HEADER_SIZE, FRAME_MAGIC, FrameHeader, FrameType, MessageFlags, POSTAMBLE_SIZE,
-    PREAMBLE_SIZE, Postamble, Preamble,
+    FRAME_HEADER_SIZE, FRAME_MAGIC, FrameHeader, FrameType, POSTAMBLE_SIZE, PREAMBLE_SIZE,
+    Postamble, Preamble,
 };
 
 fn to_usize(v: u64) -> Result<usize> {
@@ -42,8 +42,8 @@ struct RegionFrames {
 }
 
 /// Walk the header frames (`header_region`) or the footer frames of a
-/// message from `pos`, until the first frame of another kind or `end`.
-/// Parses the metadata and index frames when `parse` is set.
+/// message from `pos`, until the first frame of another kind or `end`,
+/// parsing the metadata and index frames.
 ///
 /// Returns `None` when the frames are not as expected.
 fn walk_frames(
@@ -52,7 +52,6 @@ fn walk_frames(
     mut pos: u64,
     end: u64,
     header_region: bool,
-    parse: bool,
 ) -> Result<Option<RegionFrames>> {
     let (mut meta, mut index, mut last_end) = (None, None, pos);
     while pos + FRAME_HEADER_SIZE as u64 <= end {
@@ -83,8 +82,7 @@ fn walk_frames(
         {
             return Ok(None);
         }
-        let wanted = !matches!(fh.frame_type, FrameType::HeaderHash | FrameType::FooterHash);
-        if parse && wanted {
+        if !matches!(fh.frame_type, FrameType::HeaderHash | FrameType::FooterHash) {
             let frame = read_at(msg_off + pos, to_usize(total)?)?;
             if &frame[frame.len() - FRAME_END.len()..] != FRAME_END {
                 return Ok(None);
@@ -523,8 +521,8 @@ impl TensogramFile {
                 // Read the metadata, the index and each descriptor, not the
                 // payloads.  A layout this path does not handle, or damage it
                 // finds, goes through the full decode below.  Damage in what
-                // it does not read (payloads, hash frames, the header metadata
-                // of a stream) goes unnoticed here, as with a remote file.
+                // it does not read (payloads, masks, hash frames) goes
+                // unnoticed here, as with a remote file.
                 if let Ok(Some(found)) = self.read_local_descriptors(msg_idx) {
                     return Ok(found);
                 }
@@ -540,7 +538,8 @@ impl TensogramFile {
     ///
     /// Returns `Ok(None)` for layouts it leaves to the full decode: no
     /// index (e.g. a message without objects), preceder frames, or
-    /// anything unexpected in the frames it reads.
+    /// anything unexpected in the frames it reads.  The preamble's flags are
+    /// not consulted: the frames themselves say what the message holds.
     fn read_local_descriptors(
         &self,
         msg_idx: usize,
@@ -558,7 +557,6 @@ impl TensogramFile {
         let mut read_at = self.local_reader()?;
 
         let preamble = Preamble::read_from(&read_at(msg_off, PREAMBLE_SIZE)?)?;
-        let flags = preamble.flags;
         let postamble = Postamble::read_from(&read_at(msg_off + body_end, POSTAMBLE_SIZE)?)?;
         // The full decode reports lengths that disagree.
         if preamble.total_length != 0
@@ -567,48 +565,31 @@ impl TensogramFile {
         {
             return Ok(None);
         }
-        // Where the footer frames start, or the postamble without them: the
-        // data object frames end here.
-        let objects_end = postamble.first_footer_offset;
-        if objects_end > body_end {
-            return Ok(None);
-        }
-        // `decode_message` keeps the last metadata frame it meets, so with
-        // metadata in both places (streamed messages) the footer's counts.
-        let footer =
-            flags.has(MessageFlags::FOOTER_METADATA) && flags.has(MessageFlags::FOOTER_INDEX);
-        let header = !flags.has(MessageFlags::FOOTER_METADATA)
-            && flags.has(MessageFlags::HEADER_METADATA)
-            && flags.has(MessageFlags::HEADER_INDEX);
-        if !(header || footer) {
-            return Ok(None);
-        }
-
         // Header frames; the data object frames follow them.
-        let Some(mut region) = walk_frames(
-            &mut read_at,
-            msg_off,
-            PREAMBLE_SIZE as u64,
-            body_end,
-            true,
-            header,
-        )?
+        let Some(header) =
+            walk_frames(&mut read_at, msg_off, PREAMBLE_SIZE as u64, body_end, true)?
         else {
             return Ok(None);
         };
-        let data_start = region.end;
-        if footer {
-            if objects_end < data_start || objects_end >= body_end {
-                return Ok(None);
-            }
-            let Some(footer_region) =
-                walk_frames(&mut read_at, msg_off, objects_end, body_end, false, true)?
-            else {
-                return Ok(None);
-            };
-            region = footer_region;
+        let data_start = header.end;
+        // Where the footer frames start, or the postamble without them: the
+        // data object frames end here.
+        let objects_end = postamble.first_footer_offset;
+        if objects_end < data_start || objects_end > body_end {
+            return Ok(None);
         }
-        let (Some(mut meta), Some(index)) = (region.meta, region.index) else {
+        let Some(footer) = walk_frames(&mut read_at, msg_off, objects_end, body_end, false)? else {
+            return Ok(None);
+        };
+        // Anything but footer frames there is for the full decode to judge.
+        if body_end - footer.end >= 8 {
+            return Ok(None);
+        }
+        // `decode_message` keeps the last metadata and index frames it meets,
+        // so the footer's count where it has them.
+        let (Some(mut meta), Some(index)) =
+            (footer.meta.or(header.meta), footer.index.or(header.index))
+        else {
             return Ok(None);
         };
 

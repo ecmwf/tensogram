@@ -67,6 +67,14 @@ def _supports_range_decode(descriptor: Any) -> bool:
     return True
 
 
+def _same_values(a: np.ndarray, b: np.ndarray) -> bool:
+    """Whether two arrays hold the same values, NaN equal to NaN."""
+    try:
+        return bool(np.array_equal(a, b, equal_nan=True))
+    except TypeError:  # equal_nan needs a numeric dtype
+        return bool(np.array_equal(a, b))
+
+
 def _is_contiguous_slice(key: tuple) -> bool:
     """Return *True* when *key* is a tuple of unit-stride slices."""
     for k in key:

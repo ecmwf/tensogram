@@ -32,18 +32,19 @@ from xarray.core import indexing
 from tensogram_xarray.array import (
     StackedBackendArray,
     TensogramBackendArray,
+    _same_values,
 )
 from tensogram_xarray.chunks import (
     _Array,
     _backend_array,
     _join_chunks,
     _object_reader,
-    _same_values,
 )
 from tensogram_xarray.coords import detect_coords
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
     STRUCTURAL_META_KEYS,
+    coord_axes,
     coord_dims,
     dim_sizes,
     parse_per_object_dim_names,
@@ -135,17 +136,28 @@ def open_datasets(
 
     coord_vars: dict[str, xr.Variable] = {}
     coord_values: dict[str, np.ndarray] = {}
+    shapes = [a.shape for a in arrays]
     for ci in coord_indices:
         arr = arrays[ci]
         name = coord_dim_map[ci]
+        first = arr.parts[0][1]
+        where = f"(msg_index={first.msg_index}, obj_index={first.obj_index})"
+        dims = coord_dims(
+            name, arr.shape, arr.per_object_meta, arr.common_meta.get(EXTRA_DIM_NAMES_KEY), shapes
+        )
         if name in coord_vars:
             existing = coord_vars[name]
-            first = arr.parts[0][1]
-            where = f"(msg_index={first.msg_index}, obj_index={first.obj_index})"
             if existing.shape != arr.shape:
                 msg = (
                     f"coordinate {name!r} has conflicting shapes: "
                     f"existing {existing.shape} vs new {arr.shape} {where}"
+                )
+                raise ValueError(msg)
+            if existing.dims != dims:
+                msg = (
+                    f"coordinate {name!r} lies along {dims} {where} but along "
+                    f"{existing.dims} earlier in the file; "
+                    "open the messages one by one (message_index=)"
                 )
                 raise ValueError(msg)
             # A copy (a writer may repeat the coordinates in every message)
@@ -163,7 +175,7 @@ def open_datasets(
                 raise ValueError(msg)
             continue
         coord_vars[name] = xr.Variable(
-            coord_dims(name, len(arr.shape), arr.meta),
+            dims,
             indexing.LazilyIndexedArray(_backend_array(arr, **backend_kw)),
             strip_structural_keys(arr.parts[0][1].per_object_meta),
         )
@@ -441,7 +453,8 @@ def _build_dataset_from_group(
         identities = [a.identity_meta for a in arrs]
         plan = _plan_outer(identities)
         if plan is None:
-            _no_hypercube(var_name, identities, file_path, [a.first for a in arrs[1:]])
+            left_out = [obj for a in arrs[1:] for _, obj in a.parts]
+            _no_hypercube(var_name, identities, file_path, left_out)
             arrs = arrs[:1]
             plan = _OuterPlan([], [()])
         attrs, _ = _partition_keys(_extract_meta_keys(arrs))
@@ -619,6 +632,7 @@ def _resolve_inner_dims(
         coord_dim_sizes=coord_dim_sizes,
         per_object_meta=per_object_meta,
         extra_dim_names_hint=extra_hint,
+        coord_axes=coord_axes(coord_vars),
     )
 
     representative_obj_index = objects[0].obj_index if objects else 0

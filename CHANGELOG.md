@@ -10,8 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - `TensogramFile::decode_descriptors` on a local file reads only the
   metadata, the index and the descriptors, like the remote backend.
   Messages without an index or with preceder frames are still read whole.
-  Damage in what is not read (payloads, hash frames, the header metadata of
-  a stream) is no longer reported by this call, as for a remote file.
+  Damage in what is not read (payloads, masks, hash frames) is no longer
+  reported by this call, as for a remote file.
 
 ### Changed — tensogram-xarray (results differ from 0.24.0)
 
@@ -19,6 +19,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   become dotted names (`mars.step`), in dimensions and attributes.
 - Coordinates follow the `dim_names` hint, also in `xr.open_dataset`:
   point coordinates lie along `point`, not along a `latitude` dimension.
+- A `dim_names` hint (per object, else `_extra_`) now names its axis even
+  when a coordinate has the same size; coordinates of that size no longer
+  override it.  A coordinate shares a hinted dimension when it carries the
+  same hint.
 - Objects with different names are separate variables, not stacked into
   one along `name` or `param`.
 - Outer dimensions are ordered as they vary in the file, slowest first,
@@ -35,8 +39,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   one dimension.  Objects that form no hypercube keep the first object,
   always with a warning that names the objects left out.
 - Selecting one value on a stacked dimension kept the axis.
-- Of several coordinates with the size of an axis, the first one found
-  was taken; the `dim_names` hint now decides.
+- Of several objects of one name in a message only the last was shown,
+  silently; the first is now used and a warning names the others.
+- A scalar object with a coordinate name (`time`) failed to open; it is a
+  scalar coordinate now.  A coordinate of several dimensions without
+  `dim_names` still raises, with an error that says why.
 - A coordinate repeated in several messages with other values was
   replaced by the first one; this now raises `ValueError`.
 - `merge_objects=True` ignored `drop_variables` and returned only the

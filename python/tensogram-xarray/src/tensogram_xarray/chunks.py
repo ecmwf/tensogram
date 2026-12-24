@@ -29,10 +29,16 @@ import numpy as np
 from tensogram_xarray.array import (
     ConcatBackendArray,
     TensogramBackendArray,
+    _same_values,
     _supports_range_decode,
 )
 from tensogram_xarray.coords import KNOWN_COORD_NAMES
-from tensogram_xarray.mapping import CHUNK_OFFSET_KEY, STRUCTURAL_META_KEYS
+from tensogram_xarray.mapping import (
+    CHUNK_OFFSET_KEY,
+    EXTRA_DIM_NAMES_KEY,
+    STRUCTURAL_META_KEYS,
+    hinted_dim_names,
+)
 from tensogram_xarray.outer import _make_hashable
 from tensogram_xarray.scanner import ObjectInfo
 from tensogram_xarray.store import _to_numpy_dtype
@@ -119,15 +125,23 @@ def _chunk_offset(obj: ObjectInfo) -> tuple[int, ...] | None:
     return None
 
 
+def _dim_hint(obj: ObjectInfo) -> tuple[str | None, ...]:
+    """The dimension names the hints give the object; its length is the rank."""
+    return hinted_dim_names(
+        obj.shape, obj.per_object_meta, obj.common_meta.get(EXTRA_DIM_NAMES_KEY)
+    )
+
+
 def _join_chunks(
     objects: Sequence[ObjectInfo], read: Callable[[ObjectInfo], np.ndarray]
 ) -> list[_Array]:
     """Turn scanned objects into logical arrays, joining blocks of one array.
 
-    Objects with a ``chunk_offset`` hint whose dtype, rank and remaining
-    metadata (storage parameters aside) are equal are blocks of one array;
-    they are joined when they tile it exactly; blocks that do not tile it are
-    an error.  Arrays keep the order of their first block in the file.
+    Objects with a ``chunk_offset`` hint whose dtype, rank, hinted dimension
+    names and remaining metadata (storage parameters aside) are equal are
+    blocks of one array; they are joined when they tile it exactly; blocks
+    that do not tile it are an error.  Arrays keep the order of their first
+    block in the file.
 
     A coordinate block with the offset, shape and values of an earlier one is
     a copy (a writer may repeat the coordinates in every message, as each
@@ -158,7 +172,7 @@ def _join_chunks(
         if offset is None:
             arrays.append(_Array([((0,) * len(obj.shape), obj)], obj.shape))
             continue
-        key = (obj.dtype, len(obj.shape), _make_hashable(obj.identity_meta))
+        key = (obj.dtype, _dim_hint(obj), _make_hashable(obj.identity_meta))
         if key not in blocks:
             blocks[key] = []
             arrays.append(_Array(blocks[key], ()))  # shape set below
@@ -180,22 +194,17 @@ def _join_chunks(
         else:
             first = parts[0][1]
             name = first.per_object_meta.get("name", "")
+            hint = _dim_hint(first)
+            on = f" (dim_names {hint})" if any(hint) else ""
             msg = (
-                f"{len(parts)} blocks of {name!r} with {CHUNK_OFFSET_KEY} do not tile one "
+                f"{len(parts)} blocks of {name!r}{on} with {CHUNK_OFFSET_KEY} do not tile one "
                 f"array of shape {shape} (they overlap, leave gaps, or repeat a block "
                 f"with other values; first at msg_index={first.msg_index}, "
-                f"obj_index={first.obj_index})"
+                f"obj_index={first.obj_index}; blocks are joined only when they name "
+                "the same dimensions)"
             )
             raise ValueError(msg)
     return result
-
-
-def _same_values(a: np.ndarray, b: np.ndarray) -> bool:
-    """Whether two arrays hold the same values, NaN equal to NaN."""
-    try:
-        return bool(np.array_equal(a, b, equal_nan=True))
-    except TypeError:  # equal_nan needs a numeric dtype
-        return bool(np.array_equal(a, b))
 
 
 def _object_reader(shared_file: Any, verify_hash: bool) -> Callable[[ObjectInfo], np.ndarray]:

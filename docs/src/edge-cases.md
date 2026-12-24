@@ -251,9 +251,11 @@ When `variable_key="mars.param"` is used, the `resolve_variable_name()` function
 
 Coordinate detection (`detect_coords`) is case-insensitive: `"LATITUDE"`, `"Lat"`, and `"latitude"` all match the known coordinate name `"latitude"`. The canonical dimension name is always lowercase (e.g. `"latitude"`, not `"LATITUDE"`).
 
+The name alone makes an object a coordinate, whatever its shape: a surface `pressure` field or a field named `level` is one too, and with several dimensions it then needs `dim_names` for all of them, or opening raises `ValueError`. See *Known Coordinate Names* in the xarray guide.
+
 ### Ambiguous Dimension Size Matching
 
-When two coordinate arrays have the same size (e.g. latitude with 5 points and depth with 5 points), the dimension resolution assigns the first matching coord to the first axis that matches the size, and the second to the next axis. If the data variable is 2D [5, 5], one axis gets `"latitude"` and the other gets `"depth"`. When no coord has the matching size, the axis gets a generic `"dim_N"` name.
+This applies to axes that no `dim_names` hint names; a hint always wins. When two coordinate arrays have the same size (e.g. latitude with 5 points and depth with 5 points), the dimension resolution assigns the first matching coord to the first axis that matches the size, and the second to the next axis. If the data variable is 2D [5, 5], one axis gets `"latitude"` and the other gets `"depth"`. When no coord has the matching size, the axis gets a generic `"dim_N"` name.
 
 ### Multi-Message Merge with Different Keys
 
@@ -681,7 +683,10 @@ error: framing error: buffer too short ...
 | `merge_objects=True`, one variable name with two shapes or dtypes | `ValueError` naming the Datasets found by `open_datasets()` |
 | Objects of one variable that form no hypercube | The first is kept; a warning names the others |
 | As above, but their number fills the grid | `ValueError` naming a missing combination |
-| `chunk_offset` blocks that overlap or leave a gap | `ValueError("... do not tile one array ...")` |
+| `chunk_offset` blocks that overlap or leave a gap, or name their dimensions differently | `ValueError("... do not tile one array ...")` |
+| Several objects of one name in one message | The first is used; a warning names the others |
+| A coordinate with other `dim_names` in another message | `ValueError("coordinate ... lies along ...")` |
+| A coordinate name on an object of several dimensions without `dim_names` | `ValueError("... is taken as a coordinate ...")` |
 | `chunk_offset` blocks with the last one missing | Not detected: the size is taken from the blocks |
 | A coordinate repeated with other values | `ValueError("coordinate ... has other values ...")` |
 
