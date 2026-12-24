@@ -185,9 +185,9 @@ The `/` character separates OR values. Key lookup searches `base[i]` entries fir
 
 ## Preceder Metadata Frames
 
-In streaming mode, per-object metadata is normally only available in the footer metadata frame (written after all objects). A **Preceder Metadata Frame** (frame type 8) allows producers to send per-object metadata *before* the data object, without waiting for the footer.
+The footer metadata frame of a stream is written after all objects. So that a reader does not have to wait for it, the streaming encoder puts a **Preceder Metadata Frame** (frame type 8) before every data object.
 
-A preceder carries a `GlobalMetadata` CBOR with a single-entry `base` array for the next data object:
+A preceder carries a `GlobalMetadata` CBOR with a single-entry `base` array for the next data object. The library fills in `_reserved_.tensor` (ndim, shape, strides, dtype) there; your own keys go beside it:
 
 ```json
 {
@@ -195,9 +195,9 @@ A preceder carries a `GlobalMetadata` CBOR with a single-entry `base` array for 
 }
 ```
 
-**Merge rule:** On decode, preceder keys override footer `base[i]` keys on conflict. Structural keys auto-populated by the encoder (in `_reserved_.tensor`: ndim, shape, strides, dtype) are preserved from the footer when absent from the preceder. The consumer sees a unified `GlobalMetadata.base` — the preceder/footer distinction is transparent.
+**Merge rule:** On decode, preceder keys override footer `base[i]` keys on conflict. `_reserved_` is taken from the footer. The consumer sees a unified `GlobalMetadata.base` — the preceder/footer distinction is transparent.
 
-Use `StreamingEncoder::write_preceder()` before `write_object()` to emit a preceder frame. Preceders are optional per-object: some objects may have them, others may not.
+Use `StreamingEncoder::write_preceder()` before `write_object()` to add your keys for that object. It only holds them: the frame goes out with its object. Calling it is optional; the frame is written either way. The exact rule, and what it means for streams of version 0.24.0 and earlier, is in [Preceder Metadata Frame](../format/wire-format.md#preceder-metadata-frame).
 
 ## Value Type Rules
 

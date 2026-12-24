@@ -488,7 +488,11 @@ export interface MessageHeader {
   hasHeaderHashes: boolean;
   /** A `FooterHash` frame is present. */
   hasFooterHashes: boolean;
-  /** At least one `PrecederMetadata` frame appears in the body. */
+  /**
+   * Every data-object frame has a `PrecederMetadata` frame directly before
+   * it; when `false`, none has one.  {@link validate} reports a message
+   * that breaks this.
+   */
   hasPrecederMetadata: boolean;
   /**
    * Advisory: every frame in this message has its per-frame
@@ -849,6 +853,8 @@ export interface PreEncodedInput {
  * const params = await simplePackingComputeParams(values, 16, 0);
  * const desc = { encoding: "simple_packing", shape: [N], dtype: "float64", ...params };
  * ```
+ *
+ * `dtype` is `"float32"` or `"float64"`; the object decodes to that type.
  *
  * The encoder also auto-computes these values when the descriptor
  * carries only `sp_bits_per_value` (and optionally

@@ -90,13 +90,16 @@ Then, for the whole message:
 
 ## Encoding with Simple Packing
 
+`simple_packing` takes `float32` and `float64` objects. A `float32` object is packed with the same integers and parameters as the same values in `float64`, and decodes to `float32`.
+
 To use simple_packing, set `sp_bits_per_value` in the `DataObjectDescriptor`. If `sp_reference_value` and `sp_binary_scale_factor` are both absent, `encode()` computes them from the data. To set them yourself (for example, to use one reference value for many objects), compute them first:
 
 ```rust
 use tensogram_encodings::simple_packing;
 use ciborium::Value;
 
-// Your original values as f64 (simple_packing always works on f64).
+// The values of a float64 object. For float32 data, keep them as f32, set
+// dtype Float32 below and call compute_params_f32: the parameters are the same.
 // source_data might be a temperature grid, pressure field, intensity
 // image, or any other bounded-range scalar field.
 let values: Vec<f64> = source_data.iter().map(|&x| x as f64).collect();
@@ -163,7 +166,8 @@ Each descriptor independently specifies its own encoding, compression, dtype, an
 |---|---|
 | `Encoding` | NaN or Inf in float or complex data, unless `allow_nan` / `allow_inf` is set |
 | `Encoding` | NaN or Inf when the library computes the simple_packing parameters, even with those options |
-| `Encoding` | simple_packing on a dtype other than `float64` |
+| `Encoding` | simple_packing on a dtype other than `float32` or `float64` |
+| `Encoding` | simple_packing parameters that no reader accepts (see [Limits of the parameters](../encodings/simple-packing.md#limits-of-the-parameters)), or a `float32` value that would read back as infinity |
 | `Encoding` | `sp_bits_per_value` above 64 (above `u32::MAX` it is a `Metadata` error) |
 | `Encoding` | A combination szip cannot take, such as simple_packing with other than 8, 16, 24 or 32 bits (see [What szip takes](../encodings/compression.md#what-szip-takes)) |
 | `Encoding` | Unknown encoding, filter or compression (or one not built in), or a compressor failure |

@@ -194,10 +194,11 @@ cheapest way to tell a random-access message (metadata / index / hashes
 in the *header*) from a streaming one (in the *footer*).
 
 The predicates are exact for a message produced by `encode()`. For one
-produced by `StreamingEncoder` they are advisory — only
-`frame present ⇒ flag set` holds, and `totalLength` may stay `0` — see
-[Frame Introspection](frame-introspection.md) for the full contract and
-`examples/typescript/21_frame_walker.ts` for a runnable tour.
+produced by `StreamingEncoder` only `frame present ⇒ flag set` holds in
+general (`hasPrecederMetadata` is exact), and `totalLength` may stay
+`0` — see [Frame Introspection](frame-introspection.md) for the full
+contract and `examples/typescript/21_frame_walker.ts` for a runnable
+tour.
 
 ### Large integers
 
@@ -700,13 +701,39 @@ Python / FFI / C++.  The surface additions are:
 |---|---|
 | `decodeRange(buf, objIndex, ranges, opts?)` | Partial sub-tensor decode.  `ranges` is an array of `[offset, count]` pairs in element units; each returned `parts[i]` is a dtype-typed view.  Option `join: true` concatenates every range into a single view. |
 | `computeHash(bytes, algo?)` | Standalone `xxh3` hash — matches the digest stamped by `encode()` on the same bytes. |
-| `simplePackingComputeParams(values, bits, decScale?)` | GRIB-style simple-packing parameter computation.  Return shape uses snake-case keys so the result spreads directly into a descriptor. |
+| `simplePackingComputeParams(values, bits, decScale?)` | GRIB-style simple-packing parameter computation for a `Float32Array`, `Float64Array` or `number[]`.  Return shape uses snake-case keys so the result spreads directly into a descriptor. |
 | `validate(buf, opts?)` | Report-only validation (never throws on bad input).  Modes: `quick`, `default`, `checksum`, `full`. |
 | `validateBuffer(buf, opts?)` | Multi-message buffer: reports file-level gaps / trailing garbage plus per-message reports. |
 | `validateFile(path, opts?)` | Node-only helper: reads the file via `node:fs/promises` then delegates to `validateBuffer`. |
 | `encodePreEncoded(meta, objects, opts?)` | Wrap already-encoded bytes verbatim into a wire-format message.  The library still validates descriptor structure and stamps a fresh hash. |
 | `StreamingEncoder` | Frame-at-a-time construction.  Two modes: **buffered** (default, `finish()` returns the complete `Uint8Array`) or **streaming** via `opts.onBytes` callback (bytes flow through the callback as they're produced; `finish()` returns an empty `Uint8Array`). |
 | `TensogramFile#append` | Append a new message to a file opened via `TensogramFile.open(path)`.  Node-only. |
+
+## Simple packing
+
+[`simple_packing`](../encodings/simple-packing.md) takes `float32` and
+`float64` objects. A `float32` object decodes to a `Float32Array`, from every
+reading call: `decode`, `decodeObject`, `decodeRange`, `decodeStream` and
+`TensogramFile`.
+
+```ts
+const values = new Float32Array([270.5, 271.25, 280]);
+const descriptor = {
+  type: 'ntensor', ndim: 1, shape: [3], strides: [1],
+  dtype: 'float32', byte_order: 'little',
+  encoding: 'simple_packing', filter: 'none', compression: 'none',
+  sp_bits_per_value: 16, // the encoder computes the other parameters
+} as const;
+
+const message = encode({}, [{ descriptor, data: values }]);
+const decoded = decode(message);
+decoded.objects[0].data(); // Float32Array
+decoded.close();
+```
+
+`simplePackingComputeParams` gives the same parameters for a `Float32Array` as
+for the same values in a `Float64Array`. See
+`examples/typescript/22_simple_packing.ts`.
 
 ## Streaming `StreamingEncoder` (no full-message buffering)
 
@@ -816,6 +843,7 @@ See `examples/typescript/` in the repository for runnable scripts:
 - `13_range_access.ts` — lazy `TensogramFile.fromUrl` over HTTP Range
 - `14_streaming_callback.ts` — `StreamingEncoder` with `onBytes` callback sink
 - `21_frame_walker.ts` — `frames()` / `messageHeader()` structural introspection
+- `22_simple_packing.ts` — `simple_packing` of float64 and float32 data
 
 Run them with:
 

@@ -11,8 +11,8 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -101,6 +101,8 @@ struct MockServer {
     data: Arc<Vec<u8>>,
     request_count: Arc<AtomicUsize>,
     range_request_count: Arc<AtomicUsize>,
+    /// The byte ranges served, as start and end offsets.
+    ranges: Arc<Mutex<Vec<(usize, usize)>>>,
     addr: SocketAddr,
 }
 
@@ -112,9 +114,11 @@ impl MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
 
+        let ranges = Arc::new(Mutex::new(Vec::new()));
         let data_clone = data.clone();
         let count_clone = request_count.clone();
         let range_count_clone = range_request_count.clone();
+        let ranges_clone = ranges.clone();
 
         tokio::spawn(async move {
             loop {
@@ -126,6 +130,7 @@ impl MockServer {
                 let data = data_clone.clone();
                 let count = count_clone.clone();
                 let range_count = range_count_clone.clone();
+                let ranges = ranges_clone.clone();
 
                 tokio::spawn(async move {
                     let _ = http1::Builder::new()
@@ -135,7 +140,8 @@ impl MockServer {
                                 let data = data.clone();
                                 let count = count.clone();
                                 let range_count = range_count.clone();
-                                async move { handle_request(req, data, count, range_count) }
+                                let ranges = ranges.clone();
+                                async move { handle_request(req, data, count, range_count, ranges) }
                             }),
                         )
                         .await;
@@ -147,8 +153,16 @@ impl MockServer {
             data,
             request_count,
             range_request_count,
+            ranges,
             addr,
         })
+    }
+
+    fn ranges(&self) -> Vec<(usize, usize)> {
+        self.ranges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn url(&self) -> String {
@@ -166,6 +180,10 @@ impl MockServer {
     fn reset_count(&self) {
         self.request_count.store(0, Ordering::SeqCst);
         self.range_request_count.store(0, Ordering::SeqCst);
+        self.ranges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -174,6 +192,7 @@ fn handle_request(
     data: Arc<Vec<u8>>,
     request_count: Arc<AtomicUsize>,
     range_request_count: Arc<AtomicUsize>,
+    ranges: Arc<Mutex<Vec<(usize, usize)>>>,
 ) -> Result<Response<Full<Bytes>>, std::io::Error> {
     request_count.fetch_add(1, Ordering::SeqCst);
 
@@ -192,6 +211,10 @@ fn handle_request(
         let range_str = range_header.to_str().unwrap_or("");
         match parse_range_header(range_str, data.len()) {
             Some(byte_range) => {
+                ranges
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(byte_range);
                 let slice = &data[byte_range.0..byte_range.1];
                 let resp = Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
@@ -839,6 +862,42 @@ fn encode_streaming_message_with_preceder(backfill: bool) -> Result<Vec<u8>, Box
         enc.finish()?
     };
     Ok(writer.into_inner())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_indexed_object_read_skips_the_preceder() -> Result<(), Box<dyn Error>> {
+    let options = DecodeOptions::default();
+    for backfill in [false, true] {
+        let message = encode_streaming_message_with_preceder(backfill)?;
+        let parts = frames(&message);
+        let objects: Vec<(usize, usize)> = (1..parts.len())
+            .filter(|&i| parts[i].1.0 == tensogram::FrameType::NTensorFrame)
+            .map(|i| {
+                assert_eq!(parts[i - 1].1.0, tensogram::FrameType::PrecederMetadata);
+                (parts[i].0, parts[i].0 + parts[i].1.1.len())
+            })
+            .collect();
+        assert_eq!(objects.len(), 2);
+
+        let server = MockServer::start(message).await?;
+        let file = TensogramFile::open_source(server.url(), None)?;
+        file.decode_metadata(0)?;
+        for (index, (&range, fill)) in objects.iter().zip([1u8, 2]).enumerate() {
+            server.reset_count();
+            let (_, _, data) = file.decode_object(0, index, &options)?;
+            assert_eq!(data, vec![fill; 16]);
+            assert_eq!(server.ranges(), [range]);
+
+            #[cfg(feature = "async")]
+            {
+                server.reset_count();
+                let (_, _, data) = file.decode_object_async(0, index, &options).await?;
+                assert_eq!(data, vec![fill; 16]);
+                assert_eq!(server.ranges(), [range]);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A header-indexed message that also has a footer metadata frame, whose

@@ -10,7 +10,8 @@
 /// @brief Example 03 — Simple packing (lossy quantization) using the C++ wrapper.
 ///
 /// Demonstrates encoding with simple_packing at a given bits_per_value,
-/// then decoding and measuring the quantization error.
+/// then decoding and measuring the quantization error, for float64 data and
+/// for float32 data.  A float32 object decodes to float32.
 
 #include <tensogram.hpp>
 
@@ -21,6 +22,7 @@ extern "C" {
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 int main() {
@@ -83,6 +85,39 @@ int main() {
     std::printf("Max error: %.6f K\n", max_err);
     assert(max_err < 0.01);
     std::printf("Precision OK (< 0.01 K)\n");
+
+    // -- The same field as float32 --
+    const std::vector<float> narrow(temps.begin(), temps.end());
+
+    // The parameters are those of the same values given as float64.
+    const auto params =
+        tensogram::compute_simple_packing_params(narrow, static_cast<int>(bits_per_value));
+    std::snprintf(ref_buf, sizeof(ref_buf), "%.17g", params.reference_value);
+
+    const std::string json32 =
+        R"({"version":3,"descriptors":[{"type":"ntensor","ndim":1,"shape":[1000],"strides":[4],"dtype":"float32","encoding":"simple_packing","filter":"none","compression":"none","sp_bits_per_value":)" +
+        std::to_string(bits_per_value) +
+        R"(,"sp_reference_value":)" + std::string(ref_buf) +
+        R"(,"sp_binary_scale_factor":)" + std::to_string(params.binary_scale_factor) +
+        R"(,"sp_decimal_scale_factor":)" + std::to_string(params.decimal_scale_factor) +
+        R"(}]})";
+
+    const auto encoded32 = tensogram::encode(
+        json32, {{reinterpret_cast<const std::uint8_t*>(narrow.data()),
+                  narrow.size() * sizeof(float)}});
+    const auto msg32 = tensogram::decode(encoded32.data(), encoded32.size());
+    const auto obj32 = msg32.object(0);
+    assert(obj32.dtype_string() == "float32");
+    assert(obj32.element_count<float>() == static_cast<std::size_t>(N));
+
+    double max_err32 = 0.0;
+    for (int i = 0; i < N; ++i) {
+        const double e = std::abs(narrow[i] - obj32.data_as<float>()[i]);
+        if (e > max_err32) max_err32 = e;
+    }
+    std::printf("float32: %zu bytes raw, %zu bytes encoded, max error %.6f K\n",
+                narrow.size() * sizeof(float), encoded32.size(), max_err32);
+    assert(max_err32 < 0.01);
 
     return 0;
 }

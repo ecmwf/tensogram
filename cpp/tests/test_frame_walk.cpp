@@ -105,6 +105,19 @@ bool contains(const std::vector<tensogram::frame_type>& types, tensogram::frame_
     return std::find(types.begin(), types.end(), t) != types.end();
 }
 
+/// The frames of the one-object message of streamed_message().
+std::vector<tensogram::frame_type> streamed_frame_types() {
+    using tensogram::frame_type;
+    return {
+        frame_type::header_metadata,
+        frame_type::preceder_metadata,
+        frame_type::ntensor,
+        frame_type::footer_hash,
+        frame_type::footer_index,
+        frame_type::footer_metadata,
+    };
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -163,26 +176,13 @@ TEST(FrameWalkTest, UnhashedMessageHasNoAggregateHashFrame) {
 }
 
 TEST(FrameWalkTest, StreamingMessagePutsMetadataAndIndexInTheFooter) {
-    using tensogram::frame_type;
     auto msg = streamed_message(/*with_preceder=*/false);
-    const std::vector<frame_type> expected{
-        frame_type::header_metadata,
-        frame_type::ntensor,
-        frame_type::footer_metadata,
-        frame_type::footer_hash,
-        frame_type::footer_index,
-    };
-    EXPECT_EQ(types_of(collect(msg)), expected);
+    EXPECT_EQ(types_of(collect(msg)), streamed_frame_types());
 }
 
-TEST(FrameWalkTest, PrecederMetadataPrecedesItsDataObject) {
-    using tensogram::frame_type;
+TEST(FrameWalkTest, CallerKeysAddNoPrecederFrame) {
     auto msg = streamed_message(/*with_preceder=*/true);
-    auto types = types_of(collect(msg));
-    ASSERT_TRUE(contains(types, frame_type::preceder_metadata));
-    const auto it = std::find(types.begin(), types.end(), frame_type::preceder_metadata);
-    ASSERT_NE(it + 1, types.end());
-    EXPECT_EQ(*(it + 1), frame_type::ntensor);
+    EXPECT_EQ(types_of(collect(msg)), streamed_frame_types());
 }
 
 TEST(FrameWalkTest, RangeForVisitsEveryFrame) {
@@ -400,8 +400,8 @@ TEST(MessageHeaderTest, BufferedFlagsMatchTheFramesExactly) {
 
 TEST(MessageHeaderTest, StreamingFlagsNeverUnderstateTheFramesPresent) {
     // The streaming encoder writes its preamble before it knows what follows,
-    // so PRECEDER_METADATA is set advisorily: only "frame present => flag set"
-    // holds.
+    // so in general only "frame present => flag set" holds.  PRECEDER_METADATA
+    // is exact: the encoder writes a preceder before every object.
     for (bool with_preceder : {false, true}) {
         auto msg = streamed_message(with_preceder);
         const auto h = tensogram::read_message_header(msg.data(), msg.size());
@@ -414,7 +414,8 @@ TEST(MessageHeaderTest, StreamingFlagsNeverUnderstateTheFramesPresent) {
         EXPECT_TRUE(implies(frame_type::footer_index, h.has_footer_index()));
         EXPECT_TRUE(implies(frame_type::header_hash, h.has_header_hashes()));
         EXPECT_TRUE(implies(frame_type::footer_hash, h.has_footer_hashes()));
-        EXPECT_TRUE(implies(frame_type::preceder_metadata, h.has_preceder_metadata()));
+        EXPECT_TRUE(h.has_preceder_metadata());
+        EXPECT_EQ(types, streamed_frame_types());
         // Streaming never back-fills the length through the non-seeking sink.
         EXPECT_EQ(h.total_length(), 0u);
         EXPECT_TRUE(h.has_footer_metadata());

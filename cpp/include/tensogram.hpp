@@ -2291,12 +2291,10 @@ public:
     [[nodiscard]] bool has_header_hashes() const noexcept { return raw_.has_header_hashes; }
     /// A frame_type::footer_hash frame is present.
     [[nodiscard]] bool has_footer_hashes() const noexcept { return raw_.has_footer_hashes; }
-    /// At least one frame_type::preceder_metadata frame appears in the body.
-    ///
-    /// **Advisory in streaming mode**: the encoder writes the preamble before
-    /// it knows whether any preceder will follow, so `true` does not
-    /// guarantee a frame.  Only "frame present ⇒ flag set" holds there; in
-    /// buffered mode the flag is exact.
+    /// Every data-object frame has a frame_type::preceder_metadata frame
+    /// directly before it; when `false`, none has one.  Says nothing of a
+    /// message without data objects.  validate() reports a message that
+    /// breaks this.
     [[nodiscard]] bool has_preceder_metadata() const noexcept {
         return raw_.has_preceder_metadata;
     }
@@ -2338,6 +2336,10 @@ private:
 // ============================================================
 
 /// Progressive encoder that writes data objects one at a time to a file.
+///
+/// If the output fails part-way through an object, the write throws
+/// tensogram::io_error and the file ends inside the object: every later
+/// write and finish() throws tensogram::framing_error.
 ///
 /// After writing all objects, call finish() to write the footer and close
 /// the file.  If the encoder is destroyed without calling finish(), the
@@ -2385,10 +2387,13 @@ public:
     streaming_encoder(const streaming_encoder&) = delete;
     streaming_encoder& operator=(const streaming_encoder&) = delete;
 
-    /// Write a PrecederMetadata frame for the next data object.
+    /// Add metadata to the preceder of the next data object.
     ///
-    /// @p metadata_json is a JSON object with per-object metadata keys
-    /// (e.g. `{"mars":{"param":"2t"}, "units":"K"}`).
+    /// The encoder writes a preceder metadata frame before every data
+    /// object.  @p metadata_json is a JSON object with per-object metadata
+    /// keys (e.g. `{"mars":{"param":"2t"}, "units":"K"}`) that go into it.
+    /// The keys are only held here: nothing is written until the object is,
+    /// so an error of the output shows in the object write.
     ///
     /// Must be followed by exactly one write_object() or
     /// write_object_pre_encoded() call before another write_preceder()
@@ -2884,8 +2889,36 @@ parse_inline_hashes_json(std::string_view json) {
     return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
 }
 
+namespace detail {
+
+/// Shared by the f64 and f32 forms of compute_simple_packing_params(); they
+/// differ only in the C function that reads the samples.
+template <typename Sample, typename Compute>
+[[nodiscard]] inline simple_packing_params packing_params_of(
+    Compute compute, const Sample* values, std::size_t num_values,
+    int bits_per_value, int decimal_scale_factor) {
+    // The C function takes an unsigned width: a negative one would wrap
+    // around to a huge number.
+    if (bits_per_value < 0) {
+        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
+                                "compute_simple_packing_params: bits_per_value "
+                                "must not be negative");
+    }
+    simple_packing_params params{};
+    params.decimal_scale_factor = static_cast<std::int32_t>(decimal_scale_factor);
+    detail::check(compute(
+        values, num_values,
+        static_cast<std::uint32_t>(bits_per_value),
+        static_cast<std::int32_t>(decimal_scale_factor),
+        &params.reference_value, &params.binary_scale_factor));
+    return params;
+}
+
+} // namespace detail
+
 /// Compute simple_packing (lossy quantisation) parameters for a set of
-/// f64 sample values.
+/// f64 sample values.  The float overloads below take f32 samples and give
+/// the parameters of the same values as f64.
 ///
 /// Wraps `tgm_simple_packing_compute_params`: given the samples, the
 /// target `bits_per_value`, and a `decimal_scale_factor`, it returns the
@@ -2904,21 +2937,21 @@ parse_inline_hashes_json(std::string_view json) {
 [[nodiscard]] inline simple_packing_params compute_simple_packing_params(
     const double* values, std::size_t num_values,
     int bits_per_value, int decimal_scale_factor = 0) {
-    // The C function takes an unsigned width: a negative one would wrap
-    // around to a huge number.
-    if (bits_per_value < 0) {
-        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
-                                "compute_simple_packing_params: bits_per_value "
-                                "must not be negative");
-    }
-    simple_packing_params params{};
-    params.decimal_scale_factor = static_cast<std::int32_t>(decimal_scale_factor);
-    detail::check(tgm_simple_packing_compute_params(
-        values, num_values,
-        static_cast<std::uint32_t>(bits_per_value),
-        static_cast<std::int32_t>(decimal_scale_factor),
-        &params.reference_value, &params.binary_scale_factor));
-    return params;
+    return detail::packing_params_of(tgm_simple_packing_compute_params, values,
+                                     num_values, bits_per_value,
+                                     decimal_scale_factor);
+}
+
+/// Compute simple_packing parameters for f32 sample values.
+///
+/// Wraps `tgm_simple_packing_compute_params_f32`; see the f64 overload for
+/// the semantics and throwing behaviour.
+[[nodiscard]] inline simple_packing_params compute_simple_packing_params(
+    const float* values, std::size_t num_values,
+    int bits_per_value, int decimal_scale_factor = 0) {
+    return detail::packing_params_of(tgm_simple_packing_compute_params_f32, values,
+                                     num_values, bits_per_value,
+                                     decimal_scale_factor);
 }
 
 /// Compute simple_packing parameters for a vector of f64 sample values.
@@ -2927,6 +2960,14 @@ parse_inline_hashes_json(std::string_view json) {
 /// std::vector; see that overload for semantics and throwing behaviour.
 [[nodiscard]] inline simple_packing_params compute_simple_packing_params(
     const std::vector<double>& values,
+    int bits_per_value, int decimal_scale_factor = 0) {
+    return compute_simple_packing_params(values.data(), values.size(),
+                                         bits_per_value, decimal_scale_factor);
+}
+
+/// Compute simple_packing parameters for a vector of f32 sample values.
+[[nodiscard]] inline simple_packing_params compute_simple_packing_params(
+    const std::vector<float>& values,
     int bits_per_value, int decimal_scale_factor = 0) {
     return compute_simple_packing_params(values.data(), values.size(),
                                          bits_per_value, decimal_scale_factor);

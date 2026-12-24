@@ -837,22 +837,56 @@ pub(crate) fn build_pipeline_config(
     )
 }
 
+/// `simple_packing` reads its input as floating-point numbers: refuse every
+/// dtype but the two it supports.
+///
+/// The dtype itself is tested, not its size: `Int64`, `Uint64`, `Complex64`,
+/// `Int32` and others would pass a size test and be packed as wrong values.
+fn check_simple_packing_dtype(dtype: Dtype) -> Result<()> {
+    if matches!(dtype, Dtype::Float32 | Dtype::Float64) {
+        return Ok(());
+    }
+    Err(TensogramError::Encoding(format!(
+        "simple_packing supports only float32 and float64 dtypes, got {dtype}"
+    )))
+}
+
+/// Refuse `simple_packing` parameters under which an object of `dtype` could
+/// not be read, whatever its payload.
+///
+/// The pipeline configuration is built from the descriptor for encoding,
+/// pre-encoded objects, decoding and validation alike, so this keeps a writer
+/// from storing what readers refuse.
+fn check_readable(params: &SimplePackingParams, dtype: Dtype) -> Result<()> {
+    simple_packing::validate_params(params).map_err(|e| TensogramError::Encoding(e.to_string()))?;
+    // Packed integers are not negative, so no value lies below the reference
+    // value; without packed bits every value is the reference value.
+    let reference = params.reference_value as f32;
+    let unreadable = reference == f32::INFINITY
+        || (params.bits_per_value == 0 && reference == f32::NEG_INFINITY);
+    if dtype == Dtype::Float32 && unreadable {
+        return Err(TensogramError::Encoding(format!(
+            "sp_reference_value {:e} is outside the float32 range: no value of this float32 \
+             object could be read back; use float64 or another reference value",
+            params.reference_value
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve the encoding type from a descriptor.
 fn resolve_encoding(desc: &DataObjectDescriptor, dtype: Dtype) -> Result<EncodingType> {
     match desc.encoding.as_str() {
         "none" => Ok(EncodingType::None),
         "simple_packing" => {
-            // Strict float64 check.  A `byte_width() != 8` test would
-            // also let `Int64` / `Uint64` / `Complex64` through, and
-            // the pipeline would then re-interpret their bytes as
-            // f64 and produce silently-wrong output.
-            if dtype != Dtype::Float64 {
-                return Err(TensogramError::Encoding(format!(
-                    "simple_packing only supports float64 dtype; got {dtype:?}"
-                )));
-            }
+            check_simple_packing_dtype(dtype)?;
             let params = extract_simple_packing_params(&desc.params)?;
-            Ok(EncodingType::SimplePacking(params))
+            check_readable(&params, dtype)?;
+            Ok(if dtype == Dtype::Float32 {
+                EncodingType::SimplePackingFloat32(params)
+            } else {
+                EncodingType::SimplePacking(params)
+            })
         }
         other => Err(TensogramError::Encoding(format!(
             "unknown encoding: {other}"
@@ -910,7 +944,11 @@ fn resolve_compression(
             let flags = u32::try_from(get_u64_param(&desc.params, "szip_flags")?)
                 .map_err(|_| TensogramError::Metadata("szip_flags out of u32 range".to_string()))?;
             let bits_per_sample = match (encoding, filter) {
-                (EncodingType::SimplePacking(params), _) => params.bits_per_value,
+                (
+                    EncodingType::SimplePacking(params)
+                    | EncodingType::SimplePackingFloat32(params),
+                    _,
+                ) => params.bits_per_value,
                 (EncodingType::None, FilterType::Shuffle { .. }) => 8,
                 (EncodingType::None, FilterType::None) => (dtype.byte_width() * 8) as u32,
             };
@@ -964,9 +1002,11 @@ fn resolve_compression(
             let typesize = match (encoding, filter) {
                 // A constant field packs to 0 bits and an empty payload;
                 // blosc2 takes no element size below one byte.
-                (EncodingType::SimplePacking(params), _) => {
-                    (params.bits_per_value as usize).div_ceil(8).max(1)
-                }
+                (
+                    EncodingType::SimplePacking(params)
+                    | EncodingType::SimplePackingFloat32(params),
+                    _,
+                ) => (params.bits_per_value as usize).div_ceil(8).max(1),
                 (EncodingType::None, FilterType::Shuffle { .. }) => 1,
                 (EncodingType::None, FilterType::None) => dtype.byte_width(),
             };
@@ -1135,8 +1175,10 @@ fn unsupported_szip_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<S
 /// became of its values when an earlier version wrote it.
 pub(crate) fn unreadable_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<String> {
     let reason = unsupported_codec_input(desc, dtype)?;
-    // Versions up to 0.24.0 wrote these bit counts without complaint.
-    let damaged = desc.compression == "szip"
+    // Versions up to 0.24.0 wrote these bit counts without complaint.  They
+    // packed float64 only, so no float32 object comes from them.
+    let damaged = dtype == Dtype::Float64
+        && desc.compression == "szip"
         && desc.encoding == "simple_packing"
         && get_u64_param(&desc.params, "sp_bits_per_value")
             .is_ok_and(|bits| (1..32).contains(&bits) && !bits.is_multiple_of(8));
@@ -1258,12 +1300,14 @@ fn extract_simple_packing_params(
 /// * `sp_bits_per_value` is required on both the auto-compute and
 ///   explicit-params paths — error otherwise.
 /// * `sp_decimal_scale_factor` defaults to `0` when absent.
-/// * The data bytes are interpreted as float64 in the descriptor's
-///   declared byte order — simple_packing is strictly `Dtype::Float64`
-///   (other 8-byte dtypes such as `Int64`, `Uint64`, `Complex64` are
-///   rejected up-front to avoid silent reinterpretation).  The pipeline
-///   builder re-checks the same constraint for callers that bypass
-///   this resolver.
+/// * The data bytes are interpreted as the descriptor's dtype in its
+///   declared byte order.  Only `Dtype::Float32` and `Dtype::Float64` are
+///   accepted; float32 values are widened, which is exact, so they give the
+///   parameters of the same values as float64.  The pipeline builder
+///   re-checks the dtype for callers that bypass this resolver.
+/// * The data must hold exactly the elements of the descriptor's shape.
+///   Data of the other float width would otherwise be packed into a message
+///   that cannot be read back.
 pub(crate) fn resolve_simple_packing_params(
     desc: &mut DataObjectDescriptor,
     data_bytes: &[u8],
@@ -1272,14 +1316,16 @@ pub(crate) fn resolve_simple_packing_params(
         return Ok(());
     }
 
-    // simple_packing only supports float64.  Other 8-byte dtypes
-    // (Int64 / Uint64 / Complex64) would pass a byte-width check but
-    // re-interpreting their bytes as f64 produces garbage params.
-    // Tighten to exact equality with `Dtype::Float64`.
-    if desc.dtype != Dtype::Float64 {
-        return Err(TensogramError::Encoding(format!(
-            "simple_packing only supports float64 dtype; got {:?}",
-            desc.dtype
+    check_simple_packing_dtype(desc.dtype)?;
+
+    let expected_bytes = desc
+        .num_elements()?
+        .checked_mul(desc.dtype.byte_width())
+        .ok_or_else(|| TensogramError::Metadata("shape product overflow".to_string()))?;
+    if data_bytes.len() != expected_bytes {
+        return Err(TensogramError::Metadata(format!(
+            "data_len {} does not match expected {expected_bytes} bytes from shape and dtype",
+            data_bytes.len()
         )));
     }
 
@@ -1346,7 +1392,7 @@ pub(crate) fn resolve_simple_packing_params(
         TensogramError::Metadata("sp_decimal_scale_factor out of i32 range".to_string())
     })?;
 
-    let values = bytes_as_f64_vec(data_bytes, desc.byte_order)?;
+    let values = bytes_as_f64_vec(data_bytes, desc.dtype, desc.byte_order)?;
     let params = simple_packing::compute_params(&values, bits_per_value, decimal_scale_factor)
         .map_err(|e| TensogramError::Encoding(e.to_string()))?;
 
@@ -1369,21 +1415,23 @@ pub(crate) fn resolve_simple_packing_params(
     Ok(())
 }
 
-/// Reinterpret raw bytes as float64 honouring the descriptor's
-/// byte order.  Used by the simple_packing auto-compute path.
+/// Read float32 or float64 elements as float64 numbers, honouring the
+/// descriptor's byte order.  Used by the simple_packing auto-compute path.
 ///
-/// Uses fallible `try_reserve_exact` rather than `collect()` so that
-/// allocation failure on very large inputs surfaces as a structured
-/// `TensogramError` instead of aborting the process — matching the
-/// pattern in `tensogram_encodings::pipeline::bytes_to_f64`.
-fn bytes_as_f64_vec(bytes: &[u8], byte_order: ByteOrder) -> Result<Vec<f64>> {
-    if !bytes.len().is_multiple_of(8) {
+/// `dtype` must be one of the two.  Uses fallible
+/// `try_reserve_exact` rather than `collect()` so that allocation failure on
+/// very large inputs surfaces as a structured `TensogramError` instead of
+/// aborting the process — matching the pattern in
+/// `tensogram_encodings::pipeline`.
+fn bytes_as_f64_vec(bytes: &[u8], dtype: Dtype, byte_order: ByteOrder) -> Result<Vec<f64>> {
+    let width = dtype.byte_width();
+    if !bytes.len().is_multiple_of(width) {
         return Err(TensogramError::Metadata(format!(
-            "simple_packing: input byte length {} is not a multiple of 8 (float64)",
+            "simple_packing: input byte length {} is not a multiple of {width} ({dtype})",
             bytes.len()
         )));
     }
-    let n = bytes.len() / 8;
+    let n = bytes.len() / width;
     let mut out: Vec<f64> = Vec::new();
     out.try_reserve_exact(n).map_err(|e| {
         TensogramError::Encoding(format!(
@@ -1392,13 +1440,24 @@ fn bytes_as_f64_vec(bytes: &[u8], byte_order: ByteOrder) -> Result<Vec<f64>> {
             n.saturating_mul(std::mem::size_of::<f64>()),
         ))
     })?;
-    for chunk in bytes.chunks_exact(8) {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(chunk);
-        out.push(match byte_order {
-            ByteOrder::Big => f64::from_be_bytes(buf),
-            ByteOrder::Little => f64::from_le_bytes(buf),
-        });
+    if dtype == Dtype::Float32 {
+        for chunk in bytes.chunks_exact(width) {
+            let mut buf = [0u8; 4];
+            buf.copy_from_slice(chunk);
+            out.push(f64::from(match byte_order {
+                ByteOrder::Big => f32::from_be_bytes(buf),
+                ByteOrder::Little => f32::from_le_bytes(buf),
+            }));
+        }
+    } else {
+        for chunk in bytes.chunks_exact(width) {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(chunk);
+            out.push(match byte_order {
+                ByteOrder::Big => f64::from_be_bytes(buf),
+                ByteOrder::Little => f64::from_le_bytes(buf),
+            });
+        }
     }
     Ok(out)
 }
@@ -3170,15 +3229,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_encoding_simple_packing_rejects_non_float64() {
-        // simple_packing requires float64; float32 must error.
+    fn resolve_encoding_simple_packing_rejects_non_float() {
+        // simple_packing takes float32 and float64; int32 must error.
         let mut desc = float64_desc("simple_packing", BTreeMap::new());
-        desc.dtype = Dtype::Float32;
-        let err = resolve_encoding(&desc, Dtype::Float32).unwrap_err();
+        desc.dtype = Dtype::Int32;
+        let err = resolve_encoding(&desc, Dtype::Int32).unwrap_err();
         match err {
             TensogramError::Encoding(msg) => {
                 assert!(msg.contains("simple_packing"), "msg: {msg}");
+                assert!(msg.contains("float32"), "msg: {msg}");
                 assert!(msg.contains("float64"), "msg: {msg}");
+                assert!(msg.contains("int32"), "msg: {msg}");
             }
             other => panic!("expected Encoding error, got: {other:?}"),
         }
@@ -3718,6 +3779,7 @@ mod tests {
             ciborium::Value::Integer((i64::from(i32::MAX) + 1).into()),
         );
         let mut desc = float64_desc("simple_packing", params);
+        desc.shape = vec![4];
         let data: Vec<u8> = (0..4).flat_map(|i| (i as f64).to_le_bytes()).collect();
         let err = resolve_simple_packing_params(&mut desc, &data).unwrap_err();
         match err {
@@ -3736,6 +3798,7 @@ mod tests {
             ciborium::Value::Integer(16i64.into()),
         );
         let mut desc = float64_desc("simple_packing", params);
+        desc.shape = vec![8];
         let data: Vec<u8> = (0..8).flat_map(|i| (i as f64).to_le_bytes()).collect();
         resolve_simple_packing_params(&mut desc, &data).unwrap();
         assert!(desc.params.contains_key("sp_reference_value"));
@@ -3794,7 +3857,7 @@ mod tests {
 
     #[test]
     fn bytes_as_f64_vec_rejects_non_multiple_of_8() {
-        let err = bytes_as_f64_vec(&[0u8; 7], ByteOrder::Little).unwrap_err();
+        let err = bytes_as_f64_vec(&[0u8; 7], Dtype::Float64, ByteOrder::Little).unwrap_err();
         match err {
             TensogramError::Metadata(msg) => {
                 assert!(msg.contains("multiple of 8"), "msg: {msg}")
@@ -3805,7 +3868,7 @@ mod tests {
 
     #[test]
     fn bytes_as_f64_vec_big_endian_roundtrip() {
-        let v = bytes_as_f64_vec(&1.5f64.to_be_bytes(), ByteOrder::Big).unwrap();
+        let v = bytes_as_f64_vec(&1.5f64.to_be_bytes(), Dtype::Float64, ByteOrder::Big).unwrap();
         assert_eq!(v, vec![1.5]);
     }
 
@@ -4255,19 +4318,19 @@ mod tests {
     // ── resolve_simple_packing_params: dtype + missing-bits (1153/1166) ──
 
     #[test]
-    fn resolve_simple_packing_params_rejects_non_float64_dtype() {
+    fn resolve_simple_packing_params_rejects_non_float_dtype() {
         let mut params = BTreeMap::new();
         params.insert(
             "sp_bits_per_value".to_string(),
             ciborium::Value::Integer(16i64.into()),
         );
         let mut desc = float64_desc("simple_packing", params);
-        desc.dtype = Dtype::Float32;
+        desc.dtype = Dtype::Int32;
         let err = resolve_simple_packing_params(&mut desc, &[0u8; 4]).unwrap_err();
         match err {
             TensogramError::Encoding(msg) => {
                 assert!(
-                    msg.contains("simple_packing only supports float64"),
+                    msg.contains("simple_packing supports only float32 and float64"),
                     "msg: {msg}"
                 )
             }
@@ -4299,6 +4362,7 @@ mod tests {
             ciborium::Value::Integer(16i64.into()),
         );
         let mut desc = float64_desc("simple_packing", params);
+        desc.shape = vec![2];
         let mut data = Vec::new();
         data.extend_from_slice(&f64::NAN.to_le_bytes());
         data.extend_from_slice(&1.0f64.to_le_bytes());

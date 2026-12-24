@@ -93,7 +93,7 @@ for desc in &descriptors {
 }
 ```
 
-`decode_descriptors` reads the metadata and index frames and the CBOR descriptor of each data object frame, not the payloads, so its cost does not grow with the size of the objects. Messages without an index frame (e.g. a message without objects) or with preceder metadata frames are read whole.
+`decode_descriptors` reads the metadata and index frames, the preceder metadata frames and the CBOR descriptor of each data object frame, not the payloads, so its cost does not grow with the size of the objects. Messages without an index frame (e.g. a message without objects) are read whole.
 
 ## Iterating Over All Messages
 

@@ -57,6 +57,134 @@ Now every array is stored in the order of its shape. What else changes:
   fixed = x.ravel().reshape([x.shape[i] for i in order]).transpose(np.argsort(order))
   ```
 
+### Changed — every streamed object has a preceder, and the flag is exact
+
+- The streaming encoders write a `PrecederMetadata` frame before every data
+  object. It holds `_reserved_.tensor` and the keys given with
+  `write_preceder`, and adds about 100 bytes per object. `write_preceder` no
+  longer writes by itself: the frame goes out with its object, so
+  `bytes_written` grows and output errors appear there.
+- The preamble flag `PRECEDER_METADATA` is now exact: either every data object
+  has a preceder, or none has. `tensogram validate` reports an error
+  (`flag_mismatch`) otherwise. This includes streams written by 0.24.0 and
+  earlier that lack preceders. They still decode as before, and
+  `tensogram reshuffle` rewrites them as messages that pass (see the
+  [`reshuffle` page](docs/src/cli/reshuffle.md) for what a rewrite changes).
+- If writing an object fails part-way, or an async write to an output is cut
+  off, the encoder refuses all later calls. Python's async encoder writes to
+  memory, so a cancelled call does not affect it.
+- `tensogram validate` reports an error (`conflicting_metadata_frames`) for a
+  message with both metadata frames and a header index. The library writes no
+  such message.
+
+### Fixed — streamed messages
+
+- A stream finished with more `base` entries in its message metadata than data
+  objects dropped the surplus without a word. It is now refused, as in buffered
+  encoding, before anything is written; after a refused `finish_and_reset` the
+  encoder still takes the missing objects.
+- The footer frames are written in the specified order: hash, index, metadata.
+- A stream without data objects, with footer hashes on, now writes the empty
+  hash frame its flag announces.
+- The specification gives the canonical order of the mask keys: `nan`, `inf+`,
+  `inf-`.
+
+### Added — `float32` in `simple_packing`
+
+`simple_packing` accepts `float32` data and decodes it as `float32`, in every
+binding. The packed integers and `sp_*` parameters are those of the same values
+as `float64`. No infinity is produced: values that would read back as one, near
+the largest `float32`, are refused. Releases up to 0.24.0 refuse such objects
+with "simple_packing only supports float64 dtype".
+
+- **Core (Rust)**: `EncodingType::SimplePackingFloat32`, `PackingValues`,
+  `compute_params_f32`, `compute_params_f32_with_threads` and
+  `simple_packing::validate_params`.
+- **Python**: `encode` and every decoding call take `float32`;
+  `compute_packing_params` takes a `float32` or `float64` array.
+- **TypeScript**: objects decode to `Float32Array`, and
+  `simplePackingComputeParams` takes a `Float32Array`.
+- **C**: `tgm_simple_packing_compute_params_f32`.
+- **C++**: `compute_simple_packing_params` for `float` samples.
+- **Fortran**: `tensogram_simple_packing_compute_params`, new, for `real32` and
+  `real64` arrays of rank 0 to 7. New example
+  `examples/fortran/simple_packing.f90`.
+- **tensogram-anemoi**: packed `float32` fields are stored as `float32`, or as
+  `float64` when the installed `tensogram` cannot pack `float32` (0.24.0).
+  Fields that are views with strides are written too.
+
+### Added — `allow_nan` and `allow_inf` in the Python converters
+
+`convert_grib`, `convert_grib_buffer` and `convert_netcdf` take `allow_nan` and
+`allow_inf`, as `--allow-nan` and `--allow-inf` on the command line. The NetCDF
+converter accepts NaN anyway; `simple_packing` of GRIB data still refuses NaN
+and Inf.
+
+### Changed — `simple_packing`
+
+- `apply_pipeline` takes `Option<PackingValues>` instead of `Option<&[f64]>`. It
+  says whether the dtype cannot be packed or no values were given, and leaves the
+  descriptor unchanged when it fails.
+- With packed bits, `sp_binary_scale_factor` may be from -1023 to 1023 (was ±256
+  when writing) and `sp_decimal_scale_factor` from -308 to 308. Their combined
+  step must be finite and not zero. Constant fields (0 bits) accept any factors.
+- `encode_pre_encoded` and `write_object_pre_encoded` refuse parameters that no
+  reader accepts.
+- `compute_params` reports an error when no accepted scale factor fits the data.
+- Data whose length does not match the shape is refused.
+- **Refused now, read by releases up to 0.24.0:** objects with packed bits whose
+  scale factors are outside these ranges or give an infinite or zero step, and
+  values that overflow `float64`. They used to read as the reference value,
+  infinity or NaN.
+
+### Fixed — `simple_packing`
+
+- Extreme scale factors such as the smallest 32-bit integer no longer cause a
+  panic or a wrapped value.
+- Damaged parameters never give infinity or NaN, and no values are written that
+  would read back as infinity.
+
+### Changed — NetCDF import with `simple_packing`
+
+- `float32` and `float64` data variables are packed. Coordinate variables are
+  never packed.
+- A data variable that cannot be packed is stored without `simple_packing`, with
+  one warning, and the conversion goes on. This covers integer variables;
+  variables with NaN (for example at missing points), or with infinity when
+  `--allow-inf` is given; float variables that contain their `_FillValue` or
+  `missing_value`; variables without `_FillValue` that contain the NetCDF default
+  fill value of their stored type; variables with an unusable packing attribute,
+  such as a text `missing_value`, whether they are scaled or not; and values that
+  no packing parameters can hold.
+- The number of bits must be 1 to 64. That, and any other setting the encoder
+  refuses, is an error even if no variable would be packed.
+
+### Changed — NetCDF import with `szip`
+
+`--compression szip` without a filter works with 8-byte variables (`float64`,
+`int64`, `uint64`) that are not packed: the importer shuffles them first.
+
+### Fixed — missing and unsigned values in NetCDF import
+
+- `_FillValue` and `missing_value` of every numeric type are recognised,
+  including several values and both attributes together. Before, `byte` and
+  unsigned fill values were scaled like data.
+- Missing points are found on the stored values, so 64-bit integers next to the
+  fill value are no longer turned into NaN.
+- `scale_factor` and `add_offset` of every numeric type are applied.
+- `_Unsigned = "true"` is applied when a variable is unpacked. Before, large
+  values came out negative.
+- A variable with a text or otherwise unusable packing attribute is stored as it
+  is in the file, with a warning, and with all the attributes the importer can
+  read. It is never packed.
+- With `--cf`, `valid_min`, `valid_max` and `valid_range` are no longer copied
+  for unpacked variables: they are in packed units.
+
+### Fixed — `to-netcdf` along the unlimited dimension
+
+`to-netcdf` no longer fails with "buffer size mismatch" when the first variable
+it writes along the unlimited dimension has two or more dimensions.
+
 ### Fixed — building with Rust 1.100 and later
 
 - The crates build with Rust 1.100 and later again. From crates.io, 0.19.0 to
@@ -74,7 +202,8 @@ Now every array is stored in the order of its shape. What else changes:
 
 - `TensogramFile::decode_descriptors` on a local file reads only the
   metadata, the index and the descriptors, like the remote backend.
-  Messages without an index or with preceder frames are still read whole.
+  It reads the preceder frames too and merges their keys, as a full decode
+  does. Messages without an index are still read whole.
   Damage in what is not read (payloads, masks, hash frames) is no longer
   reported by this call, as for a remote file.
 
@@ -226,9 +355,10 @@ walk and the caller's buffer. Both entry points describe exactly one message —
 use `scan()` to locate boundaries in a multi-message buffer and slice — and
 frame offsets are relative to that message (**1-based in Fortran**, 0-based
 elsewhere). One documented asymmetry: in *streaming* mode the encoder writes
-the preamble before the first object exists, so its flags only guarantee
-"frame present ⇒ flag set" (`PRECEDER_METADATA` is set advisorily) and
-`total_length` may stay `0`; for a buffered message the flags are exact. The
+the preamble before the first object exists, so in general its flags only
+guarantee "frame present ⇒ flag set" (`PRECEDER_METADATA` is exact, see
+above) and `total_length` may stay `0`; for a buffered message the flags are
+exact. The
 contract is documented in the new *Frame Introspection* guide
 (`docs/src/guide/frame-introspection.md`), with runnable examples for C++,
 Python, TypeScript, and Fortran.
@@ -527,11 +657,9 @@ a script that has not read a tensogram source must first
 ### Fixed — documentation
 
 The guides now name the Python exceptions for failed hash checks
-(`HashMismatchError` and `MissingHashError`, not `RuntimeError`), say that a
-message without hashes is an error with `verify_hash=True`, and no longer show
-`allow_nan` / `allow_inf` for the Python converters, which do not have them. The
-hash examples (Python, C++, Rust) show both errors, and the Python one runs to
-its end again.
+(`HashMismatchError` and `MissingHashError`, not `RuntimeError`), and say that a
+message without hashes is an error with `verify_hash=True`. The hash examples
+(Python, C++, Rust) show both errors, and the Python one runs to its end again.
 
 The format pages and the encoding and decoding guides now match the code (postamble size, `EncodeOptions`, `DecodeOptions`, error behaviour and other details).
 

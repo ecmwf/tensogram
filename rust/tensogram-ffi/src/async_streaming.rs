@@ -245,6 +245,15 @@ fn write_object_dispatch(
 /// Concurrent `write_*` calls on the same encoder are serialised
 /// via an internal `tokio::sync::Mutex`; the underlying AsyncWrite
 /// is naturally serial.
+///
+/// **A write that does not complete.**  When the output fails
+/// (`TGM_ERROR_IO`), or the task is cancelled or times out while the
+/// object is going out, the file ends inside the object: every later
+/// write and finish on this encoder returns `TGM_ERROR_FRAMING`.  A task
+/// cancelled or timed out before it started on the output has written
+/// nothing, and leaves the encoder usable.  The error code does not tell
+/// the two apart, so after `TGM_ERROR_CANCELLED` or `TGM_ERROR_TIMEOUT`
+/// discard the encoder and its file.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn tgm_async_streaming_encoder_write_object(
@@ -300,9 +309,13 @@ pub extern "C" fn tgm_async_streaming_encoder_write_pre_encoded(
     )
 }
 
-/// Append a per-message preceder metadata frame.  `metadata_json`
-/// is a flat JSON object (one level of nesting); keys become CBOR
-/// map keys, values are converted to CBOR primitives.
+/// Add metadata to the preceder of the next data object.
+/// `metadata_json` is a flat JSON object (one level of nesting); keys
+/// become CBOR map keys, values are converted to CBOR primitives.
+///
+/// The encoder writes a preceder before every data object.  The keys are
+/// only held here: nothing is written until the object is, so an error of
+/// the output shows in the object write.
 ///
 /// Resolves to `void` (joinable via [`tgm_async_task_join_void`]).
 /// Serialised against `write_*` via the same internal mutex.

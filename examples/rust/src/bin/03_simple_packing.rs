@@ -8,16 +8,17 @@
 
 //! Example 03 — Simple packing (lossy compression)
 //!
-//! simple_packing quantises float64 values into N-bit integers (GRIB-style).
-//! At 16 bits per value the payload is 4x smaller than float32 and 8x smaller
-//! than float64, with precision loss typically below instrument noise for most
+//! simple_packing quantises float32 or float64 values into N-bit integers
+//! (GRIB-style). At 16 bits per value the payload is 2x smaller than float32 and
+//! 4x smaller than float64, with precision loss typically below instrument noise for most
 //! bounded-range scientific measurements (temperature, pressure, voltage, intensity).
 //!
 //! Steps:
 //!   1. Compute packing parameters from your data.
 //!   2. Put the parameters in the DataObjectDescriptor.
 //!   3. Pass the raw f64 bytes to encode() — the pipeline does the rest.
-//!   4. decode() returns f64 bytes regardless of the original dtype.
+//!   4. decode() returns bytes of the object's dtype: f64 here.
+//!   5. Do the same with f32 data, which decodes to f32.
 
 use std::collections::BTreeMap;
 
@@ -35,8 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n = 1000usize;
     let values: Vec<f64> = (0..n).map(|i| 249.15 + (i as f64) * 0.1).collect();
 
-    // encode() expects raw bytes. simple_packing always operates on f64.
-    // Use native-endian bytes to match byte_order: ByteOrder::native() below.
+    // encode() expects raw bytes of the descriptor's dtype. Use native-endian bytes to match byte_order: ByteOrder::native() below.
     let raw_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
 
     println!("Source: {} f64 values  raw={} bytes", n, raw_bytes.len());
@@ -119,8 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 5. Decode ─────────────────────────────────────────────────────────────
     //
-    // decode() returns f64 bytes — simple_packing always decodes to f64
-    // regardless of the dtype stored in the object descriptor.
+    // decode() returns bytes of the object's dtype, here f64.
     let (_meta, objects) = decode(&message, &DecodeOptions::default())?;
     let decoded: Vec<f64> = objects[0]
         .1
@@ -144,6 +143,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert!(max_err < 0.01, "precision loss too large: {max_err}");
     println!("OK: all values within 0.01 K of original.");
+
+    // ── 7. The same field as float32 ──────────────────────────────────────────
+    //
+    // The parameters are those of the same values given as float64, and the
+    // object decodes to float32.
+    let narrow: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+    let narrow_params =
+        simple_packing::compute_params_f32(&narrow, bits_per_value, decimal_scale_factor)?;
+
+    let mut narrow_desc = desc.clone();
+    narrow_desc.dtype = Dtype::Float32;
+    narrow_desc.params.insert(
+        "sp_reference_value".into(),
+        Value::Float(narrow_params.reference_value),
+    );
+    narrow_desc.params.insert(
+        "sp_binary_scale_factor".into(),
+        Value::Integer((narrow_params.binary_scale_factor as i64).into()),
+    );
+
+    let narrow_bytes: Vec<u8> = narrow.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let message = encode(
+        &global_meta,
+        &[(&narrow_desc, &narrow_bytes)],
+        &EncodeOptions::default(),
+    )?;
+    let (_meta, objects) = decode(&message, &DecodeOptions::default())?;
+    let decoded: Vec<f32> = objects[0]
+        .1
+        .chunks_exact(4)
+        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .collect();
+    let max_err = narrow
+        .iter()
+        .zip(&decoded)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "float32: {} bytes raw, max_error={max_err:.6} K",
+        narrow_bytes.len()
+    );
+    assert_eq!(decoded.len(), n);
+    assert!(max_err < 0.01, "precision loss too large: {max_err}");
 
     Ok(())
 }

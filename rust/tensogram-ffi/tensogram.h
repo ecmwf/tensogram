@@ -665,9 +665,9 @@ typedef struct {
    */
   bool has_footer_hashes;
   /**
-   * At least one `PrecederMetadata` frame appears in the body.  Advisory in
-   * streaming mode: the encoder sets it before it knows whether any
-   * preceder will be written, so `true` does not guarantee a frame.
+   * Every data-object frame has a `PrecederMetadata` frame directly before
+   * it; when `false`, none has one.  Says nothing of a message without
+   * data objects.  `tgm_validate` reports a message that breaks this.
    */
   bool has_preceder_metadata;
   /**
@@ -1735,6 +1735,7 @@ tgm_error tgm_file_open_remote(const char *source,
  *
  * Returns TgmError::Ok on success, filling the out-params.
  * Returns Encoding error if data contains NaN.
+ * For f32 values use tgm_simple_packing_compute_params_f32.
  */
 tgm_error tgm_simple_packing_compute_params(const double *values,
                                             size_t num_values,
@@ -1742,6 +1743,19 @@ tgm_error tgm_simple_packing_compute_params(const double *values,
                                             int32_t decimal_scale_factor,
                                             double *out_reference_value,
                                             int32_t *out_binary_scale_factor);
+
+/**
+ * Compute simple_packing parameters for a set of f32 values.
+ *
+ * The parameters are those that tgm_simple_packing_compute_params gives for
+ * the same values as f64.  The out-params and errors are the same.
+ */
+tgm_error tgm_simple_packing_compute_params_f32(const float *values,
+                                                size_t num_values,
+                                                uint32_t bits_per_value,
+                                                int32_t decimal_scale_factor,
+                                                double *out_reference_value,
+                                                int32_t *out_binary_scale_factor);
 
 /**
  * Extract the metadata keys common to every object of a message.
@@ -2029,14 +2043,21 @@ tgm_error tgm_streaming_encoder_create(const char *path,
                                        tgm_streaming_encoder_t **out);
 
 /**
- * Write a PrecederMetadata frame for the next data object.
+ * Add metadata to the preceder of the next data object.
  *
+ * The encoder writes a PrecederMetadata frame before every data object.
  * `metadata_json` is a JSON object with per-object metadata keys
- * (e.g. `{"mars": {"param": "2t"}, "units": "K"}`).  The keys
- * become `payload[0]` in a GlobalMetadata CBOR with empty `common`.
+ * (e.g. `{"mars": {"param": "2t"}, "units": "K"}`) that go into the
+ * `base` entry of that frame, beside the `_reserved_.tensor` the library
+ * fills in.
  *
- * Must be followed by exactly one `tgm_streaming_encoder_write` call
- * before another preceder or `tgm_streaming_encoder_finish`.
+ * The keys are only held here: nothing is written until the object is, so
+ * an error of the output shows in the object write.  An object that is
+ * refused leaves them held.
+ *
+ * Must be followed by exactly one `tgm_streaming_encoder_write` or
+ * `tgm_streaming_encoder_write_pre_encoded` call before another preceder
+ * or `tgm_streaming_encoder_finish`.
  */
 tgm_error tgm_streaming_encoder_write_preceder(tgm_streaming_encoder_t *enc,
                                                const char *metadata_json);
@@ -2047,6 +2068,11 @@ tgm_error tgm_streaming_encoder_write_preceder(tgm_streaming_encoder_t *enc,
  * `descriptor_json` is a JSON object with the descriptor fields
  * (type, ndim, shape, strides, dtype, byte_order, encoding, filter,
  * compression, etc.).
+ *
+ * If the output fails part-way (`TGM_ERROR_IO`), the file ends inside the
+ * object: every later write and `tgm_streaming_encoder_finish` returns
+ * `TGM_ERROR_FRAMING`.  An object that is refused before anything is
+ * written leaves the encoder usable.
  */
 tgm_error tgm_streaming_encoder_write(tgm_streaming_encoder_t *enc,
                                       const char *descriptor_json,
@@ -2088,7 +2114,10 @@ size_t tgm_streaming_encoder_count(const tgm_streaming_encoder_t *enc);
  * Finalize the streaming encoder, writing footer and closing the file.
  *
  * After calling this, the handle is still valid but empty — the caller
- * must still call `tgm_streaming_encoder_free` to release it.
+ * must still call `tgm_streaming_encoder_free` to release it.  This holds
+ * when the call is refused too: a preceder without its object, or more
+ * `base` entries in the metadata than objects were written
+ * (`TGM_ERROR_METADATA`), leave no footer in the file.
  */
 tgm_error tgm_streaming_encoder_finish(tgm_streaming_encoder_t *enc);
 
@@ -2558,6 +2587,15 @@ tgm_error tgm_async_streaming_encoder_create(const char *path,
  * Concurrent `write_*` calls on the same encoder are serialised
  * via an internal `tokio::sync::Mutex`; the underlying AsyncWrite
  * is naturally serial.
+ *
+ * **A write that does not complete.**  When the output fails
+ * (`TGM_ERROR_IO`), or the task is cancelled or times out while the
+ * object is going out, the file ends inside the object: every later
+ * write and finish on this encoder returns `TGM_ERROR_FRAMING`.  A task
+ * cancelled or timed out before it started on the output has written
+ * nothing, and leaves the encoder usable.  The error code does not tell
+ * the two apart, so after `TGM_ERROR_CANCELLED` or `TGM_ERROR_TIMEOUT`
+ * discard the encoder and its file.
  */
 tgm_error tgm_async_streaming_encoder_write_object(tgm_async_streaming_encoder_t *enc,
                                                    const char *descriptor_json,
@@ -2587,9 +2625,13 @@ tgm_error tgm_async_streaming_encoder_write_pre_encoded(tgm_async_streaming_enco
                                                         tgm_async_task_t **out_task);
 
 /**
- * Append a per-message preceder metadata frame.  `metadata_json`
- * is a flat JSON object (one level of nesting); keys become CBOR
- * map keys, values are converted to CBOR primitives.
+ * Add metadata to the preceder of the next data object.
+ * `metadata_json` is a flat JSON object (one level of nesting); keys
+ * become CBOR map keys, values are converted to CBOR primitives.
+ *
+ * The encoder writes a preceder before every data object.  The keys are
+ * only held here: nothing is written until the object is, so an error of
+ * the output shows in the object write.
  *
  * Resolves to `void` (joinable via [`tgm_async_task_join_void`]).
  * Serialised against `write_*` via the same internal mutex.

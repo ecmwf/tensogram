@@ -120,6 +120,23 @@ The returned JSON contains `issues`, `object_count`, and `hash_verified` for sin
 
 An invalid level string or a missing file throws `tensogram::invalid_arg_error` or `tensogram::io_error` respectively. Validation issues (corrupted data, hash mismatches) are reported in the JSON — they do not throw.
 
+## Simple packing
+
+[`simple_packing`](../encodings/simple-packing.md) takes `float32` and
+`float64` objects, and a `float32` object decodes to `float` values
+(`obj.data_as<float>()`). The encoder computes the parameters from a descriptor
+with only `sp_bits_per_value`. To compute them yourself:
+
+```cpp
+std::vector<float> values{270.5f, 271.0f, 279.25f, 280.0f};
+auto params = tensogram::compute_simple_packing_params(values, /*bits_per_value=*/16);
+// params.reference_value, params.binary_scale_factor
+```
+
+`compute_simple_packing_params` takes `float` or `double` values, as a
+`std::vector` or a pointer and a count, and gives the same parameters for the
+same values. See `examples/cpp/03_simple_packing.cpp`.
+
 ## Iterators
 
 See [Iterators](iterators.md#c-api) for buffer, file, and object iterator usage.
@@ -140,7 +157,7 @@ for (const auto& f : tensogram::frames(msg.data(), msg.size())) {
 }
 ```
 
-`frame::payload()` / `payload_data()` view the caller's buffer — nothing to free, and the views stay valid after the range is destroyed, for as long as the buffer lives. A clean end simply terminates the loop; a truncated or inconsistent frame chain throws `tensogram::framing_error` from the increment that discovers it, after the intact frames have been yielded. The full cross-language contract — offsets, payload boundaries, and why a streaming message's header flags are advisory — is in [Frame Introspection](frame-introspection.md).
+`frame::payload()` / `payload_data()` view the caller's buffer — nothing to free, and the views stay valid after the range is destroyed, for as long as the buffer lives. A clean end simply terminates the loop; a truncated or inconsistent frame chain throws `tensogram::framing_error` from the increment that discovers it, after the intact frames have been yielded. The full cross-language contract — offsets, payload boundaries, and what a streaming message's header flags say — is in [Frame Introspection](frame-introspection.md).
 
 ## Synchronous remote reads
 
