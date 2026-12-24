@@ -2160,6 +2160,9 @@ void tgm_cancellation_token_free(tgm_cancellation_token_t *tok);
  * callback may run inline on the caller's thread as a graceful-
  * degradation path; bump `dispatcher_workers` via
  * `tgm_runtime_configure` to avoid this.
+ *
+ * `cb` must not be NULL: that returns [`TgmError::InvalidArg`] and
+ * registers nothing.
  */
 tgm_error tgm_async_task_set_completion(tgm_async_task_t *task, void (*cb)(void*), void *userdata);
 

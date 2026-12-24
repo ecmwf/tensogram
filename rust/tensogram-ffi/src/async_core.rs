@@ -586,16 +586,23 @@ pub extern "C" fn tgm_cancellation_token_free(tok: *mut TgmCancellationToken) {
 /// callback may run inline on the caller's thread as a graceful-
 /// degradation path; bump `dispatcher_workers` via
 /// `tgm_runtime_configure` to avoid this.
+///
+/// `cb` must not be NULL: that returns [`TgmError::InvalidArg`] and
+/// registers nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_async_task_set_completion(
     task: *mut TgmAsyncTask,
-    cb: extern "C" fn(*mut c_void),
+    cb: Option<extern "C" fn(*mut c_void)>,
     userdata: *mut c_void,
 ) -> TgmError {
     if task.is_null() {
         set_last_error("null task");
         return TgmError::InvalidArg;
     }
+    let Some(cb) = cb else {
+        set_last_error("null completion callback cb");
+        return TgmError::InvalidArg;
+    };
     let t = unsafe { &*task };
 
     // Snapshot whether we should fire inline (state already Ready) or

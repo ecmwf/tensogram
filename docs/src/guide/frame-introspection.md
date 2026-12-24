@@ -161,7 +161,8 @@ guaranteed:
 `total_length` is `0` in a streaming message whose length was never
 back-filled (`finish()` rather than the back-filling variant). That is
 not an error — it means "unknown at write time" — and the walk still
-stops cleanly at the postamble.
+stops cleanly at the postamble, which it has to find (see [A message that
+is cut short](#a-message-that-is-cut-short)).
 
 Two more asymmetries worth knowing:
 
@@ -185,7 +186,27 @@ The chain is malformed when:
   magic, a non-zero padding byte and extra zeros are all errors;
 - a frame's header is cut off, or its type is unknown;
 - a frame declares a length that is shorter than its own header and footer,
-  or longer than what is left before the postamble.
+  or longer than what is left before the postamble;
+- a frame does not end with its `ENDF` marker;
+- the message is cut short (see below).
+
+#### A message that is cut short
+
+A walk ends cleanly only if the whole message is there. A cut message gives
+every frame that is still whole, then one error, even when the cut falls
+exactly between two frames or inside the postamble.
+
+| `total_length` | The walk is complete when |
+|---|---|
+| declared (not `0`) | the buffer holds at least `total_length` bytes, and the frames reach the postamble that this length implies |
+| unknown (`0`) | it arrives at a valid postamble at a frame boundary |
+
+A valid postamble has the end magic, the same `total_length` as the preamble
+(`0` here) and a `first_footer_offset` inside the message. The walk stops
+there, so bytes that follow the message are not read.
+
+A buffer shorter than the 24-byte preamble cannot be walked at all: that is an
+"unreadable preamble" in the table above.
 
 | Binding | Clean end | Malformed chain | Unreadable preamble |
 |---|---|---|---|

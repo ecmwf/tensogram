@@ -29,8 +29,8 @@
 
 use crate::error::{Result, TensogramError};
 use crate::wire::{
-    END_MAGIC, FRAME_HEADER_SIZE, FrameFlags, FrameHeader, FrameType, MessageFlags, POSTAMBLE_SIZE,
-    PREAMBLE_SIZE, Preamble, footer_size_for,
+    FRAME_END, FRAME_HEADER_SIZE, FrameFlags, FrameHeader, FrameType, MessageFlags, POSTAMBLE_SIZE,
+    PREAMBLE_SIZE, Postamble, Preamble, footer_size_for,
 };
 
 /// One frame's structural description plus a borrowed view of its content.
@@ -144,32 +144,35 @@ pub fn message_header(message: &[u8]) -> Result<MessageHeader> {
 ///
 /// Between two frames, and before the postamble, only the zero padding that
 /// reaches the next 8-byte boundary of the message is accepted (see
-/// `plans/WIRE_FORMAT.md` §2.3). Anything else, or a frame whose declared
-/// length does not fit, breaks the chain: the iterator yields `Err` once and
-/// then stops for good.
+/// `plans/WIRE_FORMAT.md` §2.3). Each frame must fit its declared length and
+/// end with `ENDF`.
+///
+/// The walk ends without an error only if the message is all there:
+///
+/// - with a declared `total_length`, `message` holds at least that many bytes
+///   and the frames reach the postamble that length implies;
+/// - with an unknown one (`total_length == 0`), the walk arrives at a valid
+///   postamble at a frame boundary. Bytes after it are not read.
+///
+/// Otherwise the iterator yields every whole frame, then `Err` once, and then
+/// stops for good.
 pub fn frames(message: &[u8]) -> Result<FrameIter<'_>> {
     let p = Preamble::read_from(message)?;
-    // Bound the walk to the frame region so the postamble is never mistaken
-    // for a frame. A streaming message that was never back-filled reports
-    // total_length == 0; fall back to the buffer end. Clamp to the buffer so a
-    // truncated message surfaces a framing error rather than reading past it.
-    let end = if p.total_length > 0 {
-        usize::try_from(p.total_length)
+    // Where the frames stop at the latest: in front of the declared postamble,
+    // so that it is never mistaken for a frame, or at the end of a buffer that
+    // is cut before that. A message of unknown length has no declared end.
+    let end = match p.total_length {
+        0 => message.len(),
+        total => usize::try_from(total)
             .unwrap_or(usize::MAX)
             .saturating_sub(POSTAMBLE_SIZE)
-            .min(message.len())
-    } else if message.len() >= POSTAMBLE_SIZE && message.ends_with(END_MAGIC) {
-        // Streaming message whose total_length was never back-filled: the
-        // postamble is still the trailing POSTAMBLE_SIZE bytes (its END_MAGIC
-        // sits at the very end), so exclude it rather than scanning into it.
-        message.len() - POSTAMBLE_SIZE
-    } else {
-        message.len()
+            .min(message.len()),
     };
     Ok(FrameIter {
         buf: message,
         pos: PREAMBLE_SIZE,
         end,
+        total_length: p.total_length,
         done: false,
     })
 }
@@ -180,6 +183,8 @@ pub struct FrameIter<'a> {
     buf: &'a [u8],
     pos: usize,
     end: usize,
+    /// The preamble's `total_length`; `0` when unknown.
+    total_length: u64,
     done: bool,
 }
 
@@ -195,6 +200,51 @@ impl<'a> FrameIter<'a> {
                 self.pos = boundary;
             }
         }
+    }
+
+    /// `true` if the message has no declared length and its postamble starts
+    /// at `pos`.
+    fn at_postamble(&self) -> bool {
+        self.total_length == 0
+            && Postamble::read_from(&self.buf[self.pos..]).is_ok_and(|postamble| {
+                postamble.total_length == 0
+                    && (PREAMBLE_SIZE as u64..=self.pos as u64)
+                        .contains(&postamble.first_footer_offset)
+            })
+    }
+
+    /// No frame is left before `end`: was that the whole message?
+    fn check_complete(&self) -> Result<()> {
+        let available = self.buf.len() as u64;
+        let problem = match self.total_length {
+            0 => format!("truncated message: no postamble in its {available} bytes"),
+            total if total < (PREAMBLE_SIZE + POSTAMBLE_SIZE) as u64 => {
+                format!("total_length {total} is too small for a preamble and a postamble")
+            }
+            total if total > available => {
+                format!("truncated message: {available} of {total} bytes")
+            }
+            _ => return Ok(()),
+        };
+        Err(TensogramError::Framing(problem))
+    }
+
+    /// The next frame, the error that ends the walk, or `None` at the end of a
+    /// complete message.
+    fn step(&mut self) -> Option<Result<FrameInfo<'a>>> {
+        // A postamble starts with zero bytes, so look for it before the
+        // padding is skipped as well as after.
+        if self.at_postamble() {
+            return None;
+        }
+        self.skip_padding();
+        if self.at_postamble() {
+            return None;
+        }
+        if self.pos >= self.end {
+            return self.check_complete().err().map(Err);
+        }
+        Some(self.read_next())
     }
 
     /// Read the frame that starts at `pos`, which is inside the frame region.
@@ -226,6 +276,12 @@ impl<'a> FrameIter<'a> {
                     self.pos, fh.total_length
                 ))
             })?;
+        if !rest[..total].ends_with(FRAME_END) {
+            return Err(TensogramError::Framing(format!(
+                "frame at offset {} does not end with ENDF",
+                self.pos
+            )));
+        }
         let info = FrameInfo {
             frame_type: fh.frame_type,
             version: fh.version,
@@ -246,14 +302,9 @@ impl<'a> Iterator for FrameIter<'a> {
         if self.done {
             return None;
         }
-        self.skip_padding();
-        if self.pos >= self.end {
-            self.done = true;
-            return None;
-        }
-        let item = self.read_next();
-        self.done = item.is_err();
-        Some(item)
+        let item = self.step();
+        self.done = !matches!(item, Some(Ok(_)));
+        item
     }
 }
 
@@ -614,6 +665,104 @@ mod tests {
                 };
                 assert_walks_completely(&msg, 2, &format!("streamed backfill={backfill} n={n}"));
             }
+        }
+    }
+
+    #[test]
+    fn a_frame_without_its_end_marker_is_rejected() {
+        for msg in [buffered_message(2), streamed_message()] {
+            let spans: Vec<(usize, usize)> =
+                collect(&msg).iter().map(|f| (f.offset, f.length)).collect();
+            for (i, (offset, length)) in spans.into_iter().enumerate() {
+                let mut bad = msg.clone();
+                bad[offset + length - 1] = b'X';
+                assert_breaks_after(&bad, i, &format!("end marker of frame {i}"));
+            }
+        }
+    }
+
+    /// Cut `msg` at every byte.  Each cut yields the frames that are still
+    /// whole, then one framing error, then nothing.
+    fn assert_every_cut_is_reported(msg: &[u8], case: &str) {
+        let spans: Vec<(usize, usize)> =
+            collect(msg).iter().map(|f| (f.offset, f.length)).collect();
+        for cut in 0..msg.len() {
+            if cut < PREAMBLE_SIZE {
+                assert!(frames(&msg[..cut]).is_err(), "{case}, cut at {cut}");
+                continue;
+            }
+            let whole = spans
+                .iter()
+                .filter(|(offset, length)| offset + length <= cut)
+                .count();
+            assert_breaks_after(&msg[..cut], whole, &format!("{case}, cut at {cut}"));
+        }
+    }
+
+    #[test]
+    fn a_message_of_declared_length_cut_anywhere_is_reported() {
+        let buffered = buffered_message(2);
+        assert_every_cut_is_reported(&buffered, "buffered");
+        assert_every_cut_is_reported(&message_with_padding().0, "buffered with padding");
+
+        let mut enc = StreamingEncoder::new(
+            std::io::Cursor::new(Vec::new()),
+            &GlobalMetadata::default(),
+            &EncodeOptions::default(),
+        )
+        .expect("streaming new");
+        enc.write_object(&desc(vec![4]), &[0u8; 16]).expect("write");
+        let backfilled = enc.finish_with_backfill().expect("finish").into_inner();
+        assert_eq!(
+            message_header(&backfilled).expect("header").total_length,
+            backfilled.len() as u64
+        );
+        assert_every_cut_is_reported(&backfilled, "streamed and back-filled");
+    }
+
+    #[test]
+    fn a_message_of_unknown_length_cut_anywhere_is_reported() {
+        let msg = streamed_message();
+        assert_eq!(message_header(&msg).expect("header").total_length, 0);
+        assert_every_cut_is_reported(&msg, "streamed");
+    }
+
+    #[test]
+    fn a_message_of_unknown_length_ends_at_its_postamble() {
+        let msg = streamed_message();
+        let frame_count = collect(&msg).len();
+        for (tail, case) in [
+            (streamed_message(), "a streamed message"),
+            (buffered_message(1), "a buffered message"),
+            (vec![0x5A; 40], "other bytes"),
+        ] {
+            let joined = [msg.clone(), tail].concat();
+            assert_eq!(collect(&joined).len(), frame_count, "followed by {case}");
+        }
+    }
+
+    #[test]
+    fn a_message_of_unknown_length_needs_a_valid_postamble() {
+        let msg = streamed_message();
+        let frame_count = collect(&msg).len();
+        let postamble = msg.len() - POSTAMBLE_SIZE;
+        for (at, case) in [
+            (postamble, "first_footer_offset"),
+            (postamble + 8, "total_length"),
+            (msg.len() - 1, "end magic"),
+        ] {
+            let mut bad = msg.clone();
+            bad[at] ^= 0x55;
+            assert_breaks_after(&bad, frame_count, case);
+        }
+    }
+
+    #[test]
+    fn a_declared_length_too_short_for_an_envelope_is_rejected() {
+        let mut msg = buffered_message(1);
+        for total in [1u64, (PREAMBLE_SIZE + POSTAMBLE_SIZE - 1) as u64] {
+            msg[16..24].copy_from_slice(&total.to_be_bytes());
+            assert_breaks_after(&msg, 0, &format!("total_length {total}"));
         }
     }
 

@@ -975,11 +975,11 @@ impl RemoteBackend {
             _ => (None, None),
         };
 
-        // No `state.matches(&snap)` recheck here: the sync path holds
-        // `&mut state` (and therefore the mutex) across `block_on_shared`,
-        // so the snapshot is guaranteed to still match.  The async sibling
-        // does drop and re-acquire the lock around the await, which is
-        // why it needs the explicit `state.matches` check.
+        // Nothing to discard here: the sync path holds `&mut state` (and
+        // therefore the mutex) across `block_on_shared`, so the snapshot
+        // still matches.  The async sibling drops and re-acquires the lock
+        // around the await, which is why it has to check at run time.
+        debug_assert!(state.matches(&snap));
         let fwd_kind = parse_forward_preamble(&fwd_bytes, snap.next, self.file_size, bound);
         self.apply_round_outcomes(
             state,
