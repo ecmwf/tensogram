@@ -15,10 +15,11 @@
  * single `catch (e) { if (e instanceof TensogramError) ... }`
  * handles every library-raised error.
  *
- * **Integrity note.** Frame-level integrity verification lives in the
- * `validate` / `validateFile` wrappers — `decode(buf, { verifyHash:
- * true })` is a no-op.  See `08_validate.ts` for the dedicated
- * walk-through.
+ * **Integrity note.** Decoding does not check hashes unless asked:
+ * `decode(buf, { verifyHash: true })` throws `HashMismatchError` when the
+ * stored hash differs from the data, and `MissingHashError` when an object
+ * has none.  `validate` / `validateFile` check a whole message or file and
+ * report every problem; see `08_validate.ts`.
  */
 
 import {
@@ -27,6 +28,7 @@ import {
   FramingError,
   HashMismatchError,
   init,
+  MissingHashError,
   ObjectError,
   TensogramError,
   decodeObject,
@@ -63,26 +65,31 @@ async function main(): Promise<void> {
   console.log(`clean decode: OK (${clean.objects.length} object)`);
   clean.close();
 
-  // 2. Decode is not the integrity-verification surface.
-  //    A byte flip in the payload may decode silently (the inline
-  //    hash slot mismatch is not checked at decode time).  Use the
-  //    validate API to detect the mismatch.  Structural tamper still
-  //    surfaces as FramingError.
+  // 2. A byte flip in the payload.  Without verifyHash it decodes as wrong
+  //    values; with it, the decode throws.
   const tampered = new Uint8Array(msg);
   tampered[500] ^= 0xff;
+  decode(tampered).close();
   try {
-    const d = decode(tampered, { verifyHash: true });
-    console.log('tamper not detected at decode (use validate for integrity)');
-    d.close();
+    decode(tampered, { verifyHash: true });
+    console.error('expected a HashMismatchError');
+    process.exit(1);
   } catch (err) {
-    if (err instanceof FramingError) {
-      console.log(`tamper landed on structural byte: ${err.message}`);
-    } else if (err instanceof HashMismatchError) {
-      // The current decode path does not surface this; catch defensively.
-      console.log(`HashMismatchError: expected=${err.expected} actual=${err.actual}`);
-    } else {
-      throw err;
-    }
+    if (!(err instanceof HashMismatchError)) throw err;
+    console.log(`hash mismatch:    object ${err.objectIndex}, expected ${err.expected}`);
+  }
+
+  // A message written without hashes cannot be verified at all.
+  const unhashed = encode({ version: 3 }, [{ descriptor: descFor([1000]), data }], {
+    hash: false,
+  });
+  try {
+    decode(unhashed, { verifyHash: true });
+    console.error('expected a MissingHashError');
+    process.exit(1);
+  } catch (err) {
+    if (!(err instanceof MissingHashError)) throw err;
+    console.log(`missing hash:     object ${err.objectIndex}`);
   }
 
   // 3. Garbage input → FramingError.

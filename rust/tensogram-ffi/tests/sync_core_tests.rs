@@ -1504,7 +1504,7 @@ fn error_string_all_codes() {
         (TgmError::Cancelled, "async task cancelled"),
     ];
     for (code, expected) in cases {
-        let p = tgm_error_string(code);
+        let p = tgm_error_string(code as i32);
         assert!(!p.is_null());
         assert_eq!(unsafe { CStr::from_ptr(p) }.to_str().unwrap(), expected);
     }
@@ -2122,4 +2122,201 @@ fn validate_file_invalid_level_is_invalid_arg() {
     };
     let err = tgm_validate_file(path.as_ptr(), level.as_ptr(), 0, &mut out);
     assert!(matches!(err, TgmError::InvalidArg));
+}
+
+// ── Decode options on every decode entry point ─────────────────────────
+
+/// `[1.0, NaN, 3.0, 4.0]` in one float32 object, hashed, the NaN kept in a
+/// mask.
+fn masked_message() -> Vec<u8> {
+    let meta = encode_meta_f32(4);
+    let data = f32_bytes(&[1.0, f32::NAN, 3.0, 4.0]);
+    let ptrs = [data.as_ptr()];
+    let lens = [data.len()];
+    let opts = TgmEncodeMaskOptions {
+        allow_nan: true,
+        allow_inf: false,
+        nan_mask_method: ptr::null(),
+        pos_inf_mask_method: ptr::null(),
+        neg_inf_mask_method: ptr::null(),
+        small_mask_threshold_bytes: 0,
+    };
+    let hash = cstring("xxh3");
+    let mut out = TgmBytes {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    let err = tgm_encode_with_options(
+        meta.as_ptr(),
+        ptrs.as_ptr(),
+        lens.as_ptr(),
+        1,
+        hash.as_ptr(),
+        0,
+        &opts,
+        &mut out,
+    );
+    assert!(matches!(err, TgmError::Ok), "encode failed: {err:?}");
+    let wire = unsafe { std::slice::from_raw_parts(out.data, out.len) }.to_vec();
+    tgm_bytes_free(out);
+    wire
+}
+
+const AS_STORED: TgmDecodeMaskOptions = TgmDecodeMaskOptions {
+    restore_non_finite: false,
+};
+
+const EVERY_ELEMENT: ([u64; 1], [u64; 1]) = ([0], [4]);
+
+fn float_at(bytes: &[u8], index: usize) -> f32 {
+    f32::from_ne_bytes(bytes[index * 4..(index + 1) * 4].try_into().unwrap())
+}
+
+/// Element 1 of the only object of `msg`; frees `msg`.
+fn second_element(msg: *mut TgmMessage) -> f32 {
+    let mut len = 0usize;
+    let data = tgm_object_data(msg, 0, &mut len);
+    let value = float_at(unsafe { std::slice::from_raw_parts(data, len) }, 1);
+    tgm_message_free(msg);
+    value
+}
+
+type Decode = fn(&[u8], i32, *const TgmDecodeMaskOptions) -> Result<f32, TgmError>;
+
+/// The entry points which take decode mask options, each giving element 1.
+const WITH_OPTIONS: [(&str, Decode); 4] = [
+    ("tgm_decode_object_with_options", |wire, verify, options| {
+        let mut msg: *mut TgmMessage = ptr::null_mut();
+        let err = tgm_decode_object_with_options(
+            wire.as_ptr(),
+            wire.len(),
+            0,
+            1,
+            0,
+            verify,
+            options,
+            &mut msg,
+        );
+        match err {
+            TgmError::Ok => Ok(second_element(msg)),
+            other => Err(other),
+        }
+    }),
+    ("tgm_decode_range_with_options", |wire, verify, options| {
+        let (offsets, counts) = EVERY_ELEMENT;
+        let mut out = TgmBytes {
+            data: ptr::null_mut(),
+            len: 0,
+        };
+        let mut out_count = 0usize;
+        let err = tgm_decode_range_with_options(
+            wire.as_ptr(),
+            wire.len(),
+            0,
+            offsets.as_ptr(),
+            counts.as_ptr(),
+            1,
+            1,
+            0,
+            verify,
+            options,
+            0,
+            &mut out,
+            &mut out_count,
+        );
+        match err {
+            TgmError::Ok => {
+                let value = float_at(unsafe { std::slice::from_raw_parts(out.data, out.len) }, 1);
+                tgm_bytes_free(out);
+                Ok(value)
+            }
+            other => Err(other),
+        }
+    }),
+    (
+        "tgm_file_decode_message_with_options",
+        |wire, verify, options| {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(f.path(), wire).unwrap();
+            let path = cstring(f.path().to_str().unwrap());
+            let mut file: *mut TgmFile = ptr::null_mut();
+            assert!(matches!(
+                tgm_file_open(path.as_ptr(), &mut file),
+                TgmError::Ok
+            ));
+            let mut msg: *mut TgmMessage = ptr::null_mut();
+            let err =
+                tgm_file_decode_message_with_options(file, 0, 1, 0, verify, options, &mut msg);
+            tgm_file_close(file);
+            match err {
+                TgmError::Ok => Ok(second_element(msg)),
+                other => Err(other),
+            }
+        },
+    ),
+    (
+        "tgm_object_iter_create_with_options",
+        |wire, verify, options| {
+            let mut iter: *mut TgmObjectIter = ptr::null_mut();
+            let err = tgm_object_iter_create_with_options(
+                wire.as_ptr(),
+                wire.len(),
+                1,
+                2,
+                verify,
+                options,
+                &mut iter,
+            );
+            if !matches!(err, TgmError::Ok) {
+                return Err(err);
+            }
+            let mut msg: *mut TgmMessage = ptr::null_mut();
+            assert!(matches!(tgm_object_iter_next(iter, &mut msg), TgmError::Ok));
+            tgm_object_iter_free(iter);
+            Ok(second_element(msg))
+        },
+    ),
+];
+
+#[test]
+fn decode_mask_options_choose_between_nan_and_the_stored_zero() {
+    let wire = masked_message();
+    for (name, decode) in WITH_OPTIONS {
+        let restored = decode(&wire, 1, ptr::null()).unwrap();
+        assert!(restored.is_nan(), "{name}, NULL options: {restored}");
+        assert_eq!(decode(&wire, 1, &AS_STORED).unwrap(), 0.0, "{name}");
+    }
+}
+
+#[test]
+fn decode_entry_points_verify_hashes() {
+    let wire = masked_message();
+    let object = tensogram::frames(&wire)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|frame| frame.frame_type.is_data_object())
+        .expect("a data object frame");
+    let mut tampered = wire.clone();
+    tampered[object.offset + 16] ^= 0xFF;
+
+    let unhashed = encode_one(&encode_meta_f32(4), &f32_bytes(&[1.0, 2.0, 3.0, 4.0]));
+
+    let whole_message: (&str, Decode) = ("tgm_decode_with_masks", |wire, verify, _| {
+        let mut msg: *mut TgmMessage = ptr::null_mut();
+        match tgm_decode_with_masks(wire.as_ptr(), wire.len(), 1, 0, verify, &mut msg) {
+            TgmError::Ok => Ok(second_element(msg)),
+            other => Err(other),
+        }
+    });
+    for (name, decode) in WITH_OPTIONS.into_iter().chain([whole_message]) {
+        for (case, wire, expected) in [
+            ("tampered", &tampered, TgmError::HashMismatch),
+            ("unhashed", &unhashed, TgmError::MissingHash),
+        ] {
+            assert!(decode(wire, 0, ptr::null()).is_ok(), "{name}, {case}, off");
+            let err = decode(wire, 1, ptr::null()).expect_err(name);
+            assert_eq!(err as i32, expected as i32, "{name}, {case}");
+            assert_eq!(tgm_last_error_object_index(), 0, "{name}, {case}");
+        }
+    }
 }

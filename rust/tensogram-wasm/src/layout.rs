@@ -418,20 +418,46 @@ fn ends_inside_cbor_value(bytes: &[u8]) -> bool {
 ///
 /// @param verify_hash - Per-frame hash verification (default false).
 ///                      See `crate::decode` for the contract.
+/// @param native_byte_order - When true (default), convert the payload to
+///                      the host's native byte order.
+/// @param object_index - Index of the frame's object in its message, which a
+///                      failed verification reports.  A frame does not record
+///                      it (default 0).
 #[wasm_bindgen]
 pub fn decode_object_from_frame(
     frame_bytes: &[u8],
     restore_non_finite: Option<bool>,
     verify_hash: Option<bool>,
+    native_byte_order: Option<bool>,
+    object_index: Option<usize>,
 ) -> Result<DecodedMessage, JsValue> {
     let options = DecodeOptions {
         restore_non_finite: restore_non_finite.unwrap_or(true),
         verify_hash: verify_hash.unwrap_or(false),
+        native_byte_order: native_byte_order.unwrap_or(true),
         ..Default::default()
     };
-    let (desc, data) =
-        core::decode::decode_object_from_frame(frame_bytes, &options).map_err(js_err)?;
+    let (desc, data) = core::decode::decode_object_from_frame(frame_bytes, &options)
+        .map_err(|e| js_err(for_object(e, object_index.unwrap_or(0))))?;
     Ok(DecodedMessage::from_single_object(desc, data))
+}
+
+/// Name object `index` in a failed hash check of its frame.
+fn for_object(error: core::TensogramError, index: usize) -> core::TensogramError {
+    use core::TensogramError as E;
+    match error {
+        E::HashMismatch {
+            expected, actual, ..
+        } => E::HashMismatch {
+            object_index: Some(index),
+            expected,
+            actual,
+        },
+        E::MissingHash { .. } => E::MissingHash {
+            object_index: index,
+        },
+        other => other,
+    }
 }
 
 /// Extract ranges from a single data-object frame.

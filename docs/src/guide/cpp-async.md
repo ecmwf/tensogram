@@ -102,9 +102,10 @@ The callback must:
 - Complete quickly (< 100 µs of CPU time).  The dispatcher pool is
   small (default `min(num_cpus, 4)`); long callbacks queue up and
   starve other completions.
-- Not throw — `panic = "abort"` is set on the Rust side and the
-  trampolines that wrap user callbacks are `noexcept`, so an
-  exception escaping a callback will terminate the process.
+- Should not throw. An exception that escapes a callback on a dispatcher
+  thread is written to `stderr` and discarded. A launch that is refused
+  outright calls the callback on the calling thread, before the method
+  returns, and an exception thrown there reaches the caller.
 - Signal a condvar / coroutine handle / promise and return.  For
   heavy work, hand off to your own thread pool.
 

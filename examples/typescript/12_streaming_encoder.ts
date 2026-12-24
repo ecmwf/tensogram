@@ -45,7 +45,9 @@ function describe(shape: number[], dtype: DataObjectDescriptor['dtype']): DataOb
 async function main(): Promise<void> {
   await init();
 
-  const enc = new StreamingEncoder({ version: 3 });
+  // The aggregate hash frame goes into the footer ('auto' and 'footer') or
+  // nowhere ('none'): the header is written before the first object.
+  const enc = new StreamingEncoder({ version: 3 }, { aggregateHash: 'footer' });
   try {
     // Attach per-object metadata via writePreceder ahead of each data
     // object — handy when application metadata is only known at

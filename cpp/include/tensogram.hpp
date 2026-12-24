@@ -25,6 +25,11 @@
 ///       (data(), data_as<T>(), shape(), strides(), etc.) borrow from the
 ///       parent message handle and are valid only until that handle is
 ///       destroyed or moved-from.
+///
+/// @note Lifetime: the frame walker borrows differently — frames() views the
+///       caller's message buffer directly, so frame::payload() stays valid
+///       for as long as *that buffer* lives, outliving the frame_range that
+///       produced it.  See frame_range for the full contract.
 
 #ifndef TENSOGRAM_HPP
 #define TENSOGRAM_HPP
@@ -32,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -128,9 +134,27 @@ public:
 /// Catch this base when you want to handle either kind
 /// uniformly; catch the subclasses to discriminate.  See
 /// `plans/DESIGN.md` §"Integrity Hashing".
+///
+/// Carries the 0-based index of the offending data object (the frame
+/// whose inline hash was missing or mismatched) via object_index(),
+/// mirroring the C ABI's `tgm_last_error_object_index()`.
 class integrity_error : public error {
 public:
-    integrity_error(tgm_error code, const std::string& msg) : error(code, msg) {}
+    integrity_error(tgm_error code, const std::string& msg,
+                    std::int64_t object_index = -1)
+        : error(code, msg), object_index_(object_index) {}
+
+    /// The 0-based index of the data object this integrity failure
+    /// refers to, or `-1` when the error carries no object index.
+    ///
+    /// Sourced from the C ABI's `tgm_last_error_object_index()` at the
+    /// throw site.  For `hash_mismatch_error` / `missing_hash_error`
+    /// this pinpoints the frame that failed decode-time verification,
+    /// so callers can react per-object without parsing `what()`.
+    [[nodiscard]] std::int64_t object_index() const noexcept { return object_index_; }
+
+private:
+    std::int64_t object_index_;
 };
 
 /// Thrown when decode-time hash verification was requested,
@@ -146,8 +170,9 @@ public:
 /// structured fields.  See `plans/WIRE_FORMAT.md` §2.5.
 class hash_mismatch_error : public integrity_error {
 public:
-    hash_mismatch_error(tgm_error code, const std::string& msg)
-        : integrity_error(code, msg) {}
+    hash_mismatch_error(tgm_error code, const std::string& msg,
+                        std::int64_t object_index = -1)
+        : integrity_error(code, msg, object_index) {}
 };
 
 /// Thrown when decode-time hash verification was requested but
@@ -157,8 +182,9 @@ public:
 /// against.  See `plans/WIRE_FORMAT.md` §2.5.
 class missing_hash_error : public integrity_error {
 public:
-    missing_hash_error(tgm_error code, const std::string& msg)
-        : integrity_error(code, msg) {}
+    missing_hash_error(tgm_error code, const std::string& msg,
+                       std::int64_t object_index = -1)
+        : integrity_error(code, msg, object_index) {}
 };
 
 /// Thrown when an invalid argument is passed to a Tensogram function.
@@ -204,7 +230,13 @@ namespace detail {
 /// thread-local last-error string) and by the async frontends (which
 /// capture the message inside completion handlers, before any other FFI
 /// call on the thread can clobber the last-error slot).
-[[noreturn]] inline void throw_for_code(tgm_error err, const std::string& message) {
+///
+/// `object_index` is the 0-based data-object index the error refers to
+/// (from `tgm_last_error_object_index()`), or `-1` when none.  It is
+/// carried only by the integrity subclasses; every other exception
+/// ignores it.
+[[noreturn]] inline void throw_for_code(tgm_error err, const std::string& message,
+                                        std::int64_t object_index = -1) {
     switch (err) {
         case TGM_ERROR_FRAMING:       throw framing_error(err, message);
         case TGM_ERROR_METADATA:      throw metadata_error(err, message);
@@ -212,8 +244,8 @@ namespace detail {
         case TGM_ERROR_COMPRESSION:   throw compression_error(err, message);
         case TGM_ERROR_OBJECT:        throw object_error(err, message);
         case TGM_ERROR_IO:            throw io_error(err, message);
-        case TGM_ERROR_HASH_MISMATCH: throw hash_mismatch_error(err, message);
-        case TGM_ERROR_MISSING_HASH:  throw missing_hash_error(err, message);
+        case TGM_ERROR_HASH_MISMATCH: throw hash_mismatch_error(err, message, object_index);
+        case TGM_ERROR_MISSING_HASH:  throw missing_hash_error(err, message, object_index);
         case TGM_ERROR_INVALID_ARG:   throw invalid_arg_error(err, message);
         case TGM_ERROR_REMOTE:        throw remote_error(err, message);
         case TGM_ERROR_TIMEOUT:       throw timeout_error(err, message);
@@ -227,9 +259,37 @@ namespace detail {
 inline void check(tgm_error err) {
     if (err == TGM_ERROR_OK) return;
     const char* msg = tgm_last_error();
+    // Snapshot the object index immediately after the message pointer,
+    // before any other FFI call on this thread can clobber the shared
+    // thread-local error slot.  `tgm_error_string` (below) is a pure
+    // lookup and does not touch the slot, so this ordering is safe.
+    const std::int64_t object_index = tgm_last_error_object_index();
     std::string message = msg ? msg : tgm_error_string(err);
-    throw_for_code(err, message);
+    throw_for_code(err, message, object_index);
 }
+
+/// Releases the FFI byte buffer it holds.
+struct owned_bytes {
+    tgm_bytes_t raw{};
+    owned_bytes() = default;
+    owned_bytes(const owned_bytes&) = delete;
+    owned_bytes& operator=(const owned_bytes&) = delete;
+    ~owned_bytes() { tgm_bytes_free(raw); }
+};
+
+/// Releases the FFI byte buffers written into the slots it holds, the
+/// caller-allocated output array of a C function.
+struct owned_byte_slots {
+    std::vector<tgm_bytes_t> slots;
+    explicit owned_byte_slots(std::size_t count) : slots(count) {}
+    owned_byte_slots(const owned_byte_slots&) = delete;
+    owned_byte_slots& operator=(const owned_byte_slots&) = delete;
+    ~owned_byte_slots() {
+        for (const auto& slot : slots) {
+            tgm_bytes_free(slot);
+        }
+    }
+};
 
 /// Adapter that splits a vector of (pointer, length) pairs into parallel
 /// pointer and length arrays for the C API scatter-gather calling convention.
@@ -268,7 +328,249 @@ struct scan_entry {
     std::size_t length;  ///< Byte length of the message.
 };
 
+/// Which non-finite bitmask kind to fetch from a mask-aware decode.
+///
+/// Mirrors the C `tgm_mask_kind` enum and the three slots of the Rust
+/// `DecodedMaskSet` (`nan` / `pos_inf` / `neg_inf`).  Passed to
+/// decoded_object::mask() on an object produced by decode_with_masks().
+enum class mask_kind {
+    nan,      ///< Positions that held `NaN` at encode time.
+    pos_inf,  ///< Positions that held `+∞` at encode time.
+    neg_inf,  ///< Positions that held `−∞` at encode time.
+};
+
+namespace detail {
+
+/// Map the C++ mask_kind to the C `tgm_mask_kind` discriminant.
+[[nodiscard]] inline tgm_mask_kind mask_kind_to_c(mask_kind k) noexcept {
+    switch (k) {
+        case mask_kind::nan:     return TGM_MASK_KIND_NAN;
+        case mask_kind::pos_inf: return TGM_MASK_KIND_POS_INF;
+        case mask_kind::neg_inf: return TGM_MASK_KIND_NEG_INF;
+    }
+    // Defensive: an unknown enumerator decays to the NaN slot.
+    return TGM_MASK_KIND_NAN;
+}
+
+}  // namespace detail
+
+/// An element type, mirroring the C `tgm_dtype` enum and
+/// `tensogram::Dtype` one-for-one.
+///
+/// The wire format stores the dtype as a **string** (see
+/// `plans/WIRE_FORMAT.md` §6.1), so these codes are a binding convenience
+/// rather than a wire value — but they are part of the frozen C ABI.
+/// decoded_object::dtype_string() returns the same information as text;
+/// this enum is what you want in a `switch`.
+enum class dtype {
+    float16    = TGM_DTYPE_FLOAT16,
+    bfloat16   = TGM_DTYPE_BFLOAT16,
+    float32    = TGM_DTYPE_FLOAT32,
+    float64    = TGM_DTYPE_FLOAT64,
+    complex64  = TGM_DTYPE_COMPLEX64,
+    complex128 = TGM_DTYPE_COMPLEX128,
+    int8       = TGM_DTYPE_INT8,
+    int16      = TGM_DTYPE_INT16,
+    int32      = TGM_DTYPE_INT32,
+    int64      = TGM_DTYPE_INT64,
+    uint8      = TGM_DTYPE_UINT8,
+    uint16     = TGM_DTYPE_UINT16,
+    uint32     = TGM_DTYPE_UINT32,
+    uint64     = TGM_DTYPE_UINT64,
+    /// Sub-byte packed bitmask; the element width is 1 bit, so the byte
+    /// width of this dtype is reported as 0.
+    bitmask    = TGM_DTYPE_BITMASK,
+};
+
+/// A payload's byte order, mirroring the C `tgm_byte_order` enum and
+/// `tensogram::ByteOrder`.
+///
+/// Like dtype these codes are a binding convenience — the wire stores
+/// `"little"` / `"big"` as text — and are frozen as part of the C ABI.
+/// decoded_object::byte_order_string() returns the same information as text.
+enum class byte_order {
+    little = TGM_BYTE_ORDER_LITTLE,
+    big    = TGM_BYTE_ORDER_BIG,
+};
+
+/// Where to place the aggregate hash frame, mirroring the C
+/// `tgm_aggregate_hash_policy` enum and `tensogram::AggregateHashPolicy`.
+///
+/// The default is aggregate_hash_policy::automatic, so a
+/// default-constructed encode_options asks the encoder to choose — header
+/// when buffering, footer when streaming — exactly as before this knob
+/// existed.
+///
+/// `header` and `both` are **buffered-mode only**: a streaming encoder
+/// writes its header before any data object exists, so the per-object
+/// hashes are not yet known.  Passing either to streaming_encoder throws
+/// tensogram::encoding_error.
+enum class aggregate_hash_policy {
+    /// Encoder picks: buffered → header, streaming → footer.
+    automatic = TGM_AGGREGATE_HASH_POLICY_AUTO,
+    /// Emit no aggregate hash frame.  Per-frame inline hash slots are
+    /// unaffected — see frame::has_hash().
+    none      = TGM_AGGREGATE_HASH_POLICY_NONE,
+    /// Emit a frame_type::header_hash frame.  Buffered mode only.
+    header    = TGM_AGGREGATE_HASH_POLICY_HEADER,
+    /// Emit a frame_type::footer_hash frame.  Valid in both modes.
+    footer    = TGM_AGGREGATE_HASH_POLICY_FOOTER,
+    /// Emit both a header and a footer hash frame carrying identical hash
+    /// lists.  Buffered mode only.
+    both      = TGM_AGGREGATE_HASH_POLICY_BOTH,
+};
+
+/// Which codec implementation to use where both are compiled in, mirroring
+/// the C `tgm_compression_backend` enum and `tensogram::CompressionBackend`.
+///
+/// `automatic` (the default) consults the `TENSOGRAM_COMPRESSION_BACKEND`
+/// environment variable, then the platform default.  `ffi` and `pure` are
+/// explicit overrides that always win over the environment.  The choice
+/// affects szip and zstd, the two codecs with both a C and a pure-Rust
+/// implementation; the decoded payload is identical either way, only the
+/// compressed bytes may differ.
+enum class compression_backend {
+    /// Consult the environment, then the platform default.
+    automatic = TGM_COMPRESSION_BACKEND_AUTO,
+    /// Use the C FFI codecs (libaec for szip, libzstd for zstd).
+    ffi       = TGM_COMPRESSION_BACKEND_FFI,
+    /// Use the pure-Rust codecs (tensogram-szip, ruzstd).
+    pure      = TGM_COMPRESSION_BACKEND_PURE,
+};
+
+namespace detail {
+
+/// Map a C `tgm_dtype` discriminant to the C++ dtype enum.
+[[nodiscard]] inline dtype dtype_from_c(tgm_dtype t) noexcept {
+    switch (t) {
+        case TGM_DTYPE_FLOAT16:    return dtype::float16;
+        case TGM_DTYPE_BFLOAT16:   return dtype::bfloat16;
+        case TGM_DTYPE_FLOAT32:    return dtype::float32;
+        case TGM_DTYPE_FLOAT64:    return dtype::float64;
+        case TGM_DTYPE_COMPLEX64:  return dtype::complex64;
+        case TGM_DTYPE_COMPLEX128: return dtype::complex128;
+        case TGM_DTYPE_INT8:       return dtype::int8;
+        case TGM_DTYPE_INT16:      return dtype::int16;
+        case TGM_DTYPE_INT32:      return dtype::int32;
+        case TGM_DTYPE_INT64:      return dtype::int64;
+        case TGM_DTYPE_UINT8:      return dtype::uint8;
+        case TGM_DTYPE_UINT16:     return dtype::uint16;
+        case TGM_DTYPE_UINT32:     return dtype::uint32;
+        case TGM_DTYPE_UINT64:     return dtype::uint64;
+        case TGM_DTYPE_BITMASK:    return dtype::bitmask;
+    }
+    // Defensive: an unknown discriminant from a future ABI decays to the
+    // zero variant, which is also what the C accessor reports on failure.
+    return dtype::float16;
+}
+
+/// Map a C `tgm_byte_order` discriminant to the C++ byte_order enum.
+[[nodiscard]] inline byte_order byte_order_from_c(tgm_byte_order o) noexcept {
+    switch (o) {
+        case TGM_BYTE_ORDER_LITTLE: return byte_order::little;
+        case TGM_BYTE_ORDER_BIG:    return byte_order::big;
+    }
+    // Defensive: an unknown discriminant from a future ABI decays to the
+    // zero variant.
+    return byte_order::little;
+}
+
+/// Map the C++ aggregate_hash_policy to the C discriminant.
+[[nodiscard]] inline tgm_aggregate_hash_policy aggregate_hash_policy_to_c(
+    aggregate_hash_policy p) noexcept {
+    switch (p) {
+        case aggregate_hash_policy::automatic: return TGM_AGGREGATE_HASH_POLICY_AUTO;
+        case aggregate_hash_policy::none:      return TGM_AGGREGATE_HASH_POLICY_NONE;
+        case aggregate_hash_policy::header:    return TGM_AGGREGATE_HASH_POLICY_HEADER;
+        case aggregate_hash_policy::footer:    return TGM_AGGREGATE_HASH_POLICY_FOOTER;
+        case aggregate_hash_policy::both:      return TGM_AGGREGATE_HASH_POLICY_BOTH;
+    }
+    // Defensive: an unknown enumerator decays to the library default.
+    return TGM_AGGREGATE_HASH_POLICY_AUTO;
+}
+
+/// Map the C++ compression_backend to the C discriminant.
+[[nodiscard]] inline tgm_compression_backend compression_backend_to_c(
+    compression_backend b) noexcept {
+    switch (b) {
+        case compression_backend::automatic: return TGM_COMPRESSION_BACKEND_AUTO;
+        case compression_backend::ffi:       return TGM_COMPRESSION_BACKEND_FFI;
+        case compression_backend::pure:      return TGM_COMPRESSION_BACKEND_PURE;
+    }
+    // Defensive: an unknown enumerator decays to the library default.
+    return TGM_COMPRESSION_BACKEND_AUTO;
+}
+
+/// Bounds-check an object index on behalf of the typed enum accessors.
+///
+/// The C enum accessors have no spare code for failure: on a NULL handle or
+/// an out-of-range index they record the reason in the thread-local error
+/// slot and return their zero variant, which is indistinguishable from a
+/// genuine `float16` / `little` answer.  The paired **string** getter returns
+/// NULL for exactly those inputs, so it is the unambiguous check — pass its
+/// result as @p probe and the wrapper raises instead of handing back a
+/// plausible-looking value.
+inline void require_object_index(const char* probe, std::size_t index, const char* what) {
+    if (probe == nullptr) {
+        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
+                                std::string(what) + ": object index " +
+                                    std::to_string(index) + " is out of range");
+    }
+}
+
+}  // namespace detail
+
+/// Options controlling scan_with_options() and scan_file_with_options().
+///
+/// Mirrors the C `TgmScanOptions` POD and `tensogram::ScanOptions`.  A
+/// default-constructed scan_options requests the library defaults
+/// (bidirectional meet-in-the-middle walk, 4 GiB message-size cap).
+struct scan_options {
+    /// Enable the meet-in-the-middle (bidirectional) walk.  `false`
+    /// forces the pure forward scan (still correct, no hop halving).
+    bool bidirectional = true;
+    /// Upper bound on the `total_length` a postamble may advertise;
+    /// anything larger is treated as corruption and the backward walker
+    /// yields to the forward walker.  `0` selects the library default
+    /// (4 GiB).
+    std::uint64_t max_message_size = 0;
+};
+
+/// simple_packing (GRIB-style lossy quantisation) parameters computed
+/// from a set of sample values by compute_simple_packing_params().
+///
+/// These are the three scale parameters a `simple_packing` descriptor
+/// needs (`sp_reference_value`, `sp_binary_scale_factor`,
+/// `sp_decimal_scale_factor`); pass them straight into the descriptor
+/// JSON instead of hand-rolling the C out-params.
+struct simple_packing_params {
+    /// Reference (minimum) value subtracted from every sample before
+    /// packing — the descriptor's `sp_reference_value`.
+    double reference_value = 0.0;
+    /// Base-2 scale exponent chosen to fit the value range into
+    /// `bits_per_value` bits — the descriptor's `sp_binary_scale_factor`.
+    std::int32_t binary_scale_factor = 0;
+    /// Base-10 scale exponent, echoed back from the request so callers
+    /// have all three params in one place — the descriptor's
+    /// `sp_decimal_scale_factor`.
+    std::int32_t decimal_scale_factor = 0;
+};
+
 /// Options controlling message encoding.
+///
+/// Maps onto the C `TgmEncodeOptions` POD (plus the `threads` argument the
+/// C entry points take separately).  Every field's default selects the
+/// library default, so a default-constructed encode_options behaves exactly
+/// like passing no options at all.
+///
+/// The encode entry points — encode(), file::append() and
+/// streaming_encoder — pick the narrowest C function that can carry the
+/// options actually set: the plain one, the mask-aware one, or the full
+/// `*_with_encode_options` one.  No field is ever silently dropped, and a
+/// caller who sets nothing new keeps the exact call path (and bytes) they
+/// had before these knobs existed.  encode_pre_encoded() is the exception
+/// the C ABI imposes: it has no full-option entry point, so it rejects
+/// `aggregate_hash` / `codec_backend` rather than ignoring them.
 struct encode_options {
     /// Hash algorithm name (e.g. "xxh3").  Empty string disables hashing.
     std::string hash_algo = "xxh3";
@@ -304,6 +606,20 @@ struct encode_options {
     /// 128.  Set to 0 to disable the fallback.  Negative values use the
     /// library default.
     std::ptrdiff_t small_mask_threshold_bytes = -1;
+    /// Where to write the aggregate hash frame.  Ignored when hashing is
+    /// off (`hash_algo` empty or "none") — there is nothing to aggregate.
+    ///
+    /// aggregate_hash_policy::header and ::both are buffered-mode only;
+    /// streaming_encoder rejects them with tensogram::encoding_error.
+    aggregate_hash_policy aggregate_hash = aggregate_hash_policy::automatic;
+    /// Which codec implementation to prefer for szip / zstd.
+    ///
+    /// Maps to `TgmEncodeOptions::compression_backend` and to
+    /// `compression_backend=` / `compressionBackend` in the other bindings.
+    /// Spelled `codec_backend` here because a member named
+    /// `compression_backend` would shadow the enum type of the same name
+    /// inside this struct.
+    compression_backend codec_backend = compression_backend::automatic;
 };
 
 /// Options controlling message decoding.
@@ -330,12 +646,9 @@ struct decode_options {
     /// `false` — opt in when the consumer wants end-to-end
     /// integrity beyond what the transport layer provides.
     ///
-    /// **Not respected by `decode_range` / `file::decode_range`:**
-    /// the inline hash covers the whole post-encoding payload of
-    /// the source frame, so verifying it would require reading
-    /// every byte that range decode is designed to avoid.  Use
-    /// `decode_object` with `verify_hash=true` when integrity
-    /// matters on a partial-load workflow.
+    /// decode_range() and decode_range_joined() hash the whole frame
+    /// of the object, so a verified range costs more than an
+    /// unverified one.
     bool verify_hash = false;
 };
 
@@ -374,6 +687,49 @@ inline mask_opts_holder build_mask_opts(const encode_options& opts) {
     h.value.small_mask_threshold_bytes = opts.small_mask_threshold_bytes;
     return h;
 }
+
+/// The C decode mask options that carry @p opts.
+[[nodiscard]] inline TgmDecodeMaskOptions to_c_decode_mask_options(
+    const decode_options& opts) noexcept {
+    TgmDecodeMaskOptions mask_opts{};
+    mask_opts.restore_non_finite = opts.restore_non_finite;
+    return mask_opts;
+}
+
+/// True when encode_options carries something only the full
+/// `TgmEncodeOptions` entry points can express — the aggregate-hash
+/// placement or the codec backend.
+///
+/// The encode paths use this to escalate: with neither knob set they keep
+/// calling the narrower C functions (`tgm_encode` / `tgm_encode_with_options`
+/// and friends), so existing callers keep their exact behaviour; with either
+/// set they switch to `*_with_encode_options`, so nothing is dropped.
+[[nodiscard]] inline bool needs_encode_options(const encode_options& opts) noexcept {
+    return opts.aggregate_hash != aggregate_hash_policy::automatic
+        || opts.codec_backend != compression_backend::automatic;
+}
+
+/// Build the full `TgmEncodeOptions` POD from encode_options.
+///
+/// @warning The struct's `const char*` fields alias strings owned by @p opts,
+///          so the returned value must not outlive it.
+[[nodiscard]] inline TgmEncodeOptions build_encode_opts(const encode_options& opts) noexcept {
+    TgmEncodeOptions c_opts{};
+    // The FFI convention is "name it to get it": a NULL hash means no hashing.
+    c_opts.hash = opts.hash_algo.empty() ? nullptr : opts.hash_algo.c_str();
+    c_opts.aggregate_hash = aggregate_hash_policy_to_c(opts.aggregate_hash);
+    c_opts.compression_backend = compression_backend_to_c(opts.codec_backend);
+    c_opts.allow_nan = opts.allow_nan;
+    c_opts.allow_inf = opts.allow_inf;
+    c_opts.nan_mask_method =
+        opts.nan_mask_method.empty() ? nullptr : opts.nan_mask_method.c_str();
+    c_opts.pos_inf_mask_method =
+        opts.pos_inf_mask_method.empty() ? nullptr : opts.pos_inf_mask_method.c_str();
+    c_opts.neg_inf_mask_method =
+        opts.neg_inf_mask_method.empty() ? nullptr : opts.neg_inf_mask_method.c_str();
+    c_opts.small_mask_threshold_bytes = opts.small_mask_threshold_bytes;
+    return c_opts;
+}
 }  // namespace detail
 
 // ============================================================
@@ -399,6 +755,8 @@ namespace detail {
 // Free functions (forward-declared for friend access)
 [[nodiscard]] inline message decode(const std::uint8_t* buf, std::size_t len,
                       const decode_options& opts = {});
+[[nodiscard]] inline message decode_with_masks(const std::uint8_t* buf, std::size_t len,
+                             const decode_options& opts = {});
 [[nodiscard]] inline message decode_object(const std::uint8_t* buf, std::size_t len,
                              std::size_t index, const decode_options& opts = {});
 [[nodiscard]] inline metadata decode_metadata(const std::uint8_t* buf, std::size_t len);
@@ -442,6 +800,20 @@ public:
         return s ? s : "";
     }
 
+    /// Dtype as a typed enumerator (e.g. dtype::float32) — the `switch`-able
+    /// companion to dtype_string().
+    ///
+    /// Wraps `tgm_object_dtype_enum`.  That accessor has no spare code to
+    /// signal failure, so this wrapper bounds-checks through the paired
+    /// string getter first and raises rather than returning the zero variant.
+    ///
+    /// @throws tensogram::invalid_arg_error If the object index is out of
+    ///         range (dtype_string() returns "" for exactly the same input).
+    [[nodiscard]] tensogram::dtype dtype_enum() const {
+        detail::require_object_index(tgm_object_dtype(msg_, index_), index_, "dtype_enum");
+        return detail::dtype_from_c(tgm_object_dtype_enum(msg_, index_));
+    }
+
     /// Object type string (e.g. "ndarray").
     [[nodiscard]] std::string object_type() const {
         const char* s = tgm_object_type(msg_, index_);
@@ -452,6 +824,20 @@ public:
     [[nodiscard]] std::string byte_order_string() const {
         const char* s = tgm_object_byte_order(msg_, index_);
         return s ? s : "";
+    }
+
+    /// Byte order as a typed enumerator — the `switch`-able companion to
+    /// byte_order_string().
+    ///
+    /// Wraps `tgm_object_byte_order_enum`; see dtype_enum() for why the
+    /// bounds check goes through the string getter.
+    ///
+    /// @throws tensogram::invalid_arg_error If the object index is out of
+    ///         range (byte_order_string() returns "" for the same input).
+    [[nodiscard]] tensogram::byte_order byte_order_enum() const {
+        detail::require_object_index(tgm_object_byte_order(msg_, index_), index_,
+                                     "byte_order_enum");
+        return detail::byte_order_from_c(tgm_object_byte_order_enum(msg_, index_));
     }
 
     /// Encoding pipeline string (e.g. "none", "simple_packing").
@@ -515,6 +901,37 @@ public:
     template <typename T>
     [[nodiscard]] std::size_t element_count() const {
         return data_size() / sizeof(T);
+    }
+
+    /// True if this object retained at least one non-finite bitmask
+    /// (NaN, `+∞`, or `−∞`).
+    ///
+    /// Only ever true for an object belonging to a message produced by
+    /// decode_with_masks(); every other decode path applies restoration
+    /// in place and keeps no masks, so this returns false for them.
+    [[nodiscard]] bool has_masks() const {
+        return tgm_object_has_masks(msg_, index_);
+    }
+
+    /// Fetch one non-finite bitmask kind as a boolean byte-mask.
+    ///
+    /// Returns one byte per tensor element in row-major (descriptor-shape)
+    /// order: `0x01` where the element held the requested non-finite kind
+    /// at encode time, `0x00` otherwise.  The vector length equals the
+    /// element count (the shape product).  For complex dtypes a single
+    /// byte covers BOTH the real and imaginary components.
+    ///
+    /// Returns an **empty** vector when the object carried no mask of that
+    /// kind (or the parent message was not produced by
+    /// decode_with_masks()) — pair with has_masks() to distinguish "no
+    /// masks at all" from "this kind absent".
+    ///
+    /// @warning Unlike the borrowing data() accessors this returns an
+    ///          owned copy, so it may safely outlive the parent message.
+    [[nodiscard]] std::vector<std::uint8_t> mask(mask_kind kind) const {
+        detail::owned_bytes bytes;
+        bytes.raw = tgm_object_mask(msg_, index_, detail::mask_kind_to_c(kind));
+        return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
     }
 
 private:
@@ -591,6 +1008,8 @@ private:
     // Only construction sites that receive a raw C handle may build a message.
     friend message tensogram::decode(const std::uint8_t*, std::size_t,
                                      const decode_options&);
+    friend message tensogram::decode_with_masks(const std::uint8_t*, std::size_t,
+                                                const decode_options&);
     friend message tensogram::decode_object(const std::uint8_t*, std::size_t,
                                             std::size_t, const decode_options&);
     friend class file;
@@ -993,6 +1412,34 @@ public:
         return s ? s : "";
     }
 
+    /// Split this metadata's per-object `base` entries into the keys
+    /// common to every object and each object's remaining keys.
+    ///
+    /// Wraps `tgm_compute_common`, mirroring `tensogram::compute_common`.
+    /// Returns UTF-8 JSON of the shape:
+    ///
+    /// ```json
+    /// { "common": { …keys identical across ALL objects… },
+    ///   "remaining": [ { …object 0's varying keys… }, … ] }
+    /// ```
+    ///
+    /// `common` holds every key present with an identical value in all
+    /// objects; `remaining[i]` holds object `i`'s keys that are not
+    /// common.  The library-managed `_reserved_` key is excluded from
+    /// both (it varies per object).  With zero objects both are empty.
+    ///
+    /// @note Serialization helper — the result is intended for a JSON
+    ///       reader (`nlohmann::json::parse` or equivalent).  For
+    ///       programmatic access to individual keys prefer get() and the
+    ///       section views.
+    /// @return JSON string with the `{common, remaining}` split.
+    /// @throws tensogram::encoding_error If JSON serialization fails.
+    [[nodiscard]] std::string compute_common() const {
+        detail::owned_bytes bytes;
+        detail::check(tgm_compute_common(handle_.get(), &bytes.raw));
+        return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
+    }
+
     // -- precise cursor API (message-level) -------------------
 
     /// True if a message-level dot-notation @p path exists (any type,
@@ -1130,6 +1577,61 @@ inline metadata message::get_metadata() const {
 }
 
 // ============================================================
+// Remote sources — is_remote_url / remote_scan_options
+// ============================================================
+
+/// Reader-side scan-walker options for file::open_remote().
+///
+/// Mirrors the C `TgmRemoteScanOptions` POD and
+/// `tensogram::RemoteScanOptions`.  A default-constructed
+/// remote_scan_options requests the library defaults.
+struct remote_scan_options {
+    /// Enable the meet-in-the-middle (bidirectional) remote walk, which
+    /// pairs forward preamble fetches with backward postamble fetches and
+    /// roughly halves wall-clock layout discovery on real networks.
+    /// `false` forces a forward-only walk.
+    bool bidirectional = true;
+};
+
+namespace detail {
+
+/// Reject a string that cannot survive the trip through a C string.
+///
+/// The C ABI takes NUL-terminated `const char*`, so an interior NUL would
+/// silently truncate the value — opening a *different* object than the
+/// caller named.  std::string / std::string_view can carry one, so the
+/// wrapper checks rather than letting the truncation happen.
+inline void require_nul_free(std::string_view value, const char* what) {
+    if (value.find('\0') != std::string_view::npos) {
+        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
+                                std::string(what) + " must not contain an embedded NUL");
+    }
+}
+
+}  // namespace detail
+
+/// True when @p source is a URL this build can open remotely.
+///
+/// Wraps `tgm_is_remote_url`, binding `tensogram::is_remote_url`.  The
+/// recognised schemes are `s3`, `s3a`, `gs`, `az`, `azure`, `http` and
+/// `https`, compared case-insensitively.  Plain paths and `file://` URLs are
+/// **not** remote.  file::open() takes plain paths only: remove the `file://`
+/// prefix before calling it.
+///
+/// Returns false for **every** input when the C API was built without the
+/// `remote` Cargo feature: such a build genuinely cannot open any remote
+/// URL, so "not remote for me" is the honest answer.
+///
+/// @return true if @p source names a remote object this build can open.
+///         Never throws — a source with an embedded NUL is simply not a
+///         remote URL.
+[[nodiscard]] inline bool is_remote_url(std::string_view source) {
+    if (source.find('\0') != std::string_view::npos) return false;
+    const std::string src(source);
+    return tgm_is_remote_url(src.c_str());
+}
+
+// ============================================================
 // file — RAII wrapper for tgm_file_t
 // ============================================================
 
@@ -1157,6 +1659,61 @@ public:
         return file(raw);
     }
 
+    /// Open a remote `.tgm` (S3 / GCS / Azure / HTTP) for **synchronous**
+    /// reading.
+    ///
+    /// Wraps `tgm_file_open_remote`.  The result is an ordinary file, so the
+    /// whole existing API — message_count(), read_message(),
+    /// decode_message(), file_iterator, … — works unchanged against the
+    /// remote source, and the handle closes the same way.
+    ///
+    /// @param source          Remote URL (see is_remote_url() for the
+    ///                        recognised schemes).
+    /// @param storage_options Backend options (credentials, region,
+    ///                        endpoint, …) forwarded verbatim to the
+    ///                        object-store backend.
+    /// @param opts            Scan-walker options; the default requests the
+    ///                        bidirectional walk.
+    /// @throws tensogram::invalid_arg_error If @p source or any storage
+    ///         option contains an embedded NUL (it could not be passed to
+    ///         the C ABI without silently truncating).
+    /// @throws tensogram::remote_error If the URL is unparseable, the object
+    ///         is missing, a storage option is rejected, the transport
+    ///         fails — or the C API was built without the `remote` Cargo
+    ///         feature, in which case the message says how to enable it.
+    [[nodiscard]] static file open_remote(
+        std::string_view source,
+        const std::map<std::string, std::string>& storage_options = {},
+        remote_scan_options opts = {})
+    {
+        detail::require_nul_free(source, "remote source");
+        const std::string source_str(source);
+
+        // The C call takes parallel key / value arrays of `const char*`.
+        // The map owns the strings, so the pointers stay valid for the call.
+        std::vector<const char*> keys;
+        std::vector<const char*> values;
+        keys.reserve(storage_options.size());
+        values.reserve(storage_options.size());
+        for (const auto& [key, value] : storage_options) {
+            detail::require_nul_free(key, "storage option key");
+            detail::require_nul_free(value, "storage option value");
+            keys.push_back(key.c_str());
+            values.push_back(value.c_str());
+        }
+
+        TgmRemoteScanOptions c_opts{};
+        c_opts.bidirectional = opts.bidirectional;
+
+        tgm_file_t* raw = nullptr;
+        detail::check(tgm_file_open_remote(
+            source_str.c_str(),
+            keys.empty() ? nullptr : keys.data(),
+            values.empty() ? nullptr : values.data(),
+            keys.size(), &c_opts, &raw));
+        return file(raw);
+    }
+
     file(file&&) noexcept = default;
     file& operator=(file&&) noexcept = default;
     ~file() = default;
@@ -1179,21 +1736,20 @@ public:
     [[nodiscard]] message decode_message(std::size_t index,
                            const decode_options& opts = {}) {
         tgm_message_t* raw = nullptr;
-        detail::check(tgm_file_decode_message(
+        const auto mask_opts = detail::to_c_decode_mask_options(opts);
+        detail::check(tgm_file_decode_message_with_options(
             handle_.get(), index,
             opts.native_byte_order ? 1 : 0, opts.threads,
             opts.verify_hash ? 1 : 0,
-            &raw));
+            &mask_opts, &raw));
         return message(raw);
     }
 
     /// Read raw (undecoded) message bytes at @p index.
     [[nodiscard]] std::vector<std::uint8_t> read_message(std::size_t index) {
-        tgm_bytes_t bytes{};
-        detail::check(tgm_file_read_message(handle_.get(), index, &bytes));
-        std::vector<std::uint8_t> result(bytes.data, bytes.data + bytes.len);
-        tgm_bytes_free(bytes);
-        return result;
+        detail::owned_bytes bytes;
+        detail::check(tgm_file_read_message(handle_.get(), index, &bytes.raw));
+        return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
     }
 
     /// Append pre-encoded raw message bytes to the file.
@@ -1214,7 +1770,13 @@ public:
         const char* hash = opts.hash_algo.empty() ? nullptr
                                                      : opts.hash_algo.c_str();
         auto mask_holder = detail::build_mask_opts(opts);
-        if (mask_holder.active) {
+        if (detail::needs_encode_options(opts)) {
+            const TgmEncodeOptions c_opts = detail::build_encode_opts(opts);
+            detail::check(tgm_file_append_with_encode_options(
+                handle_.get(), metadata_json.c_str(),
+                sg.ptrs.data(), sg.lens.data(),
+                objects.size(), opts.threads, &c_opts));
+        } else if (mask_holder.active) {
             detail::check(tgm_file_append_with_options(
                 handle_.get(), metadata_json.c_str(),
                 sg.ptrs.data(), sg.lens.data(),
@@ -1329,12 +1891,11 @@ public:
     /// @param[out] out  Receives the raw message bytes.
     /// @return true if a message was returned, false when exhausted.
     bool next(std::vector<std::uint8_t>& out) {
-        tgm_bytes_t bytes{};
-        const tgm_error err = tgm_file_iter_next(handle_.get(), &bytes);
+        detail::owned_bytes bytes;
+        const tgm_error err = tgm_file_iter_next(handle_.get(), &bytes.raw);
         if (err == TGM_ERROR_END_OF_ITER) return false;
         detail::check(err);
-        out.assign(bytes.data, bytes.data + bytes.len);
-        tgm_bytes_free(bytes);
+        out.assign(bytes.raw.data, bytes.raw.data + bytes.raw.len);
         return true;
     }
 
@@ -1359,11 +1920,13 @@ public:
     object_iterator(const std::uint8_t* buf, std::size_t len,
                     const decode_options& opts = {}) {
         tgm_object_iter_t* raw = nullptr;
-        detail::check(tgm_object_iter_create(
+        const auto mask_opts = detail::to_c_decode_mask_options(opts);
+        detail::check(tgm_object_iter_create_with_options(
             buf, len,
             opts.native_byte_order ? 1 : 0,
+            opts.threads,
             opts.verify_hash ? 1 : 0,
-            &raw));
+            &mask_opts, &raw));
         handle_.reset(raw);
     }
 
@@ -1395,6 +1958,382 @@ private:
 };
 
 // ============================================================
+// Frame walker — frame_type / frame / frame_range
+// ============================================================
+
+/// The kind of a wire frame, mirroring the C `tgm_frame_type` enum.
+///
+/// The enumerator values **are** the wire's frame-type numbers (see
+/// `plans/WIRE_FORMAT.md` §4), not a binding invention.  Type 4 is
+/// reserved — it held the obsolete v2 data-object layout — and therefore
+/// has no enumerator, which is why the sequence skips from 3 to 5.
+enum class frame_type : std::uint16_t {
+    /// CBOR global metadata, written in the header (random-access mode).
+    header_metadata   = TGM_FRAME_TYPE_HEADER_METADATA,
+    /// Object index, written in the header (random-access mode).
+    header_index      = TGM_FRAME_TYPE_HEADER_INDEX,
+    /// Aggregate hash frame, written in the header.
+    header_hash       = TGM_FRAME_TYPE_HEADER_HASH,
+    /// Aggregate hash frame, written in the footer.
+    footer_hash       = TGM_FRAME_TYPE_FOOTER_HASH,
+    /// Object index, written in the footer (streaming mode).
+    footer_index      = TGM_FRAME_TYPE_FOOTER_INDEX,
+    /// CBOR global metadata, written in the footer (streaming mode).
+    footer_metadata   = TGM_FRAME_TYPE_FOOTER_METADATA,
+    /// Per-object metadata frame immediately preceding a data-object frame.
+    preceder_metadata = TGM_FRAME_TYPE_PRECEDER_METADATA,
+    /// N-dimensional tensor data-object frame — the only data-object type
+    /// in v3, and the only frame type with a 20-byte footer.
+    ntensor           = TGM_FRAME_TYPE_NTENSOR,
+};
+
+namespace detail {
+
+/// Map the C `tgm_frame_type` discriminant to the C++ frame_type enum.
+///
+/// The two enums carry identical values (both are the wire number), so this
+/// is an exact, total conversion rather than a lookup table — an unknown
+/// discriminant from a future ABI is preserved as its number instead of
+/// being silently folded into a known variant.
+[[nodiscard]] inline frame_type frame_type_from_c(tgm_frame_type t) noexcept {
+    return static_cast<frame_type>(static_cast<std::uint16_t>(t));
+}
+
+}  // namespace detail
+
+/// One frame's structural description plus a **borrowed** view of its
+/// content — the C++ face of the C `TgmFrame` POD.
+///
+/// A frame is a small value type (copyable, cheap) yielded by frame_range.
+///
+/// @warning Lifetime: payload() / payload_data() point **into the message
+///          buffer** passed to frames() — a view, never a copy, with nothing
+///          to free.  They stay valid for exactly as long as that buffer
+///          does, independently of the range that produced them: destroying
+///          the frame_range does **not** invalidate them.  Copy the bytes
+///          out if you need them to outlive the message buffer.
+class frame {
+public:
+    /// Which kind of frame this is.
+    [[nodiscard]] frame_type type() const noexcept {
+        return detail::frame_type_from_c(raw_.frame_type);
+    }
+
+    /// Frame-type-specific version field from the frame header.
+    [[nodiscard]] std::uint16_t version() const noexcept { return raw_.version; }
+
+    /// Raw 16-bit frame flags; bit 1 is `HASH_PRESENT` (see has_hash()).
+    [[nodiscard]] std::uint16_t flags() const noexcept { return raw_.flags; }
+
+    /// Byte offset of the frame header, relative to the start of the message.
+    [[nodiscard]] std::size_t offset() const noexcept { return raw_.offset; }
+
+    /// Whole-frame span in bytes: frame header through `ENDF`, excluding any
+    /// alignment padding that follows.
+    [[nodiscard]] std::size_t length() const noexcept { return raw_.length; }
+
+    /// Borrowed pointer to the content bytes — everything between the
+    /// 16-byte frame header and the type-specific footer (20 bytes for
+    /// frame_type::ntensor, 12 for every other type).
+    /// @warning Borrows the caller's message buffer; see the class warning.
+    [[nodiscard]] const std::uint8_t* payload_data() const noexcept { return raw_.payload; }
+
+    /// Length of the borrowed content bytes.
+    [[nodiscard]] std::size_t payload_size() const noexcept { return raw_.payload_len; }
+
+    /// The content bytes as a std::string_view (a byte view — the payload is
+    /// binary CBOR or tensor data, not text).
+    ///
+    /// The project targets C++17, so this is the borrowing byte-range type
+    /// available; it is built from `ptr + len` and never `strlen`, so interior
+    /// NUL bytes are preserved.
+    /// @warning Borrows the caller's message buffer; see the class warning.
+    [[nodiscard]] std::string_view payload() const noexcept {
+        if (raw_.payload == nullptr) return {};
+        return std::string_view(reinterpret_cast<const char*>(raw_.payload),
+                                raw_.payload_len);
+    }
+
+    /// True if this frame's `HASH_PRESENT` flag is set, i.e. its inline hash
+    /// slot holds a meaningful digest (`plans/WIRE_FORMAT.md` §2.5).
+    ///
+    /// This is the authoritative answer for a single frame —
+    /// message_header::has_hashes_present() is only an advisory
+    /// message-wide summary.
+    [[nodiscard]] bool has_hash() const noexcept { return tgm_frame_has_hash(&raw_); }
+
+    /// True if this frame carries a data object (frame_type::ntensor is the
+    /// only data-object type in v3).
+    [[nodiscard]] bool is_data_object() const noexcept {
+        return type() == frame_type::ntensor;
+    }
+
+private:
+    friend class frame_range;
+
+    frame() = default;
+    explicit frame(const TgmFrame& raw) noexcept : raw_(raw) {}
+    TgmFrame raw_{};
+};
+
+/// A lazy, single-pass range over the frames of one message.
+///
+/// Returned by frames().  Owns the underlying C cursor (RAII, move-only) and
+/// pulls exactly one frame per `++` — nothing is materialised up front, so a
+/// caller that only needs the first frames never pays for the rest.
+///
+/// Supports range-for:
+/// @code
+/// for (const auto& f : tensogram::frames(msg.data(), msg.size())) {
+///     if (f.is_data_object()) { ... }
+/// }
+/// @endcode
+///
+/// @warning **Lifetime**: the range borrows the message buffer — the buffer
+///          must outlive the range and must not be moved, reallocated, or
+///          mutated while the range lives.  Frames yielded by the walk keep
+///          pointing into that buffer and stay valid after the range is
+///          destroyed (see the frame class documentation).
+///
+/// @note **End vs malformed**: the underlying cursor stops for two different
+///       reasons.  A clean end simply terminates the loop; a truncated or
+///       inconsistent frame chain throws tensogram::framing_error from the
+///       increment that discovers it, after the intact frames have been
+///       yielded.  A buffer whose preamble does not parse at all throws from
+///       frames() itself.
+class frame_range {
+public:
+    /// End-of-walk marker.  C++17 permits a range-for `end()` of a different
+    /// type from `begin()`, which lets the cursor answer "am I done?" from
+    /// its own state instead of synthesising a comparable end iterator.
+    struct sentinel {};
+
+    /// Input iterator over the frames of a message.
+    ///
+    /// Single-pass by construction: every copy shares the one C cursor owned
+    /// by the frame_range, exactly like std::istream_iterator.
+    class iterator {
+    public:
+        using value_type        = frame;
+        using difference_type   = std::ptrdiff_t;
+        using pointer           = const frame*;
+        using reference         = const frame&;
+        using iterator_category = std::input_iterator_tag;
+
+        /// Construct an exhausted iterator (compares equal to any sentinel).
+        iterator() = default;
+
+        [[nodiscard]] const frame& operator*() const noexcept { return current_; }
+        [[nodiscard]] const frame* operator->() const noexcept { return &current_; }
+
+        /// Pull the next frame.
+        /// @throws tensogram::framing_error If the frame chain is malformed.
+        iterator& operator++() { advance(); return *this; }
+
+        /// Post-increment returns void, as C++20's `std::input_iterator`
+        /// permits: every copy shares the one C cursor, so a returned copy
+        /// could not be advanced independently of this one.  Use the
+        /// pre-increment form.
+        /// @throws tensogram::framing_error If the frame chain is malformed.
+        void operator++(int) { advance(); }
+
+        [[nodiscard]] bool operator==(sentinel) const noexcept { return done_; }
+        [[nodiscard]] bool operator!=(sentinel) const noexcept { return !done_; }
+        [[nodiscard]] friend bool operator==(sentinel s, const iterator& it) noexcept {
+            return it == s;
+        }
+        [[nodiscard]] friend bool operator!=(sentinel s, const iterator& it) noexcept {
+            return it != s;
+        }
+        /// Two iterators are equal when they share a cursor and its state.
+        [[nodiscard]] bool operator==(const iterator& other) const noexcept {
+            return it_ == other.it_ && done_ == other.done_;
+        }
+        [[nodiscard]] bool operator!=(const iterator& other) const noexcept {
+            return !(*this == other);
+        }
+
+    private:
+        friend class frame_range;
+
+        explicit iterator(tgm_frame_iter_t* it) : it_(it), done_(false) { advance(); }
+
+        /// Pull one frame, translating the C cursor's single `false` return
+        /// into the two outcomes it actually stands for.
+        ///
+        /// `tgm_frame_iter_next` clears the thread-local last error on a
+        /// clean exhaustion and sets it on a malformed frame, so the error
+        /// slot — not the return value — is what tells the two apart.
+        void advance() {
+            if (done_ || it_ == nullptr) {
+                done_ = true;
+                return;
+            }
+            TgmFrame raw{};
+            if (tgm_frame_iter_next(it_, &raw)) {
+                current_ = frame(raw);
+                return;
+            }
+            done_ = true;
+            current_ = frame();
+            if (const char* msg = tgm_last_error()) {
+                throw framing_error(TGM_ERROR_FRAMING, msg);
+            }
+        }
+
+        /// Borrowed from the owning frame_range — the cursor's address is
+        /// stable across a move of the range, so iterators survive it.
+        tgm_frame_iter_t* it_ = nullptr;
+        frame current_{};
+        bool done_ = true;
+    };
+
+    /// Start a walk over the frames of the message in `[msg, msg + len)`.
+    ///
+    /// @throws tensogram::invalid_arg_error If @p msg is null.
+    /// @throws tensogram::framing_error If the preamble does not parse
+    ///         (truncated buffer, wrong magic, unsupported version).
+    frame_range(const std::uint8_t* msg, std::size_t len) {
+        if (msg == nullptr) {
+            throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
+                                    "frames: message buffer is null");
+        }
+        tgm_frame_iter_t* raw = tgm_frame_iter_create(msg, len);
+        if (raw == nullptr) {
+            const char* err = tgm_last_error();
+            throw framing_error(TGM_ERROR_FRAMING,
+                                err ? err : "message preamble does not parse");
+        }
+        handle_.reset(raw);
+    }
+
+    frame_range(frame_range&&) noexcept = default;
+    frame_range& operator=(frame_range&&) noexcept = default;
+    ~frame_range() = default;
+
+    frame_range(const frame_range&) = delete;
+    frame_range& operator=(const frame_range&) = delete;
+
+    /// Begin the walk, pulling the first frame.
+    ///
+    /// Single-pass: calling begin() a second time resumes where the previous
+    /// iterator stopped rather than restarting the walk.
+    /// @throws tensogram::framing_error If the first frame is malformed.
+    [[nodiscard]] iterator begin() { return iterator(handle_.get()); }
+
+    /// The end-of-walk sentinel.
+    [[nodiscard]] sentinel end() const noexcept { return sentinel{}; }
+
+private:
+    struct deleter {
+        void operator()(tgm_frame_iter_t* p) const noexcept { tgm_frame_iter_free(p); }
+    };
+    std::unique_ptr<tgm_frame_iter_t, deleter> handle_;
+};
+
+/// Walk the frames of a single message, lazily.
+///
+/// Wraps `tgm_frame_iter_create`, binding `tensogram::frames`.  @p msg must
+/// point at the start of a message (the `TENSOGRM` preamble magic) —
+/// typically a slice located with scan().  Only the type 1–9 `FR` frames are
+/// yielded; the preamble and postamble are not frames, use
+/// read_message_header() for the envelope.
+///
+/// @param msg  Wire-format bytes of a single message.
+/// @param len  Length of @p msg.
+/// @return A lazy range; see frame_range for the lifetime and
+///         end-vs-malformed contracts.
+/// @throws tensogram::invalid_arg_error If @p msg is null.
+/// @throws tensogram::framing_error If the preamble does not parse.
+[[nodiscard]] inline frame_range frames(const std::uint8_t* msg, std::size_t len) {
+    return frame_range(msg, len);
+}
+
+// ============================================================
+// message_header — the message envelope, without walking frames
+// ============================================================
+
+class message_header;
+[[nodiscard]] inline message_header read_message_header(const std::uint8_t* msg,
+                                                        std::size_t len);
+
+/// A message's envelope (the 24-byte preamble) as a value type.
+///
+/// Produced by read_message_header().  The eight `has_*` accessors are the
+/// preamble's structural flags decoded into named predicates, so callers
+/// never touch a raw bitset.  Together they say whether a message is
+/// *random-access* (metadata / index / hashes in the **header**) or
+/// *streaming* (in the **footer**) without reading a single frame.
+class message_header {
+public:
+    /// Wire-format version (tensogram::wire_version for messages this build
+    /// writes).
+    [[nodiscard]] std::uint16_t version() const noexcept { return raw_.version; }
+
+    /// Total message length in bytes, preamble through postamble, or `0` if
+    /// a streaming writer never back-filled it.  Zero is not an error — it
+    /// means "unknown at write time".
+    [[nodiscard]] std::uint64_t total_length() const noexcept { return raw_.total_length; }
+
+    /// A frame_type::header_metadata frame is present (random-access mode).
+    [[nodiscard]] bool has_header_metadata() const noexcept {
+        return raw_.has_header_metadata;
+    }
+    /// A frame_type::footer_metadata frame is present (streaming mode).
+    [[nodiscard]] bool has_footer_metadata() const noexcept {
+        return raw_.has_footer_metadata;
+    }
+    /// A frame_type::header_index frame is present.
+    [[nodiscard]] bool has_header_index() const noexcept { return raw_.has_header_index; }
+    /// A frame_type::footer_index frame is present.
+    [[nodiscard]] bool has_footer_index() const noexcept { return raw_.has_footer_index; }
+    /// A frame_type::header_hash frame is present.
+    [[nodiscard]] bool has_header_hashes() const noexcept { return raw_.has_header_hashes; }
+    /// A frame_type::footer_hash frame is present.
+    [[nodiscard]] bool has_footer_hashes() const noexcept { return raw_.has_footer_hashes; }
+    /// At least one frame_type::preceder_metadata frame appears in the body.
+    ///
+    /// **Advisory in streaming mode**: the encoder writes the preamble before
+    /// it knows whether any preceder will follow, so `true` does not
+    /// guarantee a frame.  Only "frame present ⇒ flag set" holds there; in
+    /// buffered mode the flag is exact.
+    [[nodiscard]] bool has_preceder_metadata() const noexcept {
+        return raw_.has_preceder_metadata;
+    }
+    /// Advisory: every frame in this message has its per-frame
+    /// `HASH_PRESENT` bit set.  For any single frame, frame::has_hash()
+    /// stays authoritative.
+    [[nodiscard]] bool has_hashes_present() const noexcept {
+        return raw_.has_hashes_present;
+    }
+
+private:
+    friend message_header tensogram::read_message_header(const std::uint8_t*, std::size_t);
+
+    message_header() = default;
+    TgmMessageHeader raw_{};
+};
+
+/// Read a message's envelope without walking its frames.
+///
+/// Wraps `tgm_message_header`, binding `tensogram::message_header`.  @p msg
+/// must point at the start of a message (the `TENSOGRM` preamble magic) —
+/// typically a slice located with scan().
+///
+/// @param msg  Wire-format bytes of a single message.
+/// @param len  Length of @p msg.
+/// @return The decoded envelope.
+/// @throws tensogram::invalid_arg_error If @p msg is null.
+/// @throws tensogram::framing_error If the preamble does not parse
+///         (truncated message, wrong magic, unsupported version).
+[[nodiscard]] inline message_header read_message_header(const std::uint8_t* msg,
+                                                        std::size_t len) {
+    message_header header;
+    detail::check(tgm_message_header(msg, len, &header.raw_));
+    return header;
+}
+
+// ============================================================
 // streaming_encoder — RAII wrapper for tgm_streaming_encoder_t
 // ============================================================
 
@@ -1411,6 +2350,12 @@ public:
     /// @param path          Output file path (created/truncated).
     /// @param metadata_json JSON with "version" and optional extra keys.
     /// @param opts          Encoding options (hash algorithm, etc.).
+    /// @throws tensogram::encoding_error If `opts.aggregate_hash` asks for a
+    ///         header-side placement (aggregate_hash_policy::header or
+    ///         ::both): a streaming writer emits its header before any data
+    ///         object exists, so the per-object hashes are not yet known.
+    ///         Use aggregate_hash_policy::automatic (which resolves to the
+    ///         footer when streaming) or ::footer.
     streaming_encoder(const std::string& path,
                       const std::string& metadata_json,
                       const encode_options& opts = {}) {
@@ -1418,7 +2363,11 @@ public:
         const char* hash = opts.hash_algo.empty() ? nullptr
                                                     : opts.hash_algo.c_str();
         auto mask_holder = detail::build_mask_opts(opts);
-        if (mask_holder.active) {
+        if (detail::needs_encode_options(opts)) {
+            const TgmEncodeOptions c_opts = detail::build_encode_opts(opts);
+            detail::check(tgm_streaming_encoder_create_with_encode_options(
+                path.c_str(), metadata_json.c_str(), opts.threads, &c_opts, &raw));
+        } else if (mask_holder.active) {
             detail::check(tgm_streaming_encoder_create_with_options(
                 path.c_str(), metadata_json.c_str(), hash, opts.threads,
                 &mask_holder.value, &raw));
@@ -1520,24 +2469,31 @@ private:
 {
     detail::scatter_gather sg(objects);
     const char* hash = opts.hash_algo.empty() ? nullptr : opts.hash_algo.c_str();
-    tgm_bytes_t bytes{};
+    detail::owned_bytes bytes;
     auto mask_holder = detail::build_mask_opts(opts);
     const TgmEncodeMaskOptions* mask_ptr = mask_holder.active ? &mask_holder.value : nullptr;
-    if (mask_ptr != nullptr) {
+    if (detail::needs_encode_options(opts)) {
+        // Aggregate-hash placement / codec backend live only in the full
+        // option struct, which also carries the hash algorithm and the mask
+        // policy — so there is no separate `hash_algo` argument here.
+        const TgmEncodeOptions c_opts = detail::build_encode_opts(opts);
+        detail::check(tgm_encode_with_encode_options(metadata_json.c_str(),
+                                                     sg.ptrs.data(), sg.lens.data(),
+                                                     objects.size(), opts.threads,
+                                                     &c_opts, &bytes.raw));
+    } else if (mask_ptr != nullptr) {
         detail::check(tgm_encode_with_options(metadata_json.c_str(),
                                               sg.ptrs.data(), sg.lens.data(), objects.size(),
                                               hash, opts.threads,
                                               mask_ptr,
-                                              &bytes));
+                                              &bytes.raw));
     } else {
         detail::check(tgm_encode(metadata_json.c_str(),
                                  sg.ptrs.data(), sg.lens.data(), objects.size(),
                                  hash, opts.threads,
-                                 &bytes));
+                                 &bytes.raw));
     }
-    std::vector<std::uint8_t> result(bytes.data, bytes.data + bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
 }
 
 /// Encode a Tensogram message from JSON metadata and pre-encoded payload bytes.
@@ -1569,28 +2525,43 @@ private:
 /// @param objects        Vector of (pointer, length) pairs pointing at
 ///                       already-encoded payload bytes — one per descriptor
 ///                       entry.
-/// @param opts           Encoding options (hash algorithm, etc.).
+/// @param opts           Encoding options (hash algorithm, threads).
 /// @return The encoded message as a byte vector.
+/// @throws tensogram::invalid_arg_error If any other field of @p opts is set
+///         to a non-default value.  The mask fields act on the values being
+///         encoded, which pre-encoded bytes no longer are, and the C ABI has
+///         no pre-encoded entry point that carries `aggregate_hash` or
+///         `codec_backend`.  Use encode() for those.
 [[nodiscard]] inline std::vector<std::uint8_t> encode_pre_encoded(
     const std::string& metadata_json,
     const std::vector<std::pair<const std::uint8_t*, std::size_t>>& objects,
     const encode_options& opts = {})
 {
-    // Strict-finite flags are raw-input-only — pre-encoded bytes are
-    // opaque to the library and cannot be meaningfully scanned for
-    // NaN/Inf.  The underlying C FFI does not accept these flags, but
-    // we catch the case here to give the C++ caller a clear error
-    // rather than silently discarding their intent.
+    if (detail::build_mask_opts(opts).active) {
+        throw invalid_arg_error(
+            TGM_ERROR_INVALID_ARG,
+            "encode_pre_encoded: the mask fields of encode_options (allow_nan, "
+            "allow_inf, the mask methods and small_mask_threshold_bytes) do not "
+            "apply to pre-encoded bytes; leave them at their defaults");
+    }
+    // The aggregate-hash placement and the codec backend describe the
+    // message the encoder writes, but the C ABI cannot carry them here.
+    if (detail::needs_encode_options(opts)) {
+        throw invalid_arg_error(
+            TGM_ERROR_INVALID_ARG,
+            "encode_pre_encoded: encode_options::aggregate_hash and "
+            "::codec_backend are not supported on the pre-encoded path "
+            "(the C ABI has no pre-encoded entry point that carries them); "
+            "use encode() for those, or leave both at their default");
+    }
     detail::scatter_gather sg(objects);
     const char* hash = opts.hash_algo.empty() ? nullptr : opts.hash_algo.c_str();
-    tgm_bytes_t bytes{};
+    detail::owned_bytes bytes;
     detail::check(tgm_encode_pre_encoded(metadata_json.c_str(),
                                           sg.ptrs.data(), sg.lens.data(),
                                           objects.size(), hash,
-                                          opts.threads, &bytes));
-    std::vector<std::uint8_t> result(bytes.data, bytes.data + bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+                                          opts.threads, &bytes.raw));
+    return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
 }
 
 /// Decode a complete message (global metadata + all object payloads).
@@ -1630,16 +2601,47 @@ private:
     return metadata(raw);
 }
 
+/// Decode a complete message AND retain the raw per-object NaN / ±Inf
+/// bitmasks (advanced entry point).
+///
+/// Wraps `tgm_decode_with_masks`, binding `tensogram::decode_with_masks`.
+/// Behaves like decode() for every existing accessor with one deliberate
+/// difference: restoration is **not** applied, so each object's payload
+/// holds the canonical `0.0` at every position that was non-finite at
+/// encode time.  The original NaN / `+∞` / `−∞` positions are recoverable
+/// through decoded_object::has_masks() and decoded_object::mask().
+///
+/// Use this when you want to map missing values to your own sentinel,
+/// aggregate missing-count statistics, or apply the masks lazily.
+/// Callers that just want the canonical NaN / Inf bytes restored in place
+/// should use decode() (or decode() with `decode_options`).
+///
+/// @note `decode_options::restore_non_finite` is ignored here — this
+///       entry point always retains masks without restoring in place.
+///       `native_byte_order`, `threads`, and `verify_hash` are honoured.
+[[nodiscard]] inline message decode_with_masks(const std::uint8_t* buf, std::size_t len,
+                             const decode_options& opts)
+{
+    tgm_message_t* raw = nullptr;
+    detail::check(tgm_decode_with_masks(buf, len,
+                                        opts.native_byte_order ? 1 : 0,
+                                        opts.threads,
+                                        opts.verify_hash ? 1 : 0,
+                                        &raw));
+    return message(raw);
+}
+
 /// Decode a single object by index.
 [[nodiscard]] inline message decode_object(const std::uint8_t* buf, std::size_t len,
                              std::size_t index, const decode_options& opts)
 {
     tgm_message_t* raw = nullptr;
-    detail::check(tgm_decode_object(buf, len, index,
-                                     opts.native_byte_order ? 1 : 0,
-                                     opts.threads,
-                                     opts.verify_hash ? 1 : 0,
-                                     &raw));
+    const auto mask_opts = detail::to_c_decode_mask_options(opts);
+    detail::check(tgm_decode_object_with_options(buf, len, index,
+                                                  opts.native_byte_order ? 1 : 0,
+                                                  opts.threads,
+                                                  opts.verify_hash ? 1 : 0,
+                                                  &mask_opts, &raw));
     return message(raw);
 }
 
@@ -1657,25 +2659,23 @@ private:
         offsets.push_back(r.first);
         counts.push_back(r.second);
     }
-    std::vector<tgm_bytes_t> bufs(ranges.size());
+    // The C function refuses a NULL output array even when there is no
+    // range to write into it.
+    detail::owned_byte_slots bufs(ranges.empty() ? 1 : ranges.size());
     std::size_t out_count = 0;
-    detail::check(tgm_decode_range(buf, len, object_index,
-                                    offsets.data(), counts.data(), ranges.size(),
-                                    
-                                    opts.native_byte_order ? 1 : 0,
-                                    opts.threads, 0,
-                                    bufs.data(), &out_count));
+    const auto mask_opts = detail::to_c_decode_mask_options(opts);
+    detail::check(tgm_decode_range_with_options(
+        buf, len, object_index, offsets.data(), counts.data(), ranges.size(),
+        opts.native_byte_order ? 1 : 0, opts.threads, opts.verify_hash ? 1 : 0,
+        &mask_opts, 0, bufs.slots.data(), &out_count));
     if (out_count > ranges.size()) {
-        for (std::size_t i = 0; i < ranges.size(); ++i) {
-            tgm_bytes_free(bufs[i]);
-        }
         throw std::runtime_error("tgm_decode_range returned out_count > ranges.size()");
     }
     std::vector<std::vector<std::uint8_t>> result;
     result.reserve(out_count);
     for (std::size_t i = 0; i < out_count; ++i) {
-        result.emplace_back(bufs[i].data, bufs[i].data + bufs[i].len);
-        tgm_bytes_free(bufs[i]);
+        const tgm_bytes_t& part = bufs.slots[i];
+        result.emplace_back(part.data, part.data + part.len);
     }
     return result;
 }
@@ -1694,27 +2694,27 @@ private:
         offsets.push_back(r.first);
         counts.push_back(r.second);
     }
-    tgm_bytes_t bytes{};
+    detail::owned_bytes bytes;
     std::size_t out_count = 0;
-    detail::check(tgm_decode_range(buf, len, object_index,
-                                    offsets.data(), counts.data(), ranges.size(),
-                                    
-                                    opts.native_byte_order ? 1 : 0,
-                                    opts.threads, 1,
-                                    &bytes, &out_count));
+    const auto mask_opts = detail::to_c_decode_mask_options(opts);
+    detail::check(tgm_decode_range_with_options(
+        buf, len, object_index, offsets.data(), counts.data(), ranges.size(),
+        opts.native_byte_order ? 1 : 0, opts.threads, opts.verify_hash ? 1 : 0,
+        &mask_opts, 1, &bytes.raw, &out_count));
     if (out_count != 1) {
-        tgm_bytes_free(bytes);
         throw std::runtime_error("tgm_decode_range returned unexpected out_count in joined mode");
     }
-    std::vector<std::uint8_t> result(bytes.data, bytes.data + bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
 }
 
-/// Scan a buffer for message boundaries.
-[[nodiscard]] inline std::vector<scan_entry> scan(const std::uint8_t* buf, std::size_t len) {
-    tgm_scan_result_t* raw = nullptr;
-    detail::check(tgm_scan(buf, len, &raw));
+namespace detail {
+
+/// Drain a `tgm_scan_result_t` into a vector of scan_entry and free the
+/// handle.  Shared by the scan_file / *_with_options scanners so each
+/// entry point only has to build its options and pick the C call.
+[[nodiscard]] inline std::vector<scan_entry> collect_scan_result(tgm_scan_result_t* raw) {
+    const std::unique_ptr<tgm_scan_result_t, void (*)(tgm_scan_result_t*)> owned(
+        raw, &tgm_scan_free);
     const std::size_t n = tgm_scan_count(raw);
     std::vector<scan_entry> result;
     result.reserve(n);
@@ -1722,18 +2722,214 @@ private:
         auto e = tgm_scan_entry(raw, i);
         result.push_back({e.offset, e.length});
     }
-    tgm_scan_free(raw);
     return result;
+}
+
+/// Convert a C++ scan_options into the C `TgmScanOptions` POD.
+[[nodiscard]] inline TgmScanOptions to_c_scan_options(const scan_options& opts) noexcept {
+    TgmScanOptions c_opts{};
+    c_opts.bidirectional = opts.bidirectional;
+    c_opts.max_message_size = opts.max_message_size;
+    return c_opts;
+}
+
+}  // namespace detail
+
+/// Scan a buffer for message boundaries.
+[[nodiscard]] inline std::vector<scan_entry> scan(const std::uint8_t* buf, std::size_t len) {
+    tgm_scan_result_t* raw = nullptr;
+    detail::check(tgm_scan(buf, len, &raw));
+    return detail::collect_scan_result(raw);
+}
+
+/// Scan a buffer for message boundaries with explicit options.
+///
+/// Wraps `tgm_scan_with_options`.  Like scan() but takes a scan_options
+/// controlling the bidirectional walk and the message-size cap.
+[[nodiscard]] inline std::vector<scan_entry> scan_with_options(
+    const std::uint8_t* buf, std::size_t len, const scan_options& opts)
+{
+    const TgmScanOptions c_opts = detail::to_c_scan_options(opts);
+    tgm_scan_result_t* raw = nullptr;
+    detail::check(tgm_scan_with_options(buf, len, &c_opts, &raw));
+    return detail::collect_scan_result(raw);
+}
+
+/// Scan a `.tgm` file for message boundaries using streaming seek-and-read
+/// I/O — the whole file is never loaded into memory.
+///
+/// Wraps `tgm_scan_file`.  The file-based counterpart to scan().
+///
+/// @param path  Path to the `.tgm` file.
+/// @return The `(offset, length)` of every message found.
+/// @throws tensogram::io_error If the file cannot be opened, seeked, or read.
+/// @throws tensogram::invalid_arg_error For a non-UTF-8 path.
+[[nodiscard]] inline std::vector<scan_entry> scan_file(std::string_view path) {
+    const std::string path_str(path);
+    tgm_scan_result_t* raw = nullptr;
+    detail::check(tgm_scan_file(path_str.c_str(), &raw));
+    return detail::collect_scan_result(raw);
+}
+
+/// Scan a `.tgm` file for message boundaries with explicit options.
+///
+/// Wraps `tgm_scan_file_with_options`.  Like scan_file() but takes a
+/// scan_options.
+///
+/// @param path  Path to the `.tgm` file.
+/// @param opts  Scan options (bidirectional walk, message-size cap).
+/// @throws tensogram::io_error If the file cannot be opened, seeked, or read.
+/// @throws tensogram::invalid_arg_error For a non-UTF-8 path.
+[[nodiscard]] inline std::vector<scan_entry> scan_file_with_options(
+    std::string_view path, const scan_options& opts)
+{
+    const std::string path_str(path);
+    const TgmScanOptions c_opts = detail::to_c_scan_options(opts);
+    tgm_scan_result_t* raw = nullptr;
+    detail::check(tgm_scan_file_with_options(path_str.c_str(), &c_opts, &raw));
+    return detail::collect_scan_result(raw);
+}
+
+namespace detail {
+
+/// Parse the constrained JSON array emitted by
+/// `tgm_data_object_inline_hashes` into one std::optional per element.
+///
+/// The array is flat and its elements are either a JSON string (a
+/// 16-char lowercase-hex xxh3-64 digest) or JSON `null` (a zero / unhashed
+/// slot).  The digests never contain escapes or structural characters, so
+/// a minimal scanner is sufficient and deliberately avoids pulling in a
+/// full JSON dependency — the binding stays header-only and dependency
+/// free.  On any malformed input the scan stops early and returns what it
+/// parsed so far (the C producer only ever emits the well-formed shape).
+[[nodiscard]] inline std::vector<std::optional<std::string>>
+parse_inline_hashes_json(std::string_view json) {
+    std::vector<std::optional<std::string>> out;
+    std::size_t i = 0;
+    const std::size_t n = json.size();
+    const auto skip_ws = [&] {
+        while (i < n && (json[i] == ' ' || json[i] == '\t' ||
+                         json[i] == '\n' || json[i] == '\r')) {
+            ++i;
+        }
+    };
+    skip_ws();
+    if (i >= n || json[i] != '[') return out;  // not an array
+    ++i;                                        // consume '['
+    skip_ws();
+    if (i < n && json[i] == ']') return out;    // empty array
+    while (i < n) {
+        skip_ws();
+        if (i >= n) break;
+        if (json[i] == '"') {
+            ++i;  // opening quote
+            std::string digest;
+            while (i < n && json[i] != '"') {
+                digest.push_back(json[i]);
+                ++i;
+            }
+            if (i < n) ++i;  // closing quote
+            out.emplace_back(std::move(digest));
+        } else if (json.compare(i, 4, "null") == 0) {
+            i += 4;
+            out.emplace_back(std::nullopt);
+        } else {
+            break;  // malformed — stop defensively
+        }
+        skip_ws();
+        if (i < n && json[i] == ',') { ++i; continue; }
+        break;  // ']' or end of input
+    }
+    return out;
+}
+
+}  // namespace detail
+
+/// Extract every data-object frame's inline hash slot from a single wire
+/// message, without a full CBOR decode.
+///
+/// Wraps `tgm_data_object_inline_hashes`, binding
+/// `tensogram::data_object_inline_hashes`.  `buf` must hold a **single**
+/// message; for a multi-message buffer, locate boundaries with scan()
+/// first and pass each message slice.
+///
+/// Returns one entry per data object in frame-emission order: the
+/// populated slot's 16-char lowercase-hex xxh3-64 digest, or std::nullopt
+/// when the slot is zero (message-wide `HASHES_PRESENT = 0`, or the frame
+/// was not hashed).  This is the parsed form of the JSON array the C ABI
+/// returns (e.g. `["1122334455667788",null]`), chosen over the raw JSON
+/// so callers can consume the digests directly without a JSON reader —
+/// mirroring Python's `object_inline_hashes` and the TS
+/// `dataObjectInlineHashes`.
+///
+/// @param buf  Wire-format bytes of a single message.
+/// @param len  Length of @p buf.
+/// @throws tensogram::framing_error If @p buf is not a parseable message.
+/// @throws tensogram::invalid_arg_error For null pointers.
+/// @throws tensogram::encoding_error If the C JSON serialization fails.
+[[nodiscard]] inline std::vector<std::optional<std::string>> data_object_inline_hashes(
+    const std::uint8_t* buf, std::size_t len)
+{
+    detail::owned_bytes bytes;
+    detail::check(tgm_data_object_inline_hashes(buf, len, &bytes.raw));
+    const std::string_view json(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
+    return detail::parse_inline_hashes_json(json);
 }
 
 /// Compute a hash of the given data. Returns hex-encoded string.
 [[nodiscard]] inline std::string compute_hash(const std::uint8_t* data, std::size_t len,
                                 const std::string& algo = "xxh3") {
-    tgm_bytes_t bytes{};
-    detail::check(tgm_compute_hash(data, len, algo.c_str(), &bytes));
-    std::string result(reinterpret_cast<const char*>(bytes.data), bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    detail::owned_bytes bytes;
+    detail::check(tgm_compute_hash(data, len, algo.c_str(), &bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
+}
+
+/// Compute simple_packing (lossy quantisation) parameters for a set of
+/// f64 sample values.
+///
+/// Wraps `tgm_simple_packing_compute_params`: given the samples, the
+/// target `bits_per_value`, and a `decimal_scale_factor`, it returns the
+/// `reference_value` + `binary_scale_factor` the packer will use (plus
+/// the decimal scale echoed back).  Feed the returned
+/// simple_packing_params into a `simple_packing` descriptor so callers
+/// do not have to touch the C out-params.
+///
+/// @param values               Pointer to the f64 samples.
+/// @param num_values           Number of samples.
+/// @param bits_per_value       Target bit width per packed value.
+/// @param decimal_scale_factor Base-10 pre-scale (usually 0).
+/// @return The computed simple_packing_params.
+/// @throws tensogram::invalid_arg_error If @p bits_per_value is negative.
+/// @throws tensogram::encoding_error If the samples contain NaN.
+[[nodiscard]] inline simple_packing_params compute_simple_packing_params(
+    const double* values, std::size_t num_values,
+    int bits_per_value, int decimal_scale_factor = 0) {
+    // The C function takes an unsigned width: a negative one would wrap
+    // around to a huge number.
+    if (bits_per_value < 0) {
+        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
+                                "compute_simple_packing_params: bits_per_value "
+                                "must not be negative");
+    }
+    simple_packing_params params{};
+    params.decimal_scale_factor = static_cast<std::int32_t>(decimal_scale_factor);
+    detail::check(tgm_simple_packing_compute_params(
+        values, num_values,
+        static_cast<std::uint32_t>(bits_per_value),
+        static_cast<std::int32_t>(decimal_scale_factor),
+        &params.reference_value, &params.binary_scale_factor));
+    return params;
+}
+
+/// Compute simple_packing parameters for a vector of f64 sample values.
+///
+/// Convenience overload of compute_simple_packing_params() taking a
+/// std::vector; see that overload for semantics and throwing behaviour.
+[[nodiscard]] inline simple_packing_params compute_simple_packing_params(
+    const std::vector<double>& values,
+    int bits_per_value, int decimal_scale_factor = 0) {
+    return compute_simple_packing_params(values.data(), values.size(),
+                                         bits_per_value, decimal_scale_factor);
 }
 
 /// Validate a single Tensogram message buffer.
@@ -1756,11 +2952,9 @@ private:
 [[nodiscard]] inline std::string validate(const std::uint8_t* buf, std::size_t len,
                                           const char* level = "default",
                                           bool check_canonical = false) {
-    tgm_bytes_t bytes{};
-    detail::check(tgm_validate(buf, len, level, check_canonical ? 1 : 0, &bytes));
-    std::string result(reinterpret_cast<const char*>(bytes.data), bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    detail::owned_bytes bytes;
+    detail::check(tgm_validate(buf, len, level, check_canonical ? 1 : 0, &bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
 }
 
 /// Validate all messages in a `.tgm` file.
@@ -1780,11 +2974,83 @@ private:
 [[nodiscard]] inline std::string validate_file(const char* path,
                                                const char* level = "default",
                                                bool check_canonical = false) {
-    tgm_bytes_t bytes{};
-    detail::check(tgm_validate_file(path, level, check_canonical ? 1 : 0, &bytes));
-    std::string result(reinterpret_cast<const char*>(bytes.data), bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    detail::owned_bytes bytes;
+    detail::check(tgm_validate_file(path, level, check_canonical ? 1 : 0, &bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
+}
+
+/// Validate every message in a multi-message wire buffer.
+///
+/// The in-memory companion to validate_file(): where validate() checks a
+/// *single* message, this wraps `tgm_validate_buffer` to scan @p buf for
+/// message boundaries and validate each message, additionally reporting
+/// file-level anomalies — gaps between messages, trailing junk, or a
+/// buffer with no parseable messages.
+///
+/// Returns a JSON `FileValidationReport` string shaped
+/// `{"file_issues":[…],"messages":[…]}`.  Validation findings — including
+/// file-level ones — are carried in the JSON; only API/operational
+/// failures throw.
+///
+/// @param buf               Wire-format bytes holding zero or more
+///                          concatenated messages (nullptr with len=0 is
+///                          valid for empty-buffer validation).
+/// @param len               Length of @p buf.
+/// @param level             "quick", "default", "checksum", or "full"
+///                          (default: "default").
+/// @param check_canonical   Check RFC 8949 CBOR key ordering.
+/// @return JSON string with the file validation report.
+/// @throws tensogram::invalid_arg_error If @p level is unrecognized or
+///         @p buf is null with a non-zero @p len.
+/// @throws tensogram::encoding_error If JSON serialization fails.
+[[nodiscard]] inline std::string validate_buffer(const std::uint8_t* buf, std::size_t len,
+                                                 std::string_view level = "default",
+                                                 bool check_canonical = false) {
+    const std::string level_str(level);
+    detail::owned_bytes bytes;
+    detail::check(tgm_validate_buffer(buf, len, level_str.c_str(),
+                                      check_canonical ? 1 : 0, &bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
+}
+
+/// Verify that a CBOR byte string is in RFC 8949 §4.2.1 canonical form.
+///
+/// Wraps `tgm_verify_canonical_cbor`, binding
+/// `tensogram::verify_canonical_cbor`.  Canonical form requires every map
+/// key sorted length-first, then lexicographically by their encoded bytes.
+///
+/// @param cbor  Pointer to the CBOR bytes (nullptr is only valid with
+///              len=0, which is not valid CBOR and returns false).
+/// @param len   Length of @p cbor.
+/// @return true when the bytes parse AND are canonical; false when they
+///         are non-canonical, fail to parse as CBOR, or are empty.  This
+///         predicate never throws — a false result reports "not canonical"
+///         rather than an error condition.
+[[nodiscard]] inline bool verify_canonical_cbor(const std::uint8_t* cbor, std::size_t len) {
+    return tgm_verify_canonical_cbor(cbor, len);
+}
+
+/// Run environment diagnostics and return the report as a JSON string.
+///
+/// Wraps `tgm_doctor_to_json`, mirroring `tensogram::doctor::run_diagnostics()`
+/// and the `tensogram doctor` CLI subcommand.  The same JSON shape is
+/// produced by Python's `tensogram.doctor()` and the WASM `doctor()`
+/// export (see `docs/src/cli/doctor.md` for the schema).  The report
+/// covers the library version, build/runtime environment, the codecs
+/// compiled into this build, and a `self_test` array for the core
+/// encode/decode pipeline; the C FFI build does not run the CLI-only
+/// GRIB / NetCDF converter self-tests.
+///
+/// The returned `tgm_bytes_t` is managed with the same RAII /
+/// `tgm_bytes_free` pattern as validate() and metadata::to_json().
+///
+/// @return JSON diagnostics report (UTF-8) ready for
+///         `nlohmann::json::parse` or any JSON reader.
+/// @throws tensogram::encoding_error If serialising the report fails.
+[[nodiscard]] inline std::string doctor() {
+    detail::owned_bytes bytes;
+    detail::check(tgm_doctor_to_json(&bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
 }
 
 } // namespace tensogram

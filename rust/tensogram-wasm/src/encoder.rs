@@ -198,6 +198,9 @@ impl StreamingEncoder {
     ///   returns an empty `Uint8Array`.  When absent, the encoder
     ///   buffers to an internal `Vec<u8>` and `finish()` returns the
     ///   complete message.
+    /// @param aggregate_hash - `"auto"` (default, a `FooterHash` frame),
+    ///   `"footer"` or `"none"`.  `"header"` and `"both"` throw: the header
+    ///   is written before any object, so their digests are not yet known.
     #[wasm_bindgen(constructor)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -210,6 +213,7 @@ impl StreamingEncoder {
         pos_inf_mask_method: Option<String>,
         neg_inf_mask_method: Option<String>,
         small_mask_threshold_bytes: Option<usize>,
+        aggregate_hash: Option<String>,
     ) -> Result<StreamingEncoder, JsValue> {
         let metadata = metadata_from_js(&metadata_js)?;
         let options = build_encode_options_full(
@@ -220,6 +224,7 @@ impl StreamingEncoder {
             pos_inf_mask_method.as_deref(),
             neg_inf_mask_method.as_deref(),
             small_mask_threshold_bytes,
+            aggregate_hash.as_deref(),
         )?;
         let inner = match on_bytes {
             Some(cb) => {

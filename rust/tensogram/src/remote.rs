@@ -1001,11 +1001,11 @@ impl RemoteBackend {
             _ => (None, None),
         };
 
-        // No `state.matches(&snap)` recheck here: the sync path holds
-        // `&mut state` (and therefore the mutex) across `block_on_shared`,
-        // so the snapshot is guaranteed to still match.  The async sibling
-        // does drop and re-acquire the lock around the await, which is
-        // why it needs the explicit `state.matches` check.
+        // Nothing to discard here: the sync path holds `&mut state` (and
+        // therefore the mutex) across `block_on_shared`, so the snapshot
+        // still matches.  The async sibling drops and re-acquires the lock
+        // around the await, which is why it has to check at run time.
+        debug_assert!(state.matches(&snap));
         let fwd_kind = parse_forward_preamble(&fwd_bytes, snap.next, self.file_size, bound);
         self.apply_round_outcomes(
             state,
@@ -1886,10 +1886,9 @@ impl RemoteBackend {
 
         let mut results = Vec::with_capacity(msg_indices.len());
         for frame_bytes in &all_bytes {
-            let (desc, payload, _mask_region, _consumed) =
-                framing::decode_data_object_frame(frame_bytes)?;
-            let parts = crate::decode::decode_range_from_payload(&desc, payload, ranges, options)?;
-            results.push((desc, parts));
+            let part = crate::decode::decode_range_from_frame(frame_bytes, ranges, options)
+                .map_err(|e| crate::error::with_object_index(e, obj_idx))?;
+            results.push(part);
         }
         Ok(results)
     }
@@ -1976,10 +1975,10 @@ impl RemoteBackend {
                 index.lengths[obj_idx],
             )?;
             let frame_bytes = self.get_range(range)?;
-            let (desc, payload, _mask_region, _consumed) =
-                framing::decode_data_object_frame(&frame_bytes)?;
-            let parts = crate::decode::decode_range_from_payload(&desc, payload, ranges, options)?;
-            Ok((desc, parts))
+            // As in `read_object`: the single-frame helper honours
+            // `verify_hash` and `restore_non_finite`.
+            crate::decode::decode_range_from_frame(&frame_bytes, ranges, options)
+                .map_err(|e| crate::error::with_object_index(e, obj_idx))
         } else {
             let msg_bytes = self.read_message(msg_idx)?;
             crate::decode::decode_range(&msg_bytes, obj_idx, ranges, options)
@@ -2402,10 +2401,10 @@ impl RemoteBackend {
             if state.scan_complete() {
                 return Ok(true);
             }
-            if let Some(target) = target_fwd_count {
-                if state.layouts.len() >= target {
-                    return Ok(true);
-                }
+            if let Some(target) = target_fwd_count
+                && state.layouts.len() >= target
+            {
+                return Ok(true);
             }
             if !state.bwd_active || state.fwd_terminated {
                 return Ok(false);
@@ -2424,10 +2423,10 @@ impl RemoteBackend {
             if fwd_cursor == bwd_cursor {
                 break;
             }
-            if let Some(target) = target_fwd_count {
-                if committed_fwd_at_start + local_fwd.len() >= target {
-                    break;
-                }
+            if let Some(target) = target_fwd_count
+                && committed_fwd_at_start + local_fwd.len() >= target
+            {
+                break;
             }
             if bwd_cursor < fwd_cursor.saturating_add(min_message_size) {
                 return Ok(false);
@@ -3409,10 +3408,9 @@ impl RemoteBackend {
         // 4. Decode each frame locally.
         let mut results = Vec::with_capacity(msg_indices.len());
         for frame_bytes in &all_bytes {
-            let (desc, payload, _mask_region, _consumed) =
-                framing::decode_data_object_frame(frame_bytes)?;
-            let parts = crate::decode::decode_range_from_payload(&desc, payload, ranges, options)?;
-            results.push((desc, parts));
+            let part = crate::decode::decode_range_from_frame(frame_bytes, ranges, options)
+                .map_err(|e| crate::error::with_object_index(e, obj_idx))?;
+            results.push(part);
         }
         Ok(results)
     }
@@ -3441,10 +3439,10 @@ impl RemoteBackend {
                 index.lengths[obj_idx],
             )?;
             let frame_bytes = self.get_range_async(range).await?;
-            let (desc, payload, _mask_region, _consumed) =
-                framing::decode_data_object_frame(&frame_bytes)?;
-            let parts = crate::decode::decode_range_from_payload(&desc, payload, ranges, options)?;
-            Ok((desc, parts))
+            // As in `read_object`: the single-frame helper honours
+            // `verify_hash` and `restore_non_finite`.
+            crate::decode::decode_range_from_frame(&frame_bytes, ranges, options)
+                .map_err(|e| crate::error::with_object_index(e, obj_idx))
         } else {
             let msg_bytes = self.read_message_async(msg_idx).await?;
             crate::decode::decode_range(&msg_bytes, obj_idx, ranges, options)

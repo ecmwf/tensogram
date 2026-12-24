@@ -151,6 +151,34 @@ msg = tensogram.encode(
 )
 ```
 
+### Message-level encode options
+
+Two keyword arguments steer the writer rather than a single object's pipeline. Both are accepted by `encode()`, `TensogramFile.append()`, `StreamingEncoder(...)`, and `AsyncStreamingEncoder.create(...)`:
+
+```python
+msg = tensogram.encode(
+    {},
+    [(desc, data)],
+    aggregate_hash="both",          # "auto" (default) | "none" | "header" | "footer" | "both"
+    compression_backend="pure",     # "auto" (default) | "ffi" | "pure"
+)
+```
+
+| Argument | What it does |
+|-----------|--------------|
+| `aggregate_hash` | Where the aggregate hash frame (the redundant list of every per-object digest) is written. `"auto"` resolves to the header when buffering and the footer when streaming; `"none"` omits the frame entirely. Ignored when `hash=None` — there is nothing to aggregate. |
+| `compression_backend` | Which implementation to use for `szip` / `zstd` when both a C and a pure-Rust one are compiled in. `"auto"` consults `TENSOGRAM_COMPRESSION_BACKEND`, then the platform default. Purely an implementation choice: the decoded values are identical either way. |
+
+An unknown value for either raises `ValueError`. On a `StreamingEncoder`, `aggregate_hash="header"` / `"both"` also raise `ValueError`: the streaming header is written before any data object exists, so the per-object hashes are not yet known. Use [`frames()`](frame-introspection.md) to see where the frame actually landed.
+
+### Threads
+
+Every function that takes `threads` also takes `parallel_threshold_bytes`: the thread budget is used only for a payload of at least that many bytes. `None` (the default) means 64 KiB and `0` always uses the budget. It changes speed, never results. See [Multi-threaded pipeline](multi-threaded-pipeline.md).
+
+```python
+msg = tensogram.encode(meta, [(desc, data)], threads=4, parallel_threshold_bytes=0)
+```
+
 ### Pre-encoded data
 
 If you already have compressed/packed payloads (e.g. from another system), use `tensogram.encode_pre_encoded()` with the same interface. The library skips the encoding pipeline and writes the bytes as-is:
@@ -245,6 +273,28 @@ for meta, objects in tensogram.iter_messages(buf):
     print(meta.version, len(objects))
 ```
 
+### Frame introspection
+
+`tensogram.message_header()` and `tensogram.frames()` describe a message's *structure* without decoding a payload or a byte of CBOR. Both take exactly **one** message, so slice a multi-message buffer with `scan()` first:
+
+```python
+header = tensogram.message_header(msg)
+header.version               # 3
+header.total_length          # 0 for a non-back-filled streaming message
+header.has_header_index      # True → random-access layout
+
+for frame in tensogram.frames(msg):
+    print(frame.frame_type,       # "HeaderMetadata", "NTensorFrame", …
+          frame.frame_type_code,  # the numeric wire code
+          frame.offset,           # start of the frame within `msg`
+          frame.length,           # whole-frame span: header through ENDF
+          len(frame.payload),     # content only: header + footer stripped
+          frame.has_hash,
+          frame.is_data_object)
+```
+
+`MessageHeader` also exposes `flags` plus the other seven `has_*` predicates (`has_footer_metadata`, `has_header_hashes`, …). `FrameIter` supports `len()` (frames left to yield) and a readable `repr()`; `Frame.payload` is `bytes`, materialised on access from the buffer the iterator retains, so walking a large message purely for offsets copies nothing. A cut or malformed message raises `ValueError` from `next()` *after* the frames that did parse: a message that ends early, bytes between frames that are not alignment padding, and a frame without its `ENDF` marker are all errors. An unreadable preamble raises from `frames()` itself. See [Frame Introspection](frame-introspection.md) for the full contract and `examples/python/21_frames_and_message_header.py` for a runnable tour.
+
 ### Hash verification
 
 ```python
@@ -265,7 +315,9 @@ except tensogram.IntegrityError as e:
     print(f"object {e.object_index} failed the integrity check: {e}")
 ```
 
-`decode_object`, `iter_messages`, `TensogramFile.decode_message`, `file_decode_object` and `file_decode_object_batch` take `verify_hash` too. `decode_range` and `decode_with_masks` do not. Indexing and iterating a `TensogramFile` (`f[0]`, `for msg in f`) do not verify hashes.
+`decode_object`, `decode_range`, `decode_with_masks`, `objects`, `iter_messages`, `TensogramFile.decode_message`, `file_decode_object`, `file_decode_range` and the two batch methods take `verify_hash` too, on `TensogramFile` and `AsyncTensogramFile` alike. A verified range read checks the whole object first. A file or remote range read has the whole frame already, so this costs only the computation of the hash, with no second download. `decode_range_from_payload` has no hash to check. Indexing and iterating a `TensogramFile` (`f[0]`, `for msg in f`) do not verify hashes.
+
+The `file_decode_*` methods also take `restore_non_finite` (default `True`), like `decode`.
 
 ## File API
 
@@ -422,6 +474,47 @@ the internal layout metadata to avoid repeated discovery requests:
     count = await f.message_count()
     await f.prefetch_layouts(list(range(count)))
 ```
+
+### Async streaming encoder
+
+`AsyncStreamingEncoder` is the `asyncio` form of `StreamingEncoder`, with the
+same arguments:
+
+```python
+    enc = await tensogram.AsyncStreamingEncoder.create({})
+    await enc.write_object(desc, data)
+    msg = await enc.finish()  # or finish_backfilled()
+```
+
+One encoder holds one message, and its operations run one after another.
+`object_count()` and `bytes_written()` raise `RuntimeError` while an
+operation holds the encoder.
+
+### Cancellation
+
+Cancelling an `await` stops the wait. It may not stop the operation: one that
+is running goes on, and a write that waits for the encoder may still get its
+turn and complete, even after Python has cancelled it.
+
+You can rely on this:
+
+- Nothing deadlocks. Later calls on the same encoder or file work.
+- The message never holds part of an object.
+- A cancelled read on `AsyncTensogramFile` changes nothing. A decode that is
+  already running on a worker thread finishes, and its result is dropped.
+
+You cannot know this from the cancelled call:
+
+- **Whether a cancelled write is in the message.** This holds for
+  `write_object`, `write_object_pre_encoded` and `write_preceder`. Do not just
+  write it again: it could end up there twice. A preceder that was written
+  belongs to the next object. `object_count()` can still change while the
+  cancelled write has not ended. If the exact content matters, discard the
+  encoder and its output and start again; otherwise read the finished message
+  to see what it holds.
+- **Whether a cancelled `finish()` or `finish_backfilled()` ran.** Call it
+  again. It returns the message, or raises `RuntimeError` if the cancelled
+  call had already finished the encoder, and then the message is lost.
 
 ### Context manager and iteration
 

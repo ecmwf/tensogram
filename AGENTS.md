@@ -131,6 +131,31 @@ and refer to it by that name.
 
 Follow plans/DESIGN.md principles and the Code Style section of CONTRIBUTING.md in all code.
 
+## Cross-language interface symmetry (required)
+
+Every language binding (Rust, C, C++, Python, TypeScript, Fortran) MUST expose
+the **same user-facing capabilities**, differing only in idiom. **The Rust core
+(`rust/tensogram/src/lib.rs`) is the single reference** for names and semantics.
+See `plans/DESIGN.md` § *Cross-Language Interface Symmetry* for the authoritative
+feature × language matrix, the classes of difference, the accepted differences
+and how to add a function to all bindings.
+
+- When you **add or change a user-facing feature, mirror it across all bindings
+  in the same change** — or record the gap in DESIGN.md and `plans/TODO.md`,
+  classified as **[O]** omission (the backend has it, the binding doesn't — fix
+  in the binding) or **[B]** backend gap (the C ABI / core lacks it — widen
+  upstream first).
+- C, C++, and Fortran bind the **C ABI** (`rust/tensogram-ffi`). C++ and Fortran
+  can only be as complete as it is. Prefer **widening the C ABI** for any missing
+  capability — it unblocks all three C-family bindings at once.
+- Silent asymmetry is a bug. Only two classes of difference are accepted: **[L]**
+  language limits (the language or its runtime cannot express the feature) and
+  **[A]** architecture decisions (possible, but decided against). Each one is
+  listed in DESIGN.md with a concrete reason (not "not implemented yet"), and a
+  new [A] needs a maintainer's decision.
+- Do **not** trust docstrings/READMEs for parity claims — verify against the
+  interface code AND the backend it binds.
+
 # Build / lint / test (required before marking done)
 
 This project contains Rust, Python, C, C++, Fortran and TypeScript code. The
@@ -147,7 +172,7 @@ Useful focused targets (run `make help` for the complete list):
 |--------|--------------|
 | `make check` | Compile the Rust workspace (default + `--no-default-features`) |
 | `make test` | `rust-test` + `python-test` + `ts-test` |
-| `make lint` | `rust-lint` + `python-lint` + `python-fmt` + `ts-typecheck` |
+| `make lint` | `rust-lint` + `python-lint` + `python-fmt` + `ts-typecheck` + `tensoscope-lint` |
 | `make fmt` | Check Rust + Python formatting |
 | `make rust-test` / `rust-lint` / `rust-fmt` | Rust only |
 | `make python-build` / `python-test` / `python-lint` / `python-fmt` | Python (maturin into `.venv`) |
@@ -264,9 +289,11 @@ human-facing version of this list.
   detail in `docs/src/dev/releasing.md`):
     1. Ensure `main` is green and every user-facing change is recorded in
        `CHANGELOG.md` under `[Unreleased]`.
-    2. `make bump-version VERSION=X.Y.Z` — rewrites every manifest from the
-       `VERSION` source of truth (see the list below). By hand, move the
-       `[Unreleased]` CHANGELOG entries under a new `## [X.Y.Z] - DATE` heading.
+    2. `make bump-version VERSION=X.Y.Z RANGES=1` (leave out `RANGES=1` for a
+       MICRO release) — rewrites every manifest, the own entries of the lock
+       files and the dependency ranges from the `VERSION` source of truth (see
+       the list below). By hand, move the `[Unreleased]` CHANGELOG entries under
+       a new `## [X.Y.Z] - DATE` heading.
     3. `make all` — the full build/test/lint gate (Rust + Python + TS + C++ +
        WASM + cargo-c + Fortran).
     4. `make release-check` — the release-only gates `make all` does NOT run
@@ -289,11 +316,13 @@ human-facing version of this list.
 - NOTE: SINGLE SOURCE OF TRUTH FOR VERSION — The `VERSION` file at the repo root is the
   canonical version for the ENTIRE project. ALL version strings everywhere MUST match it.
 
-  **Use the tooling.** Do not hand-edit each manifest:
-    - `make bump-version VERSION=X.Y.Z` rewrites every version string below and
-      then greps the tree for stragglers (it wraps `scripts/bump_version.py`).
-    - `make version-check` verifies every manifest already matches `VERSION`
-      (CI guard; no edits).
+  **Use the tooling.** Do not hand-edit manifests or lock files:
+    - `make bump-version VERSION=X.Y.Z [RANGES=1]` rewrites every version string
+      below and then greps the tree for stragglers (it wraps
+      `scripts/bump_version.py`).
+    - `make version-check` verifies, without edits, that every manifest and own
+      lock entry matches `VERSION` and that every dependency range on a
+      tensogram package admits it. It names the file and line that do not.
 
   The bump script edits all of these (listed here so the contract is reviewable):
     - `VERSION` (the source of truth).
@@ -314,21 +343,27 @@ human-facing version of this list.
       `tensogram-earthkit`) AND `examples/jupyter/pyproject.toml`.
     - Version-controlled `package.json` files (`typescript/`,
       `examples/typescript/`, and `tensoscope/`). The tensoscope viewer app
-      follows the project version like every other subpackage; its committed
-      `tensoscope/package-lock.json` mirrors that version in two
-      self-referential blocks, which the script also rewrites (and only those —
-      never a dependency entry). NOTE: `typescript/wasm/package.json` is
-      **generated by wasm-pack and git-ignored** — never hand-edit it; it is
-      regenerated from the crate version at build time. (The straggler `find`
-      also turns up `tests/remote-parity/drivers/` and `.opencode/`, which are
-      tooling and NOT on the sync list.)
+      follows the project version like every other subpackage. NOTE:
+      `typescript/wasm/package.json` is **generated by wasm-pack and
+      git-ignored** — never hand-edit it; it is regenerated from the crate
+      version at build time. (`tests/remote-parity/drivers/package.json` has its
+      own version and is NOT on the sync list.)
     - `fortran/fpm.toml` `version` and the `project(... VERSION ...)` line in
       `fortran/CMakeLists.txt`.
+    - The entries of the project's own packages, and no others, in the
+      committed lock files: `Cargo.lock`, `rust/tensogram-wasm/Cargo.lock`,
+      `tests/remote-parity/drivers/rust_driver/Cargo.lock`, and the
+      `package-lock.json` of `typescript/`, `examples/typescript/`,
+      `tests/remote-parity/drivers/` and `tensoscope/`. A test fails if a
+      committed lock file is missing from the script.
 
-  The script does NOT touch (do these by hand): `CHANGELOG.md` (add the new
-  release entry header), and Python dependency *constraint ranges*
-  (`tensogram>=X.Y.Z,<X.Y+1`) — the `<` ceiling is a deliberate compatibility
-  policy, so the script surfaces them for review rather than rewriting them.
+  Dependency ranges on tensogram packages (`pyproject.toml` under `python/` and
+  `examples/`, and `examples/jupyter/environment.yml`) are rewritten to
+  `>=X.Y.0,<X.(Y+1)` only with `RANGES=1`, because the `<` ceiling is a
+  deliberate compatibility policy.
+
+  The script does NOT touch `CHANGELOG.md`: add the new release entry header by
+  hand.
 
   Why it matters: the provenance encoder in `rust/tensogram/src/encode.rs` reads
   the version via `env!("CARGO_PKG_VERSION")` (from Cargo.toml), so a Cargo.toml
@@ -355,8 +390,15 @@ Create and maintain documentation under docs/.
 
 # Examples
 
-Create and maintain a sub-dir examples/<lang> 
-- 1 sub-dir per supported language of the caller Rust, C++, Python
-- Populate with examples of caller code showing how to use interfaces
-- examplify the most common cases
-- show how to use all API functions
+Maintain `examples/<lang>/` for every supported caller language: **Rust, C++,
+Python, TypeScript, Fortran** (plus `examples/jupyter/` notebooks).
+- Populate with caller code showing how to use the interfaces.
+- Exemplify the most common cases first.
+- **Cover the full public surface**: every capability a binding exposes should
+  be exercised by at least one example in that language. This is part of the
+  cross-language symmetry contract (see `plans/DESIGN.md` § *Cross-Language
+  Interface Symmetry*) — an example gap in one language while another has it is a
+  symptom of surface drift. The holes that remain are listed in `plans/TODO.md`;
+  new work must not widen them.
+- When a feature is added/mirrored across bindings, add/extend the matching
+  example in each language that supports it, in the same change.

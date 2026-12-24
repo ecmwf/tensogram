@@ -323,6 +323,8 @@ tensogram = { path = "...", features = ["remote", "async"] }
 
 For remote files, it fetches the full object frame (via indexed access) then runs the range decode pipeline on the raw payload. This is most beneficial with szip-compressed objects that have `szip_block_offsets`, where only the compressed blocks covering the requested range are decompressed.
 
+Because the whole frame is fetched anyway, a range read with `verify_hash` downloads nothing more: verification costs only the computation of the hash.
+
 ```rust
 // Rust: decode elements 100..200 from object 0
 let ranges = vec![(100, 100)];

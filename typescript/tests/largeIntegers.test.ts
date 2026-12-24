@@ -18,10 +18,13 @@ import {
   decodeObject,
   decodeRange,
   decodeStream,
+  decodeWithMasks,
   encode,
   encodePreEncoded,
   getMetaInt,
   MetadataError,
+  objects,
+  objectsMetadata,
   StreamingEncoder,
   TensogramFile,
   type CborValue,
@@ -115,6 +118,16 @@ describe('reading large integers', () => {
     expectPythonMetadata(await file.messageMetadata(0));
     file.close();
 
+    const [listed] = [...objectsMetadata(bytes)];
+    expect(listed.custom_id).toBe(2n ** 63n + 1n);
+    const [iterated] = [...objects(bytes)];
+    expect(iterated.descriptor.custom_id).toBe(2n ** 63n + 1n);
+
+    const masked = decodeWithMasks(bytes);
+    expectPythonMetadata(masked.metadata);
+    expect(masked.objects[0].descriptor.custom_id).toBe(2n ** 63n + 1n);
+    masked.close();
+
     const [frame] = await frames(bytes);
     expect(frame.descriptor.custom_id).toBe(2n ** 63n + 1n);
     expect(frame.baseEntry?.ids).toStrictEqual(BOUNDARIES);
@@ -179,6 +192,9 @@ describe('a descriptor dimension beyond the safe range', () => {
     await expectRejected(() => decodeObject(bytes, 0));
     await expectRejected(() => decodeRange(bytes, 0, []));
     await expectRejected(() => frames(bytes));
+    await expectRejected(() => [...objectsMetadata(bytes)]);
+    await expectRejected(() => [...objects(bytes)]);
+    await expectRejected(() => decodeWithMasks(bytes));
   });
 
   it('is rejected by an in-memory file', async () => {

@@ -104,25 +104,26 @@ pub struct DecodeOptions {
     /// option — that's the offline `tensogram validate
     /// --checksum` validator's responsibility.
     ///
-    /// **Not respected by `decode_range` / `decode_range_from_frame`
-    /// / `RemoteBackend::decode_range`.**  Range decode reads
-    /// only a slice of the encoded payload; verifying the inline
-    /// hash would require reading every byte the optimisation is
-    /// designed to avoid.  When integrity matters on a partial
-    /// read, call `decode_object` with `verify_hash=true` —
-    /// that path materialises the full body anyway, so the
-    /// verification is free.
+    /// Every entry point that has the whole message or the whole frame
+    /// honours it: [`decode`], [`decode_with_masks`], [`decode_object`],
+    /// [`decode_object_from_frame`], [`crate::objects`],
+    /// [`decode_range`], [`decode_range_from_frame`] and the
+    /// [`TensogramFile`](crate::TensogramFile) methods built on them.
+    /// A range read with verification hashes the whole frame, so it
+    /// costs more than one without.
     ///
-    /// **Verify-first ordering.** [`decode`], [`decode_object`],
-    /// and [`decode_object_from_frame`] all run hash verification
-    /// *before* CBOR descriptor parsing.  A tamper anywhere in
+    /// **[`decode_range_from_payload`] cannot honour it**: it is given
+    /// the payload alone, which holds no hash.
+    ///
+    /// **Verify-first ordering.** The entry points above run hash
+    /// verification *before* CBOR descriptor parsing.  A tamper anywhere in
     /// the hashed body region — encoded payload bytes, mask
     /// blobs, or the CBOR descriptor itself — surfaces uniformly
     /// as [`TensogramError::HashMismatch`] (or
     /// [`TensogramError::MissingHash`] when `HASH_PRESENT` is
     /// clear), never as a downstream
     /// [`TensogramError::Metadata`].  Catch-by-class semantics
-    /// behave consistently across all three entry points.
+    /// behave consistently across them.
     pub verify_hash: bool,
 }
 
@@ -180,7 +181,7 @@ impl Default for DecodeOptions {
 ///   * `Err(Framing(_))` — buffer too short, preamble malformed,
 ///     `total_length` exceeds buffer, frame header malformed, or
 ///     frame extends past the message bound.
-fn verify_data_object_frames(buf: &[u8], target_index: Option<usize>) -> Result<()> {
+pub(crate) fn verify_data_object_frames(buf: &[u8], target_index: Option<usize>) -> Result<()> {
     use crate::wire::{
         FRAME_COMMON_FOOTER_SIZE, FRAME_HEADER_SIZE, FRAME_MAGIC, FrameHeader, POSTAMBLE_SIZE,
         PREAMBLE_SIZE, Preamble,
@@ -415,6 +416,10 @@ pub fn decode_with_masks(
     buf: &[u8],
     options: &DecodeOptions,
 ) -> Result<(GlobalMetadata, Vec<DecodedObjectWithMasks>)> {
+    if options.verify_hash {
+        verify_data_object_frames(buf, None)?;
+    }
+
     let msg = framing::decode_message(buf)?;
 
     let budget = crate::parallel::resolve_budget(options.threads)?;
@@ -546,6 +551,48 @@ pub fn decode_object(
     Ok((msg.global_metadata, desc.clone(), decoded))
 }
 
+/// Verify the inline hash of a data-object frame that is given on its own.
+///
+/// The hash covers the post-encoding payload + CBOR descriptor, so a
+/// corruption inside the CBOR bytes would otherwise surface as
+/// `MetadataError` from the CBOR parse *before* the hash check fires.
+/// Verifying first guarantees that every corruption inside the hashed
+/// region surfaces as `HashMismatch`, matching the contract documented on
+/// [`DecodeOptions::verify_hash`].
+///
+/// At this layer the surrounding object index is unknown, so a
+/// `MissingHash` carries the placeholder `0`.  Callers that have a real
+/// index (the remote indexed fast paths in `remote.rs`) re-stamp it via
+/// [`crate::error::with_object_index`].
+fn verify_lone_frame(frame_bytes: &[u8]) -> Result<()> {
+    use crate::wire::{FRAME_HEADER_SIZE, FrameHeader};
+    let fh = FrameHeader::read_from(frame_bytes)?;
+    // Slice down to total_length in case the caller passed a larger
+    // buffer (frame + trailing alignment); the hash helper is strict
+    // about ENDF placement.  `try_from` bails cleanly on a 32-bit target
+    // with a >4 GB frame (exotic, but a silent `as usize` truncation here
+    // would hash too few bytes and surface as a spurious mismatch).
+    let total = usize::try_from(fh.total_length).map_err(|_| {
+        TensogramError::Framing(format!(
+            "frame total_length ({}) overflows usize on this target; \
+             cannot verify the frame hash",
+            fh.total_length
+        ))
+    })?;
+    if total < FRAME_HEADER_SIZE || total > frame_bytes.len() {
+        return Err(TensogramError::Framing(format!(
+            "frame total_length ({}) outside bounds of supplied frame buffer \
+             ({} bytes); cannot verify the frame hash",
+            fh.total_length,
+            frame_bytes.len()
+        )));
+    }
+    if !crate::hash::check_frame_hash(&frame_bytes[..total], fh.frame_type)? {
+        return Err(TensogramError::MissingHash { object_index: 0 });
+    }
+    Ok(())
+}
+
 /// Decode a single data-object frame, given its complete bytes.
 ///
 /// Mirrors [`decode_object`] but takes the bytes of one frame rather
@@ -562,49 +609,9 @@ pub fn decode_object_from_frame(
     frame_bytes: &[u8],
     options: &DecodeOptions,
 ) -> Result<(DataObjectDescriptor, Vec<u8>)> {
-    // Verify-first ordering when `verify_hash` is set.  The hash
-    // covers the post-encoding payload + CBOR descriptor, so a
-    // corruption inside the CBOR bytes would otherwise surface as
-    // `MetadataError` from `decode_data_object_frame` *before* the
-    // hash check fires — leaking implementation detail through the
-    // error class.  Verifying ahead of the CBOR parse guarantees
-    // every corruption inside the hashed region surfaces as
-    // `HashMismatch`, matching the contract documented on
-    // [`DecodeOptions::verify_hash`].
-    //
-    // At this layer we don't know the surrounding object index —
-    // the caller has fetched a single frame's bytes by some prior
-    // path — so the resulting `MissingHash` / `HashMismatch`
-    // carries the placeholder `0`.  Callers that have a real index
-    // (typically the remote indexed fast paths in `remote.rs`)
-    // re-stamp it via [`crate::error::with_object_index`].
+    // Verify-first ordering, see `verify_lone_frame`.
     if options.verify_hash {
-        use crate::wire::{FRAME_HEADER_SIZE, FrameHeader};
-        let fh = FrameHeader::read_from(frame_bytes)?;
-        // Slice down to total_length in case the caller passed a
-        // larger buffer (frame + trailing alignment); the hash
-        // helper is strict about ENDF placement.  `try_from`
-        // bails cleanly on a 32-bit target with a >4 GB frame
-        // (exotic, but a silent `as usize` truncation here would
-        // hash too few bytes and surface as a spurious mismatch).
-        let total = usize::try_from(fh.total_length).map_err(|_| {
-            TensogramError::Framing(format!(
-                "frame total_length ({}) overflows usize on this target; \
-                 cannot verify hash on decode_object_from_frame",
-                fh.total_length
-            ))
-        })?;
-        if total < FRAME_HEADER_SIZE || total > frame_bytes.len() {
-            return Err(TensogramError::Framing(format!(
-                "frame total_length ({}) outside bounds of supplied frame buffer \
-                 ({} bytes); cannot verify hash on decode_object_from_frame",
-                fh.total_length,
-                frame_bytes.len()
-            )));
-        }
-        if !crate::hash::check_frame_hash(&frame_bytes[..total], fh.frame_type)? {
-            return Err(TensogramError::MissingHash { object_index: 0 });
-        }
+        verify_lone_frame(frame_bytes)?;
     }
     let (desc, payload_bytes, mask_region, _) = framing::decode_data_object_frame(frame_bytes)?;
 
@@ -649,19 +656,17 @@ pub fn decode_object_from_frame(
 /// Returns `(descriptor, parts)` in the same shape as
 /// [`decode_range`].
 ///
-/// **`options.verify_hash` is ignored** by this function.  The
-/// inline hash covers the whole post-encoding payload of the
-/// source frame; verifying it requires reading every byte that
-/// range decode is designed to avoid.  When integrity matters,
-/// call [`decode_object_from_frame`] with `verify_hash=true` —
-/// that path materialises the full body anyway, so the
-/// verification is free.  See `plans/DESIGN.md`
-/// §"Integrity Hashing" and `plans/WIRE_FORMAT.md` §11.1.
+/// With `options.verify_hash` the whole frame is hashed first, with the
+/// errors of [`decode_object_from_frame`].  See `plans/DESIGN.md`
+/// §"Integrity Hashing".
 pub fn decode_range_from_frame(
     frame_bytes: &[u8],
     ranges: &[(u64, u64)],
     options: &DecodeOptions,
 ) -> Result<(DataObjectDescriptor, Vec<Vec<u8>>)> {
+    if options.verify_hash {
+        verify_lone_frame(frame_bytes)?;
+    }
     let (desc, payload_bytes, mask_region, _) = framing::decode_data_object_frame(frame_bytes)?;
     let mut parts = decode_range_from_payload(&desc, payload_bytes, ranges, options)?;
     if options.restore_non_finite && desc.masks.is_some() {
@@ -685,16 +690,17 @@ pub fn decode_range_from_frame(
 /// per range.  The descriptor is included so callers can determine
 /// the dtype without a separate lookup.
 ///
-/// **`options.verify_hash` is ignored** by this function — see
-/// [`decode_range_from_frame`] for the rationale.  Callers that
-/// need integrity should reach for [`decode_object`] with
-/// `verify_hash=true`.
+/// With `options.verify_hash` the whole frame of the object is hashed
+/// first, with the errors of [`decode_object`].
 pub fn decode_range(
     buf: &[u8],
     object_index: usize,
     ranges: &[(u64, u64)],
     options: &DecodeOptions,
 ) -> Result<(DataObjectDescriptor, Vec<Vec<u8>>)> {
+    if options.verify_hash {
+        verify_data_object_frames(buf, Some(object_index))?;
+    }
     let msg = framing::decode_message(buf)?;
 
     if object_index >= msg.objects.len() {
@@ -737,6 +743,11 @@ fn output_byte_order(
     }
 }
 
+/// Decode partial ranges from the encoded payload of one object.
+///
+/// **`options.verify_hash` has no effect here**: the hash lives in the
+/// frame around the payload.  [`decode_range`] and
+/// [`decode_range_from_frame`] have the frame and verify it.
 pub fn decode_range_from_payload(
     desc: &DataObjectDescriptor,
     payload_bytes: &[u8],
@@ -759,14 +770,6 @@ pub fn decode_range_from_payload(
             "partial range decode not supported for bitmask dtype".to_string(),
         ));
     }
-
-    // v3: per-object hash lives in the frame footer's inline slot
-    // (see `plans/WIRE_FORMAT.md` §2.4).  Partial-range decode runs
-    // at the sub-object level and has no access to the containing
-    // frame bytes, so hash verification at this layer is a no-op —
-    // callers wanting frame-level integrity should use
-    // `tensogram validate --checksum` or call
-    // `hash::verify_frame_hash` on the full frame directly.
 
     let num_elements = desc.num_elements()?;
     // Thread-budget dispatch for range decode.
@@ -850,7 +853,7 @@ pub fn decode_range_from_payload(
 /// and intra-codec thread budget.
 ///
 /// `intra_codec_threads == 0` preserves the pre-threads behaviour.
-fn decode_single_object_with_backend(
+pub(crate) fn decode_single_object_with_backend(
     desc: &DataObjectDescriptor,
     payload_bytes: &[u8],
     options: &DecodeOptions,

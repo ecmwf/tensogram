@@ -2,7 +2,7 @@
 name = "tensogram-grib"
 version = "0.24.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.88"
 license = "Apache-2.0"
 description = "GRIB to Tensogram format importer using ecCodes"
 repository = "https://github.com/ecmwf/tensogram"
