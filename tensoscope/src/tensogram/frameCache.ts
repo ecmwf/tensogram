@@ -7,10 +7,20 @@ export interface CachedFrame {
   shape: number[];
 }
 
+/**
+ * What a frame is decoded from, apart from the file (a cache is for one file):
+ * an object, and either an index along one dimension, or the selected level.
+ */
+export type FrameRef = { msgIdx: number; objIdx: number } & (
+  | { dim: number; idx: number }
+  | { dim: null; level: number | null }
+);
+
 type FrameKey = string;
 
-function makeKey(msgIdx: number, objIdx: number): FrameKey {
-  return `${msgIdx}:${objIdx}`;
+function makeKey(ref: FrameRef): FrameKey {
+  const slice = ref.dim === null ? `level:${ref.level}` : `${ref.dim}:${ref.idx}`;
+  return `${ref.msgIdx}:${ref.objIdx}:${slice}`;
 }
 
 export class FrameCache {
@@ -19,7 +29,10 @@ export class FrameCache {
   private readonly queue: Array<() => Promise<void>> = [];
   private active = 0;
   private generation = 0;
+  private onScreen: FrameKey | null = null;
 
+  /** Frames held at most; the prefetch window is smaller. */
+  readonly capacity = 32;
   readonly lookAhead: number;
   readonly maxConcurrent: number;
   private readonly keepBehind = 2;
@@ -29,37 +42,59 @@ export class FrameCache {
     this.maxConcurrent = isRemote ? 2 : 4;
   }
 
-  get(msgIdx: number, objIdx: number): CachedFrame | undefined {
-    return this.cache.get(makeKey(msgIdx, objIdx));
+  get(ref: FrameRef): CachedFrame | undefined {
+    const key = makeKey(ref);
+    const frame = this.cache.get(key);
+    if (frame) this.insert(key, frame);
+    return frame;
   }
 
-  put(msgIdx: number, objIdx: number, frame: CachedFrame): void {
-    this.cache.set(makeKey(msgIdx, objIdx), frame);
+  put(ref: FrameRef, frame: CachedFrame): void {
+    this.insert(makeKey(ref), frame);
   }
 
-  prefetch(
-    frames: ReadonlyArray<{ msgIdx: number; objIdx: number }>,
+  /** The frame on screen, which is not dropped until another one is shown. */
+  show(ref: FrameRef): void {
+    this.onScreen = makeKey(ref);
+  }
+
+  /** The map holds the frames in the order of their last use. */
+  private insert(key: FrameKey, frame: CachedFrame): void {
+    this.cache.delete(key);
+    this.cache.set(key, frame);
+    for (const oldest of this.cache.keys()) {
+      if (this.cache.size <= this.capacity) break;
+      if (oldest !== this.onScreen) this.cache.delete(oldest);
+    }
+  }
+
+  prefetch<F>(
+    frames: ReadonlyArray<F>,
     currentIndex: number,
-    decode: (msgIdx: number, objIdx: number) => Promise<CachedFrame>,
+    refOf: (frame: F) => FrameRef,
+    decode: (ref: FrameRef) => Promise<CachedFrame>,
   ): void {
     const gen = this.generation;
     const end = Math.min(frames.length - 1, currentIndex + this.lookAhead);
     for (let i = currentIndex + 1; i <= end; i++) {
-      const { msgIdx, objIdx } = frames[i];
-      const k = makeKey(msgIdx, objIdx);
+      const ref = refOf(frames[i]);
+      const k = makeKey(ref);
       if (this.cache.has(k) || this.inflight.has(k)) continue;
       this.inflight.add(k);
       this.queue.push(async () => {
         try {
-          const result = await decode(msgIdx, objIdx);
-          if (this.generation === gen) this.cache.set(k, result);
+          const result = await decode(ref);
+          if (this.generation === gen) this.insert(k, result);
+        } catch {
+          // Not an error to report: the frame may never be shown, and selecting
+          // it decodes it again and reports what goes wrong then.
         } finally {
           this.inflight.delete(k);
         }
       });
     }
     this.drain();
-    this.evict(frames, currentIndex);
+    this.evict(frames, currentIndex, refOf);
   }
 
   private drain(): void {
@@ -73,18 +108,19 @@ export class FrameCache {
     }
   }
 
-  private evict(
-    frames: ReadonlyArray<{ msgIdx: number; objIdx: number }>,
+  private evict<F>(
+    frames: ReadonlyArray<F>,
     currentIndex: number,
+    refOf: (frame: F) => FrameRef,
   ): void {
     const keep = new Set<FrameKey>();
     const lo = Math.max(0, currentIndex - this.keepBehind);
     const hi = Math.min(frames.length - 1, currentIndex + this.lookAhead);
     for (let i = lo; i <= hi; i++) {
-      keep.add(makeKey(frames[i].msgIdx, frames[i].objIdx));
+      keep.add(makeKey(refOf(frames[i])));
     }
     for (const k of this.cache.keys()) {
-      if (!keep.has(k)) this.cache.delete(k);
+      if (!keep.has(k) && k !== this.onScreen) this.cache.delete(k);
     }
   }
 

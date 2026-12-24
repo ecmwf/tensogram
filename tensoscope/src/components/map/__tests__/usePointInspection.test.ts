@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest';
-import { findNearestPointIndex, buildLevelSliceIndex } from '../usePointInspection';
+import { describe, it, expect, vi } from 'vitest';
+import { findNearestPointIndex, buildLevelSliceIndex, fetchTimeSeries } from '../usePointInspection';
+import type { FileIndex, Tensoscope } from '../../../tensogram';
 
 describe('findNearestPointIndex', () => {
   it('returns 0 when there is only one point', () => {
@@ -55,5 +56,20 @@ describe('buildLevelSliceIndex', () => {
   it('returns 0 when selected level is not in the list', () => {
     const levels = [1000, 850, 500];
     expect(buildLevelSliceIndex(700, levels)).toBe(0);
+  });
+});
+
+describe('fetchTimeSeries', () => {
+  it('reads the numbered level the sidebar offers for a packed field without level names', async () => {
+    const decodeFieldSlice = vi.fn(async () => ({ data: new Float32Array([7, 8]) }));
+    const coordinates = { lat: new Float32Array([0, 1]), lon: new Float32Array([0, 1]) };
+    const fileIndex = {
+      variables: [{ msgIndex: 0, objIndex: 0, shape: [2, 2], metadata: {} }],
+    } as unknown as FileIndex;
+    const frames = [{ msgIdx: 0, objIdx: 0, step: 0, label: 'T+0h' }];
+
+    await fetchTimeSeries({ decodeFieldSlice } as unknown as Tensoscope, fileIndex, coordinates, frames, 0, 1);
+
+    expect(decodeFieldSlice).toHaveBeenCalledWith(0, 0, 0, 1);
   });
 });
