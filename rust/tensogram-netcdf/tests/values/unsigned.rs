@@ -104,8 +104,6 @@ fn an_unsigned_variable_that_is_not_unpacked_keeps_its_type_and_attribute() {
     let file = nc_file(|f| {
         f.add_unlimited_dimension("time").unwrap();
         f.add_dimension("n", 2).unwrap();
-        // `to-netcdf` needs the unlimited dimension to be lengthened by a
-        // variable of that dimension alone.
         let mut v = f.add_variable::<f64>("time", &["time"]).unwrap();
         v.put_values(&[1.0], 0..1).unwrap();
         let mut v = f.add_variable::<i8>("plain", &["n"]).unwrap();

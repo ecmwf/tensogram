@@ -148,15 +148,7 @@ fn write_messages(decoded: &[DecodedMessage], path: &Path) -> Result<(), NetcdfE
             let dim_names = var_dim_names(meta, i)?;
             let dim_refs: Vec<&str> = dim_names.iter().map(String::as_str).collect();
             let attrs = var_attrs(meta, i);
-            add_variable(
-                &mut file,
-                &name,
-                &dim_refs,
-                desc.dtype,
-                desc.byte_order,
-                payload,
-                &attrs,
-            )?;
+            add_variable(&mut file, &name, &dim_refs, desc, payload, &attrs)?;
         }
     }
 
@@ -206,11 +198,26 @@ fn add_variable(
     file: &mut netcdf::FileMut,
     name: &str,
     dims: &[&str],
-    dtype: Dtype,
-    order: ByteOrder,
+    desc: &DataObjectDescriptor,
     payload: &[u8],
     attrs: &[(String, AttributeValue)],
 ) -> Result<(), NetcdfError> {
+    // The extents are explicit: `..` stands for the current length of each
+    // dimension, which for the unlimited one is zero until a first variable
+    // has lengthened it.
+    let extents = desc
+        .shape
+        .iter()
+        .map(|&len| {
+            usize::try_from(len).map(|count| netcdf::Extent::SliceCount {
+                start: 0,
+                stride: 1,
+                count,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| NetcdfError::InvalidData(format!("to-netcdf: shape of '{name}': {e}")))?;
+
     macro_rules! arm {
         ($t:ty) => {{
             const SZ: usize = std::mem::size_of::<$t>();
@@ -218,7 +225,7 @@ fn add_variable(
             for c in payload.chunks_exact(SZ) {
                 let mut b = [0u8; SZ];
                 b.copy_from_slice(c);
-                vals.push(match order {
+                vals.push(match desc.byte_order {
                     ByteOrder::Little => <$t>::from_le_bytes(b),
                     ByteOrder::Big => <$t>::from_be_bytes(b),
                 });
@@ -227,11 +234,11 @@ fn add_variable(
             for (an, av) in attrs {
                 var.put_attribute(an, av.clone())?;
             }
-            var.put_values(&vals, ..)?;
+            var.put_values(&vals, extents)?;
         }};
     }
 
-    match dtype {
+    match desc.dtype {
         Dtype::Int8 => arm!(i8),
         Dtype::Uint8 => arm!(u8),
         Dtype::Int16 => arm!(i16),
