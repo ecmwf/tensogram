@@ -3805,6 +3805,16 @@ impl PyAsyncTensogramFileIter {
 // PyAsyncStreamingEncoder — async wrapper around AsyncStreamingEncoder
 // ---------------------------------------------------------------------------
 
+/// `Option` so `finish`/`finish_backfilled` can move the encoder out
+/// (they consume `self` in the core); `tokio::sync::Mutex` so the guard
+/// can be held across `.await`, matching the C FFI wrapper.  The sink is
+/// an in-memory `std::io::Cursor<Vec<u8>>` (tokio implements AsyncWrite +
+/// AsyncSeek for it) so `finish` can return the wire bytes like the sync
+/// `StreamingEncoder`.
+#[cfg(feature = "async")]
+type AsyncStreamingEncoderCell =
+    Arc<tokio::sync::Mutex<Option<AsyncStreamingEncoder<std::io::Cursor<Vec<u8>>>>>>;
+
 /// Asynchronous, frame-at-a-time streaming encoder for Python ``asyncio``.
 ///
 /// The async sibling of :class:`StreamingEncoder` (and the read-side
@@ -3839,17 +3849,6 @@ impl PyAsyncTensogramFileIter {
 /// it is unknown.  If the exact content matters, discard the encoder and its
 /// output.  After a cancelled ``finish()``, call it again: it returns the
 /// message, or raises ``RuntimeError`` if it had already run.
-///
-/// `Option` so `finish`/`finish_backfilled` can move the encoder out
-/// (they consume `self` in the core); `tokio::sync::Mutex` so the guard
-/// can be held across `.await`, matching the C FFI wrapper.  The sink is
-/// an in-memory `std::io::Cursor<Vec<u8>>` (tokio implements AsyncWrite +
-/// AsyncSeek for it) so `finish` can return the wire bytes like the sync
-/// `StreamingEncoder`.
-#[cfg(feature = "async")]
-type AsyncStreamingEncoderCell =
-    Arc<tokio::sync::Mutex<Option<AsyncStreamingEncoder<std::io::Cursor<Vec<u8>>>>>>;
-
 #[cfg(feature = "async")]
 #[pyclass(name = "AsyncStreamingEncoder")]
 struct PyAsyncStreamingEncoder {

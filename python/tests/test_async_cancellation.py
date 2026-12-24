@@ -126,3 +126,7 @@ async def test_a_cancelled_read_leaves_the_file_usable(tmp_path) -> None:
     np.testing.assert_array_equal(first.objects[0][1], _BIG)
     np.testing.assert_array_equal(second.objects[0][1], _BIG)
     assert await file.message_count() == 1
+
+
+def test_the_class_documents_it() -> None:
+    assert "**Cancellation.**" in (tensogram.AsyncStreamingEncoder.__doc__ or "")
