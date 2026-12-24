@@ -23,7 +23,7 @@ use crate::metadata::{
     attr_value_to_cbor, attr_value_type_tag, extract_cf_attrs, extract_var_attr_types,
     extract_var_attrs,
 };
-use crate::unpack::{Packing, Unusable, damage_by_packing, elements};
+use crate::unpack::{Packing, Unusable, damage_by_packing, elements, unusable_fill_attributes};
 
 /// How to group NetCDF variables into Tensogram messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,9 +86,11 @@ enum Values {
     Stored,
     /// Unpacked; with the reason, if any, that unpacking found against packing.
     Unpacked(Option<String>),
-    /// As they are stored, because an attribute cannot be used to read them:
-    /// which one and why.  They are never packed.
+    /// As they are stored, and never to be packed, because an attribute cannot
+    /// be used to tell what they mean: which one and why.
     Unusable(String),
+    /// The same, and already warned about when they were not unpacked.
+    NotUnpacked,
 }
 
 /// What every variable of one file is extracted with.
@@ -144,8 +146,7 @@ impl<'a> FileContext<'a> {
             return false;
         }
         let reason = match values {
-            // Already warned about, when it was not unpacked.
-            Values::Unusable(_) if !of_one_record => return false,
+            Values::NotUnpacked => return false,
             Values::Unusable(reason) => reason.clone(),
             _ if !matches!(dtype, Dtype::Float32 | Dtype::Float64) => {
                 format!("simple_packing takes float32 and float64 values, and these are {dtype}")
@@ -232,10 +233,13 @@ fn build_base_entry(
 ///   unsupported).
 /// - [`NetcdfError::NoUnlimitedDimension`] if `split_by = Record` is
 ///   requested on a file without an unlimited dimension.
-/// - [`NetcdfError::InvalidData`] on unknown pipeline codec names, more than
-///   64 bits for `simple_packing`, or low-level read errors.
+/// - [`NetcdfError::InvalidData`] on unknown pipeline codec names, a number
+///   of bits for `simple_packing` outside 1 to 64, or low-level read errors.
 /// - [`NetcdfError::Encode`] if the underlying Tensogram encoder rejects
 ///   the configured pipeline (e.g. `szip` on >32-bit samples).
+///
+/// With `simple_packing`, settings are checked before the variables: they are
+/// an error even if no variable would be packed.
 pub fn convert_netcdf_file(
     path: &Path,
     options: &ConvertOptions,
@@ -251,6 +255,7 @@ pub fn convert_netcdf_file(
         );
     }
 
+    check_packing_settings(&options.pipeline)?;
     let ctx = FileContext::new(&file, path, options);
     let encode_options = effective_encode_options(&options.encode_options);
     match options.split_by {
@@ -266,6 +271,41 @@ pub fn convert_netcdf_file(
         ),
         SplitBy::Record => encode_by_record(&file, &ctx, &encode_options),
     }
+}
+
+/// Refuse settings of `simple_packing` that it cannot pack with, so that they
+/// are an error even when no variable of the file would be packed.
+///
+/// Whatever the encoder refuses is refused: it is asked to encode some values.
+fn check_packing_settings(pipeline: &DataPipeline) -> Result<(), NetcdfError> {
+    if pipeline.encoding != "simple_packing" {
+        return Ok(());
+    }
+    let bits = pipeline.bits.unwrap_or(DEFAULT_SIMPLE_PACKING_BITS);
+    if !(1..=64).contains(&bits) {
+        return Err(NetcdfError::InvalidData(format!(
+            "simple_packing takes 1 to 64 bits per value, not {bits}"
+        )));
+    }
+    // Packed to any number of bits, so many values fill a whole number of
+    // elements of 1 to 8 bytes, as `shuffle` and `szip` need them.
+    let values: Vec<f64> = (0..8 * 840).map(f64::from).collect();
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut desc = raw_descriptor(Dtype::Float64, vec![values.len() as u64]);
+    apply_pipeline(
+        &mut desc,
+        Some(PackingValues::Float64(&values)),
+        pipeline,
+        "the settings",
+    )
+    .map_err(NetcdfError::InvalidData)?;
+    encode(
+        &GlobalMetadata::default(),
+        &[(&desc, bytes.as_slice())],
+        &Default::default(),
+    )
+    .map_err(|e| NetcdfError::Encode(e.to_string()))?;
+    Ok(())
 }
 
 /// Every supported variable of the file, whole.
@@ -330,10 +370,13 @@ fn extract_variable(
 
     let mut values = Values::Stored;
     let packing = match Packing::of(var) {
-        None => None,
+        None => {
+            values = unusable_values(&unusable_fill_attributes(var));
+            None
+        }
         Some(Ok(packing)) => Some(packing),
         Some(Err(unusable)) => {
-            values = unusable_values(&unusable);
+            values = Values::NotUnpacked;
             for u in unusable {
                 ctx.warn(format!(
                     "{}: variable '{var_name}' is not unpacked: its attribute '{}' {}. \
@@ -588,10 +631,6 @@ fn raw_descriptor(dtype: Dtype, shape: Vec<u64>) -> DataObjectDescriptor {
 /// gives the answer of the encoder for all of them.
 fn beyond_packing(pipeline: &DataPipeline, dtype: Dtype, data: &[u8]) -> Option<String> {
     let bits = pipeline.bits.unwrap_or(DEFAULT_SIMPLE_PACKING_BITS);
-    // Too many bits are a mistake of the caller, which encoding reports.
-    if bits > 64 {
-        return None;
-    }
     let packing = DataPipeline {
         encoding: "simple_packing".to_string(),
         bits: Some(bits),
@@ -868,10 +907,11 @@ fn extract_variable_record(
     let base_entry = build_base_entry(&var_name, &netcdf_meta, cf_meta.as_ref());
     // A record split unpacks nothing, but values that could not be read
     // properly are not to be packed either.
-    let values = match Packing::of(var) {
-        Some(Err(unusable)) => unusable_values(&unusable),
-        _ => Values::Stored,
+    let unusable = match Packing::of(var) {
+        Some(Err(unusable)) => unusable,
+        _ => unusable_fill_attributes(var),
     };
+    let values = unusable_values(&unusable);
     let packable = ctx.packable(var, dtype, &data_bytes, &values, true);
 
     Ok(ExtractedVar {

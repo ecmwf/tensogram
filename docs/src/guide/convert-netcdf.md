@@ -62,7 +62,7 @@ tensogram convert-netcdf input.nc | tensogram info /dev/stdin
 | `--split-by MODE` | `file` | Grouping mode: `file`, `variable`, or `record`. See [Splitting modes](#splitting-modes). |
 | `--cf` | off | Extract the CF attribute allow-list into `base[i]["cf"]`. See [CF metadata mapping](reference/netcdf-cf-mapping.md). |
 | `--encoding ENC` | `none` | `none` or `simple_packing`. |
-| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64). |
+| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64). Any other value is an error. |
 | `--filter FILTER` | `none` | `none` or `shuffle`. |
 | `--compression CODEC` | `none` | `none`, `zstd`, `lz4`, `blosc2`, or `szip`. |
 | `--compression-level N` | codec default | Level for `zstd` (1–22) and `blosc2` (0–9). |
@@ -156,6 +156,11 @@ The importer then stores the values as they are in the file, with the on-disk
 dtype and **all** attributes, and prints a warning that names the variable and
 the attribute. Such a variable is never packed, whatever its type, and also not
 in the records of a record split.
+
+The same attributes `_FillValue` and `missing_value` are checked on variables
+**without** scale and offset: if one is text or cannot be read, the missing
+points cannot be found, so the variable is
+[not packed](#variables-that-cannot-be-packed).
 
 ```
 warning: in.nc: variable 't' is not unpacked: its attribute 'scale_factor' is text. Its values are stored as they are in the file, with all its attributes
@@ -265,6 +270,10 @@ wire format. They use the same names and semantics as `convert-grib`:
 
 The filter and the compression apply to every variable.
 
+With `simple_packing`, the settings are checked before the variables. A number
+of bits outside 1 to 64, or settings that the encoder refuses (such as `szip`
+with more than 32 bits), are an error even if no variable would be packed.
+
 ### Which variables are packed
 
 | Variable | With `--encoding simple_packing` |
@@ -312,8 +321,8 @@ unpacked** if one of these holds:
   one of its `missing_value`s, compared in its own type;
 - it has no `_FillValue`, and it contains the NetCDF default fill value of its
   on-disk type, which marks points that were never written (see below);
-- it was to be unpacked, but one of its
-  [attributes cannot be used](#attributes-that-cannot-be-used);
+- one of its [attributes cannot be used](#attributes-that-cannot-be-used),
+  such as a `missing_value` that is text;
 - `simple_packing` cannot hold its values with the bits asked for: the range is
   too wide or too narrow for any scale factor, or rounding would lift the
   largest value out of the `float` or `double` range.
@@ -328,11 +337,16 @@ before any scale and offset:
 
 | On-disk type | Default fill value |
 |---|---|
+| `byte` / `ubyte` | `-127` / `255` |
 | `short` / `ushort` | `-32767` / `65535` |
 | `int` / `uint` | `-2147483647` / `4294967295` |
 | `int64` / `uint64` | `-9223372036854775806` / `18446744073709551614` |
 | `float`, `double` | `9.96921e36` |
-| `byte`, `ubyte` | none: every value may be data |
+
+A `byte` or `ubyte` has few values, so `-127` or `255` can well be real data,
+and the same can happen with the other types. Nothing is lost then: the
+variable is stored without `simple_packing`, and the file is only larger. Give
+the variable a `_FillValue` that it does not use if you want it packed.
 
 For an unpacked variable, such points keep their scaled values: they are not
 turned into NaN. A variable written in no-fill mode is treated the same way:

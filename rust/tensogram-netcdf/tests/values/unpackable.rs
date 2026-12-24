@@ -217,6 +217,7 @@ fn infinity_is_treated_as_without_packing() {
 
 /// Every variable of `file` but those of `packed` is stored as without
 /// `simple_packing`, with one warning that says `reason`, in every split mode.
+/// So is a coordinate `n`, without a warning.
 fn assert_stored_as_without_packing(file: &NcFile, packed: &[&str], reasons: &[(&str, &str)]) {
     for split_by in SPLITS {
         let plain = convert(&file.path, &options(&split_by, DataPipeline::default()));
@@ -229,7 +230,8 @@ fn assert_stored_as_without_packing(file: &NcFile, packed: &[&str], reasons: &[(
             if packed.contains(&name) {
                 assert_packed(p, u, 16, &what);
             } else {
-                assert!(reasons.iter().any(|(n, _)| *n == name), "{what}");
+                let warned = reasons.iter().any(|(n, _)| *n == name);
+                assert!(warned || name == "n", "{what}");
                 assert_identical(p, u, &what);
             }
         }
@@ -297,9 +299,25 @@ fn a_default_fill_value_is_looked_for_before_scaling() {
         // The last point is left to the library, which fills it.
         scaled!(f, i16, "never_written", [], [1, 2]);
 
-        // `byte` and `ubyte` have no default fill value: any value is data.
         scaled!(f, i8, "byte", [], [1, -127, 3]);
         scaled!(f, u8, "ubyte", [], [1, 255, 3]);
+        scaled!(
+            f,
+            i8,
+            "unsigned_byte",
+            [("_Unsigned", "true")],
+            [1, -127, 3]
+        );
+        // The neighbours of the default fill values are data like any other.
+        scaled!(f, i8, "other_bytes", [], [-128, -126, 127]);
+        scaled!(f, u8, "other_ubytes", [], [0, 1, 254]);
+        scaled!(
+            f,
+            i8,
+            "own_byte_fill",
+            [("_FillValue", -1_i8)],
+            [1, -127, 3]
+        );
         // With a `_FillValue`, the library fills with that one.
         scaled!(f, i16, "own_fill", [("_FillValue", -1_i16)], [1, -32767, 3]);
         scaled!(f, i16, "written", [], [1, 2, 3]);
@@ -316,13 +334,20 @@ fn a_default_fill_value_is_looked_for_before_scaling() {
         "unsigned_short",
         "with_missing_value",
         "never_written",
+        "byte",
+        "ubyte",
+        "unsigned_byte",
     ]
     .map(|name| (name, "default fill value"));
-    assert_stored_as_without_packing(
-        &file,
-        &["series", "byte", "ubyte", "own_fill", "written"],
-        &reasons,
-    );
+    let packed = [
+        "series",
+        "other_bytes",
+        "other_ubytes",
+        "own_byte_fill",
+        "own_fill",
+        "written",
+    ];
+    assert_stored_as_without_packing(&file, &packed, &reasons);
 
     // The values stay the scaled numbers: no point becomes NaN.
     let objects = convert(&file.path, &options(&SplitBy::File, packing(16)));
@@ -396,14 +421,99 @@ fn values_that_simple_packing_cannot_hold_do_not_stop_the_conversion() {
 }
 
 #[test]
-fn too_many_bits_are_still_an_error() {
+fn a_fill_attribute_that_cannot_be_used_stops_packing_without_scaling_too() {
     let file = nc_file(|f| {
-        f.add_dimension("n", 2).unwrap();
-        let mut v = f.add_variable::<f64>("t", &["n"]).unwrap();
-        v.put_values(&[1.0, 2.0], ..).unwrap();
+        add_records(f);
+        f.add_dimension("n", 3).unwrap();
+        let text = |v: &mut netcdf::VariableMut<'_>| {
+            v.put_attribute("missing_value", "-999").unwrap();
+        };
+        // A coordinate, which needs no warning.
+        let mut v = f.add_variable::<f64>("n", &["n"]).unwrap();
+        text(&mut v);
+        v.put_values(&[1.0, 2.0, 3.0], ..).unwrap();
+
+        let mut v = f.add_variable::<f32>("with_points", &["n"]).unwrap();
+        text(&mut v);
+        v.put_values(&[250.5_f32, -999.0, 270.5], ..).unwrap();
+        let mut v = f.add_variable::<f64>("without_points", &["n"]).unwrap();
+        text(&mut v);
+        v.put_values(&[250.5, 260.5, 270.5], ..).unwrap();
+        // A netCDF-4 string, not an array of characters.
+        let mut v = f.add_variable::<f64>("string", &["n"]).unwrap();
+        v.put_attribute("missing_value", AttributeValue::Strs(vec!["-999".into()]))
+            .unwrap();
+        v.put_values(&[250.5, -999.0, 270.5], ..).unwrap();
+        let mut v = f.add_variable::<i16>("integer", &["n"]).unwrap();
+        text(&mut v);
+        v.put_values(&[1_i16, 2, 3], ..).unwrap();
+        let mut v = f.add_variable::<f32>("of_the_records", &["time"]).unwrap();
+        text(&mut v);
+        v.put_values(&[250.5_f32, -999.0], 0..2).unwrap();
     });
-    let message = messages(&file.path, &options(&SplitBy::File, packing(65)))
-        .unwrap_err()
-        .to_string();
-    assert!(message.contains("65"), "{message}");
+    let reasons = [
+        "with_points",
+        "without_points",
+        "string",
+        "integer",
+        "of_the_records",
+    ]
+    .map(|name| (name, "its attribute 'missing_value' is text"));
+    assert_stored_as_without_packing(&file, &["series"], &reasons);
+}
+
+/// A file in which no variable would be packed, with no record yet.
+fn file_with_nothing_to_pack() -> NcFile {
+    nc_file(|f| {
+        f.add_unlimited_dimension("time").unwrap();
+        f.add_dimension("n", 2).unwrap();
+        let mut v = f.add_variable::<f64>("n", &["n"]).unwrap();
+        v.put_values(&[1.0, 2.0], ..).unwrap();
+        let mut v = f.add_variable::<i32>("counts", &["n"]).unwrap();
+        v.put_values(&[1, 2], ..).unwrap();
+    })
+}
+
+#[test]
+fn settings_that_cannot_pack_are_an_error_whatever_the_variables() {
+    let file = file_with_nothing_to_pack();
+    let szip = |bits| DataPipeline {
+        compression: "szip".to_string(),
+        ..packing(bits)
+    };
+    for split_by in SPLITS {
+        for (pipeline, part) in [
+            (packing(0), "1 to 64 bits per value, not 0"),
+            (packing(65), "1 to 64 bits per value, not 65"),
+            // More than szip takes.
+            (szip(40), "szip"),
+        ] {
+            let message = messages(&file.path, &options(&split_by, pipeline))
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(part), "{split_by:?}, {part}: {message}");
+        }
+        // Without `simple_packing` the bits mean nothing.
+        let unused = DataPipeline {
+            bits: Some(65),
+            ..Default::default()
+        };
+        messages(&file.path, &options(&split_by, unused)).expect("bits without packing");
+    }
+}
+
+#[test]
+fn every_bit_count_from_1_to_64_is_accepted() {
+    let file = file_with_nothing_to_pack();
+    for bits in 1..=64 {
+        let shuffled = DataPipeline {
+            filter: "shuffle".to_string(),
+            compression: "zstd".to_string(),
+            ..packing(bits)
+        };
+        for pipeline in [packing(bits), shuffled] {
+            messages(&file.path, &options(&SplitBy::File, pipeline))
+                .unwrap_or_else(|e| panic!("{bits} bits: {e}"));
+        }
+    }
 }

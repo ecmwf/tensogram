@@ -10,8 +10,9 @@
 //! telling which values `simple_packing` would damage.
 //!
 //! Points never written hold the default fill value of the stored type, unless
-//! the variable has its own `_FillValue`.  `byte` and `ubyte` have none that
-//! counts: every value of theirs may be data.
+//! the variable has its own `_FillValue`.  Such points are not taken as missing,
+//! but they stop packing.  That goes for `byte` and `ubyte` too, although their
+//! defaults may well be data: not packing loses nothing.
 //!
 //! Points equal to `_FillValue` or `missing_value` are missing.  They are
 //! found by comparing the values as they are stored, before the scale and the
@@ -91,8 +92,8 @@ fn as_unsigned(number: Number, bits: u32) -> Number {
 /// A type the values of a variable are stored or meant in.
 trait StoredValue: NcTypeDescriptor + Copy + PartialEq + std::fmt::Debug {
     /// What the library writes where a variable of this type, without
-    /// `_FillValue`, was never written (the `NC_FILL_*` values).
-    const DEFAULT_FILL: Option<Self>;
+    /// `_FillValue`, was never written (the `NC_FILL_*` value).
+    const DEFAULT_FILL: Self;
     /// The stored value an attribute element stands for, or `None` when this
     /// type cannot hold it, so that no point can be equal to it.
     fn from_number(number: Number) -> Option<Self>;
@@ -102,7 +103,7 @@ trait StoredValue: NcTypeDescriptor + Copy + PartialEq + std::fmt::Debug {
 macro_rules! stored_integer {
     ($($t:ty: $default_fill:expr),*) => {$(
         impl StoredValue for $t {
-            const DEFAULT_FILL: Option<Self> = $default_fill;
+            const DEFAULT_FILL: Self = $default_fill;
             fn from_number(number: Number) -> Option<Self> {
                 match number {
                     Number::Int(i) => Self::try_from(i).ok(),
@@ -119,18 +120,18 @@ macro_rules! stored_integer {
 }
 
 stored_integer!(
-    i8: None,
-    u8: None,
-    i16: Some(-32_767),
-    u16: Some(u16::MAX),
-    i32: Some(-2_147_483_647),
-    u32: Some(u32::MAX),
-    i64: Some(-9_223_372_036_854_775_806),
-    u64: Some(u64::MAX - 1)
+    i8: -127,
+    u8: u8::MAX,
+    i16: -32_767,
+    u16: u16::MAX,
+    i32: -2_147_483_647,
+    u32: u32::MAX,
+    i64: -9_223_372_036_854_775_806,
+    u64: u64::MAX - 1
 );
 
 impl StoredValue for f32 {
-    const DEFAULT_FILL: Option<Self> = Some(9.969_21e36);
+    const DEFAULT_FILL: Self = 9.969_21e36;
     fn from_number(number: Number) -> Option<Self> {
         match number {
             Number::Int(i) => Some(i as f32),
@@ -144,7 +145,7 @@ impl StoredValue for f32 {
 }
 
 impl StoredValue for f64 {
-    const DEFAULT_FILL: Option<Self> = Some(9.969_209_968_386_869e36);
+    const DEFAULT_FILL: Self = 9.969_209_968_386_869e36;
     fn from_number(number: Number) -> Option<Self> {
         match number {
             Number::Int(i) => Some(i as f64),
@@ -161,8 +162,8 @@ fn holds_default_fill<T: StoredValue>(
     var: &netcdf::Variable<'_>,
     mut values: impl Iterator<Item = T>,
 ) -> Option<String> {
-    let default_fill = T::DEFAULT_FILL.filter(|_| var.attribute("_FillValue").is_none())?;
-    values.any(|v| v == default_fill).then(|| {
+    let default_fill = T::DEFAULT_FILL;
+    (var.attribute("_FillValue").is_none() && values.any(|v| v == default_fill)).then(|| {
         format!("it holds {default_fill:?}, the NetCDF default fill value of points never written")
     })
 }
@@ -179,6 +180,34 @@ pub(crate) struct Unpacked {
 pub(crate) struct Unusable {
     pub(crate) attribute: &'static str,
     pub(crate) reason: String,
+}
+
+/// The attributes that name the missing points of a variable.
+const FILL_ATTRIBUTES: [&str; 2] = ["_FillValue", "missing_value"];
+
+/// The elements of the numeric attribute `attribute`, or why they cannot be
+/// used; `None` when `var` does not have it.
+fn read_numbers(
+    var: &netcdf::Variable<'_>,
+    attribute: &'static str,
+) -> Option<Result<Vec<Number>, Unusable>> {
+    let reason = match var.attribute(attribute)?.value() {
+        Ok(value) => match numbers(&value) {
+            Some(numbers) => return Some(Ok(numbers)),
+            None => "is text".to_string(),
+        },
+        Err(e) => format!("cannot be read ({e})"),
+    };
+    Some(Err(Unusable { attribute, reason }))
+}
+
+/// The fill attributes of `var` that cannot be used to find its missing points,
+/// whether it is packed or not.
+pub(crate) fn unusable_fill_attributes(var: &netcdf::Variable<'_>) -> Vec<Unusable> {
+    FILL_ATTRIBUTES
+        .iter()
+        .filter_map(|attribute| read_numbers(var, attribute)?.err())
+        .collect()
 }
 
 /// What the attributes of a packed variable say about its stored values.
@@ -199,21 +228,18 @@ impl Packing {
 
         let mut unusable = Vec::new();
         let mut read = |attribute: &'static str| -> Option<Vec<Number>> {
-            let reason = match var.attribute(attribute)?.value() {
-                Ok(value) => match numbers(&value) {
-                    Some(numbers) => return Some(numbers),
-                    None => "is text".to_string(),
-                },
-                Err(e) => format!("cannot be read ({e})"),
-            };
-            unusable.push(Unusable { attribute, reason });
-            None
+            read_numbers(var, attribute)?
+                .map_err(|e| unusable.push(e))
+                .ok()
         };
 
         let scale_factor = read("scale_factor");
         let add_offset = read("add_offset");
-        let mut missing = read("_FillValue").unwrap_or_default();
-        missing.extend(read("missing_value").unwrap_or_default());
+        let missing: Vec<Number> = FILL_ATTRIBUTES
+            .into_iter()
+            .filter_map(read)
+            .flatten()
+            .collect();
 
         let mut single = |attribute: &'static str, numbers: Option<Vec<Number>>| {
             let reason = match numbers?.as_slice() {
@@ -384,15 +410,11 @@ fn damage<T: StoredValue>(
     if unpacked {
         return None;
     }
-    for attribute in ["_FillValue", "missing_value"] {
-        let Some(Ok(value)) = var.attribute_value(attribute) else {
+    for attribute in FILL_ATTRIBUTES {
+        let Some(Ok(numbers)) = read_numbers(var, attribute) else {
             continue;
         };
-        let missing: Vec<T> = numbers(&value)
-            .into_iter()
-            .flatten()
-            .filter_map(T::from_number)
-            .collect();
+        let missing: Vec<T> = numbers.into_iter().filter_map(T::from_number).collect();
         if let Some(found) = values.clone().find(|v| missing.contains(v)) {
             return Some(format!("it holds {found:?}, its {attribute}"));
         }
