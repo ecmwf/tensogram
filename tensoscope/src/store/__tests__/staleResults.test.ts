@@ -20,7 +20,8 @@ vi.mock('../../tensogram', () => ({
   Tensoscope: { fromFile: mocks.fromFile, fromUrl: mocks.fromUrl },
 }));
 
-import { useAppStore } from '../useAppStore';
+import { levelFrame, useAppStore } from '../useAppStore';
+import { getFrameCache } from '../../tensogram/frameCache';
 
 /** Decodes waiting to be answered; empty while decodes answer at once. */
 const jobs: Job[] = [];
@@ -35,11 +36,12 @@ const variable = (msgIndex: number, shape: number[], metadata: Record<string, un
   { msgIndex, objIndex: 0, name: `v${msgIndex}`, shape, dtype: 'f32', encoding: '', compression: '', metadata }
 );
 
-/** Messages 0 and 1 are flat fields, message 2 holds three levels. */
+/** Flat fields, a field with named levels, and one with numbered levels. */
 const VARIABLES = [
   variable(0, [4]),
   variable(1, [4]),
   variable(2, [3, 4], { anemoi: { levels: [1000, 850, 500] } }),
+  variable(3, [2, 4]),
 ];
 
 /** The value every element of a decoded field has: it names what was decoded. */
@@ -64,7 +66,7 @@ function viewerOf(file: string) {
     });
   };
   return {
-    buildIndex: vi.fn(async () => ({ source: file, messageCount: 3, variables: VARIABLES, coordinates: [] })),
+    buildIndex: vi.fn(async () => ({ source: file, messageCount: VARIABLES.length, variables: VARIABLES, coordinates: [] })),
     fetchCoordinates: vi.fn(async () => COORDS),
     decodeField: (msgIdx: number) => decode(msgIdx, null, null),
     decodeFieldSlice: (msgIdx: number, _objIdx: number, dim: number, idx: number) => decode(msgIdx, dim, idx),
@@ -166,6 +168,17 @@ describe('selectField', () => {
     await store().selectField(2, 0);
 
     expect(shown()).toBe(202);
+  });
+
+  it('uses the chosen numbered level when a packed field has no named levels', async () => {
+    held = false;
+    await store().selectField(3, 0);
+    expect(shown()).toBe(300);
+
+    store().setSelectedLevel(1);
+    await store().selectField(3, 0);
+
+    expect(shown()).toBe(301);
   });
 });
 
@@ -275,6 +288,33 @@ describe('opening another file', () => {
     expect(viewer.close).not.toHaveBeenCalled();
   });
 
+  it('keeps the previous file usable when the new index loads but the first field fails', async () => {
+    const previous = store().viewer;
+    const next = viewerOf('b');
+    mocks.fromFile.mockResolvedValueOnce(next);
+    const opening = store().openLocalFile(new File([], 'b.tgm'));
+    await settle();
+    await refuse(0, 'field data unavailable');
+    await opening;
+
+    expect(store().error).toContain('field data unavailable');
+    expect(store().viewer).toBe(previous);
+    expect(shown()).toBe(0);
+  });
+
+  it('reports an empty replacement index without closing the current file', async () => {
+    const previous = store().viewer;
+    const next = viewerOf('b');
+    next.buildIndex.mockResolvedValueOnce({ source: 'b', messageCount: 0, variables: [], coordinates: [] });
+    mocks.fromFile.mockResolvedValueOnce(next);
+
+    await store().openLocalFile(new File([], 'empty.tgm'));
+
+    expect(store().error).not.toBeNull();
+    expect(store().viewer).toBe(previous);
+    expect(shown()).toBe(0);
+  });
+
   it('keeps the newer file when an older open ends later', async () => {
     const older = slowOpen();
     held = false;
@@ -325,3 +365,97 @@ describe('opening another file', () => {
     expect(shown()).toBe(1100);
   });
 });
+
+describe('a file that does not replace the shown one', () => {
+  /** A viewer whose index cannot be built. */
+  function unindexable() {
+    const viewer = viewerOf('b');
+    viewer.buildIndex.mockRejectedValueOnce(new Error('bad index'));
+    return viewer;
+  }
+
+  it('is closed when its index fails, and the shown file is not', async () => {
+    const previous = store().viewer as unknown as ReturnType<typeof viewerOf>;
+    const next = unindexable();
+    mocks.fromFile.mockResolvedValueOnce(next);
+
+    await store().openLocalFile(new File([], 'b.tgm'));
+
+    expect(store().error).toContain('bad index');
+    expect(next.close).toHaveBeenCalledOnce();
+    expect(previous.close).not.toHaveBeenCalled();
+  });
+
+  it('is closed without a word when its index fails after a newer open', async () => {
+    const older = slowOpen();
+    held = false;
+    await open('b');
+    const late = unindexable();
+
+    older.resolve(late);
+    await older.done;
+
+    expect(store().error).toBeNull();
+    expect(late.close).toHaveBeenCalledOnce();
+  });
+
+  it('is closed when its first field fails', async () => {
+    const next = viewerOf('b');
+    mocks.fromFile.mockResolvedValueOnce(next);
+    const opening = store().openLocalFile(new File([], 'b.tgm'));
+    await settle();
+
+    await refuse(0, 'damaged');
+    await opening;
+
+    expect(next.close).toHaveBeenCalledOnce();
+  });
+
+  it('is shown only once its first field is there', async () => {
+    const previous = store().viewer;
+    const next = viewerOf('b');
+    mocks.fromFile.mockResolvedValueOnce(next);
+    const opening = store().openLocalFile(new File([], 'b.tgm'));
+    await settle();
+
+    expect(store().viewer).toBe(previous);
+    expect(shown()).toBe(0);
+    await answer(0);
+    await opening;
+    expect(store().viewer).toBe(next);
+    expect(shown()).toBe(1000);
+    expect(store().colorScale.max).toBe(1000);
+  });
+
+  it('still opens with its error when no file is shown', async () => {
+    useAppStore.setState({ viewer: null, fileIndex: null, selectedObject: null, fieldData: null });
+    const next = viewerOf('b');
+    mocks.fromFile.mockResolvedValueOnce(next);
+    const opening = store().openLocalFile(new File([], 'b.tgm'));
+    await settle();
+
+    await refuse(0, 'damaged');
+    await opening;
+
+    expect(store().viewer).toBe(next);
+    expect(store().error).toContain('damaged');
+    expect(store().frameLoading).toBe(false);
+    expect(next.close).not.toHaveBeenCalled();
+  });
+});
+
+describe('the frame on screen', () => {
+  it('stays cached however many frames follow it', async () => {
+    held = false;
+    await store().selectField(1, 0);
+    const cache = getFrameCache()!;
+    const onScreen = levelFrame(store().fileIndex!, 1, 0, null);
+
+    for (let i = 10; i < 10_010; i++) {
+      cache.put({ msgIdx: i, objIdx: 0, dim: null, level: null }, cache.get(onScreen)!);
+    }
+
+    expect(cache.get(onScreen)).toBeDefined();
+  });
+});
+

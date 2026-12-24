@@ -10,19 +10,15 @@ import { MapView } from './components/map/MapView';
 import logo from './assets/tensogram-logo.png';
 import { AnimationControls } from './components/animation/AnimationControls';
 import { StepSlider } from './components/animation/StepSlider';
-import { useAnimationSequence } from './components/animation/useAnimationSequence';
-import { useAnimationPlayer } from './components/animation/useAnimationPlayer';
+import { useAnimation } from './components/animation/useAnimation';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
-import { useAppStore, decodeFrame, levelFrame } from './store/useAppStore';
+import { useAppStore } from './store/useAppStore';
 import type { ClickPoint } from './components/map/usePointInspection';
-import { usePointInspection } from './components/map/usePointInspection';
+import { usePointInspection, useSelectedPoint } from './components/map/usePointInspection';
 import { PointInspector } from './components/map/PointInspector';
 import { useIsMobile } from './hooks/useIsMobile';
 import { snapSheet, sheetHeightCss } from './components/mobile/sheetSnap';
 import type { SheetState } from './components/mobile/sheetSnap';
-import { getFrameCache } from './tensogram/frameCache';
-
-const frameIsLoading = () => useAppStore.getState().frameLoading;
 
 function App() {
   const {
@@ -35,44 +31,12 @@ function App() {
     coordinates,
     colorScale,
     setColorScale,
-    selectField,
     loading,
     frameLoading,
     error,
   } = useAppStore();
 
-  // Determine the selected parameter identifier for animation.
-  // `mars.param` may be a short string ("2t", "t") or a GRIB integer
-  // code (167, 130); useAnimationSequence does a `===` comparison so
-  // we keep the value in its original type (no coercion) — string
-  // matches string, integer matches integer.
-  const selectedParam = selectedObject && fileIndex
-    ? ((fileIndex.variables.find(
-        (v) => v.msgIndex === selectedObject.msgIdx && v.objIndex === selectedObject.objIdx,
-      )?.metadata?.mars as Record<string, unknown> | undefined)?.param as
-        | string
-        | number
-        | undefined)
-    : undefined;
-
-  const frames = useAnimationSequence(fileIndex, selectedParam ?? null, selectedLevel);
-
-  const handleFrameChange = (index: number) => {
-    const frame = frames[index];
-    if (!frame) return;
-    selectField(frame.msgIdx, frame.objIdx);
-    // The prefetch decodes from the file and at the level of this moment.
-    const { viewer, fileIndex, selectedLevel } = useAppStore.getState();
-    if (!viewer || !fileIndex) return;
-    getFrameCache()?.prefetch(
-      frames,
-      index,
-      (next) => levelFrame(fileIndex, next.msgIdx, next.objIdx, selectedLevel),
-      (ref) => decodeFrame(viewer, fileIndex, ref),
-    );
-  };
-
-  const player = useAnimationPlayer(frames.length, handleFrameChange, frameIsLoading);
+  const { frames, player } = useAnimation();
 
   useKeyboardShortcuts({
     enabled: frames.length > 1,
@@ -217,9 +181,7 @@ function App() {
     selectedLevel,
   });
 
-  const selectedPoint = inspectionResult
-    ? { lat: inspectionResult.pointLat, lon: inspectionResult.pointLon }
-    : null;
+  const selectedPoint = useSelectedPoint(inspectionResult);
 
   return (
     <div

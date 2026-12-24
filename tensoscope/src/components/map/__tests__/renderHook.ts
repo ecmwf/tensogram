@@ -20,7 +20,7 @@ export interface RenderedHook<P, R> {
 export async function renderHook<P, R>(
   hook: (props: P) => R,
   initial: P,
-  { strict = false }: { strict?: boolean } = {},
+  { strict = false, sibling }: { strict?: boolean; sibling?: () => null } = {},
 ): Promise<RenderedHook<P, R>> {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('window', { HTMLIFrameElement: class {} });
@@ -43,7 +43,12 @@ export async function renderHook<P, R>(
   const root = createRoot(container as unknown as Element);
   const Wrapper = strict ? StrictMode : Fragment;
   const rerender = (props: P) => act(async () => {
-    root.render(createElement(Wrapper, null, createElement(Probe, { props })));
+    root.render(createElement(
+      Wrapper,
+      null,
+      sibling ? createElement(sibling, { key: 'sibling' }) : null,
+      createElement(Probe, { key: 'probe', props }),
+    ));
   });
   await rerender(initial);
 

@@ -98,9 +98,10 @@ colour scale controls to:
 ## Animation
 
 For files with a time or step dimension, the step slider appears below the map.
-Use play/pause to animate through steps at a fixed frame rate. Playback stays on
-a step for as long as it is loading, so a slow source plays more slowly and
-skips nothing.
+Use play/pause to animate through steps at a fixed frame rate. Playback does not
+move on while a step is still being decoded, so a slow source plays more slowly.
+It does not wait for the map to draw the step, which can trail behind at high
+frame rates.
 
 ## Docker deployment
 

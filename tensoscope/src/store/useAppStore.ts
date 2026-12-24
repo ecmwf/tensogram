@@ -2,12 +2,13 @@
 
 import { create } from 'zustand';
 import { Tensoscope } from '../tensogram';
-import type { FileIndex, CoordinateData } from '../tensogram';
+import type { FileIndex, CoordinateData, ObjectInfo } from '../tensogram';
 import { getAutoStyle } from '../components/map/autoStyles';
 import type { CustomStop } from '../components/map/colormaps';
 import { getFrameCache, initFrameCache } from '../tensogram/frameCache';
 import type { CachedFrame, FrameRef } from '../tensogram/frameCache';
 import { latest } from './latest';
+import { getPackedLevels } from '../components/file-browser/groupByParam';
 
 /**
  * Decide which axis of a field to slice down to 2-D before rendering.
@@ -38,17 +39,26 @@ export function decideSliceDim(shape: readonly number[], coordLength: number): n
   return -1;
 }
 
-/**
- * The index along the level dimension that `selectedLevel` asks for, from the
- * `anemoi.levels` metadata when available; 0 otherwise.  Exported for testing.
- */
+/** The position of `selectedLevel` in `levels`; 0 when it is not in them. */
 export function buildLevelSliceIndex(
   selectedLevel: number | null,
-  anemoiLevels: number[] | undefined,
+  levels: number[] | undefined,
 ): number {
-  if (selectedLevel == null || !anemoiLevels) return 0;
-  const idx = anemoiLevels.indexOf(selectedLevel);
+  if (selectedLevel == null || !levels) return 0;
+  const idx = levels.indexOf(selectedLevel);
   return idx >= 0 ? idx : 0;
+}
+
+/**
+ * The slice of a packed field that shows `selectedLevel`, among the levels the
+ * sidebar offers for it: named ones (`anemoi.levels`) or else numbers.
+ */
+export function levelSliceIndex(
+  variable: ObjectInfo,
+  coordLength: number,
+  selectedLevel: number | null,
+): number {
+  return buildLevelSliceIndex(selectedLevel, getPackedLevels(variable, coordLength) ?? undefined);
 }
 
 function findVariable(fileIndex: FileIndex, msgIdx: number, objIdx: number) {
@@ -62,10 +72,9 @@ export function levelFrame(
   objIdx: number,
   selectedLevel: number | null,
 ): FrameRef {
-  const anemoi = findVariable(fileIndex, msgIdx, objIdx)?.metadata?.anemoi as
-    Record<string, unknown> | undefined;
-  const levels = anemoi?.levels as number[] | undefined;
-  return { msgIdx, objIdx, dim: null, idx: buildLevelSliceIndex(selectedLevel, levels) };
+  // A field with one dimension looks the same at every level.
+  const packed = (findVariable(fileIndex, msgIdx, objIdx)?.shape.length ?? 0) > 1;
+  return { msgIdx, objIdx, dim: null, level: packed ? selectedLevel : null };
 }
 
 /** Decode a frame and the coordinates that go with it. */
@@ -75,10 +84,15 @@ export async function decodeFrame(
   ref: FrameRef,
 ): Promise<CachedFrame> {
   const coordinates = await viewer.fetchCoordinates(ref.msgIdx);
-  const shape = findVariable(fileIndex, ref.msgIdx, ref.objIdx)?.shape ?? [];
-  const dim = ref.dim ?? decideSliceDim(shape, coordinates?.lat.length ?? 0);
+  const variable = findVariable(fileIndex, ref.msgIdx, ref.objIdx);
+  const shape = variable?.shape ?? [];
+  const coordLength = coordinates?.lat.length ?? 0;
+  const dim = ref.dim ?? decideSliceDim(shape, coordLength);
+  let idx = 0;
+  if (ref.dim !== null) idx = ref.idx;
+  else if (variable) idx = levelSliceIndex(variable, coordLength, ref.level);
   const result = dim >= 0
-    ? await viewer.decodeFieldSlice(ref.msgIdx, ref.objIdx, dim, ref.idx)
+    ? await viewer.decodeFieldSlice(ref.msgIdx, ref.objIdx, dim, idx)
     : await viewer.decodeField(ref.msgIdx, ref.objIdx);
   return { data: result.data, coordinates, stats: result.stats, shape };
 }
@@ -146,15 +160,62 @@ let opening = false;
 /** The selection whose field is on screen. */
 let shownSelection: AppState['selectedObject'] = null;
 
+function parameterOf(variable: ObjectInfo | undefined) {
+  const mars = variable?.metadata?.mars as Record<string, unknown> | undefined;
+  return (mars?.param as string | number | undefined) ?? variable?.name;
+}
+
+/** The store's state for a decoded frame of a parameter, with its colours. */
+function frameState(
+  frame: CachedFrame,
+  marsParam: string | number | undefined,
+  previous: Pick<AppState, 'colorScale' | 'colorScaleLocked' | 'colorScaleParam'>,
+): Partial<AppState> {
+  const { colorScale, colorScaleLocked, colorScaleParam } = previous;
+  const style = getAutoStyle(marsParam);
+
+  let newColorScale: ColorScaleConfig;
+  let nextLocked: boolean;
+
+  if (marsParam !== colorScaleParam) {
+    // New param: apply auto-style and clear any user lock.
+    newColorScale = style
+      ? { ...DEFAULT_COLOR_SCALE, palette: style.palette, min: style.min, max: style.max, logScale: false, nativeUnits: style.units, displayUnit: style.units }
+      : { ...colorScale, min: frame.stats.min, max: frame.stats.max, nativeUnits: '', displayUnit: '' };
+    nextLocked = false;
+  } else if (colorScaleLocked) {
+    // Same param, user has customised: preserve their settings.
+    newColorScale = colorScale;
+    nextLocked = true;
+  } else {
+    // Same param, auto mode: keep fixed auto-style range or auto-scale data range.
+    newColorScale = style
+      ? colorScale
+      : { ...colorScale, min: frame.stats.min, max: frame.stats.max };
+    nextLocked = false;
+  }
+
+  // Data and coords go together so consumers never see a field decoded against
+  // one message paired with coords from another.
+  return {
+    frameLoading: false,
+    fieldData: frame.data,
+    fieldShape: frame.shape,
+    fieldStats: frame.stats,
+    coordinates: frame.coordinates,
+    colorScale: newColorScale,
+    colorScaleLocked: nextLocked,
+    colorScaleParam: marsParam,
+  };
+}
+
 /**
  * Open a file and show its first field.
  *
- * The previous file stays usable until the new one is ready.  `coordinates` is
- * left null here — `selectField` fetches the coords for the specific message it
- * is decoding and sets them atomically with `fieldData`, so the store's
- * coordinates slot consistently means "coords for the currently-decoded field".
- * Heterogeneous multi-message files (different grids per message) would
- * otherwise keep msg-0's coords forever.
+ * The file and its first field replace the shown ones together. A file without
+ * a field, or whose first field cannot be read, is refused and closed, and the
+ * shown file stays. With no file shown, a file with a damaged first field is
+ * opened all the same, so that its other fields can be selected.
  */
 async function openFile(
   create: () => Promise<Tensoscope>,
@@ -165,35 +226,62 @@ async function openFile(
   const isCurrent = startOpening();
   opening = true;
   set({ loading: true, error: null });
+  // The file being opened, until it replaces the shown one.
+  let candidate: Tensoscope | null = null;
   try {
-    const viewer = await create();
-    const index = await viewer.buildIndex();
-    if (!isCurrent()) {
-      viewer.close();
-      return;
+    candidate = await create();
+    const index = await candidate.buildIndex();
+    const first = index.variables[0];
+    if (!first) throw new Error('No field to show: the file is empty or not a Tensogram file');
+
+    const ref = levelFrame(index, first.msgIndex, first.objIndex, null);
+    let frame: CachedFrame | null = null;
+    let failure: string | null = null;
+    try {
+      frame = await decodeFrame(candidate, index, ref);
+    } catch (err) {
+      if (get().viewer) throw err;
+      failure = String(err);
     }
+    if (!isCurrent()) return;
+
     startSelection();
     get().viewer?.close();
-    initFrameCache(isRemote);
-    set({
-      viewer,
-      fileIndex: index,
+    const frameCache = initFrameCache(isRemote);
+    const selection = { msgIdx: first.msgIndex, objIdx: first.objIndex };
+    shownSelection = null;
+    let shown: Partial<AppState> = {
       coordinates: null,
-      selectedObject: null,
-      selectedLevel: null,
       fieldData: null,
       fieldShape: [],
       fieldStats: null,
+      frameLoading: false,
       colorScaleLocked: false,
       colorScaleParam: undefined,
-      frameLoading: false,
-      error: null,
+    };
+    if (frame) {
+      frameCache.put(ref, frame);
+      frameCache.show(ref);
+      shownSelection = selection;
+      shown = frameState(frame, parameterOf(first), {
+        colorScale: get().colorScale,
+        colorScaleLocked: false,
+        colorScaleParam: undefined,
+      });
+    }
+    set({
+      ...shown,
+      viewer: candidate,
+      fileIndex: index,
+      selectedObject: selection,
+      selectedLevel: null,
+      error: failure,
     });
-    const first = index.variables[0];
-    if (first) await get().selectField(first.msgIndex, first.objIndex);
+    candidate = null;
   } catch (err) {
     if (isCurrent()) set({ error: String(err) });
   } finally {
+    candidate?.close();
     if (isCurrent()) {
       opening = false;
       set({ loading: false });
@@ -231,12 +319,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ error: null, selectedObject: selection, loading: opening });
 
     try {
-      const varInfo = findVariable(fileIndex, msgIdx, objIdx);
-      const mars = varInfo?.metadata?.mars as Record<string, unknown> | undefined;
-      const marsParam = (mars?.param as string | number | undefined) ?? varInfo?.name;
-      const style = getAutoStyle(marsParam);
-
-      const ref = slice
+      const ref: FrameRef = slice
         ? { msgIdx, objIdx, ...slice }
         : levelFrame(fileIndex, msgIdx, objIdx, selectedLevel);
       const frameCache = getFrameCache();
@@ -253,44 +336,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (!isCurrent()) return;
       }
 
-      // Re-read lock state after the async decode — user may have changed it.
-      const { colorScaleLocked, colorScaleParam } = get();
-      const paramChanged = marsParam !== colorScaleParam;
-
-      let newColorScale: ColorScaleConfig;
-      let nextLocked: boolean;
-
-      if (paramChanged) {
-        // New param: apply auto-style and clear any user lock.
-        newColorScale = style
-          ? { ...DEFAULT_COLOR_SCALE, palette: style.palette, min: style.min, max: style.max, logScale: false, nativeUnits: style.units, displayUnit: style.units }
-          : { ...get().colorScale, min: frame.stats.min, max: frame.stats.max, nativeUnits: '', displayUnit: '' };
-        nextLocked = false;
-      } else if (colorScaleLocked) {
-        // Same param, user has customised: preserve their settings.
-        newColorScale = get().colorScale;
-        nextLocked = true;
-      } else {
-        // Same param, auto mode: keep fixed auto-style range or auto-scale data range.
-        newColorScale = style
-          ? get().colorScale
-          : { ...get().colorScale, min: frame.stats.min, max: frame.stats.max };
-        nextLocked = false;
-      }
-
-      // Commit data and coords together so consumers never see a field
-      // decoded against one message paired with coords from another.
       shownSelection = selection;
-      set({
-        frameLoading: false,
-        fieldData: frame.data,
-        fieldShape: frame.shape,
-        fieldStats: frame.stats,
-        coordinates: frame.coordinates,
-        colorScale: newColorScale,
-        colorScaleLocked: nextLocked,
-        colorScaleParam: marsParam,
-      });
+      frameCache?.show(ref);
+      // The colour settings are read now: the user may have changed them
+      // while the frame was decoding.
+      set(frameState(frame, parameterOf(findVariable(fileIndex, msgIdx, objIdx)), get()));
     } catch (err) {
       if (isCurrent()) set({ frameLoading: false, error: String(err) });
     }

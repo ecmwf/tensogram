@@ -23,7 +23,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   selected or opened after it, or show its error there.
 - The previous file stays usable while the next one opens, and also when that
   open fails. Until now it looked open but every selection failed.
-- Playback waits for a step that is still loading before it moves on.
+- Playback does not move on while a step is still being decoded. It does not
+  wait for the map to draw it.
+- A step clicked under a level now selects that level too, so the highlight,
+  the point inspector and playback follow the map.
+- The animation controls show the step of the field that is selected, also when
+  it was selected in the sidebar.
+- A packed field without level names showed level 0 for every numbered level.
+- A file that is not a Tensogram file, or whose first field cannot be read, now
+  shows an error and leaves the open file as it was. Until now it emptied the
+  view.
+- The point inspector on the flat map could stop the viewer in an endless
+  update loop.
+- At most 32 decoded fields are kept in memory.
 
 ### Added — structural introspection of a message in every binding
 

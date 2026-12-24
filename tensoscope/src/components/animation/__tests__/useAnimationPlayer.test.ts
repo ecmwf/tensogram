@@ -17,13 +17,15 @@ describe('useAnimationPlayer', () => {
     const isLoading = () => loading;
     const asked: number[] = [];
     const onFrame = (index: number) => { asked.push(index); loading = true; };
-    const hook = await renderHook(() => useAnimationPlayer(5, onFrame, isLoading), null);
+    const hook = await renderHook(
+      (current: number) => useAnimationPlayer(5, current, onFrame, isLoading), 0,
+    );
     await act(async () => { hook.current().play(); });
 
     await run(4);
     expect(asked).toEqual([1]);
-    expect(hook.current().currentFrameIndex).toBe(1);
 
+    await hook.rerender(1);
     loading = false;
     await run(1);
     expect(asked).toEqual([1, 2]);

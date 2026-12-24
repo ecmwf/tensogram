@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import type { CoordinateData, DecodedField, FileIndex, Tensoscope } from '../../tensogram';
 import type { AnimationFrame } from '../animation/useAnimationSequence';
-import { buildLevelSliceIndex, decideSliceDim } from '../../store/useAppStore';
+import { buildLevelSliceIndex, decideSliceDim, levelSliceIndex } from '../../store/useAppStore';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -88,9 +88,7 @@ export async function fetchTimeSeries(
 
     let field: DecodedField;
     if (sliceDim >= 0) {
-      const anemoi = varInfo?.metadata?.anemoi as Record<string, unknown> | undefined;
-      const anemoiLevels = anemoi?.levels as number[] | undefined;
-      const sliceIdx = buildLevelSliceIndex(selectedLevel, anemoiLevels);
+      const sliceIdx = varInfo ? levelSliceIndex(varInfo, coordLength, selectedLevel) : 0;
       field = await viewer.decodeFieldSlice(frame.msgIdx, frame.objIdx, sliceDim, sliceIdx);
     } else {
       field = await viewer.decodeField(frame.msgIdx, frame.objIdx);
@@ -187,4 +185,20 @@ export function usePointInspection(params: UsePointInspectionParams): Inspection
       loading: !current,
     };
   }, [nearest, hasSeries, fieldData, request, series]);
+}
+
+/**
+ * Where the inspected point is, for the map's marker. The same object until the
+ * point moves: the map reports the marker's screen position whenever it gets a
+ * new one, and that report renders the app again.
+ */
+export function useSelectedPoint(
+  result: Pick<InspectionData, 'pointLat' | 'pointLon'> | null,
+): { lat: number; lon: number } | null {
+  const lat = result?.pointLat;
+  const lon = result?.pointLon;
+  return useMemo(
+    () => (lat === undefined || lon === undefined ? null : { lat, lon }),
+    [lat, lon],
+  );
 }

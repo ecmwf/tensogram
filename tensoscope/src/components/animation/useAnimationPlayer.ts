@@ -15,26 +15,30 @@ const neverLoading = () => false;
 
 /**
  * Manages play/pause/stop state and a setInterval-based timer.
- * Calls onFrameChange on each tick so the parent can trigger data fetching.
- * Loops back to frame 0 when the end is reached.
+ *
+ * The player keeps no current frame: the parent says which one it is at, and
+ * `onFrameChange` asks the parent to go to another. Playback loops back to
+ * frame 0 when the end is reached.
  *
  * While `isLoading` says that the current frame is still on its way, playback
  * stays on it: a frame that the next tick replaces is never shown.
  */
 export function useAnimationPlayer(
   totalFrames: number,
+  currentFrameIndex: number,
   onFrameChange: (index: number) => void,
   isLoading: () => boolean = neverLoading,
 ): AnimationPlayerState {
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentFrameIndex, setCurrentFrameIndex] = useState(0);
   const [speed, setSpeedState] = useState(2); // fps
 
-  // Keep a ref to onFrameChange so the interval doesn't capture a stale closure
+  // Refs so that the interval sees the latest values without restarting.
   const onFrameChangeRef = useRef(onFrameChange);
+  const currentRef = useRef(currentFrameIndex);
   useEffect(() => {
     onFrameChangeRef.current = onFrameChange;
-  }, [onFrameChange]);
+    currentRef.current = currentFrameIndex;
+  }, [onFrameChange, currentFrameIndex]);
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -54,11 +58,7 @@ export function useAnimationPlayer(
 
     intervalRef.current = setInterval(() => {
       if (isLoading()) return;
-      setCurrentFrameIndex((prev) => {
-        const next = totalFrames > 0 ? (prev + 1) % totalFrames : 0;
-        onFrameChangeRef.current(next);
-        return next;
-      });
+      onFrameChangeRef.current((currentRef.current + 1) % totalFrames);
     }, 1000 / speed);
 
     return clearTimer;
@@ -74,7 +74,6 @@ export function useAnimationPlayer(
 
   const stop = useCallback(() => {
     setIsPlaying(false);
-    setCurrentFrameIndex(0);
     onFrameChangeRef.current(0);
   }, []);
 
@@ -83,7 +82,6 @@ export function useAnimationPlayer(
   }, []);
 
   const setFrame = useCallback((index: number) => {
-    setCurrentFrameIndex(index);
     onFrameChangeRef.current(index);
   }, []);
 
