@@ -12,8 +12,6 @@
  * host's native byte order; when `false` it is left in the message's
  * declared wire `byte_order`.  We stage a payload declared big-endian
  * on the wire and observe the two behaviours.
- *
- * See `plans/INTERFACE_SYMMETRY.md` §5.4 / §8.2 (O-TS-1).
  */
 
 import { describe, expect, it } from 'vitest';
@@ -57,7 +55,7 @@ function swapPerElement(bytes: Uint8Array, width: number): Uint8Array {
   return out;
 }
 
-describe('O-TS-1 — DecodeOptions.nativeByteOrder', () => {
+describe('DecodeOptions.nativeByteOrder', () => {
   // Two uint32 stored big-endian on the wire: 0x01020304 and 0x05060708.
   const wire = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
   const BIG_ENDIAN_VALUES = [0x01020304, 0x05060708]; // 16909060, 84281096

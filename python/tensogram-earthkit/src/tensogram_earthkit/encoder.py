@@ -22,14 +22,16 @@ and ``to_file``.
 
 from __future__ import annotations
 
+import warnings
+from importlib.metadata import version
 from typing import Any
 
 import numpy as np
-from earthkit.data.encoders import EncodedData, Encoder
+from earthkit.data.encoders import EncodedData, Encoder, create_encoder
 
 from tensogram_earthkit.mars import field_to_base_entry
 
-__all__ = ["TensogramEncodedData", "TensogramEncoder", "encoder"]
+__all__ = ["TensogramEncodedData", "TensogramEncoder", "encoder", "register_encoder"]
 
 
 # ---------------------------------------------------------------------------
@@ -271,5 +273,29 @@ class TensogramEncoder(Encoder):
         return TensogramEncodedData(buf)
 
 
-# Module-level attribute that earthkit-data's EncoderLoader picks up.
+def register_encoder() -> None:
+    """Make ``encoder="tensogram"`` resolve by name on every earthkit-data 1.x.
+
+    earthkit-data 1.4 no longer reads the ``earthkit.data.encoders`` entry
+    points: ``create_encoder`` only finds its own modules and the names already
+    in its ``ENCODERS`` cache.  It has no public registration function, so this
+    is the one place that writes to that cache.
+    """
+    # Read from the class: an unknown attribute of the ``create_encoder`` object
+    # is looked up as an encoder name.
+    registry = getattr(type(create_encoder), "ENCODERS", None)
+    if not isinstance(registry, dict):
+        warnings.warn(
+            "tensogram-earthkit cannot register the 'tensogram' encoder by name with "
+            f"earthkit-data {version('earthkit-data')}; pass encoder=TensogramEncoder() "
+            "(from tensogram_earthkit) instead of encoder='tensogram'",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return
+    registry.setdefault("tensogram", TensogramEncoder)
+
+
+# The attribute the entry point names.
 encoder = TensogramEncoder
+register_encoder()

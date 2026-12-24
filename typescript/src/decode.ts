@@ -16,6 +16,7 @@
 
 import { getWbg } from './init.js';
 import { rethrowTyped, InvalidArgumentError } from './errors.js';
+import { assertValidScanOptions } from './internal/validation.js';
 import { wrapWbgDecodedMessage, type WbgDecodedMessage } from './internal/wbgWrap.js';
 import type {
   DecodedMessage,
@@ -116,18 +117,11 @@ export function scan(buf: Uint8Array): MessagePosition[] {
  * @param buf  - Buffer potentially containing multiple .tgm messages.
  * @param opts - See {@link ScanOptions}.
  * @throws {InvalidArgumentError} if `buf` is not a `Uint8Array` or
- *   `opts.maxMessageSize` is negative / non-finite.
+ *   `opts.maxMessageSize` is not a non-negative safe integer.
  */
 export function scanWithOptions(buf: Uint8Array, opts?: ScanOptions): MessagePosition[] {
   assertUint8Array(buf, 'buf');
-  if (
-    opts?.maxMessageSize !== undefined &&
-    (!Number.isFinite(opts.maxMessageSize) || opts.maxMessageSize < 0)
-  ) {
-    throw new InvalidArgumentError(
-      `maxMessageSize must be a non-negative finite number, got ${String(opts.maxMessageSize)}`,
-    );
-  }
+  assertValidScanOptions(opts);
   const wbg = getWbg();
   const raw = rethrowTyped(
     () =>

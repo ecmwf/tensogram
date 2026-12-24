@@ -167,6 +167,13 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
       `encode`, `decode`, and `decodeStream` so allocation regressions
       can be spotted without running full load-test scenarios.
 
+  - [ ] **typescript-wrapper — range decoding from a bare payload**
+    Rust (`decode_range_from_payload`) and Python can decode ranges from
+    an encoded payload and its descriptor, without a message around them.
+    TypeScript cannot: it has `decodeRange` for a whole message and the
+    frame-based path inside `TensogramFile`. Add the WASM export and the
+    wrapper when a consumer that stores payloads on their own appears.
+
   - [ ] **typescript-wrapper (Scope C.4) — Zarr.js integration**
     JavaScript mirror of the `tensogram-zarr` package. Lets downstream
     JS tooling (browser-based data explorers, notebook viewers)
@@ -363,6 +370,15 @@ Next (needs a design call — see below):
       Sweep it by hand until it has zero unexempted survivors: genuine
       survivors get a test, equivalent/cosmetic ones get an `exclude_re`
       entry with a one-line rationale (no mass suppression).
+
+## Compression codecs
+
+- [ ] **Native float32 support for ZFP and SZ3**:
+    Both codecs accept `float64` only; other dtypes are refused on encode and
+    decode. libzfp and SZ3 both compress `float32` natively. Add the typed
+    paths, keyed on the descriptor's `dtype`, for both byte orders and for
+    partial decoding, and define how a `float32` stream is told apart from the
+    refused data that older releases wrote with a `float32` descriptor.
 
 ## Viewer
 

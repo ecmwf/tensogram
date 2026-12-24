@@ -9,8 +9,7 @@
 /**
  * Example 20 — Advanced decode masks + lazy per-object iterators (TypeScript)
  *
- * Four Wave-D capabilities that mirror the Rust core and complete the
- * read surface:
+ * Four read capabilities that mirror the Rust core:
  *
  * 1. {@link decodeWithMasks} — decode returning the raw NaN / +Inf / -Inf
  *    bitmasks alongside the `0.0`-substituted payloads.  Instead of the

@@ -172,6 +172,9 @@ def main() -> None:
         # 5. Round-trip: write FieldList back as tensogram
         print("\n--- 5. Encoder round-trip ---")
         out_path = tmpdir / "roundtrip.tgm"
+        # The name "tensogram" is known here because from_source("tensogram", ...)
+        # loaded the plugin.  A script that only writes must first
+        # `import tensogram_earthkit` (earthkit-data 1.4 and later).
         fl.to_target("file", str(out_path), encoder="tensogram")
         restored = ekd.from_source("tensogram", str(out_path)).to_fieldlist()
         print(f"restored fields: {len(restored)}")

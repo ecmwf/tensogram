@@ -232,7 +232,7 @@ impl DecodedMessage {
     pub fn object_descriptor(&self, index: usize) -> Result<JsValue, JsValue> {
         // Reuse payload() for the bounds check so the error message is consistent.
         let _ = self.payload(index)?;
-        to_js(&self.objects[index].0)
+        descriptor_to_js(&self.objects[index].0)
     }
 
     // ── Zero-copy TypedArray views ───────────────────────────────────────
@@ -333,7 +333,7 @@ pub use extras::{
     scan_with_options, simple_packing_compute_params, validate_buffer,
 };
 
-// ── Wave-D exports (decode_with_masks + mask sets) ──────────────────────────
+// ── Mask exports (decode_with_masks + mask sets) ────────────────────────────
 
 pub use masks::{DecodedMaskedMessage, decode_with_masks};
 

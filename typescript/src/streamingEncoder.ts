@@ -36,6 +36,7 @@
 import { getWbg } from './init.js';
 import { rethrowTyped, InvalidArgumentError } from './errors.js';
 import {
+  assertValidAggregateHash,
   assertValidDescriptor,
   assertValidMetadata,
   toUint8View,
@@ -92,9 +93,12 @@ export class StreamingEncoder {
    * streaming mode they flow to `opts.onBytes` immediately.
    *
    * @param metadata - Global metadata (free-form CBOR; only `base`, `_reserved_`, and `_extra_` are library-interpreted).
-   * @param opts     - Hash selection + optional `onBytes` sink.
-   * @throws {InvalidArgumentError} when `metadata` is malformed or
-   *   when `opts.onBytes` is supplied but is not a function.
+   * @param opts     - Encode options and the optional `onBytes` sink.
+   * @throws {InvalidArgumentError} when `metadata` is malformed,
+   *   when `opts.onBytes` is supplied but is not a function, or when
+   *   `opts.aggregateHash` is not a known policy.
+   * @throws {EncodingError} when `opts.aggregateHash` asks for a hash
+   *   frame in the header (`"header"` or `"both"`).
    */
   constructor(metadata: GlobalMetadata, opts?: StreamingEncoderOptions) {
     assertValidMetadata(metadata);
@@ -103,6 +107,7 @@ export class StreamingEncoder {
         'StreamingEncoder: opts.onBytes must be a function',
       );
     }
+    assertValidAggregateHash(opts?.aggregateHash);
     const wbg = getWbg();
     const hash = opts?.hash !== false;
     const sink = opts?.onBytes;
@@ -119,6 +124,7 @@ export class StreamingEncoder {
           opts?.posInfMaskMethod,
           opts?.negInfMaskMethod,
           opts?.smallMaskThresholdBytes,
+          opts?.aggregateHash,
         ) as unknown as WbgStreamingEncoder,
     );
     registry.register(this, this.#handle, this);

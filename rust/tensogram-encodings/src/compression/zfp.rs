@@ -7,7 +7,7 @@
 // does it submit to any jurisdiction.
 
 use super::{CompressResult, CompressionError, Compressor};
-use crate::pipeline::{ByteOrder, ZfpMode};
+use crate::pipeline::{ByteOrder, ZfpMode, bytes_to_f64, f64_to_bytes};
 use crate::zfp_ffi;
 
 /// ZFP compressor for floating-point data.
@@ -21,23 +21,27 @@ use crate::zfp_ffi;
 pub struct ZfpCompressor {
     pub mode: ZfpMode,
     pub num_values: usize,
-    /// Byte order to use when serialising decompressed f64 values back to
-    /// bytes.  This ensures the decompressed output matches the wire byte
-    /// order declared in the descriptor, so the pipeline's uniform
-    /// native-endian byteswap step works identically for lossy and
-    /// lossless codecs.
+    /// Byte order of the float64 bytes on both sides of the codec: the
+    /// input to `compress` is read in this order and the output of
+    /// `decompress` is written in it, as a lossless codec would hand the
+    /// bytes back.  It is the descriptor's `byte_order`; the compressed
+    /// stream itself does not depend on it.
     pub byte_order: ByteOrder,
 }
 
 impl Compressor for ZfpCompressor {
     fn compress(&self, data: &[u8]) -> Result<CompressResult, CompressionError> {
-        // Compress side: input bytes are always in the caller's native byte
-        // order (per design: "always encode in the endianness of the caller").
-        // This intentionally ignores `self.byte_order` — it only governs
-        // the decompress output format.  Using the declared byte_order here
-        // would produce garbage if the caller provides native-endian data
-        // (which is the contract for all encode paths).
-        let values = bytes_to_f64_native(data)?;
+        let values = bytes_to_f64(data, self.byte_order)
+            .map_err(|e| CompressionError::Zfp(e.to_string()))?;
+        // The stream does not record its length, so a decoder could not
+        // notice the difference.
+        if values.len() != self.num_values {
+            return Err(CompressionError::Zfp(format!(
+                "the input holds {} values, but the array has {}",
+                values.len(),
+                self.num_values
+            )));
+        }
         let compressed = zfp_ffi::zfp_compress_f64(&values, &self.mode)?;
         Ok(CompressResult {
             data: compressed,
@@ -47,9 +51,7 @@ impl Compressor for ZfpCompressor {
 
     fn decompress(&self, data: &[u8], _expected_size: usize) -> Result<Vec<u8>, CompressionError> {
         let values = zfp_ffi::zfp_decompress_f64(data, self.num_values, &self.mode)?;
-        // Write in the wire byte order so the pipeline's byteswap step can
-        // uniformly convert wire → native without special-casing lossy codecs.
-        f64_to_bytes(&values, self.byte_order)
+        f64_to_bytes(&values, self.byte_order).map_err(|e| CompressionError::Zfp(e.to_string()))
     }
 
     fn decompress_range(
@@ -71,50 +73,8 @@ impl Compressor for ZfpCompressor {
             sample_count,
         )?;
 
-        f64_to_bytes(&values, self.byte_order)
+        f64_to_bytes(&values, self.byte_order).map_err(|e| CompressionError::Zfp(e.to_string()))
     }
-}
-
-/// Interpret raw bytes as native-endian f64 values (used on the compress side
-/// where the caller always provides native-endian data).
-fn bytes_to_f64_native(data: &[u8]) -> Result<Vec<f64>, CompressionError> {
-    if !data.len().is_multiple_of(8) {
-        return Err(CompressionError::Zfp(format!(
-            "data length {} is not a multiple of 8",
-            data.len()
-        )));
-    }
-    Ok(data
-        .chunks_exact(8)
-        .map(|chunk| {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(chunk);
-            f64::from_ne_bytes(arr)
-        })
-        .collect())
-}
-
-/// Serialise f64 values to bytes in the specified byte order.
-fn f64_to_bytes(values: &[f64], byte_order: ByteOrder) -> Result<Vec<u8>, CompressionError> {
-    let bytes_len = values.len().checked_mul(8).ok_or_else(|| {
-        CompressionError::Zfp(format!(
-            "f64-to-byte output length overflows usize: {} values x 8 bytes",
-            values.len()
-        ))
-    })?;
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(bytes_len).map_err(|e| {
-        CompressionError::Zfp(format!(
-            "failed to reserve {bytes_len} bytes for zfp output serialisation: {e}"
-        ))
-    })?;
-    for v in values {
-        out.extend_from_slice(&match byte_order {
-            ByteOrder::Big => v.to_be_bytes(),
-            ByteOrder::Little => v.to_le_bytes(),
-        });
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -164,7 +124,7 @@ mod tests {
     #[test]
     fn zfp_compress_rejects_misaligned_length() {
         // 12 bytes is not a multiple of 8 (f64 width) — must surface a
-        // structured Zfp error from `bytes_to_f64_native`, not panic.
+        // structured Zfp error, not panic.
         let compressor = ZfpCompressor {
             mode: ZfpMode::FixedRate { rate: 16.0 },
             num_values: 1,
@@ -181,10 +141,11 @@ mod tests {
 
     #[test]
     fn zfp_decompress_big_endian_output() {
-        // Drive the `ByteOrder::Big` arm of `f64_to_bytes`: encode native,
-        // decode requesting big-endian serialisation, and verify the bytes
-        // are the big-endian representation of the decoded values.
-        let data = smooth_data(64);
+        // Big-endian in, big-endian out.
+        let data: Vec<u8> = smooth_data(64)
+            .chunks_exact(8)
+            .flat_map(|c| f64::from_ne_bytes(c.try_into().unwrap()).to_be_bytes())
+            .collect();
         let compressor = ZfpCompressor {
             mode: ZfpMode::FixedRate { rate: 24.0 },
             num_values: 64,
@@ -194,11 +155,10 @@ mod tests {
         let decoded = compressor.decompress(&result.data, data.len()).unwrap();
         assert_eq!(decoded.len(), data.len());
 
-        // Re-interpret the big-endian output and confirm it parses back to
-        // finite values (round-trip of the byte-order branch).
-        for chunk in decoded.chunks_exact(8) {
-            let v = f64::from_be_bytes(chunk.try_into().unwrap());
-            assert!(v.is_finite());
+        for (input, output) in data.chunks_exact(8).zip(decoded.chunks_exact(8)) {
+            let original = f64::from_be_bytes(input.try_into().unwrap());
+            let v = f64::from_be_bytes(output.try_into().unwrap());
+            assert!((original - v).abs() < 1e-4, "orig={original}, dec={v}");
         }
     }
 

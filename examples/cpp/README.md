@@ -145,12 +145,17 @@ auto hash = tensogram::compute_hash(data, len, "xxh3");
 All Tensogram functions throw typed exceptions on failure:
 
 ```cpp
+tensogram::decode_options opts;
+opts.verify_hash = true;   // off by default
+
 try {
-    auto msg = tensogram::decode(buf, len);
+    auto msg = tensogram::decode(buf, len, opts);
 } catch (const tensogram::framing_error& e) {
     // Invalid message framing
 } catch (const tensogram::hash_mismatch_error& e) {
-    // Payload hash mismatch
+    // The stored hash differs from the data
+} catch (const tensogram::missing_hash_error& e) {
+    // An object has no hash
 } catch (const tensogram::error& e) {
     // Any Tensogram error (base class)
     e.code();   // C-level tgm_error code

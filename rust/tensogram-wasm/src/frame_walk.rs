@@ -41,7 +41,7 @@
 //! error rather than a truncated array — corruption is never silently
 //! rendered as "fewer frames".
 
-use crate::convert::{js_err, set_field, to_js};
+use crate::convert::{js_err, set_field, to_js_exact};
 use serde::Serialize;
 use tensogram::{self as core, wire::FrameType};
 use wasm_bindgen::prelude::*;
@@ -85,9 +85,8 @@ fn frame_type_name(ft: FrameType) -> &'static str {
 ///     frame type 9, 12 B otherwise) are stripped.
 ///   - `has_hash` — the frame's `HASH_PRESENT` flag.
 ///
-/// Throws when `message` does not start with a valid preamble, or when
-/// the frame chain is malformed (truncated frame header, a declared
-/// `total_length` that does not fit).
+/// Throws when `message` does not start with a valid preamble, or when it is
+/// cut short or its frame chain is malformed (see [`tensogram::frames`]).
 #[wasm_bindgen]
 pub fn frames(message: &[u8]) -> Result<js_sys::Array, JsValue> {
     let out = js_sys::Array::new();
@@ -160,7 +159,9 @@ struct MessageHeaderJs {
 #[wasm_bindgen]
 pub fn message_header(message: &[u8]) -> Result<JsValue, JsValue> {
     let h = core::message_header(message).map_err(js_err)?;
-    to_js(&MessageHeaderJs {
+    // A damaged preamble can declare any length: one beyond the safe range
+    // reaches the caller as a `BigInt` with its exact value.
+    to_js_exact(&MessageHeaderJs {
         version: h.version,
         total_length: h.total_length,
         has_header_metadata: h.has_header_metadata(),

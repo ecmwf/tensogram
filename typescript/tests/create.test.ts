@@ -12,8 +12,6 @@
  * - create makes missing parent directories (mirrors `create_dir_all`)
  * - create accepts a `file://` URL
  * - create rejects a non-string / non-URL path
- *
- * See `plans/INTERFACE_SYMMETRY.md` §5.4 / §8.2 (O-TS-1).
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -24,7 +22,7 @@ import { pathToFileURL } from 'node:url';
 import { encode, InvalidArgumentError, TensogramFile } from '../src/index.js';
 import { defaultMeta, initOnce, makeDescriptor } from './helpers.js';
 
-describe('O-TS-1 — TensogramFile.create', () => {
+describe('TensogramFile.create', () => {
   initOnce();
 
   let tmp: string;

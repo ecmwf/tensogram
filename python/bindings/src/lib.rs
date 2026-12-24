@@ -17,7 +17,9 @@ use std::path::Path;
 
 use numpy::PyArrayMethods;
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyIOError, PyRuntimeError, PyUserWarning, PyValueError};
+use pyo3::exceptions::{
+    PyException, PyIOError, PyOverflowError, PyRuntimeError, PyUserWarning, PyValueError,
+};
 // `PyFileNotFoundError` is only referenced from the GRIB/NetCDF converter
 // error-mapping helpers, which are themselves cfg-gated.  Gate the import
 // so `--no-default-features --features async` builds do not warn.
@@ -191,9 +193,7 @@ fn cbor_to_py(py: Python<'_>, val: &ciborium::Value) -> PyResult<PyObject> {
         ciborium::Value::Text(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
         ciborium::Value::Integer(i) => {
             let n: i128 = (*i).into();
-            let v = i64::try_from(n)
-                .map_err(|_| PyValueError::new_err(format!("CBOR integer {n} out of i64 range")))?;
-            Ok(v.into_pyobject(py)?.into_any().unbind())
+            Ok(n.into_pyobject(py)?.into_any().unbind())
         }
         ciborium::Value::Float(f) => Ok(f.into_pyobject(py)?.into_any().unbind()),
         ciborium::Value::Bool(b) => Ok((*b).into_pyobject(py)?.to_owned().into_any().unbind()),
@@ -217,15 +217,31 @@ fn cbor_to_py(py: Python<'_>, val: &ciborium::Value) -> PyResult<PyObject> {
     }
 }
 
-fn py_to_cbor(obj: &Bound<'_, pyo3::PyAny>) -> PyResult<ciborium::Value> {
+/// Convert a Python value to CBOR.  `key` builds the path of the value
+/// (such as `base[0].mars.levels[2]`) for error messages.
+///
+/// Integers are written exactly or rejected, never rounded: the range is that
+/// of a signed or unsigned 64-bit integer, which every reader can hold.  CBOR
+/// itself reaches down to -2^64, but below -2^63 C, C++ and Fortran could not
+/// read the value back as an integer.
+fn py_to_cbor(obj: &Bound<'_, pyo3::PyAny>, key: &dyn Fn() -> String) -> PyResult<ciborium::Value> {
     if let Ok(s) = obj.extract::<String>() {
         return Ok(ciborium::Value::Text(s));
     }
     if let Ok(b) = obj.extract::<bool>() {
         return Ok(ciborium::Value::Bool(b));
     }
-    if let Ok(i) = obj.extract::<i64>() {
-        return Ok(ciborium::Value::Integer(i.into()));
+    match obj.extract::<i64>() {
+        Ok(i) => return Ok(ciborium::Value::Integer(i.into())),
+        // Only an integer overflows, and it must not fall through to the
+        // float conversion below.
+        Err(e) if e.is_instance_of::<PyOverflowError>(obj.py()) => {
+            return match obj.extract::<u64>() {
+                Ok(u) => Ok(ciborium::Value::Integer(u.into())),
+                Err(_) => Err(integer_out_of_range(obj, &key())),
+            };
+        }
+        Err(_) => {}
     }
     if let Ok(f) = obj.extract::<f64>() {
         return Ok(ciborium::Value::Float(f));
@@ -236,18 +252,35 @@ fn py_to_cbor(obj: &Bound<'_, pyo3::PyAny>) -> PyResult<ciborium::Value> {
     if let Ok(dict) = obj.cast::<PyDict>() {
         let mut entries = Vec::new();
         for (k, v) in dict.iter() {
-            entries.push((py_to_cbor(&k)?, py_to_cbor(&v)?));
+            let value_key = || format!("{}.{k}", key());
+            entries.push((py_to_cbor(&k, key)?, py_to_cbor(&v, &value_key)?));
         }
         return Ok(ciborium::Value::Map(entries));
     }
     if let Ok(list) = obj.cast::<PyList>() {
-        let items: PyResult<Vec<_>> = list.iter().map(|v| py_to_cbor(&v)).collect();
+        let items: PyResult<Vec<_>> = list
+            .iter()
+            .enumerate()
+            .map(|(i, v)| py_to_cbor(&v, &|| format!("{}[{i}]", key())))
+            .collect();
         return Ok(ciborium::Value::Array(items?));
     }
     Err(PyValueError::new_err(format!(
         "cannot convert {} to CBOR",
         obj.get_type().name()?
     )))
+}
+
+fn integer_out_of_range(obj: &Bound<'_, pyo3::PyAny>, key: &str) -> PyErr {
+    // Python refuses to print integers of more than a few thousand digits.
+    let value = obj.str().map_or_else(
+        |_| "(too many digits to print)".to_string(),
+        |s| s.to_string(),
+    );
+    PyValueError::new_err(format!(
+        "integer at key '{key}' is out of range: {value}. Metadata integers go from \
+         -2**63 to 2**64 - 1; store it as text, for example str(value)"
+    ))
 }
 
 fn extra_to_py(py: Python<'_>, extra: &BTreeMap<String, ciborium::Value>) -> PyResult<PyObject> {
@@ -340,7 +373,7 @@ impl PyDataObjectDescriptor {
     /// descriptor alone cannot reach the slot — it does not retain the
     /// surrounding wire bytes.
     ///
-    /// To read the real inline digests, walk the message bytes with the
+    /// To read the inline digests, pass the message bytes to the
     /// module-level :func:`tensogram.object_inline_hashes` function,
     /// which mirrors the Rust core ``data_object_inline_hashes`` walker::
     ///
@@ -348,6 +381,9 @@ impl PyDataObjectDescriptor {
     ///     digests = tensogram.object_inline_hashes(msg)
     ///     # digests[i] is the 16-char xxh3-64 hex string for object i,
     ///     # or None when that frame was written without a hash.
+    ///
+    /// To check the digests against the data, decode with
+    /// ``verify_hash=True`` or call ``validate()``.
     #[getter]
     fn hash(&self, py: Python<'_>) -> PyResult<PyObject> {
         Ok(py.None())
@@ -804,6 +840,8 @@ impl PyTensogramFile {
     ///         optionally ``byte_order``, ``encoding``, ``filter``, ``compression``.
     ///     hash: ``"xxh3"`` (default) or ``None`` to skip hashing.
     ///     threads: thread budget (0 = sequential / env fallback).
+    ///     parallel_threshold_bytes: payload size from which the thread budget
+    ///         is used (``None`` = 64 KiB, ``0`` = always).
     ///     aggregate_hash: aggregate hash frame placement — ``"auto"``
     ///         (default), ``"none"``, ``"header"``, ``"footer"``, ``"both"``.
     ///     compression_backend: szip / zstd implementation — ``"auto"``
@@ -822,6 +860,7 @@ impl PyTensogramFile {
             small_mask_threshold_bytes=None,
             aggregate_hash=None,
             compression_backend=None,
+            parallel_threshold_bytes=None,
         )
     )]
     #[allow(clippy::too_many_arguments)]
@@ -840,6 +879,7 @@ impl PyTensogramFile {
         small_mask_threshold_bytes: Option<usize>,
         aggregate_hash: Option<&str>,
         compression_backend: Option<&str>,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<()> {
         let global_meta = dict_to_global_metadata(global_meta_dict)?;
         let pairs = extract_descriptor_data_pairs(py, descriptors_and_data)?;
@@ -849,6 +889,7 @@ impl PyTensogramFile {
         let options = make_encode_options_full(
             hash,
             threads,
+            parallel_threshold_bytes,
             allow_nan,
             allow_inf,
             nan_mask_method,
@@ -867,6 +908,8 @@ impl PyTensogramFile {
     /// Set *native_byte_order* to ``False`` to get wire-order bytes (default ``True``).
     /// Set *threads* to ``N`` to spend a budget of ``N`` threads on decoding
     /// (0 = sequential / env fallback).
+    /// The budget is used for payloads of at least *parallel_threshold_bytes*
+    /// bytes (``None`` = 64 KiB, ``0`` = always).
     #[pyo3(
         signature = (
             index,
@@ -874,6 +917,7 @@ impl PyTensogramFile {
             threads=0,
             restore_non_finite=true,
             verify_hash=false,
+            parallel_threshold_bytes=None,
         )
     )]
     #[allow(clippy::too_many_arguments)]
@@ -885,10 +929,12 @@ impl PyTensogramFile {
         threads: u32,
         restore_non_finite: bool,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             restore_non_finite,
             verify_hash,
             ..Default::default()
@@ -929,7 +975,7 @@ impl PyTensogramFile {
         Ok(result.into_any().unbind())
     }
 
-    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false))]
+    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object(
         &self,
@@ -939,10 +985,12 @@ impl PyTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             verify_hash,
             ..Default::default()
         };
@@ -961,7 +1009,7 @@ impl PyTensogramFile {
         Ok(result.into_any().unbind())
     }
 
-    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0))]
+    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range(
         &self,
@@ -972,10 +1020,12 @@ impl PyTensogramFile {
         join: bool,
         native_byte_order: bool,
         threads: u32,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             ..Default::default()
         };
 
@@ -990,7 +1040,7 @@ impl PyTensogramFile {
     }
 
     /// Batch-decode full objects across multiple messages. Remote only.
-    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false))]
+    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object_batch(
         &self,
@@ -1000,10 +1050,12 @@ impl PyTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             verify_hash,
             ..Default::default()
         };
@@ -1035,7 +1087,7 @@ impl PyTensogramFile {
 
     /// Batch-decode a sub-array range from the same object across multiple
     /// messages via batched HTTP. Remote only.
-    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0))]
+    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range_batch(
         &self,
@@ -1046,10 +1098,12 @@ impl PyTensogramFile {
         join: bool,
         native_byte_order: bool,
         threads: u32,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             ..Default::default()
         };
 
@@ -1168,7 +1222,7 @@ impl PyTensogramFile {
                     "message index {index} out of range for file with {count} messages"
                 )));
             }
-            return self.decode_message(py, idx as usize, true, 0, true, false);
+            return self.decode_message(py, idx as usize, true, 0, true, false, None);
         }
 
         if let Ok(slice) = key.cast::<pyo3::types::PySlice>() {
@@ -1176,7 +1230,7 @@ impl PyTensogramFile {
             let mut items: Vec<PyObject> = Vec::with_capacity(indices.slicelength);
             let mut i = indices.start;
             while (indices.step > 0 && i < indices.stop) || (indices.step < 0 && i > indices.stop) {
-                items.push(self.decode_message(py, i as usize, true, 0, true, false)?);
+                items.push(self.decode_message(py, i as usize, true, 0, true, false, None)?);
                 i += indices.step;
             }
             return Ok(PyList::new(py, items)?.into_any().unbind());
@@ -1272,6 +1326,9 @@ impl PyFileIter {
 ///         ``"auto"`` (default; buffered → header), ``"none"``,
 ///         ``"header"``, ``"footer"`` or ``"both"``.  Verifiable with
 ///         :func:`frames` (``HeaderHash`` / ``FooterHash``).
+///     parallel_threshold_bytes: payload size from which the ``threads``
+///         budget is used (``None`` = 64 KiB, ``0`` = always).  Every
+///         function that takes ``threads`` takes it too.
 ///     compression_backend: which szip / zstd implementation to use when
 ///         both are compiled in — ``"auto"`` (default; consults
 ///         ``TENSOGRAM_COMPRESSION_BACKEND``), ``"ffi"`` or ``"pure"``.
@@ -1298,6 +1355,7 @@ impl PyFileIter {
         small_mask_threshold_bytes=None,
         aggregate_hash=None,
         compression_backend=None,
+        parallel_threshold_bytes=None,
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -1315,6 +1373,7 @@ fn py_encode<'py>(
     small_mask_threshold_bytes: Option<usize>,
     aggregate_hash: Option<&str>,
     compression_backend: Option<&str>,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let global_meta = dict_to_global_metadata(global_meta_dict)?;
     let pairs = extract_descriptor_data_pairs(py, descriptors_and_data)?;
@@ -1324,6 +1383,7 @@ fn py_encode<'py>(
     let options = make_encode_options_full(
         hash,
         threads,
+        parallel_threshold_bytes,
         allow_nan,
         allow_inf,
         nan_mask_method,
@@ -1357,20 +1417,21 @@ fn py_encode<'py>(
 /// Returns:
 ///     ``bytes`` — the complete wire-format message.
 #[pyfunction]
-#[pyo3(name = "encode_pre_encoded", signature = (global_meta_dict, descriptors_and_data, hash=Some("xxh3"), threads=0))]
+#[pyo3(name = "encode_pre_encoded", signature = (global_meta_dict, descriptors_and_data, hash=Some("xxh3"), threads=0, parallel_threshold_bytes=None))]
 fn py_encode_pre_encoded<'py>(
     py: Python<'py>,
     global_meta_dict: &Bound<'_, PyDict>,
     descriptors_and_data: &Bound<'_, PyList>,
     hash: Option<&str>,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let global_meta = dict_to_global_metadata(global_meta_dict)?;
     let pairs = extract_pre_encoded_pairs(descriptors_and_data)?;
     let refs: Vec<(&DataObjectDescriptor, &[u8])> =
         pairs.iter().map(|(d, b)| (d, b.as_slice())).collect();
 
-    let options = make_encode_options(hash, threads)?;
+    let options = make_encode_options(hash, threads, parallel_threshold_bytes)?;
     let msg = py.detach(|| encode_pre_encoded(&global_meta, &refs, &options).map_err(to_py_err))?;
     Ok(PyBytes::new(py, &msg))
 }
@@ -1386,6 +1447,7 @@ fn py_encode_pre_encoded<'py>(
         threads=0,
         restore_non_finite=true,
         verify_hash=false,
+        parallel_threshold_bytes=None,
     )
 )]
 fn py_decode(
@@ -1395,10 +1457,12 @@ fn py_decode(
     threads: u32,
     restore_non_finite: bool,
     verify_hash: bool,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         restore_non_finite,
         verify_hash,
         ..Default::default()
@@ -1432,6 +1496,7 @@ fn py_decode(
         buf,
         native_byte_order=true,
         threads=0,
+        parallel_threshold_bytes=None,
     )
 )]
 fn py_decode_with_masks(
@@ -1439,10 +1504,12 @@ fn py_decode_with_masks(
     buf: PyBackedBytes,
     native_byte_order: bool,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         // Forced false by the underlying `decode_with_masks`
         // regardless of what we pass; stated explicitly for
         // symmetry with the Rust API contract.
@@ -1500,6 +1567,7 @@ fn py_decode_descriptors(py: Python<'_>, buf: &[u8]) -> PyResult<(PyMetadata, Py
         threads=0,
         restore_non_finite=true,
         verify_hash=false,
+        parallel_threshold_bytes=None,
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -1511,10 +1579,12 @@ fn py_decode_object(
     threads: u32,
     restore_non_finite: bool,
     verify_hash: bool,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<(PyMetadata, PyDataObjectDescriptor, PyObject)> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         restore_non_finite,
         verify_hash,
         ..Default::default()
@@ -1553,6 +1623,7 @@ fn py_decode_object(
         native_byte_order=true,
         threads=0,
         restore_non_finite=true,
+        parallel_threshold_bytes=None,
     )
 )]
 // The argument list is the public Python ABI — each one is a documented
@@ -1569,10 +1640,12 @@ fn py_decode_range(
     native_byte_order: bool,
     threads: u32,
     restore_non_finite: bool,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         restore_non_finite,
         ..Default::default()
     };
@@ -1610,6 +1683,8 @@ fn py_decode_range(
 ///     native_byte_order: return native-endian bytes (``True``, default)
 ///         or wire-order bytes (``False``).
 ///     threads: thread budget (``0`` = sequential / env fallback).
+///     parallel_threshold_bytes: payload size from which the thread budget
+///         is used (``None`` = 64 KiB, ``0`` = always).
 ///
 /// Raises:
 ///     ValueError: on an unsupported ``filter``/dtype, a malformed
@@ -1624,6 +1699,7 @@ fn py_decode_range(
         join=false,
         native_byte_order=true,
         threads=0,
+        parallel_threshold_bytes=None,
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -1635,10 +1711,12 @@ fn py_decode_range_from_payload(
     join: bool,
     native_byte_order: bool,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         ..Default::default()
     };
     let desc = descriptor.inner;
@@ -1909,8 +1987,8 @@ fn py_compute_common(py: Python<'_>, base: &Bound<'_, PyAny>) -> PyResult<PyObje
             meta.inner.base
         } else if let Ok(list) = base.cast::<PyList>() {
             let mut out = Vec::with_capacity(list.len());
-            for item in list.iter() {
-                out.push(py_dict_to_btree(&item)?);
+            for (i, item) in list.iter().enumerate() {
+                out.push(py_dict_to_btree(&item, &|| format!("base[{i}]"))?);
             }
             out
         } else {
@@ -2035,6 +2113,8 @@ impl PyBufferIter {
 ///         or preserve the wire byte order (``False``).
 ///     threads: intra-object thread budget (``0`` = sequential / env
 ///         fallback).
+///     parallel_threshold_bytes: payload size from which the thread budget
+///         is used (``None`` = 64 KiB, ``0`` = always).
 ///     restore_non_finite: Re-materialise canonical NaN / ±Inf bit
 ///         patterns from the frame's mask companion (``True``, default).
 ///
@@ -2053,6 +2133,7 @@ impl PyBufferIter {
         native_byte_order=true,
         threads=0,
         restore_non_finite=true,
+        parallel_threshold_bytes=None,
     )
 )]
 fn py_objects(
@@ -2060,10 +2141,12 @@ fn py_objects(
     native_byte_order: bool,
     threads: u32,
     restore_non_finite: bool,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObjectIter> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
+        parallel_threshold_bytes,
         restore_non_finite,
         ..Default::default()
     };
@@ -2324,7 +2407,9 @@ struct FrameRecord {
 /// Raises:
 ///     ValueError: If ``buf`` does not start with a readable preamble.  A
 ///         preamble that parses but is followed by a malformed frame chain
-///         raises from ``next()`` instead, after the frames that did parse.
+///         raises from ``next()`` instead, after the frames that did parse:
+///         a message that is cut short, bytes between frames that are not
+///         alignment padding, and a frame without ``ENDF`` are all errors.
 ///
 /// Example::
 ///
@@ -2757,6 +2842,8 @@ impl PyStreamingEncoder {
     ///         :meth:`write_object` (axis B only — streaming encoding
     ///         does not have cross-object parallelism by design).
     ///         Default ``0`` preserves the sequential path.
+    ///     parallel_threshold_bytes: payload size from which the thread budget
+    ///         is used (``None`` = 64 KiB, ``0`` = always).
     ///     aggregate_hash: aggregate hash frame placement — ``"auto"``
     ///         (default; streaming → footer), ``"none"`` or ``"footer"``.
     ///         ``"header"`` / ``"both"`` raise ``ValueError``: the
@@ -2777,6 +2864,7 @@ impl PyStreamingEncoder {
             small_mask_threshold_bytes=None,
             aggregate_hash=None,
             compression_backend=None,
+            parallel_threshold_bytes=None,
         )
     )]
     #[allow(clippy::too_many_arguments)]
@@ -2792,11 +2880,13 @@ impl PyStreamingEncoder {
         small_mask_threshold_bytes: Option<usize>,
         aggregate_hash: Option<&str>,
         compression_backend: Option<&str>,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<Self> {
         let global_meta = dict_to_global_metadata(global_meta_dict)?;
         let options = make_encode_options_full(
             hash,
             threads,
+            parallel_threshold_bytes,
             allow_nan,
             allow_inf,
             nan_mask_method,
@@ -2831,11 +2921,13 @@ impl PyStreamingEncoder {
     ///         already pending (two ``write_preceder`` calls in a row).
     ///     RuntimeError: if the encoder has already been finished.
     fn write_preceder(&mut self, metadata: &Bound<'_, PyDict>) -> PyResult<()> {
-        let map = py_dict_to_btree(metadata.as_any())?;
         let inner = self
             .inner
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("StreamingEncoder already finished"))?;
+        // The entry is merged into `base` at the next object's index.
+        let index = inner.object_count();
+        let map = py_dict_to_btree(metadata.as_any(), &|| format!("base[{index}]"))?;
         inner.write_preceder(map).map_err(to_py_err)
     }
 
@@ -3285,7 +3377,7 @@ impl PyAsyncTensogramFile {
     ///
     /// Returns ``Message(metadata, objects)`` — identical to the sync
     /// :meth:`TensogramFile.decode_message`.
-    #[pyo3(signature = (index,  native_byte_order=true, threads=0, verify_hash=false))]
+    #[pyo3(signature = (index,  native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
     fn decode_message<'py>(
         &self,
         py: Python<'py>,
@@ -3293,11 +3385,13 @@ impl PyAsyncTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             verify_hash,
             ..Default::default()
         };
@@ -3371,7 +3465,7 @@ impl PyAsyncTensogramFile {
     /// Decode a single data object asynchronously.
     ///
     /// Returns ``dict(metadata=Metadata, descriptor=DataObjectDescriptor, data=ndarray)``.
-    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false))]
+    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object<'py>(
         &self,
@@ -3381,11 +3475,13 @@ impl PyAsyncTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             verify_hash,
             ..Default::default()
         };
@@ -3464,7 +3560,7 @@ impl PyAsyncTensogramFile {
 
     // ── file_decode_range (native async for remote, spawn_blocking for local) ─
 
-    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0))]
+    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range<'py>(
         &self,
@@ -3475,11 +3571,13 @@ impl PyAsyncTensogramFile {
         join: bool,
         native_byte_order: bool,
         threads: u32,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             ..Default::default()
         };
         let ranges_for_result = ranges.clone();
@@ -3495,7 +3593,7 @@ impl PyAsyncTensogramFile {
     }
 
     /// Batch-decode full objects across multiple messages. Remote only.
-    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false))]
+    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object_batch<'py>(
         &self,
@@ -3505,11 +3603,13 @@ impl PyAsyncTensogramFile {
         native_byte_order: bool,
         threads: u32,
         verify_hash: bool,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             verify_hash,
             ..Default::default()
         };
@@ -3543,7 +3643,7 @@ impl PyAsyncTensogramFile {
     }
 
     /// Batch-decode sub-array ranges across multiple messages via batched HTTP. Remote only. Call ``prefetch_layouts`` first to avoid per-message discovery overhead.
-    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0))]
+    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range_batch<'py>(
         &self,
@@ -3554,11 +3654,13 @@ impl PyAsyncTensogramFile {
         join: bool,
         native_byte_order: bool,
         threads: u32,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
+            parallel_threshold_bytes,
             ..Default::default()
         };
         let ranges_for_result = ranges.clone();
@@ -3775,6 +3877,7 @@ impl PyAsyncStreamingEncoder {
             small_mask_threshold_bytes=None,
             aggregate_hash=None,
             compression_backend=None,
+            parallel_threshold_bytes=None,
         )
     )]
     #[allow(clippy::too_many_arguments)]
@@ -3791,6 +3894,7 @@ impl PyAsyncStreamingEncoder {
         small_mask_threshold_bytes: Option<usize>,
         aggregate_hash: Option<&str>,
         compression_backend: Option<&str>,
+        parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // Convert the caller's metadata + options while the GIL is held,
         // yielding owned `Send + 'static` values to move into the future.
@@ -3798,6 +3902,7 @@ impl PyAsyncStreamingEncoder {
         let options = make_encode_options_full(
             hash,
             threads,
+            parallel_threshold_bytes,
             allow_nan,
             allow_inf,
             nan_mask_method,
@@ -3890,7 +3995,13 @@ impl PyAsyncStreamingEncoder {
         py: Python<'py>,
         metadata: &Bound<'_, PyDict>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let map = py_dict_to_btree(metadata.as_any())?;
+        // The entry is merged into `base` at the next object's index.  The
+        // index is unknown while another operation holds the encoder.
+        let path = || match self.inner.try_lock().ok().as_deref() {
+            Some(Some(enc)) => format!("base[{}]", enc.object_count()),
+            _ => "preceder".to_string(),
+        };
+        let map = py_dict_to_btree(metadata.as_any(), &path)?;
         let inner = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = inner.lock().await;
@@ -4095,6 +4206,7 @@ fn build_grib_options(
     compression: &str,
     compression_level: Option<i32>,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
     hash: Option<&str>,
 ) -> PyResult<tensogram_grib::ConvertOptions> {
     let grouping = match grouping {
@@ -4111,7 +4223,7 @@ fn build_grib_options(
         grouping,
         preserve_all_keys,
         pipeline: build_data_pipeline(encoding, bits, filter, compression, compression_level),
-        encode_options: make_encode_options(hash, threads)?,
+        encode_options: make_encode_options(hash, threads, parallel_threshold_bytes)?,
     })
 }
 
@@ -4128,6 +4240,7 @@ fn build_netcdf_options(
     compression: &str,
     compression_level: Option<i32>,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
     hash: Option<&str>,
 ) -> PyResult<tensogram_netcdf::ConvertOptions> {
     let split_by = match split_by {
@@ -4145,7 +4258,7 @@ fn build_netcdf_options(
         split_by,
         cf,
         pipeline: build_data_pipeline(encoding, bits, filter, compression, compression_level),
-        encode_options: make_encode_options(hash, threads)?,
+        encode_options: make_encode_options(hash, threads, parallel_threshold_bytes)?,
     })
 }
 
@@ -4235,8 +4348,8 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
 /// - `encoding`: `"none"` (default) or `"simple_packing"`.
 /// - `bits`: bits-per-value for `simple_packing` (1..=64). Defaults to
 ///   16 when `encoding="simple_packing"` and `bits=None`; ignored for
-///   `encoding="none"`. Values outside `1..=64` cause the encoder to
-///   emit a warning to stderr and silently fall back to `encoding="none"`.
+///   `encoding="none"`. With `simple_packing`, values above 64 raise
+///   `ValueError`.
 /// - `filter`: `"none"` (default) or `"shuffle"`.
 /// - `compression`: `"none"` (default), `"zstd"`, `"lz4"`, `"blosc2"`,
 ///   `"szip"`.
@@ -4245,7 +4358,13 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
 /// - `threads`: parallelism budget. `0` uses the default behaviour and may
 ///   be overridden by `TENSOGRAM_THREADS=N`; use `1` to force
 ///   single-threaded execution.
+/// - `parallel_threshold_bytes`: payload size from which the thread budget is
+///   used (`None` = 64 KiB, `0` = always).
 /// - `hash`: `"xxh3"` (default) or `None` to skip hashing.
+///
+/// There are no `allow_nan` / `allow_inf` arguments: NaN or ±Inf values
+/// raise `ValueError`.  The `tensogram` CLI (`--allow-nan`,
+/// `--allow-inf`) can convert such files with `encoding="none"`.
 #[pyfunction]
 #[pyo3(name = "convert_grib", signature = (
     path,
@@ -4259,6 +4378,7 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
     compression_level = None,
     threads = 0,
     hash = Some("xxh3"),
+    parallel_threshold_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_convert_grib(
@@ -4273,6 +4393,7 @@ fn py_convert_grib(
     compression_level: Option<i32>,
     threads: u32,
     hash: Option<&str>,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     #[cfg(feature = "grib")]
     {
@@ -4285,6 +4406,7 @@ fn py_convert_grib(
             compression,
             compression_level,
             threads,
+            parallel_threshold_bytes,
             hash,
         )?;
         let path_buf = std::path::PathBuf::from(path);
@@ -4319,6 +4441,7 @@ fn py_convert_grib(
         compression,
         compression_level,
         threads,
+        parallel_threshold_bytes,
         hash,
     )
 }
@@ -4328,7 +4451,8 @@ fn py_convert_grib(
 /// In-memory equivalent of [`convert_grib`].  Accepts any Python
 /// bytes-like object (`bytes`, `bytearray`, memoryview, `numpy.uint8[:]`)
 /// and releases the GIL during the conversion itself.  Accepts the
-/// same `reject_nan` / `reject_inf` kwargs as [`convert_grib`].
+/// same keyword arguments as [`convert_grib`] and, like it, has no
+/// `allow_nan` / `allow_inf`: NaN or ±Inf values raise `ValueError`.
 ///
 /// # Python exceptions raised
 /// - [`ValueError`] — `buffer` is not a bytes-like object; the buffer
@@ -4354,6 +4478,7 @@ fn py_convert_grib(
     compression_level = None,
     threads = 0,
     hash = Some("xxh3"),
+    parallel_threshold_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_convert_grib_buffer(
@@ -4368,6 +4493,7 @@ fn py_convert_grib_buffer(
     compression_level: Option<i32>,
     threads: u32,
     hash: Option<&str>,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     #[cfg(feature = "grib")]
     {
@@ -4392,6 +4518,7 @@ fn py_convert_grib_buffer(
             compression,
             compression_level,
             threads,
+            parallel_threshold_bytes,
             hash,
         )?;
 
@@ -4415,6 +4542,7 @@ fn py_convert_grib_buffer(
         compression,
         compression_level,
         threads,
+        parallel_threshold_bytes,
         hash,
     )
 }
@@ -4449,7 +4577,14 @@ fn py_convert_grib_buffer(
 /// - `threads`: parallelism budget. `0` uses the default behaviour and may
 ///   be overridden by `TENSOGRAM_THREADS=N`; use `1` to force
 ///   single-threaded execution.
+/// - `parallel_threshold_bytes`: see [`convert_grib`].
 /// - `hash`: `"xxh3"` (default) or `None` to skip hashing.
+///
+/// There are no `allow_nan` / `allow_inf` arguments.  Without
+/// `encoding="simple_packing"`, NaN is accepted: its positions are stored
+/// in a mask and `decode` restores it.  ±Inf raises `ValueError`.
+/// `encoding="simple_packing"` raises `ValueError` on NaN, on ±Inf, and on
+/// any variable that is not `float64` after unpacking.
 #[pyfunction]
 #[pyo3(name = "convert_netcdf", signature = (
     path,
@@ -4463,6 +4598,7 @@ fn py_convert_grib_buffer(
     compression_level = None,
     threads = 0,
     hash = Some("xxh3"),
+    parallel_threshold_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_convert_netcdf(
@@ -4477,6 +4613,7 @@ fn py_convert_netcdf(
     compression_level: Option<i32>,
     threads: u32,
     hash: Option<&str>,
+    parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<PyObject> {
     #[cfg(feature = "netcdf")]
     {
@@ -4489,6 +4626,7 @@ fn py_convert_netcdf(
             compression,
             compression_level,
             threads,
+            parallel_threshold_bytes,
             hash,
         )?;
         let path_buf = std::path::PathBuf::from(path);
@@ -4520,6 +4658,7 @@ fn py_convert_netcdf(
         compression,
         compression_level,
         threads,
+        parallel_threshold_bytes,
         hash,
     )
 }
@@ -4704,9 +4843,23 @@ fn tensogram(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn make_encode_options(hash: Option<&str>, threads: u32) -> PyResult<EncodeOptions> {
+fn make_encode_options(
+    hash: Option<&str>,
+    threads: u32,
+    parallel_threshold_bytes: Option<usize>,
+) -> PyResult<EncodeOptions> {
     make_encode_options_full(
-        hash, threads, false, false, None, None, None, None, None, None,
+        hash,
+        threads,
+        parallel_threshold_bytes,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
     )
 }
 
@@ -4746,6 +4899,7 @@ fn make_encode_options(hash: Option<&str>, threads: u32) -> PyResult<EncodeOptio
 fn make_encode_options_full(
     hash: Option<&str>,
     threads: u32,
+    parallel_threshold_bytes: Option<usize>,
     allow_nan: bool,
     allow_inf: bool,
     nan_mask_method: Option<&str>,
@@ -4815,6 +4969,7 @@ fn make_encode_options_full(
     Ok(EncodeOptions {
         hashing,
         threads,
+        parallel_threshold_bytes,
         allow_nan,
         allow_inf,
         nan_mask_method: parse_method(nan_mask_method, defaults.nan_mask_method)?,
@@ -4824,7 +4979,6 @@ fn make_encode_options_full(
             .unwrap_or(defaults.small_mask_threshold_bytes),
         aggregate_hash: aggregate,
         compression_backend: backend,
-        ..defaults
     })
 }
 
@@ -5031,8 +5185,8 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
                 .cast::<PyList>()
                 .map_err(|_| PyValueError::new_err("'base' must be a list of dicts"))?;
             let mut entries = Vec::with_capacity(list.len());
-            for item in list.iter() {
-                let entry = py_dict_to_btree(&item)?;
+            for (i, item) in list.iter().enumerate() {
+                let entry = py_dict_to_btree(&item, &|| format!("base[{i}]"))?;
                 // Validate: no _reserved_ keys in base entries
                 if entry.contains_key(RESERVED_KEY) {
                     return Err(PyValueError::new_err(format!(
@@ -5054,7 +5208,7 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
             if v.cast::<PyDict>().is_err() {
                 return Err(PyValueError::new_err("'_extra_' must be a dict"));
             }
-            py_dict_to_btree(&v)?
+            py_dict_to_btree(&v, &|| "_extra_".to_string())?
         }
         None => match dict.get_item("extra")? {
             Some(v) => {
@@ -5063,7 +5217,7 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
                         "'extra' must be a dict when provided as a convenience alias for '_extra_'",
                     ));
                 }
-                py_dict_to_btree(&v)?
+                py_dict_to_btree(&v, &|| "extra".to_string())?
             }
             None => BTreeMap::new(),
         },
@@ -5086,7 +5240,8 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
         if !known_keys.contains(&key.as_str()) && !extra.contains_key(&key) {
-            extra.insert(key, py_to_cbor(&v)?);
+            let value = py_to_cbor(&v, &|| key.clone())?;
+            extra.insert(key, value);
         }
     }
 
@@ -5098,14 +5253,18 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
 }
 
 /// Convert a Python dict (or dict-like CBOR map value) to `BTreeMap<String, CborValue>`.
-fn py_dict_to_btree(obj: &Bound<'_, pyo3::PyAny>) -> PyResult<BTreeMap<String, ciborium::Value>> {
+fn py_dict_to_btree(
+    obj: &Bound<'_, pyo3::PyAny>,
+    path: &dyn Fn() -> String,
+) -> PyResult<BTreeMap<String, ciborium::Value>> {
     let dict = obj
         .cast::<PyDict>()
         .map_err(|_| PyValueError::new_err("expected a dict"))?;
     let mut map = BTreeMap::new();
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
-        map.insert(key, py_to_cbor(&v)?);
+        let value = py_to_cbor(&v, &|| format!("{}.{key}", path()))?;
+        map.insert(key, value);
     }
     Ok(map)
 }
@@ -5187,7 +5346,8 @@ fn dict_to_data_object_descriptor(dict: &Bound<'_, PyDict>) -> PyResult<DataObje
             if is_metadata_like_key(&key) {
                 misplaced_metadata_keys.push(key.clone());
             }
-            params.insert(key, py_to_cbor(&v)?);
+            let value = py_to_cbor(&v, &|| key.clone())?;
+            params.insert(key, value);
         }
     }
     if !misplaced_metadata_keys.is_empty() {

@@ -35,10 +35,10 @@ import type {
 /**
  * Decode one or more sub-ranges from a single data object.
  *
- * Decode is a pure deserialisation in v3 — per-frame integrity
- * verification has moved to the validation layer.  Use
- * {@link validate} with `level: "checksum"` for the equivalent of
- * the legacy `verifyHash` option (which has been removed).
+ * Range decode does not verify hashes: it reads only a slice of the
+ * encoded payload, and the inline hash covers all of it.  When integrity
+ * matters, use {@link decodeObject} with `verifyHash: true`, or check the
+ * whole message with {@link validate}.
  *
  * @param buf         - Wire-format message bytes.
  * @param objectIndex - Zero-based index of the target object.

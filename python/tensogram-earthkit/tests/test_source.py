@@ -13,16 +13,20 @@ Covers the wiring only — not the data paths (those live in
 pinned here are:
 
 * The entry point is discoverable by ``entrypoints.get_group_all``.
-* ``earthkit.data.sources.get_source("tensogram")`` resolves to our class.
+* The entry point loads our source class, and ``ekd.from_source`` builds it.
 * A smoke ``ekd.from_source("tensogram", path)`` succeeds for both MARS
   and non-MARS files and returns an object exposing ``to_xarray``.
 """
 
 from __future__ import annotations
 
+from importlib.metadata import entry_points
+
 import earthkit.data as ekd
 import entrypoints
 import pytest
+
+from tensogram_earthkit import TensogramData, TensogramSource
 
 # ---------------------------------------------------------------------------
 # Entry-point discovery
@@ -35,24 +39,20 @@ class TestEntryPoint:
         names = {e.name for e in entrypoints.get_group_all("earthkit.data.sources")}
         assert "tensogram" in names
 
-    def test_source_resolves_via_earthkit_machinery(self) -> None:
-        """``find_plugin`` resolves the entry point to our class.
+    def test_source_entry_point_loads_the_source_class(self) -> None:
+        """The entry point names the class itself, not its module.
 
-        ``get_source("tensogram")`` eagerly instantiates the plugin,
-        which would require a ``path`` argument.  Using ``find_plugin``
-        directly proves the plugin is wired without the side effect.
+        earthkit-data 1.4 calls whatever the entry point loads.  Earlier 1.x
+        releases accept a class as well.
         """
-        import os
+        (entry,) = entry_points(group="earthkit.data.sources", name="tensogram")
+        assert entry.load() is TensogramSource
 
-        import earthkit.data.sources as sources
-        from earthkit.data.core.plugins import find_plugin
-
-        resolved = find_plugin(
-            os.path.dirname(sources.__file__), "tensogram", sources.SourceLoader()
-        )
-        assert callable(resolved)
-        # Must live inside our package so we know we got OUR entry point.
-        assert resolved.__module__.startswith("tensogram_earthkit")
+    def test_from_source_builds_our_source(self, nonmars_tensogram_file) -> None:
+        """earthkit-data's own lookup reaches our source class."""
+        data = ekd.from_source("tensogram", str(nonmars_tensogram_file))
+        assert isinstance(data, TensogramData)
+        assert isinstance(data._reader.source, TensogramSource)
 
 
 # ---------------------------------------------------------------------------

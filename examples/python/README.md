@@ -67,7 +67,7 @@ tensogram
 ├── decode(buf, verify_hash=False) -> Message
 ├── decode_metadata(buf) -> Metadata
 ├── decode_object(buf, index, verify_hash=False) -> (Metadata, DataObjectDescriptor, ndarray)
-├── decode_range(buf, object_index, ranges, join=False, verify_hash=False) -> list[ndarray] | ndarray
+├── decode_range(buf, object_index, ranges, join=False) -> list[ndarray] | ndarray
 ├── decode_range_from_payload(descriptor, payload, ranges, join=False) -> list[ndarray] | ndarray
 ├── scan(buf) -> list[tuple[int, int]]
 ├── scan_with_options(buf, ScanOptions(...)) -> list[tuple[int, int]]
@@ -122,7 +122,8 @@ tensogram.DataObjectDescriptor
     .obj_type, .ndim, .shape, .strides, .dtype
     .byte_order, .encoding, .filter, .compression
     .params -> dict               # encoding parameters (e.g. reference_value, bits_per_value)
-    .hash   -> None               # deprecated in v3; use tensogram.object_inline_hashes(buf)
+    .hash   -> None               # deprecated; use verify_hash=True, validate()
+                                  # or tensogram.object_inline_hashes(buf)
 
 tensogram.Frame                   # yielded by tensogram.frames(msg)
     .frame_type      -> str       # "HeaderMetadata" | "HeaderIndex" | "HeaderHash"

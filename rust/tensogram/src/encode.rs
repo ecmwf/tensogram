@@ -1057,6 +1057,34 @@ fn resolve_compression(
     }
 }
 
+/// Why the descriptor's compression cannot take the object it describes, or
+/// `None` when it can.
+///
+/// ZFP and SZ3 read their input as float64 numbers.  Any other dtype, and any
+/// encoding or filter that runs before them, would be stored as wrong values.
+/// Encoding, decoding (both through [`build_pipeline_config_with_backend`])
+/// and validation share this rule.
+pub(crate) fn unsupported_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<String> {
+    let codec = desc.compression.as_str();
+    if !matches!(codec, "zfp" | "sz3") {
+        return None;
+    }
+    let given = if dtype != Dtype::Float64 {
+        format!("dtype {dtype}")
+    } else if desc.encoding != "none" {
+        format!("encoding \"{}\"", desc.encoding)
+    } else if desc.filter != "none" {
+        format!("filter \"{}\"", desc.filter)
+    } else {
+        return None;
+    };
+    Some(format!(
+        "compression \"{codec}\" supports only float64 values, with encoding \"none\" and \
+         filter \"none\", got {given}: data stored this way cannot be read back correctly; \
+         use zstd, lz4, blosc2, or szip after the shuffle filter instead"
+    ))
+}
+
 /// Build a pipeline config with an explicit compression backend override
 /// and an intra-codec thread budget.
 ///
@@ -1069,6 +1097,11 @@ pub(crate) fn build_pipeline_config_with_backend(
     compression_backend: pipeline::CompressionBackend,
     intra_codec_threads: u32,
 ) -> Result<PipelineConfig> {
+    // Checked before the stages are resolved, so that a refused combination
+    // is reported as such rather than as a missing parameter.
+    if let Some(reason) = unsupported_codec_input(desc, dtype) {
+        return Err(TensogramError::Encoding(reason));
+    }
     let encoding = resolve_encoding(desc, dtype)?;
     let filter = resolve_filter(desc)?;
     let compression = resolve_compression(desc, dtype, &encoding, &filter)?;

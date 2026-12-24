@@ -133,9 +133,143 @@ Header-side aggregate-hash placements (`HEADER`, `BOTH`) are buffered-mode
 only: every streaming constructor rejects them, because a streaming writer
 emits its header before any data object exists.
 
+### Added — more options in Python and TypeScript
+
+- **Python**: every function that takes `threads` also takes
+  `parallel_threshold_bytes`. The guide describes what a cancelled await on
+  `AsyncStreamingEncoder` or `AsyncTensogramFile` leaves behind.
+- **TypeScript**: `StreamingEncoder` takes `aggregateHash` (`'auto'`,
+  `'footer'` or `'none'`). `TensogramFile.open`, `create` and `fromBytes` take
+  the scan options `bidirectional` and `maxMessageSize`. The WASM build has
+  one thread, so it has no threading options.
+
+### Fixed — metadata-only reads of streamed messages
+
+`decode_metadata()` returned the header metadata of a streamed message, which
+lists no objects. It now returns the same metadata as a full decode: the footer
+metadata frame, with the entries from preceder frames. This also fixes the
+Python, C, C++, WASM and `TensogramFile` readers, and the CLI `ls`, `get`,
+`dump`, `copy` and `set` commands.
+
+Metadata-only reads, local and remote, now give `base` one entry per object, and
+reject surplus entries, as a full decode does. Malformed input that could panic
+or never return now gives an error: a remote frame shorter than its header and
+footer, a remote footer offset outside its message (in async batch reads), and
+a zero-length frame when `verify_hash` is set. A frame that runs past the end of
+its message is no longer accepted by metadata-only reads or
+`data_object_inline_hashes`. Full reads (`decode`, `decode_object`,
+`decode_range`, `decode_descriptors` and `objects`) reject such a frame too.
+
+### Fixed — ZFP and SZ3 data corruption
+
+- **ZFP and SZ3 now accept `float64` only, with `encoding: "none"` and
+  `filter: "none"`.** Other dtypes, `simple_packing` and `shuffle` could be
+  stored as wrong values without any error. Encoding them, including with
+  `encode_pre_encoded` and the streaming encoders, is now an error. So is
+  decoding a message that declares them, and `validate` reports
+  `unsupported_codec_input`. For `float32` use zstd, lz4, blosc2, or szip after
+  shuffle. Some data written this way may still be readable with an earlier
+  release: read it there, check the values, and encode it again.
+- ZFP and SZ3 now read their input in the descriptor's `byte_order`. Before,
+  they read it in the machine's own order, so big-endian input on a
+  little-endian machine was silently stored as wrong values. Encode such data
+  again from its source. A caller that declared a non-native `byte_order` but
+  passed native-order bytes must now declare the true order.
+- `doctor` tested ZFP and SZ3 on `float32` and checked only the output length,
+  so it reported them healthy. It now uses `float64` and compares values.
+- The `tensogram-encodings` pipeline refuses this too: ZFP and SZ3 take 8-byte
+  elements with no encoding and no filter. The pipeline does not know the dtype
+  and reads them as `float64`, so do not pass it `int64` or `uint64` data. For
+  these two codecs it also refuses input whose length does not match
+  `num_values`.
+
+### Fixed — empty arrays
+
+Writing an array with no elements panicked with `sz3` and failed with `blosc2`.
+Both now write and read it. Decoding an SZ3 stream that does not hold as many
+values as its descriptor says is now an error.
+
+### Fixed — validation of damaged frames
+
+- `validate` reports an error for a non-data frame shorter than 28 bytes, as
+  `decode` does. It accepted frames of 20 to 27 bytes.
+- `validate` no longer reads a frame's hash slot as part of its CBOR. Truncated
+  CBOR could pass, because the slot's bytes completed it.
+
+### Fixed — large integers in metadata
+
+- **Python** no longer rounds large integers in metadata or descriptor
+  parameters to floats. Integers from -2⁶³ to 2⁶⁴ − 1, NumPy integers included,
+  are written exactly, and Python now reads integers above 2⁶³ − 1 instead of
+  raising. Integers outside that range raise `ValueError`, which names the key
+  and the value.
+- **TypeScript**: an integer beyond ±(2⁵³ − 1) in metadata or a descriptor
+  parameter no longer makes the whole decode fail; it is returned as a `bigint`
+  with the exact value. Integers within that range are still `number`. Writing a
+  `bigint` outside -2⁶³ to 2⁶⁴ − 1 now throws a `MetadataError` that names the
+  key. The Tensoscope metadata panel and field search show and match such
+  values.
+- **TypeScript**: `ndim`, `shape` and `strides` are always `number`. A
+  descriptor with one beyond 2⁵³ − 1 (possible only in an empty tensor) throws a
+  `MetadataError` that names it; `decodeMetadata` still reads the message.
+
+### Fixed — damaged messages in the WASM and TypeScript readers
+
+- A header or footer frame shorter than 28 bytes is a framing error instead of a
+  crash.
+- Lazy remote reads reject index entries outside the message before any frame is
+  requested. `base` has one entry per object, and too many entries are an error.
+  Reading a descriptor that comes before a large payload no longer downloads the
+  entire payload when the descriptor is invalid; a longer range is requested only
+  when the descriptor was cut off.
+
+### Fixed — earthkit-data 1.4
+
+`tensogram-earthkit` works with `earthkit-data` 1.4. `from_source("tensogram", …)`
+no longer raises `TypeError`, and `encoder="tensogram"` is found again. With 1.4,
+a script that has not read a tensogram source must first
+`import tensogram_earthkit`.
+
 ### Fixed — documentation
 
+The guides now name the Python exceptions for failed hash checks
+(`HashMismatchError` and `MissingHashError`, not `RuntimeError`), say that a
+message without hashes is an error with `verify_hash=True`, and no longer show
+`allow_nan` / `allow_inf` for the Python converters, which do not have them. The
+hash examples (Python, C++, Rust) show both errors, and the Python one runs to
+its end again.
+
 The format pages and the encoding and decoding guides now match the code (postamble size, `EncodeOptions`, `DecodeOptions`, error behaviour and other details).
+
+### Fixed — TypeScript and WASM bindings
+
+- `messageObject` and `messageObjectBatch` on a file opened with `fromUrl`
+  over HTTP Range ignored `verifyHash`, so corrupted data was returned without
+  an error. They now apply `verifyHash` and `nativeByteOrder` like every other
+  kind of file.
+- `TensogramFile.open` and `create` refuse a URL that is not `file:` with
+  `InvalidArgumentError` (`open` gave an `IoError`).
+- `scanWithOptions` takes only a non-negative safe integer as
+  `maxMessageSize`.
+- The `objects` iterator frees each WASM handle before it yields, so a loop
+  that stops early keeps none.
+
+### Fixed — C, C++ and Fortran bindings
+
+- **C**: enum values, lengths and pointers passed in are checked, and a bad one
+  is `TGM_ERROR_INVALID_ARG` instead of undefined behaviour. Enum arguments and
+  option fields are `int32_t`. `tgm_async_task_set_completion` refuses a null
+  callback. `tgm_last_error_object_index()`, which the header documented but
+  did not define, exists.
+- **C, C++, Fortran**: the streaming encoders use the requested compression
+  backend. A message decoded without masks gives an empty mask.
+- **C++**: an empty list of ranges is accepted by `decode_range`. Negative
+  `bits_per_value` and negative timeouts are refused. A completion callback
+  that throws no longer ends the process: the exception is written to `stderr`
+  and discarded. C buffers are released when a result cannot be converted.
+- **Fortran**: the lengths of the objects are checked against the data before
+  any address is taken, and a string with a NUL inside is refused instead of
+  being cut there.
 
 ### Removed — free-threaded Python 3.13
 

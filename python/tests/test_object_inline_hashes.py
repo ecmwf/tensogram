@@ -6,18 +6,14 @@
 # granted to it by virtue of its status as an intergovernmental organisation nor
 # does it submit to any jurisdiction.
 
-"""Tests for ``tensogram.object_inline_hashes()`` (BUG-PY fix).
+"""Tests for ``tensogram.object_inline_hashes()``.
 
-In v3 the per-object integrity digest moved from the CBOR descriptor to
-the data-object frame's inline footer slot (``plans/WIRE_FORMAT.md``
-§2.4).  ``DataObjectDescriptor.hash`` therefore always returns ``None``
-and its old docstring pointed at ``Message.object_inline_hashes()`` /
-``Message.object_hash(i)`` — methods that never existed (``Message`` is a
-bare namedtuple).  Reading inline hashes from Python was impossible.
-
-``tensogram.object_inline_hashes(buf)`` is the real, working accessor —
-it mirrors the Rust core ``data_object_inline_hashes`` walker and returns
-one entry per data object.
+In v3 the per-object integrity digest lives in the data-object frame's inline
+footer slot (``plans/WIRE_FORMAT.md`` §2.4), not in the CBOR descriptor, so
+``DataObjectDescriptor.hash`` always returns ``None``.
+``tensogram.object_inline_hashes(buf)`` reads the slots: it mirrors the Rust
+core ``data_object_inline_hashes`` walker and returns one entry per data
+object.
 """
 
 from __future__ import annotations

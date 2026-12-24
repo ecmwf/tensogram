@@ -66,10 +66,10 @@ std::vector<std::uint8_t> tensogram::encode_pre_encoded(
 
 ## Hash semantics
 
-The library **always recomputes** the hash of the pre-encoded bytes using
-the algorithm specified in `EncodeOptions.hash_algorithm` (default `xxh3`). Any hash
-the caller stored on the descriptor is silently overwritten. This guarantees
-the wire format invariant `descriptor.hash == hash_algo(bytes)` always holds.
+With `EncodeOptions.hashing` on (the default), the library computes the
+xxh3-64 hash of each frame body itself, including the pre-encoded bytes, and
+stores it in the frame's inline slot. The descriptor has no hash field, so the
+caller cannot supply a hash. With `hashing: false`, no hash is stored.
 
 ## Provenance semantics
 

@@ -245,6 +245,16 @@ pub fn rayon_version() -> BackendVersion {
 mod tests {
     use super::*;
 
+    // Used by the version tests of the optional backends.
+    #[cfg(any(
+        feature = "szip",
+        feature = "zstd",
+        feature = "lz4",
+        feature = "blosc2",
+        feature = "zfp",
+        feature = "sz3",
+        feature = "threads"
+    ))]
     fn has_digit(s: &str) -> bool {
         s.chars().any(|c| c.is_ascii_digit())
     }

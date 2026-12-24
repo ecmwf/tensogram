@@ -10,8 +10,8 @@
 Example 20 — Scan, validate, and layout a multi-message file
 ============================================================
 
-Demonstrates the Wave-D symmetry additions to the Python binding — the
-reader-side primitives that mirror the Rust core directly:
+Demonstrates the reader-side primitives of the Python binding that mirror
+the Rust core directly:
 
   1. ``tensogram.scan_file(path)`` — discover message boundaries with
      streaming I/O (never loads the whole file), plus the options-taking

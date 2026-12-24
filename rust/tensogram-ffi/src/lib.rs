@@ -6185,8 +6185,8 @@ mod tests {
     }
 
     // =====================================================================
-    // Wave B — C ABI widening: validate_buffer, compute_common,
-    // verify_canonical_cbor, scan family, decode_with_masks + masks.
+    // validate_buffer, compute_common, verify_canonical_cbor, the scan family,
+    // and decode_with_masks with its masks.
     // =====================================================================
 
     /// Read a `TgmBytes` produced by an FFI call into an owned `Vec<u8>`

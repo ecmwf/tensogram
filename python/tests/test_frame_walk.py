@@ -280,6 +280,32 @@ class TestFrames:
         assert error is not None
         assert "framing" in str(error).lower()
 
+    @pytest.mark.parametrize("message", [_buffered(2), _streamed(2)], ids=["buffered", "streamed"])
+    def test_a_message_cut_between_frames_or_in_its_postamble_is_reported(self, message):
+        frames = list(tensogram.frames(message))
+        for cut, whole in ((frames[-1].offset, frames[:-1]), (len(message) - 1, frames)):
+            seen, error = _walk_until_error(tensogram.frames(message[:cut]))
+            assert seen == [f.frame_type for f in whole]
+            assert error is not None
+
+    def test_bytes_between_frames_that_are_not_padding_are_an_error(self):
+        msg = bytearray(_buffered(2))
+        second = list(tensogram.frames(bytes(msg)))[1]
+        # Eight more zero bytes than the alignment calls for.
+        msg[second.offset : second.offset] = bytes(8)
+        msg[16:24] = len(msg).to_bytes(8, "big")
+        seen, error = _walk_until_error(tensogram.frames(bytes(msg)))
+        assert seen == ["HeaderMetadata"]
+        assert "broken frame chain" in str(error)
+
+    def test_a_frame_without_its_end_marker_is_an_error(self):
+        msg = bytearray(_buffered(1))
+        first = next(tensogram.frames(bytes(msg)))
+        msg[first.offset + first.length - 1] ^= 0xFF
+        seen, error = _walk_until_error(tensogram.frames(bytes(msg)))
+        assert seen == []
+        assert "ENDF" in str(error)
+
     def test_multi_message_buffer_is_sliced_with_scan(self):
         buf = _buffered(1) + _buffered(3)
         spans = tensogram.scan(buf)

@@ -3,12 +3,11 @@
 // This software is licensed under the terms of the Apache Licence Version 2.0
 // which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
 //
-// Tests for the lazy per-object iterators `objects` / `objectsMetadata`
-// (Wave D / O-TS-1).  Mirror the Rust core `iter::objects` /
-// `iter::objects_metadata` and the Python `objects` / `objects_metadata`
-// generators.  See `plans/INTERFACE_SYMMETRY.md` §5.4 / §8.
+// Tests for the lazy per-object iterators `objects` / `objectsMetadata`.
+// They mirror the Rust core `iter::objects` / `iter::objects_metadata` and the
+// Python `objects` / `objects_metadata` generators.
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   decode,
   encode,
@@ -17,6 +16,7 @@ import {
   objectsMetadata,
   type DataObjectDescriptor,
 } from '../src/index.js';
+import { getWbg } from '../src/init.js';
 import { defaultMeta, makeDescriptor } from './helpers.js';
 
 /** Encode a message with three objects of distinct shapes / dtypes. */
@@ -64,6 +64,33 @@ describe('objects (lazy per-object iterator)', () => {
     // No handle to close; data() is still readable after iteration ends.
     expect(Array.from(all[0].data() as Float32Array)).toEqual([1, 2, 3, 4]);
     expect(Array.from(all[2].data() as Float64Array)).toEqual([9, 10, 11]);
+  });
+
+  it('frees the WASM handle before it yields', async () => {
+    await init();
+    const msg = threeObjectMessage();
+    const wbg = getWbg();
+    const decodeObject = wbg.decode_object;
+    let freed = 0;
+    const spy = vi.spyOn(wbg, 'decode_object').mockImplementation((...args) => {
+      const handle = decodeObject(...args);
+      const free = handle.free.bind(handle);
+      handle.free = () => {
+        freed += 1;
+        free();
+      };
+      return handle;
+    });
+    try {
+      // A consumer that stops pulling must not keep a handle alive.
+      const iterator = objects(msg);
+      iterator.next();
+      expect(freed).toBe(1);
+      iterator.next();
+      expect(freed).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('matches eager decode().objects descriptors and byte lengths', async () => {

@@ -77,7 +77,9 @@ export function* objects(
   for (let i = 0; i < count; i++) {
     // `decode_object` is an O(1) seek to frame `i` via the binary
     // index, then a single-object decode.  We copy the payload out and
-    // free the handle immediately so the yielded object is standalone.
+    // free the handle before yielding, so that a consumer who stops
+    // pulling leaves nothing behind.
+    let object: DecodedObject;
     const handle = rethrowTyped(
       () =>
         wbg.decode_object(
@@ -96,10 +98,11 @@ export function* objects(
       // `object_data_u8` is a zero-copy view into WASM memory; copy it
       // onto the JS heap before we free the handle below.
       const bytes = new Uint8Array(view);
-      yield selfContainedObject(descriptor, bytes);
+      object = selfContainedObject(descriptor, bytes);
     } finally {
       handle.free();
     }
+    yield object;
   }
 }
 

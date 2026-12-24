@@ -40,7 +40,11 @@ pub fn decode_descriptors(buf: &[u8]) -> Result<JsValue, JsValue> {
     let (metadata, descriptors) = core::decode_descriptors(buf).map_err(js_err)?;
     let result = js_sys::Object::new();
     set_field(&result, "metadata", &metadata_to_js(&metadata)?)?;
-    set_field(&result, "descriptors", &to_js(&descriptors)?)?;
+    let descriptors_js = js_sys::Array::new();
+    for descriptor in &descriptors {
+        descriptors_js.push(&descriptor_to_js(descriptor)?);
+    }
+    set_field(&result, "descriptors", &descriptors_js)?;
     Ok(result.into())
 }
 
@@ -58,8 +62,8 @@ pub fn decode_descriptors(buf: &[u8]) -> Result<JsValue, JsValue> {
 ///   (default `true`).  When `false`, walks forward from offset 0 only.
 /// @param max_message_size - Upper bound (in bytes) on the `total_length`
 ///   a postamble may advertise; anything larger is treated as corruption
-///   and the backward walker yields to the forward walker.  Omit for the
-///   core default (4 GiB).
+///   and the backward walker yields to the forward walker.  A non-negative
+///   safe integer; omit for the core default (4 GiB).
 #[wasm_bindgen]
 pub fn scan_with_options(
     buf: &[u8],
@@ -68,10 +72,10 @@ pub fn scan_with_options(
 ) -> Result<JsValue, JsValue> {
     let defaults = core::ScanOptions::default();
     let max_message_size = match max_message_size {
-        Some(v) if v.is_finite() && v >= 0.0 => v as u64,
+        Some(v) if v.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER as f64).contains(&v) => v as u64,
         Some(v) => {
             return Err(JsValue::from(js_sys::Error::new(&format!(
-                "max_message_size must be a non-negative finite number, got {v}"
+                "max_message_size must be a non-negative safe integer, got {v}"
             ))));
         }
         None => defaults.max_message_size,
@@ -159,8 +163,12 @@ pub fn decode_range(
         core::decode_range(buf, object_index, &range_pairs, &options).map_err(js_err)?;
 
     let result = js_sys::Object::new();
-    js_sys::Reflect::set(&result, &"descriptor".into(), &to_js(&descriptor)?)
-        .map_err(|_| JsValue::from(js_sys::Error::new("failed to set descriptor")))?;
+    js_sys::Reflect::set(
+        &result,
+        &"descriptor".into(),
+        &descriptor_to_js(&descriptor)?,
+    )
+    .map_err(|_| JsValue::from(js_sys::Error::new("failed to set descriptor")))?;
     // `js_sys::Array::new_with_length` is defined in terms of `u32`; a
     // Rust-side Vec of 2^32 entries would already have failed the
     // earlier `to_vec()` from the input `BigUint64Array` (WASM linear

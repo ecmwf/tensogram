@@ -24,7 +24,7 @@ import {
 } from '../src/index.js';
 import { defaultMeta, initOnce, makeDescriptor } from './helpers.js';
 
-describe('Scope C.1 — TensogramFile#append', () => {
+describe('TensogramFile#append', () => {
   initOnce();
 
   let tmp: string;
@@ -268,15 +268,11 @@ describe('Scope C.1 — TensogramFile#append', () => {
 });
 
 /**
- * BUG-TS regression — `TensogramFile#append` previously forwarded ONLY
- * `options.hash` to `encode()`, silently dropping every other
- * `AppendOptions` field (`allowNan`, `allowInf`, `*MaskMethod`,
- * `smallMaskThresholdBytes`).  These tests prove the full option
- * surface now reaches `encode()`.
- *
- * See `plans/INTERFACE_SYMMETRY.md` §5.4 / §6 (BUG-TS).
+ * `TensogramFile#append` forwards every `AppendOptions` field to `encode()`:
+ * `hash`, `allowNan`, `allowInf`, `*MaskMethod` and
+ * `smallMaskThresholdBytes`.
  */
-describe('BUG-TS — TensogramFile#append forwards all AppendOptions (masks)', () => {
+describe('TensogramFile#append forwards all AppendOptions (masks)', () => {
   initOnce();
 
   let tmp: string;
@@ -357,11 +353,10 @@ describe('BUG-TS — TensogramFile#append forwards all AppendOptions (masks)', (
   });
 
   it('append forwards nanMaskMethod — an unsupported method (zstd) surfaces the encode error', async () => {
-    // This is the sharpest proof the option is forwarded: with the BUG
-    // (only `hash` forwarded) `nanMaskMethod` was dropped and the
-    // append silently succeeded with the default 'roaring' method.
-    // The fix forwards it, so the WASM feature-gate rejects zstd —
-    // meaning the option genuinely reached encode().
+    // This is the sharpest proof the option is forwarded: were
+    // `nanMaskMethod` dropped, the append would succeed with the default
+    // 'roaring' method.  The WASM feature gate rejects zstd, so the error
+    // shows that the option reached encode().
     const path = join(tmp, 'nan-zstd.tgm');
     writeFileSync(path, new Uint8Array(0));
     const file = await TensogramFile.open(path);

@@ -24,9 +24,11 @@ Internally the package is organised in reader-shaped modules
 the code can be lifted into ``ecmwf/earthkit-data``'s ``readers/`` tree
 upstream later without re-structuring.
 
-The public names below are convenience re-exports; the earthkit-data
-integration goes through entry points and does not require importing
-anything from this module directly.
+The public names below are convenience re-exports.  The source is found
+through its entry point and needs no import.  The encoder needs the package to
+be loaded on earthkit-data 1.4 and later, which ignores encoder entry points:
+``import tensogram_earthkit`` (or any ``from_source("tensogram", ...)`` call)
+before using ``encoder="tensogram"``.
 """
 
 from __future__ import annotations

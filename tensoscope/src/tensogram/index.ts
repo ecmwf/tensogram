@@ -179,7 +179,9 @@ export class Tensoscope {
           msgIndex: msgIdx,
           objIndex: objIdx,
           name,
-          shape: [...(shape as unknown as Iterable<number>)],
+          // `shape` comes from `_reserved_.tensor` metadata, where a dimension
+          // beyond the safe range (possible in an empty tensor) is a bigint.
+          shape: [...(shape as unknown as Iterable<number | bigint>)].map(Number),
           dtype,
         };
 

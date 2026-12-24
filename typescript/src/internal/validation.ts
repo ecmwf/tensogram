@@ -7,7 +7,7 @@
 // does it submit to any jurisdiction.
 
 /**
- * Shared runtime-validation helpers for the write paths.
+ * Shared runtime-validation helpers.
  *
  * Every public TS entrypoint that builds or appends a wire-format
  * message (`encode`, `encodePreEncoded`, `StreamingEncoder`,
@@ -21,7 +21,61 @@
 
 import { SUPPORTED_DTYPES } from '../dtype.js';
 import { InvalidArgumentError } from '../errors.js';
-import type { DataObjectDescriptor, GlobalMetadata } from '../types.js';
+import type {
+  AggregateHashPolicy,
+  DataObjectDescriptor,
+  GlobalMetadata,
+  ScanOptions,
+} from '../types.js';
+
+/**
+ * Accepted {@link AggregateHashPolicy} names, for runtime validation of
+ * plain-JS callers who bypass the compile-time union.
+ *
+ * Declared as a `Record` keyed by the union so the compiler rejects
+ * this table the moment a policy is added to — or removed from — the
+ * type: the runtime mirror cannot drift from `AggregateHashPolicy`.
+ */
+const AGGREGATE_HASH_POLICIES: Record<AggregateHashPolicy, true> = {
+  auto: true,
+  none: true,
+  header: true,
+  footer: true,
+  both: true,
+};
+
+/**
+ * Reject an option value that is not in its accepted-name table.  An
+ * `undefined` value means "not supplied" and always passes — the
+ * encoder applies its own default.
+ */
+export function assertKnownName(
+  value: string | undefined,
+  accepted: Record<string, true>,
+  option: string,
+): void {
+  if (value === undefined) return;
+  if (!Object.hasOwn(accepted, value)) {
+    throw new InvalidArgumentError(
+      `unknown ${option} '${value}', expected one of: ${Object.keys(accepted).join(', ')}`,
+    );
+  }
+}
+
+/** Assert that `policy`, when supplied, is an {@link AggregateHashPolicy}. */
+export function assertValidAggregateHash(policy: string | undefined): void {
+  assertKnownName(policy, AGGREGATE_HASH_POLICIES, 'aggregateHash');
+}
+
+/** Assert that the byte count in `opts` is a non-negative safe integer. */
+export function assertValidScanOptions(opts: ScanOptions | undefined): void {
+  const size = opts?.maxMessageSize;
+  if (size !== undefined && !(Number.isSafeInteger(size) && size >= 0)) {
+    throw new InvalidArgumentError(
+      `maxMessageSize must be a non-negative safe integer, got ${String(size)}`,
+    );
+  }
+}
 
 /**
  * Assert that `meta` is shaped like a `GlobalMetadata` the encoder can

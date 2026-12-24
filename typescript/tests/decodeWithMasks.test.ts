@@ -3,8 +3,7 @@
 // This software is licensed under the terms of the Apache Licence Version 2.0
 // which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
 //
-// Tests for the advanced `decodeWithMasks` binding (Wave D / D-TS-MASKS).
-// See `plans/INTERFACE_SYMMETRY.md` §5.4 / §8 and
+// Tests for the advanced `decodeWithMasks` binding.  See
 // docs/src/guide/nan-inf-handling.md for the user contract.  Mirrors the
 // Python `test_decode_with_masks_*` suite in
 // python/tests/test_allow_nan_inf.py.

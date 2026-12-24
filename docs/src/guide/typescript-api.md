@@ -105,15 +105,23 @@ written against one binding reads the same against another. The same
 accepted asymmetry applies to the core's `threads` knob, which the
 single-threaded WASM build does not expose at all.
 
-Both options are also accepted by `TensogramFile#append`.
-`StreamingEncoder` and `encodePreEncoded` do not take them.
+Both options are also accepted by `TensogramFile#append`. A
+`StreamingEncoder` takes `aggregateHash` only, and only `'auto'` (a
+`FooterHash` frame), `'footer'` or `'none'`: its header is written before
+any object, so `'header'` and `'both'` throw `EncodingError`.
+`encodePreEncoded` takes neither.
+
+**One thread.** The WASM build runs on one thread, so there are no
+`threads` or `parallelThresholdBytes` options.
 
 ### `decode(buf, opts?)`
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `buf` | `Uint8Array` | Raw message bytes |
-| `opts.verifyHash` | `boolean` | Default `false`. If `true`, throws `HashMismatchError` on corruption. |
+| `opts.verifyHash` | `boolean` | Default `false`. If `true`, throws `HashMismatchError` when a stored hash differs from the data, and `MissingHashError` when an object has no hash. |
+| `opts.nativeByteOrder` | `boolean` | Default `true`: payloads are converted to the host's byte order. `false` leaves them in the order the descriptor declares. |
+| `opts.restoreNonFinite` | `boolean` | Default `true`: NaN / ±Inf recorded in a mask are written back. See [NaN / Inf handling](nan-inf-handling.md). |
 
 Returns: `{ metadata: GlobalMetadata, objects: DecodedObject[], close() }`.
 
@@ -130,6 +138,12 @@ O(1) seek to object `index`, decoding only that object.
 Returns `Array<{ offset: number; length: number }>` for each
 Tensogram message found in a (potentially multi-message) buffer.
 Garbage between messages is silently skipped.
+
+`scanWithOptions(buf, opts?)` takes two options. `bidirectional`
+(default `true`) also walks from the end of the buffer; `false` walks
+forward only. `maxMessageSize` (default 4 GiB) is the largest length the
+backward walker believes; it is a non-negative safe integer, anything
+else throws `InvalidArgumentError`.
 
 ### `frames(buf)`
 
@@ -153,9 +167,10 @@ for (const f of frames(msg)) {
 The array is materialised eagerly — a message holds only a handful of
 frames, and the underlying WASM call already builds the whole walk, so a
 lazy generator would promise a laziness this binding cannot deliver. The
-consequence is that a malformed frame chain **throws** `FramingError`
-rather than returning a short array; corruption is never silently
-rendered as "fewer frames". Each `payload` is a copy on the JS heap
+consequence is that a cut or malformed message **throws** `FramingError`
+rather than returning a short array: a message that ends early, bytes
+between frames that are not alignment padding, and a frame without its
+`ENDF` marker are all errors. Each `payload` is a copy on the JS heap
 (never a view into WASM linear memory), so it stays valid across later
 WASM calls and can be mutated freely.
 
@@ -183,6 +198,41 @@ produced by `StreamingEncoder` they are advisory — only
 `frame present ⇒ flag set` holds, and `totalLength` may stay `0` — see
 [Frame Introspection](frame-introspection.md) for the full contract and
 `examples/typescript/21_frame_walker.ts` for a runnable tour.
+
+### Large integers
+
+An integer in metadata or in a descriptor parameter (such as your own keys) is
+a `number` while it is within `±Number.MAX_SAFE_INTEGER` (2<sup>53</sup> − 1),
+and a `bigint` with the exact value beyond that. The same key can therefore
+have either type in different messages. `getMetaInt` returns
+`number | bigint | undefined`. It returns `undefined` when the key is
+missing (a `_reserved_` path counts as missing) or when the value is not an
+integer: a string, boolean, `null`, array, map, or a number with a
+fractional part, `NaN` or `±Infinity`.
+
+The descriptor fields `ndim`, `shape` and `strides` are always `number`. An
+empty tensor can have a dimension beyond 2<sup>53</sup> − 1; reading its
+descriptor (with `decode`, `decodeObject`, `decodeRange`, `decodeStream` or
+`TensogramFile`) throws a `MetadataError` that names the field and the value.
+`decodeMetadata` still reads the message, with the dimension as a `bigint` in
+`base[i]._reserved_.tensor.shape`.
+
+```ts
+const id = 2n ** 63n + 1n;
+const msg = encode({ run_id: id }, []);
+decodeMetadata(msg)._extra_?.run_id === id;   // true
+```
+
+- To write such an integer, pass a `bigint`. A `number` that large has
+  already been rounded by JavaScript and is written as a float.
+- Metadata integers go from -2<sup>63</sup> to 2<sup>64</sup> − 1. A `bigint`
+  outside this range throws a `MetadataError` that names the key, such as
+  `base[0].mars.id`.
+- `JSON.stringify` throws on a `bigint`. Pass it a replacer:
+
+  ```ts
+  JSON.stringify(meta, (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+  ```
 
 ### `DecodedObject` / `DecodedFrame`
 
@@ -245,9 +295,10 @@ operations.
 ## Error classes
 
 All errors thrown from this package are instances of the abstract
-`TensogramError` class. Eight concrete subclasses match the Rust
-`TensogramError` variants plus the TS-layer `InvalidArgumentError`
-and `StreamingLimitError`:
+`TensogramError` class. Nine concrete subclasses match the Rust
+`TensogramError` variants, and two more come from the TS layer:
+`InvalidArgumentError` and `StreamingLimitError`. `HashMismatchError`
+and `MissingHashError` share the abstract base `IntegrityError`:
 
 ```ts
 import {
@@ -259,18 +310,22 @@ import {
   ObjectError,
   IoError,
   RemoteError,
+  IntegrityError,
   HashMismatchError,
+  MissingHashError,
   InvalidArgumentError,
   StreamingLimitError,
 } from '@ecmwf.int/tensogram';
 
 try {
-  decode(corruptBuffer);
+  decode(corruptBuffer, { verifyHash: true });
 } catch (err) {
   if (err instanceof FramingError) {
     console.error('bad wire format:', err.message);
   } else if (err instanceof HashMismatchError) {
     console.error('integrity failure:', err.expected, err.actual);
+  } else if (err instanceof MissingHashError) {
+    console.error('no hash on object', err.objectIndex);
   } else {
     throw err;
   }
@@ -353,6 +408,13 @@ const file = await TensogramFile.fromUrl('https://example.com/input.tgm');
 const file = TensogramFile.fromBytes(uint8ArrayFromSomewhere);
 ```
 
+The `DecodeOptions` of [`decode`](#decodebuf-opts) work the same on
+every kind of file, including the lazy HTTP one, where a single object is
+checked and converted from its own frame. `messageObjectRange` takes only
+`join`: it returns host byte order and does not verify hashes, because it
+reads a slice of the payload. Iterating a file (`for await`) decodes with
+the default options.
+
 All three factories produce an identical object:
 
 ```ts
@@ -428,6 +490,12 @@ is dynamic so browser bundlers can tree-shake this code path.
 | Option | Type | Description |
 |---|---|---|
 | `signal` | `AbortSignal` | Cancels the initial read. |
+| `bidirectional` | `boolean` | How messages are located, as in [`scanWithOptions`](#scanbuf), on open and after every `append`. Default `true`. |
+| `maxMessageSize` | `number` | Likewise. Default 4 GiB. |
+
+`path` is a file system path or a `file:` URL; any other URL throws
+`InvalidArgumentError` (use `fromUrl` for HTTP). `TensogramFile.create`
+takes the same arguments.
 
 ### `TensogramFile.fromUrl(url, opts?)` (any fetch-capable runtime)
 
@@ -442,11 +510,12 @@ Downloads the file over HTTPS using the ambient `globalThis.fetch`.
 | `bidirectional` | `boolean` | Bidirectional remote-scan walker on open.  See [Bidirectional scan](#bidirectional-scan) below.  Default `true`. |
 | `debug` | `boolean` | Emit `console.debug` events on every walker state transition.  Default `false`. |
 
-### `TensogramFile.fromBytes(bytes)`
+### `TensogramFile.fromBytes(bytes, opts?)`
 
 Wraps an already-loaded `Uint8Array`. The buffer is defensively
 copied, so later mutation of the caller's buffer is invisible to
-the `TensogramFile`.
+the `TensogramFile`. `opts` takes `bidirectional` and `maxMessageSize`,
+as `scanWithOptions` does.
 
 ### Range-based lazy access
 
@@ -465,6 +534,10 @@ backend**:
   256 KB footer suffix for footer-indexed messages) and caches
   the decoded `GlobalMetadata` in a per-message `MessageLayout`
   entry.  Subsequent metadata reads are free.
+- As in a full decode, the metadata has one `base` entry per object;
+  a message with more entries than objects throws `MetadataError`.
+- The index comes from the server, so it is checked before a frame is
+  requested: a frame outside the message body throws `FramingError`.
 - `messageDescriptors(i)` uses the cached index frame and the
   descriptor-prefix optimisation (header + footer + CBOR region for
   large frames, full frame for small ones) so a 10-object message

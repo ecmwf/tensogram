@@ -3,10 +3,9 @@
 // This software is licensed under the terms of the Apache Licence Version 2.0
 // which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
 //
-// Tests for `scanWithOptions` + `dataObjectInlineHashes` (Wave D / O-TS-1).
+// Tests for `scanWithOptions` + `dataObjectInlineHashes`.
 // Mirror the Rust core `scan_with_options` / `data_object_inline_hashes`
-// and the Python `object_inline_hashes`.  See
-// `plans/INTERFACE_SYMMETRY.md` §5.4 / §8.
+// and the Python `object_inline_hashes`.
 
 import { describe, expect, it } from 'vitest';
 import {

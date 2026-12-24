@@ -129,7 +129,7 @@ impl DecodedMaskedMessage {
     /// Object descriptor (shape, dtype, encoding, masks sub-map, …) as
     /// a JS object.
     pub fn object_descriptor(&self, index: usize) -> Result<JsValue, JsValue> {
-        to_js(&self.object(index)?.descriptor)
+        descriptor_to_js(&self.object(index)?.descriptor)
     }
 
     /// Zero-copy `Uint8Array` view into the `0.0`-substituted payload.

@@ -24,33 +24,18 @@
 import { rethrowTyped, InvalidArgumentError } from './errors.js';
 import { getWbg } from './init.js';
 import {
+  assertKnownName,
+  assertValidAggregateHash,
   assertValidDescriptor,
   assertValidMetadata,
   toUint8View,
 } from './internal/validation.js';
 import type {
-  AggregateHashPolicy,
   CompressionBackend,
   EncodeInput,
   EncodeOptions,
   GlobalMetadata,
 } from './types.js';
-
-/**
- * Accepted {@link AggregateHashPolicy} names, for runtime validation of
- * plain-JS callers who bypass the compile-time union.
- *
- * Declared as a `Record` keyed by the union so the compiler rejects
- * this table the moment a policy is added to — or removed from — the
- * type: the runtime mirror cannot drift from `AggregateHashPolicy`.
- */
-const AGGREGATE_HASH_POLICIES: Record<AggregateHashPolicy, true> = {
-  auto: true,
-  none: true,
-  header: true,
-  footer: true,
-  both: true,
-};
 
 /** Accepted {@link CompressionBackend} names.  See above for the shape. */
 const COMPRESSION_BACKENDS: Record<CompressionBackend, true> = {
@@ -83,11 +68,7 @@ export function encode(
 ): Uint8Array {
   assertValidMetadata(metadata);
   assertValidObjects(objects);
-  assertKnownName(
-    options?.aggregateHash,
-    AGGREGATE_HASH_POLICIES,
-    'aggregateHash',
-  );
+  assertValidAggregateHash(options?.aggregateHash);
   // Validated but deliberately NOT forwarded: the WASM bundle carries
   // pure-Rust codecs only, so no value can change the bytes produced.
   // See `EncodeOptions.compressionBackend` for the platform-no-op
@@ -120,24 +101,6 @@ export function encode(
       options?.aggregateHash,
     ),
   );
-}
-
-/**
- * Reject an option value that is not in its accepted-name table.  An
- * `undefined` value means "not supplied" and always passes — the
- * encoder applies its own default.
- */
-function assertKnownName(
-  value: string | undefined,
-  accepted: Record<string, true>,
-  option: string,
-): void {
-  if (value === undefined) return;
-  if (!Object.hasOwn(accepted, value)) {
-    throw new InvalidArgumentError(
-      `unknown ${option} '${value}', expected one of: ${Object.keys(accepted).join(', ')}`,
-    );
-  }
 }
 
 function assertValidObjects(objects: readonly EncodeInput[]): void {

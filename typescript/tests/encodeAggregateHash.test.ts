@@ -13,7 +13,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  EncodingError,
   InvalidArgumentError,
+  StreamingEncoder,
   TensogramFile,
   decode,
   encode,
@@ -26,6 +28,7 @@ import type {
   CompressionBackend,
   EncodeOptions,
   FrameTypeName,
+  StreamingEncoderOptions,
 } from '../src/index.js';
 import { defaultMeta, makeDescriptor } from './helpers.js';
 
@@ -246,5 +249,54 @@ describe('EncodeOptions.compressionBackend', () => {
     expect(() => message({ compressionBackend: 'cuda' })).toThrow(
       /unknown compressionBackend 'cuda', expected one of: auto, ffi, pure/,
     );
+  });
+});
+
+describe('StreamingEncoderOptions.aggregateHash', () => {
+  function streamed(opts?: StreamingEncoderOptions): Uint8Array {
+    const enc = new StreamingEncoder(defaultMeta(), opts);
+    try {
+      enc.writeObject(makeDescriptor([4], 'float32'), new Float32Array([1, 2, 3, 4]));
+      return enc.finish();
+    } finally {
+      enc.close();
+    }
+  }
+
+  it.each([
+    [undefined, true],
+    ['auto', true],
+    ['footer', true],
+    ['none', false],
+  ] as const)('%s decides whether a FooterHash frame is written', async (policy, written) => {
+    await init();
+    const types = frameTypes(streamed({ aggregateHash: policy }));
+    expect(types.includes('FooterHash')).toBe(written);
+    expect(types).not.toContain('HeaderHash');
+  });
+
+  it.each(['header', 'both'] as const)(
+    '%s is refused before any byte is written',
+    async (policy) => {
+      await init();
+      const chunks: Uint8Array[] = [];
+      const create = (): StreamingEncoder =>
+        new StreamingEncoder(defaultMeta(), {
+          aggregateHash: policy,
+          onBytes: (chunk) => chunks.push(chunk.slice()),
+        });
+      expect(create).toThrow(EncodingError);
+      expect(create).toThrow(/header/i);
+      expect(chunks).toHaveLength(0);
+    },
+  );
+
+  it('rejects an unknown policy', async () => {
+    await init();
+    const create = (): Uint8Array =>
+      // @ts-expect-error deliberate invalid policy
+      streamed({ aggregateHash: 'sometimes' });
+    expect(create).toThrow(InvalidArgumentError);
+    expect(create).toThrow(/unknown aggregateHash/);
   });
 });

@@ -157,7 +157,9 @@ TensogramError
 ├── Compression — compressor error (szip, zstd, lz4, blosc2, zfp, sz3)
 ├── Object      — index out of range
 ├── Io          — filesystem errors (wraps std::io::Error)
-└── HashMismatch { expected, actual } — payload integrity failure
+├── HashMismatch { object_index, expected, actual } — stored hash differs from the data
+├── MissingHash { object_index } — verification requested, object has no hash
+└── Remote      — object-store (HTTP, S3, GCS, Azure) failure
 ```
 
 All public functions return `Result<T>` where the error is `TensogramError`. The `Io` variant wraps `std::io::Error` via the `From` impl, so `?` on any `std::io::Result` produces a `TensogramError::Io` automatically.

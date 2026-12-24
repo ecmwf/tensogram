@@ -762,9 +762,8 @@ class TestTensogramFile:
             assert meta["step"] == 6
 
     def test_append_with_hash(self, tmp_path):
-        """Append with hash, decode plainly, then verify integrity via
-        the validation layer (Wave 2.3 — ``decode`` no longer accepts
-        ``verify_hash`` because it is a pure deserialisation in v3)."""
+        """Append with hash, decode without verification (the default), then
+        verify the hashes with the validation layer."""
         path = str(tmp_path / "test.tgm")
 
         with tensogram.TensogramFile.create(path) as f:
@@ -949,16 +948,15 @@ class TestErrors:
             tensogram.encode(meta, [(desc, data)])
 
     def test_hash_mismatch_detected(self):
-        """v3: corruption detection lives in ``validate``, not ``decode``.
+        """``validate`` detects corruption that a default ``decode`` misses.
 
-        Frame-level integrity goes through
-        ``tensogram.validate(msg, level="checksum")``, which recomputes
-        each frame's body hash and compares it to the inline slot.
+        ``tensogram.validate(msg, level="checksum")`` recomputes each
+        frame's body hash and compares it to the inline slot.
         Corruption in the payload or header region surfaces as a
-        validation issue.  Decode itself is a pure deserialisation
-        and may still raise ``ValueError`` (FramingError) if the
-        corruption breaks frame boundaries; otherwise decode succeeds
-        cleanly and validation flags the mismatch.
+        validation issue.  Decode without ``verify_hash`` does not check
+        hashes: it may still raise ``ValueError`` (FramingError) if the
+        corruption breaks frame boundaries; otherwise it succeeds and
+        validation flags the mismatch.
         """
         data = np.arange(100, dtype=np.float32)
         msg = encode_simple(data, hash_algo="xxh3")
@@ -967,7 +965,7 @@ class TestErrors:
         mid = len(corrupted) // 2
         corrupted[mid] ^= 0xFF
 
-        # Decode no longer checks hashes — it may succeed or raise
+        # Decode without verify_hash — it may succeed or raise
         # FramingError depending on where the tamper lands.  Ignore
         # the return value; the real check is in validate.
         try:
@@ -1827,12 +1825,13 @@ class TestErrorCoverage:
             tensogram.decode_object(msg, index=-1)
 
     def test_hash_mismatch(self):
-        """v3: HashMismatch is surfaced via `validate_message`, not decode.
+        """`validate` reports a tampered payload as an integrity issue.
 
-        `decode(verify_hash=True)` is a v3 no-op; integrity is a
-        validate-level check.  A middle-of-payload tamper triggers
-        a `HashMismatch` or `DecodePipelineFailed` issue in the
-        validation report.
+        `decode(verify_hash=True)` raises `HashMismatchError` for a hash
+        that differs (see `test_decode_verify_hash.py`); this test covers
+        the validation report instead.  A middle-of-payload tamper gives
+        a `hash_mismatch`, `decode_pipeline_failed` or
+        `cbor_offset_invalid` issue.
         """
         msg = bytearray(encode_simple(np.ones(100, dtype=np.float32), hash_algo="xxh3"))
         msg[len(msg) // 2] ^= 0xFF

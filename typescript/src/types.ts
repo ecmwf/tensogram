@@ -65,9 +65,15 @@ export type Compression =
 /**
  * Recursive CBOR value type.
  *
- * Matches `ciborium::Value` serialised via `Serializer::json_compatible()`.
- * Safe-range `u64` values come across as `number`; values that exceed
- * `Number.MAX_SAFE_INTEGER` come across as `bigint`.
+ * Matches `ciborium::Value`, with maps as plain objects. A decoded integer
+ * within `±Number.MAX_SAFE_INTEGER` is a `number`; one beyond that range is
+ * a `bigint` with the exact value (CBOR reaches from -2^64 to 2^64 − 1).
+ * `JSON.stringify` throws on a `bigint`, so pass it a replacer when the
+ * value may hold one.
+ *
+ * On encode, a `bigint` from -2^63 to 2^64 − 1 is written as an integer and
+ * any other is a `MetadataError`. A `number` beyond the safe range has
+ * already been rounded by JavaScript and is written as a float.
  */
 export type CborValue =
   | string
@@ -97,7 +103,14 @@ export interface HashDescriptor {
 export interface DataObjectDescriptor {
   /** Object type, `"ntensor"` today. */
   type: string;
-  /** Number of dimensions. `0` for a scalar. */
+  /**
+   * Number of dimensions. `0` for a scalar.
+   *
+   * `ndim`, `shape` and `strides` are always `number`: reading a descriptor
+   * with one beyond `Number.MAX_SAFE_INTEGER` (possible only in an empty
+   * tensor) throws a `MetadataError`. The same shape in
+   * `_reserved_.tensor` metadata stays readable, as a `bigint`.
+   */
   ndim: number;
   /** Size of each dimension. `[]` for a scalar. */
   shape: readonly number[];
@@ -503,7 +516,8 @@ export interface ScanOptions {
    * advertise.  Anything larger is treated as corruption and the
    * backward walker yields to the forward walker.  Default `4 GiB`
    * (`4 * 1024 ** 3`).  Lower this for producers that guarantee
-   * smaller messages to tighten corruption detection.
+   * smaller messages to tighten corruption detection.  A non-negative
+   * safe integer.
    */
   maxMessageSize?: number;
 }
@@ -760,7 +774,7 @@ export interface FromUrlOptions {
 }
 
 /** Options for {@link TensogramFile.open}. */
-export interface OpenFileOptions {
+export interface OpenFileOptions extends ScanOptions {
   /**
    * AbortSignal to cancel the initial file read. Once the file is
    * loaded, further operations are synchronous.
@@ -956,6 +970,13 @@ export interface StreamingEncoderOptions {
   negInfMaskMethod?: MaskMethod;
   /** See {@link EncodeOptions.smallMaskThresholdBytes}.  Default `128`. */
   smallMaskThresholdBytes?: number;
+  /**
+   * Where to emit the aggregate hash frame.  A streaming message writes its
+   * header before any object, so only `"auto"` (a `FooterHash` frame, the
+   * default), `"footer"` and `"none"` are possible: `"header"` and `"both"`
+   * throw an `EncodingError` from the constructor.
+   */
+  aggregateHash?: AggregateHashPolicy;
   /**
    * Synchronous streaming sink.
    *

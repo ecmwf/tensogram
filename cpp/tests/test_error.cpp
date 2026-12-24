@@ -181,12 +181,11 @@ TEST(ErrorTest, InvalidFilePathThrowsIoError) {
 }
 
 // ---------------------------------------------------------------------------
-// v3: hash-mismatch detection moved from decode to validate.  The
-// decode path no longer verifies hashes (`verify_hash = true` is a
-// no-op kept for source compatibility).  Corruption is reported by
-// `tensogram::validate_bytes` at `checksum` level as a JSON issue
-// with code `HashMismatch` (or `DecodePipelineFailed` /
-// `CborOffsetInvalid` when the tamper also breaks frame structure).
+// Hash mismatch through validation.  Decode checks hashes only with
+// `verify_hash = true` (see test_decode_verify_hash.cpp).
+// `tensogram::validate` at `checksum` level reports corruption as a
+// JSON issue with code `hash_mismatch` (or `decode_pipeline_failed` /
+// `cbor_offset_invalid` when the tamper also breaks frame structure).
 // ---------------------------------------------------------------------------
 
 TEST(ErrorTest, ValidateDetectsHashMismatchOnTamperedPayload) {

@@ -46,9 +46,6 @@ base[0]:
     units: "K"
     long_name: "2 metre temperature"
     standard_name: "air_temperature"
-    _FillValue: -32768
-    add_offset: 273.15
-    scale_factor: 0.01
     cell_methods: "time: mean"
     _global:
       Conventions: "CF-1.10"
@@ -60,8 +57,10 @@ base[0]:
     cell_methods: "time: mean"
 ```
 
-The `netcdf` map is a verbatim dump of every variable attribute (the
-`_global` sub-map carries the file-level attributes). The `cf` map is a
+The `netcdf` map holds the variable attributes (the `_global` sub-map
+carries the file-level attributes). When a packed variable is unpacked, its
+packing attributes are removed: see
+[Packed data](../guide/convert-netcdf.md#packed-data). The `cf` map is a
 filtered slice containing only the allow-listed keys, in the order they
 appear on the variable.
 
@@ -83,7 +82,8 @@ not surfaced under `cf`:
 - **Compound coordinates / `compress`** — ragged-array support is out of scope.
 
 If you need these, read the raw NetCDF metadata from `base[i]["netcdf"]`
-instead — every original attribute is preserved there, byte-for-byte.
+instead — every original attribute is preserved there, except the packing
+attributes of unpacked variables.
 
 ## Why a curated allow-list?
 

@@ -93,8 +93,9 @@ interface WbgMessageHeader {
  *   and postamble are not frames and are not included.
  * @throws {InvalidArgumentError} if `buf` is not a `Uint8Array`.
  * @throws {FramingError} if `buf` does not start with a valid preamble,
- *   or if the frame chain is malformed (truncated frame header, a
- *   declared frame length that does not fit the message).
+ *   if the message is cut short, if bytes between frames are not alignment
+ *   padding, or if a frame is malformed (a truncated header, a declared
+ *   length that does not fit the message, no `ENDF` marker).
  */
 export function frames(buf: Uint8Array): Frame[] {
   assertUint8Array(buf, 'buf');

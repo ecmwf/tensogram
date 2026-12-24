@@ -104,7 +104,20 @@ def main() -> None:
         err_msg="blosc2 must round-trip losslessly regardless of threads",
     )
 
-    # ── 4. Environment variable fallback ──────────────────────────────────
+    # ── 4. Small payloads ─────────────────────────────────────────────────
+    # Below parallel_threshold_bytes (64 KiB by default) the budget is not
+    # used: starting threads costs more than it saves.  0 always uses it.
+    small = values[:1024]
+    small_desc = {**desc, "shape": [small.size]}
+    forced = tensogram.encode(
+        meta, [(small_desc, small)], threads=8, parallel_threshold_bytes=0
+    )
+    decoded = tensogram.decode(forced, threads=8, parallel_threshold_bytes=0)
+    np.testing.assert_array_equal(decoded.objects[0][1], small)
+    print()
+    print("parallel_threshold_bytes=0: threads used for a small payload too")
+
+    # ── 5. Environment variable fallback ──────────────────────────────────
     print()
     print("Tip: set TENSOGRAM_THREADS=N at the process level to enable")
     print("     parallel coding for every call that uses threads=0 (the")

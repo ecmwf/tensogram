@@ -205,6 +205,39 @@ describe('frames', () => {
     expect(() => frames(msg.subarray(0, last.offset + 8))).toThrow(FramingError);
   });
 
+  it('throws on a message cut between two frames or inside its postamble', async () => {
+    await init();
+    for (const msg of [bufferedMessage(2), streamedMessage()]) {
+      const last = frames(msg).at(-1) as Frame;
+      for (const cut of [last.offset, msg.byteLength - 1]) {
+        expect(() => frames(msg.subarray(0, cut))).toThrow(FramingError);
+        // A message of unknown length is reported as a broken chain when the
+        // cut leaves part of a postamble behind.
+        expect(() => frames(msg.subarray(0, cut))).toThrow(/truncated|broken frame chain/);
+      }
+    }
+  });
+
+  it('throws on bytes between frames that are not alignment padding', async () => {
+    await init();
+    const msg = bufferedMessage(2);
+    const second = frames(msg)[1];
+    // Eight more zero bytes than the alignment calls for.
+    const padded = new Uint8Array(msg.byteLength + 8);
+    padded.set(msg.subarray(0, second.offset), 0);
+    padded.set(msg.subarray(second.offset), second.offset + 8);
+    new DataView(padded.buffer).setBigUint64(16, BigInt(padded.byteLength));
+    expect(() => frames(padded)).toThrow(/broken frame chain/);
+  });
+
+  it('throws on a frame without its ENDF marker', async () => {
+    await init();
+    const msg = bufferedMessage(1);
+    const first = frames(msg)[0];
+    msg[first.offset + first.length - 1] ^= 0xff;
+    expect(() => frames(msg)).toThrow(/ENDF/);
+  });
+
   it('throws on non-Uint8Array input', async () => {
     await init();
     // @ts-expect-error deliberate wrong type
@@ -281,6 +314,14 @@ describe('messageHeader', () => {
     expect(implies(types.has('HeaderHash'), h.hasHeaderHashes)).toBe(true);
     expect(implies(types.has('FooterHash'), h.hasFooterHashes)).toBe(true);
     expect(implies(types.has('PrecederMetadata'), h.hasPrecederMetadata)).toBe(true);
+  });
+
+  it('refuses a total length beyond the safe integer range', async () => {
+    await init();
+    const msg = bufferedMessage(1);
+    new DataView(msg.buffer, msg.byteOffset).setBigUint64(16, 2n ** 60n);
+    expect(() => messageHeader(msg)).toThrow(InvalidArgumentError);
+    expect(() => messageHeader(msg)).toThrow(/totalLength/);
   });
 
   it('throws on a buffer that is not a message', async () => {

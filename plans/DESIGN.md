@@ -343,8 +343,8 @@ Each data object specifies an independent pipeline: **encode → filter → comp
 | `zstd` | Lossless | No (stream) | Excellent ratio/speed tradeoff |
 | `lz4` | Lossless | No (stream) | Fastest decompression |
 | `blosc2` | Lossless | Yes (SChunk random access) | Multi-codec meta-compressor |
-| `zfp` | Lossy | Yes (fixed-rate mode) | Purpose-built for floating-point |
-| `sz3` | Lossy | No (stream) | Error-bounded scientific compression |
+| `zfp` | Lossy | Yes (fixed-rate mode) | Purpose-built for floating-point; `float64` only |
+| `sz3` | Lossy | No (stream) | Error-bounded scientific compression; `float64` only |
 
 **Important limitation:** Shuffle and partial range decode do not compose. Byte rearrangement means RSI/chunk block boundaries don't correspond to contiguous sample ranges. Partial range decode works for: `simple_packing+szip`, `blosc2`, `zfp` (fixed-rate), and uncompressed data.
 
