@@ -26,10 +26,14 @@ import numpy as np
 import xarray as xr
 from xarray.core import indexing
 
-from tensogram_xarray.array import TensogramBackendArray, _supports_range_decode
+from tensogram_xarray.array import TensogramBackendArray, _same_values, _supports_range_decode
 from tensogram_xarray.coords import detect_coords
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
+    coord_axes,
+    coord_dims,
+    describe_objects,
+    dim_sizes,
     resolve_dims_for_axes,
     resolve_variable_name,
     strip_structural_keys,
@@ -96,9 +100,9 @@ class _DataVarPlan:
     var_name: str
     shape: tuple[int, ...]
     # One entry per axis: (dim_name, came_from_generic_fallback).  A generic
-    # fallback is the `dim_{axis}` name produced when no user kwarg, coord
-    # size-match, per-object ``base[i]["dim_names"]``, or
-    # ``_extra_["dim_names"]`` hint provides a name for that axis.
+    # fallback is the `dim_{axis}` name produced when no user kwarg,
+    # per-object ``base[i]["dim_names"]``, ``_extra_["dim_names"]`` hint or
+    # coord size-match provides a name for that axis.
     dims_with_provenance: list[tuple[str, bool]]
     backend_array: TensogramBackendArray
     var_attrs: dict[str, Any]
@@ -240,16 +244,9 @@ class TensogramDataStore:
         return tensogram.TensogramFile.open(self.file_path)
 
     def _read_metadata(self) -> tuple[Any, list]:
-        import tensogram
-
-        if self._is_remote:
-            result = self._file.file_decode_descriptors(self.msg_index)
-            return result["metadata"], result["descriptors"]
-
-        raw = self._file.read_message(self.msg_index)
-        meta = tensogram.decode_metadata(raw)
-        _, descriptors = tensogram.decode_descriptors(raw)
-        return meta, descriptors
+        # Metadata and descriptor frames only: the payloads stay on disk.
+        result = self._file.file_decode_descriptors(self.msg_index)
+        return result["metadata"], result["descriptors"]
 
     def _get_common_meta(self) -> dict[str, Any]:
         """Extract message-level metadata for Dataset attributes.
@@ -332,6 +329,10 @@ class TensogramDataStore:
         coord_indices, var_indices, coord_dim_names = detect_coords(obj_metas)
 
         coord_vars: dict[str, xr.Variable] = {}
+        shapes = [tuple(d.shape) for d in self._descriptors]
+        # Per name, the object shown and the others of that name left out.
+        coord_first: dict[str, int] = {}
+        coords_left_out: dict[str, list[int]] = {}
         for ci in coord_indices:
             desc = self._descriptors[ci]
             dim_name = coord_dim_names[ci]
@@ -354,18 +355,35 @@ class TensogramDataStore:
             self._backend_arrays.append(backend_array)
             lazy_data = indexing.LazilyIndexedArray(backend_array)
 
-            coord_vars[dim_name] = xr.Variable(
-                (dim_name,), lazy_data, strip_structural_keys(obj_metas[ci])
+            variable = xr.Variable(
+                coord_dims(dim_name, shape, obj_metas[ci], extra_dim_names_hint, shapes),
+                lazy_data,
+                strip_structural_keys(obj_metas[ci]),
             )
+            shown = coord_vars.get(dim_name)
+            if shown is None:
+                coord_vars[dim_name] = variable
+                coord_first[dim_name] = ci
+            elif not (shown.dims == variable.dims and _same_values(shown.values, variable.values)):
+                coords_left_out.setdefault(dim_name, []).append(ci)
 
-        coord_dim_sizes = {name: var.shape[0] for name, var in coord_vars.items()}
+        for name, left_out in coords_left_out.items():
+            self._warn_left_out("coordinate", name, coord_first[name], left_out)
+
+        coord_dim_sizes = dim_sizes(coord_vars)
 
         plans: list[_DataVarPlan] = []
+        var_first: dict[str, int] = {}
+        vars_left_out: dict[str, list[int]] = {}
         for vi in var_indices:
             desc = self._descriptors[vi]
             var_name = resolve_variable_name(vi, obj_metas[vi], self.variable_key)
             if drop_variables and var_name in drop_variables:
                 continue
+            if var_name in var_first:
+                vars_left_out.setdefault(var_name, []).append(vi)
+                continue
+            var_first[var_name] = vi
 
             np_dtype = _to_numpy_dtype(desc.dtype)
             shape = tuple(desc.shape)
@@ -376,6 +394,7 @@ class TensogramDataStore:
                 coord_dim_sizes=coord_dim_sizes,
                 per_object_meta=obj_metas[vi],
                 extra_dim_names_hint=extra_dim_names_hint,
+                coord_axes=coord_axes(coord_vars),
             )
 
             backend_array = TensogramBackendArray(
@@ -404,6 +423,9 @@ class TensogramDataStore:
                 )
             )
 
+        for name, left_out in vars_left_out.items():
+            self._warn_left_out("variable", name, var_first[name], left_out)
+
         resolved_dims = _disambiguate_fallback_dims(plans, coord_dim_sizes)
 
         data_vars: dict[str, xr.Variable] = {}
@@ -412,6 +434,22 @@ class TensogramDataStore:
             data_vars[plan.var_name] = xr.Variable(dims, lazy_data, plan.var_attrs)
 
         return xr.Dataset(data_vars, coords=coord_vars, attrs=dataset_attrs)
+
+    def _warn_left_out(self, kind: str, name: str, shown: int, left_out: list[int]) -> None:
+        """Warn that objects of one name cannot all be in the Dataset."""
+        remedy = "read them with tensogram.decode_object()"
+        if kind == "variable":
+            remedy += ", or tell them apart with variable_key="
+        logger.warning(
+            "%s %r: several objects have this name, using only the first "
+            "(object %d); left out: %s in %s; %s",
+            kind,
+            name,
+            shown,
+            describe_objects((self.msg_index, i) for i in left_out),
+            self.file_path,
+            remedy,
+        )
 
     def _extra_dim_names_hint(self) -> Any:
         """Return the raw ``_extra_["dim_names"]`` payload, or ``None``."""
