@@ -63,6 +63,7 @@ contains
       integer(c_int) :: e32, e64
       integer, parameter :: bits_of(4) = [1, 16, 24, 32], decimal_of(4) = [0, 0, 2, -1]
       integer :: k
+      real(c_float), allocatable :: part(:, :)
       wide = real(field, c_double)
       do k = 1, size(bits_of)
          call tensogram_simple_packing_compute_params(field, bits_of(k), ref32, bsf32, e32, &
@@ -75,7 +76,17 @@ contains
          call assert(bsf32 == bsf64, 'same binary scale factor')
       end do
 
-      ! Any rank, and the decimal scale factor is 0 when absent.
+      ! A section with gaps between its elements, without the first element.
+      part = field(2::2, :)
+      call tensogram_simple_packing_compute_params(field(2::2, :), BITS, ref32, bsf32, e32)
+      call assert(e32 == TGM_ERROR_OK, 'section OK')
+      call tensogram_simple_packing_compute_params(part, BITS, ref64, bsf64, e64)
+      call assert(e64 == TGM_ERROR_OK, 'copy of the section OK')
+      call assert(transfer(ref32, 0_c_int64_t) == transfer(ref64, 0_c_int64_t) .and. &
+                  bsf32 == bsf64, 'a section has the parameters of its copy')
+      call assert(real(ref32, c_float) == minval(part), 'reference value of the section')
+
+      ! Another rank, and the decimal scale factor is 0 when absent.
       call tensogram_simple_packing_compute_params(reshape(field, [NI * NJ]), BITS, &
                                                    ref32, bsf32, e32)
       call assert(e32 == TGM_ERROR_OK, 'rank 1 OK')

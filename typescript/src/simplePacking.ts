@@ -83,8 +83,8 @@ export function simplePackingComputeParams(
     values instanceof Float32Array || values instanceof Float64Array
       ? values
       : Float64Array.from(values);
-  // Reject ±Infinity here — the Rust core only guards against NaN,
-  // and ±Inf would produce a nonsensical `binary_scale_factor`.
+  // The Rust core refuses NaN and ±Infinity too. Checking here makes it an
+  // argument error that names the value.
   for (let i = 0; i < samples.length; i++) {
     if (!Number.isFinite(samples[i])) {
       throw new InvalidArgumentError(

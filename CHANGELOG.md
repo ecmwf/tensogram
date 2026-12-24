@@ -23,7 +23,7 @@ with "simple_packing only supports float64 dtype".
 - **C**: `tgm_simple_packing_compute_params_f32`.
 - **C++**: `compute_simple_packing_params` for `float` samples.
 - **Fortran**: `tensogram_simple_packing_compute_params`, new, for `real32` and
-  `real64` arrays of any rank. New example
+  `real64` arrays of rank 0 to 7. New example
   `examples/fortran/simple_packing.f90`.
 - **tensogram-anemoi**: packed `float32` fields are stored as `float32`, or as
   `float64` when the installed `tensogram` cannot pack `float32` (0.24.0).

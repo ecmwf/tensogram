@@ -592,8 +592,8 @@ module tensogram
 #undef FAM
    end interface tensogram_encode
 
-   !> Compute the simple_packing parameters of a real32 or real64 array of any
-   !> rank, for `sp_reference_value` and `sp_binary_scale_factor`:
+   !> Compute the simple_packing parameters of a real32 or real64 array of rank
+   !> 0 to 7, for `sp_reference_value` and `sp_binary_scale_factor`:
    !>
    !>   call tensogram_simple_packing_compute_params(a, bits_per_value, &
    !>        reference_value, binary_scale_factor, err [, decimal_scale_factor])
