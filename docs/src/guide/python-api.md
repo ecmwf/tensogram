@@ -46,6 +46,12 @@ msg = tensogram.encode(
 )
 ```
 
+An array is stored in the order of its shape (C order) whatever its memory
+layout, so `a.T`, `np.asfortranarray(a)`, `a[:, ::2]` or `a[::-1]` need no
+`np.ascontiguousarray` first; only an array that is not C-contiguous is copied.
+It must be in native byte order. The same holds for `append` and the streaming
+encoders.
+
 ### Descriptor keys
 
 Every object in a message is described by a dict. The three required keys define what the tensor looks like; the optional keys control how it is stored on the wire.
@@ -186,6 +192,9 @@ If you already have compressed/packed payloads (e.g. from another system), use `
 ```python
 msg = tensogram.encode_pre_encoded(meta, [(desc, pre_compressed_bytes)])
 ```
+
+A payload is `bytes`, `bytearray` or a one-dimensional `uint8` array. Other
+NumPy arrays are refused.
 
 See [Pre-Encoded Data API](encode-pre-encoded.md) for details.
 

@@ -5,6 +5,51 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — Python stored some NumPy arrays with their values in the wrong places
+
+**Affected: every release, 0.1.0 to 0.24.0.** An array whose memory is
+in Fortran order and not also in C order was written as it lies in memory, under
+the shape of the array. That is what `a.T`, `np.asfortranarray(a)`, a swap or
+reversal of all the axes, and many results of Fortran libraries and
+`order="F"` reshapes give. `encode`, `TensogramFile.append`,
+`StreamingEncoder.write_object` and `AsyncStreamingEncoder.write_object` were
+affected, and so were the NaN and Inf masks written with them.
+
+**There is no error and the file does not show it:** hashes and `validate`
+pass. Check files against their source. The `tensogram-earthkit` encoder and
+`tensogram-anemoi` hand over C-ordered arrays.
+
+**Repair.** For data that is *known* to come from such an array, with the
+array's own shape in the descriptor, this gives the array back, in 2, 3 or more
+dimensions:
+
+```python
+fixed = x.ravel().reshape(x.shape, order="F")   # x: the decoded array
+```
+
+(With another shape in the descriptor, use the array's shape:
+`x.ravel().reshape(shape_of_the_array, order="F")`.) Do not apply it to data
+that was stored correctly: it scrambles it. Other permutations of the axes, such
+as `np.transpose(a, (1, 0, 2))` of a C-ordered 3-D array, are contiguous in
+neither order and raised an error, so they never reached a file. (Axes of length
+1 change which permutations are contiguous; the formula holds for all that were
+written.)
+
+Now every array is stored in the order of its shape. What else changes:
+
+- Strided, reversed, sliced and misaligned arrays are accepted. They raised
+  "The given array is not contiguous or is misaligned", also in
+  `compute_packing_params`.
+- An array that is not in native byte order raises a `ValueError` that says so.
+  Some were read element by element as byte values.
+- `encode_pre_encoded` and `write_object_pre_encoded` accept, of the NumPy
+  arrays, only one-dimensional `uint8` ones. Other 1-D integer arrays were taken
+  as one byte per element.
+- `tensogram-zarr`: writing an array with a `transpose` codec that reorders the
+  axes raises a `ValueError`. The store wrote the transposed values under the
+  untransposed shape. To repair such a file, with `order` the codec's order:
+  `x.ravel().reshape([x.shape[i] for i in order]).transpose(np.argsort(order))`.
+
 ### Fixed — Tensoscope could show an outdated or wrong field
 
 - A render that finished late could replace the field on screen: an earlier

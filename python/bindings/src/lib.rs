@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::path::Path;
 
-use numpy::PyArrayMethods;
+use numpy::{PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::create_exception;
 use pyo3::exceptions::{
     PyException, PyIOError, PyOverflowError, PyRuntimeError, PyUserWarning, PyValueError,
@@ -1333,6 +1333,8 @@ impl PyFileIter {
 /// Args:
 ///     global_meta_dict: ``{"base": [...], ...}`` with any extra keys.
 ///     descriptors_and_data: list of ``(descriptor_dict, numpy_array)`` pairs.
+///         An array is stored in the order of its shape (C order), whatever
+///         its memory layout; it must be in native byte order.
 ///     hash: ``"xxh3"`` (default) or ``None`` to skip integrity hashing.
 ///     aggregate_hash: where to place the aggregate hash frame —
 ///         ``"auto"`` (default; buffered → header), ``"none"``,
@@ -1421,9 +1423,10 @@ fn py_encode<'py>(
 /// Args:
 ///     global_meta_dict: ``{"base": [...], ...}`` with any extra keys.
 ///     descriptors_and_data: list of ``(descriptor_dict, bytes)`` pairs.  The
-///         second element of each pair **must** be a ``bytes``-like object —
-///         numpy arrays are rejected because pre-encoded payloads are
-///         already in their final wire form.
+///         second element of each pair **must** be a ``bytes``-like object:
+///         pre-encoded payloads are already in their final wire form.  A
+///         numpy array is taken only if it is one-dimensional ``uint8``, as
+///         the bytes it holds.
 ///     hash: ``"xxh3"`` (default) or ``None`` to skip integrity hashing.
 ///
 /// Returns:
@@ -2765,7 +2768,8 @@ fn py_doctor(py: Python<'_>) -> PyResult<PyObject> {
 /// Compute simple-packing parameters for a float64 array.
 ///
 /// Args:
-///     values: 1-d float64 numpy array (must not contain NaN).
+///     values: 1-d float64 numpy array in native byte order, of any memory
+///         layout (must not contain NaN).
 ///     bits_per_value: quantization depth (e.g. 16).
 ///     decimal_scale_factor: decimal scaling (usually 0).
 ///
@@ -2788,10 +2792,12 @@ fn py_doctor(py: Python<'_>) -> PyResult<PyObject> {
 #[pyfunction]
 fn compute_packing_params(
     py: Python<'_>,
-    values: numpy::PyReadonlyArray1<'_, f64>,
+    values: &Bound<'_, PyAny>,
     bits_per_value: u32,
     decimal_scale_factor: i32,
 ) -> PyResult<PyObject> {
+    let values = c_ordered(values)?;
+    let values: numpy::PyReadonlyArray1<'_, f64> = values.extract()?;
     let slice = values
         .as_slice()
         .map_err(|e| PyValueError::new_err(format!("{e}")))?;
@@ -2966,7 +2972,8 @@ impl PyStreamingEncoder {
     ///         pipeline fields (``encoding``, ``filter``, ``compression``,
     ///         ``params``, etc.).
     ///     data: numpy array or ``bytes``-like object carrying the raw
-    ///         native-endian payload to encode.
+    ///         native-endian payload to encode.  An array is stored in the
+    ///         order of its shape (C order), whatever its memory layout.
     fn write_object(
         &mut self,
         descriptor: &Bound<'_, PyDict>,
@@ -3003,7 +3010,7 @@ impl PyStreamingEncoder {
                 .write_object_pre_encoded(&desc, py_bytes.as_bytes())
                 .map_err(to_py_err)
         } else {
-            let bytes = data.extract::<Vec<u8>>()?;
+            let bytes = extract_pre_encoded_item(data, "write_object_pre_encoded")?;
             inner
                 .write_object_pre_encoded(&desc, &bytes)
                 .map_err(to_py_err)
@@ -4011,19 +4018,7 @@ impl PyAsyncStreamingEncoder {
         data: &Bound<'_, pyo3::PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let desc = dict_to_data_object_descriptor(descriptor)?;
-        // Pre-encoded payloads are already in final wire form — accept only
-        // bytes-like input (rejecting numpy arrays), matching the sync path.
-        let bytes = data.extract::<Vec<u8>>().map_err(|_| {
-            let type_name = data
-                .get_type()
-                .name()
-                .map(|n| n.to_string())
-                .unwrap_or_else(|_| "<unknown>".to_string());
-            PyValueError::new_err(format!(
-                "write_object_pre_encoded requires bytes data (got {type_name}) — \
-                 the payload must already be in its final wire form",
-            ))
-        })?;
+        let bytes = extract_pre_encoded_item(data, "write_object_pre_encoded")?;
         let inner = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = inner.lock().await;
@@ -5060,12 +5055,38 @@ fn extract_descriptor_data_pairs(
     Ok(result)
 }
 
+/// The NumPy array `item` with its elements in C order and aligned: itself when
+/// it already is, else a copy.  Anything else is returned as it is.
+///
+/// Every reader of an array's memory goes through this.  `as_slice()` also
+/// accepts a Fortran-contiguous array, whose memory is not in the order of its
+/// shape.
+fn c_ordered<'py>(item: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let Ok(array) = item.cast::<PyUntypedArray>() else {
+        return Ok(item.clone());
+    };
+    let dtype = array.dtype();
+    if dtype.is_native_byteorder() == Some(false) {
+        return Err(PyValueError::new_err(format!(
+            "numpy array of dtype '{}' is not in native byte order; convert it with \
+             array.astype(array.dtype.newbyteorder('='))",
+            dtype.getattr("str")?
+        )));
+    }
+    let py = item.py();
+    py.import("numpy")?
+        .call_method1("require", (item, py.None(), ("C", "A")))
+}
+
 /// Extract raw native-endian bytes from a numpy array (any supported dtype)
-/// or a Python `bytes` object.
+/// or a Python `bytes` object.  The elements of an array are taken in the
+/// order of its shape (C order), whatever its memory layout.
 ///
 /// Tries each numpy scalar type in turn. Uses `to_ne_bytes()` to produce
 /// the byte representation the Rust encoder expects.
 fn extract_single_data_item(item: &Bound<'_, pyo3::PyAny>) -> PyResult<Vec<u8>> {
+    let item = &c_ordered(item)?;
+
     // Macro: try to extract a numpy array of type $T, convert via to_ne_bytes.
     macro_rules! try_numpy {
         ($T:ty) => {
@@ -5105,9 +5126,8 @@ fn extract_single_data_item(item: &Bound<'_, pyo3::PyAny>) -> PyResult<Vec<u8>> 
 
 /// Extract a list of (descriptor, raw_bytes) pairs for `encode_pre_encoded`.
 ///
-/// Unlike [`extract_descriptor_data_pairs`] this function **only** accepts
-/// `bytes`-like objects as the data element — numpy arrays are rejected because
-/// pre-encoded payloads are already in their final wire form.
+/// Unlike [`extract_descriptor_data_pairs`] the data element is the payload in
+/// its final wire form: bytes, see [`extract_pre_encoded_item`].
 fn extract_pre_encoded_pairs(
     pairs_list: &Bound<'_, PyList>,
 ) -> PyResult<Vec<(DataObjectDescriptor, Vec<u8>)>> {
@@ -5125,22 +5145,41 @@ fn extract_pre_encoded_pairs(
             PyValueError::new_err("first element of each pair must be a descriptor dict")
         })?;
         let desc = dict_to_data_object_descriptor(&desc_dict)?;
-        let data_item = tuple.get_item(1)?;
-        // Only accept bytes-like objects, not numpy arrays.
-        let data = data_item.extract::<Vec<u8>>().map_err(|_| {
-            let type_name = data_item
-                .get_type()
-                .name()
-                .map(|n| n.to_string())
-                .unwrap_or_else(|_| "<unknown>".to_string());
-            PyValueError::new_err(format!(
-                "encode_pre_encoded requires bytes data (got {type_name}) — \
-                 the payload must already be in its final wire form",
-            ))
-        })?;
+        let data = extract_pre_encoded_item(&tuple.get_item(1)?, "encode_pre_encoded")?;
         result.push((desc, data));
     }
     Ok(result)
+}
+
+/// The bytes of a pre-encoded payload.  A numpy array is taken only as a
+/// buffer of bytes, that is one-dimensional `uint8`: of any other dtype, each
+/// element would be read as one byte.
+fn extract_pre_encoded_item(item: &Bound<'_, PyAny>, caller: &str) -> PyResult<Vec<u8>> {
+    let error = |got: String| {
+        PyValueError::new_err(format!(
+            "{caller} requires bytes data (got {got}) — \
+             the payload must already be in its final wire form",
+        ))
+    };
+    if let Ok(array) = item.cast::<PyUntypedArray>() {
+        let dtype = array.dtype();
+        if array.ndim() != 1 || !dtype.is_equiv_to(&numpy::dtype::<u8>(item.py())) {
+            return Err(error(format!(
+                "a {}-dimensional {} array",
+                array.ndim(),
+                dtype.str()?
+            )));
+        }
+        return extract_single_data_item(item);
+    }
+    item.extract::<Vec<u8>>().map_err(|_| {
+        let type_name = item
+            .get_type()
+            .name()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|_| "<unknown>".to_string());
+        error(type_name)
+    })
 }
 
 /// Convert decoded data objects to a Python list of (descriptor, ndarray) tuples.

@@ -178,6 +178,28 @@ Bitmask data is internally packed into `uint8` bytes. Any encoding or compressio
 
 Strides are validated for length: `strides.len()` must match `shape.len()`. Non-contiguous strides (e.g. `shape: [4, 4], strides: [8, 1]`) are accepted — they indicate a view into a larger array and are semantically valid.
 
+## NumPy Arrays in the Python API
+
+- **Memory layout.** `encode`, `append` and the streaming encoders take the
+  values in the order of the array's shape (C order). Fortran-ordered,
+  transposed, strided, reversed, misaligned and read-only arrays give the same
+  message as `np.ascontiguousarray` of them; only an array that is not already
+  C-contiguous and aligned is copied. `compute_packing_params` reads its 1-D
+  array the same way. Releases up to 0.24.0 stored Fortran-ordered arrays in the
+  wrong order, without an error (see the CHANGELOG).
+- **Descriptor `strides`** describe the stored tensor, not the memory of the
+  array you pass, and the data is never read through them. Leave them out: they
+  default to row-major.
+- **Byte order.** An array that is not in native byte order raises
+  `ValueError`. Convert it with `a.astype(a.dtype.newbyteorder("="))`.
+- **`byte_order` in the descriptor** says how the bytes you pass are read, and
+  nothing is swapped. The values of an array are taken in the machine's byte
+  order, so leave `byte_order` out when you pass an array: with the other order
+  declared, the values decode wrong, without an error. It is for `bytes` and
+  `bytearray` that already are in that order.
+- **Pre-encoded payloads** are bytes: of the NumPy arrays, only a
+  one-dimensional `uint8` array is accepted.
+
 ## Version Constraints
 
 - `version: 0`, `version: 1`, and `version: 2` are no longer supported — decoders hard-fail on any preamble whose version is not `3`.

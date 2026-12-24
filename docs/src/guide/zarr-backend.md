@@ -231,7 +231,7 @@ If `message_index` exceeds the number of messages in the file, an `IndexError` i
 
 ### Byte order handling
 
-The read path normalises all chunk data to little-endian (matching the Zarr `bytes` codec default). The write path respects `byte_order` from the Zarr codecs metadata — if a big-endian bytes codec is specified, the data is byte-swapped before encoding to TGM.
+The read path normalises all chunk data to little-endian (matching the Zarr `bytes` codec default). The write path respects `byte_order` from the Zarr codecs metadata — if a big-endian bytes codec is specified, the data is byte-swapped before encoding to TGM. The write path does not run other codecs: an array with a `transpose` codec that changes the order of the axes is refused with a `ValueError`. The memory order of the Zarr array (`order="F"`) does not matter, because Zarr writes chunk bytes in C order.
 
 ### JSON serialization (RFC 8259)
 

@@ -246,6 +246,10 @@ def parse_array_zarr_json(zarr_meta: dict[str, Any]) -> dict[str, Any]:
 
     Returns a dict with keys: ``shape``, ``dtype``, ``byte_order``,
     ``encoding``, ``filter``, ``compression``, ``attrs``.
+
+    Raises ``ValueError`` for a ``transpose`` codec that changes the order of
+    the axes: the store keeps chunk bytes as they are, so the values would be
+    written in another order than that of ``shape``.
     """
     shape = zarr_meta["shape"]
     zarr_dtype = zarr_meta["data_type"]
@@ -256,6 +260,13 @@ def parse_array_zarr_json(zarr_meta: dict[str, Any]) -> dict[str, Any]:
     for codec in zarr_meta.get("codecs", []):
         if codec.get("name") == "bytes":
             byte_order = codec.get("configuration", {}).get("endian", "little")
+        if codec.get("name") == "transpose":
+            order = list(codec.get("configuration", {}).get("order", []))
+            if order != list(range(len(shape))):
+                raise ValueError(
+                    "TensogramStore cannot write an array with a transpose codec "
+                    f"(order {order}): remove it from the array's filters"
+                )
 
     # Work on a copy to avoid mutating the caller's dict
     attrs = dict(zarr_meta.get("attributes", {}))
