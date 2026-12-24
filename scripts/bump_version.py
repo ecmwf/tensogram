@@ -31,6 +31,10 @@ policy and not a copy of the version.
 Lock files are edited as text: no network, no build, and the entries of other
 packages are not touched.
 
+In a TOML manifest a version counts only in the section that holds ours: the
+package's own version, and dependencies on the crates of this tree. Needs
+Python 3.11 or newer (``tomllib``).
+
 The set of edited locations mirrors the "SINGLE SOURCE OF TRUTH FOR VERSION"
 section of ``AGENTS.md``. Generated/git-ignored manifests (e.g.
 ``typescript/wasm/package.json``, produced by wasm-pack) are deliberately
@@ -45,8 +49,11 @@ import re
 import shutil
 import subprocess
 import sys
-from functools import partial
+import tempfile
+import tomllib
+from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -56,66 +63,124 @@ SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 # [workspace.package] block, so a single edit there covers all of them.
 # The lists below name the files that carry an *independent* version string.
 #
-# Each entry is (path, [(label, regex with a group named "version")]). Only the
-# "version" group is rewritten, so an unrelated version string (e.g. a
-# dependency on a third-party package) is never touched.
-Spec = tuple[str, str]
+# Each entry is (path, [Spec]). A spec finds matches with a group named
+# "version". Only that group is rewritten, so an unrelated version string (e.g.
+# a dependency on a third-party package) is never touched.
+Finder = Callable[[str], list[re.Match[str]]]
+
+
+class Spec(NamedTuple):
+    label: str
+    find: Finder
+    required: bool = True  # whether a file without any match is a problem
+
 
 _VERSION = r"(?P<version>\d+\.\d+\.\d+)"
 
+# A quoted `X.Y.Z` or `=X.Y.Z` anywhere in a TOML file.
+_QUOTED_VERSION = re.compile(rf"""(["'])(?:=\s*)?{_VERSION}\1""")
+_MARK = "@bumped-here@"
+_DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
-def _cargo_workspace_version() -> list[Spec]:
-    # root [workspace.package] version = "X.Y.Z"
-    return [("[workspace.package] version", rf'(?m)^version\s*=\s*"{_VERSION}"')]
+
+def _matching(pattern: str) -> Finder:
+    return lambda text: list(re.finditer(pattern, text))
+
+
+def _path_of(node: object, mark: str) -> tuple | None:
+    """The keys that lead to the string holding ``mark`` in parsed TOML."""
+    if isinstance(node, str):
+        return () if mark in node else None
+    if isinstance(node, dict):
+        items = node.items()
+    elif isinstance(node, list):
+        items = enumerate(node)
+    else:
+        return None
+    for key, value in items:
+        rest = _path_of(value, mark)
+        if rest is not None:
+            return (key, *rest)
+    return None
+
+
+def _toml_versions(wanted: Callable[[tuple, dict], bool]) -> Finder:
+    """Find the quoted versions of a TOML text that stand where ``wanted`` says.
+
+    Each one is marked in turn and the text parsed, so that ``tomllib``, not a
+    pattern, says which section and key it belongs to.
+    """
+
+    def find(text: str) -> list[re.Match[str]]:
+        found = []
+        for match in _QUOTED_VERSION.finditer(text):
+            start, end = match.span("version")
+            data = tomllib.loads(text[:start] + _MARK + text[end:])
+            path = _path_of(data, _MARK)  # None: in a comment, for instance
+            if path is not None and wanted(path, data):
+                found.append(match)
+        return found
+
+    return find
+
+
+def _toml_version(*keys: str) -> list[Spec]:
+    """The version at exactly ``keys``, such as ``("package", "version")``."""
+    label = f"[{'.'.join(keys[:-1])}] version" if keys[:-1] else "version"
+    return [Spec(label, _toml_versions(lambda path, data: path == keys))]
+
+
+def _read_toml(rel: str) -> dict:
+    return tomllib.loads((REPO / rel).read_text(encoding="utf-8"))
 
 
 def crate_manifests() -> list[str]:
     """The manifest of every crate that the root ``Cargo.toml`` lists."""
-    text = re.sub(r"(?m)#.*", "", (REPO / "Cargo.toml").read_text(encoding="utf-8"))
-    lists = re.findall(r"(?ms)^(?:members|exclude)\s*=\s*\[(.*?)\]", text)
-    folders = re.findall(r'"([^"]+)"', "".join(lists))
+    workspace = _read_toml("Cargo.toml")["workspace"]
+    folders = workspace.get("members", []) + workspace.get("exclude", [])
     return [f"{folder}/Cargo.toml" for folder in folders]
 
 
-def own_crates() -> list[str]:
+def own_crates() -> set[str]:
     """The names of the crates in this tree, as their manifests give them."""
-    names = []
-    for rel in crate_manifests():
-        path = REPO / rel
-        if path.exists():
-            name = re.search(
-                r'(?m)^\[package\][^\n]*\n(?:(?!\[)[^\n]*\n)*?name\s*=\s*"([^"]+)"',
-                path.read_text(encoding="utf-8"),
-            )
-            if name:
-                names.append(name[1])
-    return names
+    manifests = [rel for rel in crate_manifests() if (REPO / rel).exists()]
+    return {_read_toml(rel)["package"]["name"] for rel in manifests}
 
 
-def _cargo_pinned_internal_deps() -> list[Spec]:
-    # Pinned internal workspace deps: version = "=X.Y.Z". A third-party crate
-    # may be pinned exactly too, so the dependency must have one of our names.
-    names = "|".join(map(re.escape, own_crates())) or "(?!)"
-    pattern = (
-        # name = { ..., version = "=X.Y.Z" }
-        rf"(?m)^(?:(?:{names})\s*=\s*\{{[^{{}}]*?"
-        # [dependencies.name], then its version line
-        rf"|\[[^\n]*dependencies\.(?:{names})\]\n(?:(?!\[)[^\n]*\n)*?)"
-        rf'\bversion\s*=\s*"={_VERSION}"'
-    )
-    return [("pin of an internal crate", pattern)]
+def _cargo_internal_deps(*, required: bool) -> list[Spec]:
+    # The requirement of a dependency on one of our crates, written as
+    # `name = "=X.Y.Z"`, `name = { version = "=X.Y.Z" }` or as its own table.
+    ours = own_crates()
 
+    def wanted(path: tuple, data: dict) -> bool:
+        if path[-1] == "version":
+            path = path[:-1]
+        *table, name = path
+        if not table or table[-1] not in _DEPENDENCY_TABLES:
+            return False
+        above = table[:-1]  # what the dependency table itself stands in
+        for_a_target = len(above) == 2 and above[0] == "target"
+        if above not in ([], ["workspace"]) and not for_a_target:
+            return False
+        entry = data
+        for key in path:
+            entry = entry[key]
+        # A renamed dependency says which crate it is in `package`.
+        if isinstance(entry, dict):
+            name = entry.get("package", name)
+        return name in ours
 
-def _toml_version() -> list[Spec]:
-    return [("package version", rf'(?m)^version\s*=\s*"{_VERSION}"')]
+    return [Spec("pin of an internal crate", _toml_versions(wanted), required)]
 
 
 def _json_version() -> list[Spec]:
-    return [("package version", rf'"version"\s*:\s*"{_VERSION}"')]
+    pattern = rf'"version"\s*:\s*"{_VERSION}"'
+    return [Spec("package version", _matching(pattern))]
 
 
 def _cmake_project_version() -> list[Spec]:
-    return [("project() version", rf"project\([^)]*VERSION\s+{_VERSION}")]
+    pattern = rf"project\([^)]*VERSION\s+{_VERSION}"
+    return [Spec("project() version", _matching(pattern))]
 
 
 def _npm_lock_versions(*names: str) -> list[Spec]:
@@ -124,9 +189,11 @@ def _npm_lock_versions(*names: str) -> list[Spec]:
     # the lock's own two self-referential blocks, and the block of a package
     # linked with `file:`.
     return [
-        (
+        Spec(
             f"lock entry of {name}",
-            rf'"name"\s*:\s*"{re.escape(name)}"\s*,\s*\n\s*"version"\s*:\s*"{_VERSION}"',
+            _matching(
+                rf'"name"\s*:\s*"{re.escape(name)}"\s*,\s*\n\s*"version"\s*:\s*"{_VERSION}"'
+            ),
         )
         for name in names
     ]
@@ -140,13 +207,11 @@ def _cargo_lock_versions() -> list[Spec]:
         r'(?m)^\[\[package\]\]\nname = "(?P<name>tensogram(?:-[a-z0-9-]+)?)"\n'
         r'version = "(?P<version>[^"\n]+)"\n(?!source = )'
     )
-    return [("lock entry", pattern)]
+    return [Spec("lock entry", _matching(pattern))]
 
 
-# Every Cargo.toml that pins an internal workspace crate does so with
-# `version = "=X.Y.Z"`. Those pins live in member *and* excluded crates, so
-# we rewrite the `=`-pin token in all of them. The root Cargo.toml also
-# carries the [workspace.package] version that the members inherit.
+# The crates that pin a sibling today: each of these must hold such a pin. The
+# others are looked at too, so that a new pin is bumped wherever it is added.
 _INTERNAL_CARGO_TOMLS = [
     "rust/tensogram/Cargo.toml",
     "rust/tensogram-cli/Cargo.toml",
@@ -157,26 +222,29 @@ _INTERNAL_CARGO_TOMLS = [
     "rust/tensogram-wasm/Cargo.toml",
 ]
 
+_PINS = _cargo_internal_deps(required=True)
+_PINS_IF_ANY = _cargo_internal_deps(required=False)
+
 # Manifests.
 TARGETS: list[tuple[str, list[Spec]]] = [
     # Root Cargo.toml carries BOTH the [workspace.package] version (covers all
     # inheriting members) AND the pinned internal dependency strings.
-    ("Cargo.toml", _cargo_workspace_version() + _cargo_pinned_internal_deps()),
+    ("Cargo.toml", _toml_version("workspace", "package", "version") + _PINS),
     # Cargo packages excluded from the default workspace (own version field).
-    ("python/bindings/Cargo.toml", _toml_version()),
-    ("rust/tensogram-grib/Cargo.toml", _toml_version()),
-    ("rust/tensogram-netcdf/Cargo.toml", _toml_version()),
-    ("rust/tensogram-wasm/Cargo.toml", _toml_version()),
-    # Internal `version = "=X.Y.Z"` pins in every crate that references a
-    # sibling crate (covers tensogram-cli/ffi/sz3/grib/netcdf/wasm/tensogram).
-    *((p, _cargo_pinned_internal_deps()) for p in _INTERNAL_CARGO_TOMLS),
+    ("python/bindings/Cargo.toml", _toml_version("package", "version")),
+    ("rust/tensogram-grib/Cargo.toml", _toml_version("package", "version")),
+    ("rust/tensogram-netcdf/Cargo.toml", _toml_version("package", "version")),
+    ("rust/tensogram-wasm/Cargo.toml", _toml_version("package", "version")),
+    # Internal `version = "=X.Y.Z"` pins of every crate on a sibling crate.
+    *((p, _PINS) for p in _INTERNAL_CARGO_TOMLS),
+    *((p, _PINS_IF_ANY) for p in crate_manifests() if p not in _INTERNAL_CARGO_TOMLS),
     # Python packages.
-    ("python/bindings/pyproject.toml", _toml_version()),
-    ("python/tensogram-xarray/pyproject.toml", _toml_version()),
-    ("python/tensogram-zarr/pyproject.toml", _toml_version()),
-    ("python/tensogram-anemoi/pyproject.toml", _toml_version()),
-    ("python/tensogram-earthkit/pyproject.toml", _toml_version()),
-    ("examples/jupyter/pyproject.toml", _toml_version()),
+    ("python/bindings/pyproject.toml", _toml_version("project", "version")),
+    ("python/tensogram-xarray/pyproject.toml", _toml_version("project", "version")),
+    ("python/tensogram-zarr/pyproject.toml", _toml_version("project", "version")),
+    ("python/tensogram-anemoi/pyproject.toml", _toml_version("project", "version")),
+    ("python/tensogram-earthkit/pyproject.toml", _toml_version("project", "version")),
+    ("examples/jupyter/pyproject.toml", _toml_version("project", "version")),
     # JS packages that are version-controlled (NOT the generated wasm output).
     ("typescript/package.json", _json_version()),
     ("examples/typescript/package.json", _json_version()),
@@ -184,7 +252,7 @@ TARGETS: list[tuple[str, list[Spec]]] = [
     # other subpackages.
     ("tensoscope/package.json", _json_version()),
     # Fortran binding.
-    ("fortran/fpm.toml", _toml_version()),
+    ("fortran/fpm.toml", _toml_version("version")),
     ("fortran/CMakeLists.txt", _cmake_project_version()),
 ]
 
@@ -235,9 +303,11 @@ def _line_of(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def _with_version(match: re.Match[str], new: str) -> str:
-    start, end = (i - match.start() for i in match.span("version"))
-    return match[0][:start] + new + match[0][end:]
+def _find(rel: str, spec: Spec, text: str) -> list[re.Match[str]]:
+    try:
+        return spec.find(text)
+    except tomllib.TOMLDecodeError as error:
+        raise OSError(f"{rel}: not valid TOML: {error}") from error
 
 
 def _text(rel: str, planned: dict[str, str]) -> str:
@@ -260,8 +330,11 @@ def apply_edits(new: str, planned: dict[str, str]) -> list[str]:
         if not (REPO / rel).exists():
             continue
         text = original = _text(rel, planned)
-        for _, pattern in specs:
-            text = re.sub(pattern, partial(_with_version, new=new), text)
+        for spec in specs:
+            # From the end, so that the offsets of earlier matches stay true.
+            for match in reversed(_find(rel, spec, text)):
+                start, end = match.span("version")
+                text = text[:start] + new + text[end:]
         if text != original:
             planned[rel] = text
             if rel not in changed:
@@ -271,27 +344,27 @@ def apply_edits(new: str, planned: dict[str, str]) -> list[str]:
 
 def check_versions(current: str, planned: dict[str, str] | None = None) -> list[str]:
     """Problems in the manifests and lock files, as ``file:line: message``."""
-    problems = [
-        f"{rel}: listed crate manifest is missing"
-        for rel in crate_manifests()
-        if not (REPO / rel).exists()
-    ]
+    problems: list[str] = []
     for rel, specs in TARGETS + LOCK_TARGETS:
         if not (REPO / rel).exists():
             problems.append(f"{rel}: listed file is missing")
             continue
-        text = _text(rel, planned or {})
-        for label, pattern in specs:
-            matches = list(re.finditer(pattern, text))
-            if not matches:
-                problems.append(f"{rel}: no {label} found")
+        try:
+            text = _text(rel, planned or {})
+            found = [(spec, _find(rel, spec, text)) for spec in specs]
+        except OSError as error:
+            problems.append(str(error))
+            continue
+        for spec, matches in found:
+            if not matches and spec.required:
+                problems.append(f"{rel}: no {spec.label} found")
             for match in matches:
                 if match["version"] == current:
                     continue
                 name = f" of {match['name']}" if "name" in match.groupdict() else ""
                 line = _line_of(text, match.start("version"))
                 problems.append(
-                    f"{rel}:{line}: {label}{name} is {match['version']}, expected {current}"
+                    f"{rel}:{line}: {spec.label}{name} is {match['version']}, expected {current}"
                 )
     return problems
 
@@ -403,8 +476,12 @@ def rewrite_ranges(new: str, planned: dict[str, str]) -> list[str]:
 
 def _replace(path: Path, data: bytes) -> None:
     """Give ``path`` new content in one step, so it is never half written."""
-    temporary = path.with_name(path.name + ".bump-tmp")
+    # A name of its own, so that no existing file is overwritten.
+    prefix = f"{path.name}."
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=".bump-tmp")
+    temporary = Path(name)
     try:
+        os.close(handle)
         temporary.write_bytes(data)
         shutil.copymode(path, temporary)
         os.replace(temporary, path)

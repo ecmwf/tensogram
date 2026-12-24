@@ -197,26 +197,119 @@ def test_a_third_party_exact_pin_is_left_alone(copy, rel):
     assert check.returncode == 0, check.stderr
 
 
-def test_a_pin_of_our_own_crate_is_bumped_in_every_form(copy):
+def test_a_pin_of_our_own_crate_is_bumped_in_a_multi_line_inline_table(copy):
     rel = "rust/tensogram-cli/Cargo.toml"
-    pins = (
-        f'\ntensogram-szip = {{ path = "x", features = [\n  "a",\n], version = "={CURRENT}" }}\n'
-        f"\n[target.'cfg(unix)'.dependencies.tensogram-sz3]\n"
-        f'path = "y"\nversion = "={CURRENT}"\n'
+    pin = (
+        "\n[target.'cfg(windows)'.dependencies]\n"
+        f'tensogram-szip = {{ path = "x", features = [\n  "a",\n], version = "={CURRENT}" }}\n'
     )
-    copy.write(rel, read(copy, rel) + pins)
+    copy.write(rel, read(copy, rel) + pin)
     assert copy.run(SCRIPT, NEXT_MINOR).returncode == 0
-    assert read(copy, rel).endswith(pins.replace(CURRENT, NEXT_MINOR))
+    assert read(copy, rel).endswith(pin.replace(CURRENT, NEXT_MINOR))
 
 
 def test_the_crates_of_the_workspace_say_which_pins_are_ours(copy):
+    header = "[workspace.dependencies]\n"
+    pin = f'tensogram-new = {{ path = "rust/new", version = "={CURRENT}" }}\n'
     before = read(copy, "Cargo.toml")
     with_member = before.replace("members = [", 'members = [\n    "rust/new",', 1)
-    pin = f'\ntensogram-new = {{ path = "rust/new", version = "={CURRENT}" }}\n'
-    copy.write("Cargo.toml", with_member + pin)
+    copy.write("Cargo.toml", with_member.replace(header, header + pin, 1))
     copy.write("rust/new/Cargo.toml", '[package]\nname = "tensogram-new"\n')
     assert copy.run(SCRIPT, NEXT_MINOR).returncode == 0
-    assert read(copy, "Cargo.toml").endswith(pin.replace(CURRENT, NEXT_MINOR))
+    assert pin.replace(CURRENT, NEXT_MINOR) in read(copy, "Cargo.toml")
+
+
+# A dependency written as its own table has its `version` on a line by itself.
+DEPENDENCY_TABLES = [
+    ("rust/tensogram-wasm/Cargo.toml", "dependencies"),
+    ("Cargo.toml", "workspace.dependencies"),
+    ("rust/tensogram-wasm/Cargo.toml", "target.'cfg(unix)'.dependencies"),
+    # Manifests that pin none of our crates today.
+    ("python/bindings/Cargo.toml", "dev-dependencies"),
+    ("rust/tensogram-encodings/Cargo.toml", "target.'cfg(unix)'.build-dependencies"),
+]
+
+
+@pytest.mark.parametrize("version", [CURRENT, f"={CURRENT}", "7.7.7", "=7.7.7"])
+@pytest.mark.parametrize(("rel", "table"), DEPENDENCY_TABLES)
+def test_a_third_party_dependency_table_is_left_alone(copy, rel, table, version):
+    entry = f'\n[{table}.other]\nversion = "{version}"\n'
+    copy.write(rel, read(copy, rel) + entry)
+
+    result = copy.run(SCRIPT, NEXT_MINOR, "--ranges")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert read(copy, rel).endswith(entry)
+
+    check = copy.run(SCRIPT, "--check")
+    assert check.returncode == 0, check.stderr
+
+
+@pytest.mark.parametrize("operator", ["=", ""])
+@pytest.mark.parametrize("version", [CURRENT, "0.0.1"])
+@pytest.mark.parametrize(("rel", "table"), DEPENDENCY_TABLES)
+def test_an_own_dependency_table_is_bumped(copy, rel, table, version, operator):
+    entry = f'\n[{table}.tensogram-ffi]\nversion = "{operator}{version}"\n'
+    copy.write(rel, read(copy, rel) + entry)
+
+    check = copy.run(SCRIPT, "--check")
+    if version == CURRENT:
+        assert check.returncode == 0, check.stderr
+    else:
+        line = read(copy, rel).count("\n")
+        assert check.returncode == 1
+        assert f"{rel}:{line}: " in check.stderr
+
+    result = copy.run(SCRIPT, NEXT_MINOR, "--ranges")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert read(copy, rel).endswith(entry.replace(version, NEXT_MINOR))
+
+
+def test_the_package_key_says_whose_a_renamed_dependency_is(copy):
+    rel = "rust/tensogram-wasm/Cargo.toml"
+    entry = '\n[dependencies.{}]\npackage = "{}"\nversion = "={}"\n'
+    ours = entry.format("alias", "tensogram-ffi", CURRENT)
+    theirs = entry.format("tensogram-ffi", "other", CURRENT)
+    copy.write(rel, read(copy, rel) + ours + theirs)
+    assert copy.run(SCRIPT, NEXT_MINOR).returncode == 0
+    assert read(copy, rel).endswith(ours.replace(CURRENT, NEXT_MINOR) + theirs)
+
+
+@pytest.mark.parametrize(
+    ("rel", "table"),
+    [
+        ("Cargo.toml", "workspace.metadata.other"),
+        ("rust/tensogram-grib/Cargo.toml", "package.metadata.other"),
+        ("python/tensogram-zarr/pyproject.toml", "tool.other"),
+        ("fortran/fpm.toml", "dependencies.other"),
+    ],
+)
+def test_a_version_in_another_section_is_left_alone(copy, rel, table):
+    entry = f'\n[{table}]\nversion = "{CURRENT}"\n'
+    copy.write(rel, read(copy, rel) + entry)
+    assert copy.run(SCRIPT, NEXT_MINOR, "--ranges").returncode == 0
+    assert read(copy, rel).endswith(entry)
+    check = copy.run(SCRIPT, "--check")
+    assert check.returncode == 0, check.stderr
+
+
+def test_a_manifest_that_is_not_toml_stops_the_bump(copy):
+    rel = "fortran/fpm.toml"
+    copy.write(rel, read(copy, rel) + "[broken\n")
+    before = snapshot(copy)
+    result = copy.run(SCRIPT, NEXT_MINOR)
+    assert result.returncode == 1
+    assert f"{rel}: not valid TOML" in result.stderr
+    assert snapshot(copy) == before
+
+
+def test_a_file_with_the_name_of_a_temporary_file_is_left_alone(copy):
+    theirs = ["fortran/fpm.toml.bump-tmp", "VERSION.bump-tmp"]
+    for rel in theirs:
+        copy.write(rel, "mine\n")
+    assert copy.run(SCRIPT, NEXT_MINOR).returncode == 0
+    assert [read(copy, rel) for rel in theirs] == ["mine\n", "mine\n"]
+    left = [path.name for path in copy.root.rglob("*.bump-tmp")]
+    assert sorted(left) == ["VERSION.bump-tmp", "fpm.toml.bump-tmp"]
 
 
 def test_bump_covers_the_earthkit_package(copy):

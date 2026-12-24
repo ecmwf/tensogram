@@ -89,6 +89,10 @@ command (wrapping `scripts/bump_version.py`) rewrites:
   `python/*/pyproject.toml` and in the `pyproject.toml`, `environment.yml` and
   `requirements*.txt` files of `examples/*/`, to `>=X.Y.0,<X.(Y+1)`.
 
+In a TOML manifest it changes only the package's own version and the
+requirements on the project's own crates; a version anywhere else stays. It
+needs Python 3.11 or newer.
+
 It works out and checks every new content before it writes the first file, so a
 tree with a missing file or version entry is left as it is. It writes `VERSION`
 last. If a write fails or you interrupt it, it puts the files back, and names
