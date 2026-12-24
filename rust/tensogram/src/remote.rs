@@ -2401,10 +2401,10 @@ impl RemoteBackend {
             if state.scan_complete() {
                 return Ok(true);
             }
-            if let Some(target) = target_fwd_count {
-                if state.layouts.len() >= target {
-                    return Ok(true);
-                }
+            if let Some(target) = target_fwd_count
+                && state.layouts.len() >= target
+            {
+                return Ok(true);
             }
             if !state.bwd_active || state.fwd_terminated {
                 return Ok(false);
@@ -2423,10 +2423,10 @@ impl RemoteBackend {
             if fwd_cursor == bwd_cursor {
                 break;
             }
-            if let Some(target) = target_fwd_count {
-                if committed_fwd_at_start + local_fwd.len() >= target {
-                    break;
-                }
+            if let Some(target) = target_fwd_count
+                && committed_fwd_at_start + local_fwd.len() >= target
+            {
+                break;
             }
             if bwd_cursor < fwd_cursor.saturating_add(min_message_size) {
                 return Ok(false);

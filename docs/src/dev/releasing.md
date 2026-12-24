@@ -58,6 +58,10 @@ Python targets (`maturin[patchelf]`). The image scan also needs network access.
 `CHANGELOG.md` under the `[Unreleased]` section. The changelog is the single
 backward-looking record — there is no separate status file.
 
+A green `main` includes the `ci.yml` job `Build (latest and oldest Rust)`. The
+other Linux jobs use the pinned Rust version, so this one shows whether users
+with a newer Rust, or with the oldest version we support, can build the crates.
+
 ### 2. Bump the version
 
 SemVer rules:

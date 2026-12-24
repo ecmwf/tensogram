@@ -104,8 +104,8 @@ python-build: ## Build Python bindings via maturin (dev install into .venv)
 	# runs, cargo/maturin can leave a 0-byte, hardlinked libtensogram.so in
 	# target/ while cargo's fingerprint still reads "fresh", so cargo never
 	# relinks and the next develop aborts with "Object is too small".
-	# Removing the artifacts makes cargo relink a valid, unshared library.
-	rm -f python/bindings/target/release/libtensogram.so python/bindings/target/release/deps/libtensogram*.so
+	# Cleaning this one package makes cargo relink a valid, unshared library.
+	cargo clean --release --manifest-path python/bindings/Cargo.toml -p tensogram-python
 	rm -rf python/bindings/target/maturin
 	cd python/bindings && $(MATURIN) develop --release --uv
 	uv pip install ./python/tensogram-xarray

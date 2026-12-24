@@ -24,7 +24,7 @@ exclude = [
 [workspace.package]
 version = "0.24.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.88"
 authors = ["ECMWF <software@ecmwf.int>"]
 license = "Apache-2.0"
 repository = "https://github.com/ecmwf/tensogram"

@@ -697,7 +697,6 @@ name = "tensogram-encodings"
 version = "0.24.0"
 dependencies = [
  "built",
- "cc",
  "lz4_flex",
  "roaring",
  "ruzstd",
