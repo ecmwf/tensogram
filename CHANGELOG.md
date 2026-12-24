@@ -11,9 +11,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   from 0 to 32, also in `convert-grib` and `convert-netcdf`
   (`--bits 12 --compression szip`). 8, 16, 24 and 32 bits are stored as before,
   byte for byte.
-- Other bit counts are stored under a new encoding name,
+- The other bit counts from 1 to 31 are stored under a new encoding name,
   `simple_packing_aligned`, with each packed integer in 1 to 4 whole bytes. The
-  encoders write the name themselves (WIRE_FORMAT §6.5.6).
+  encoders write the name themselves (WIRE_FORMAT §6.5.6). At 0 bits there is
+  nothing to compress, and the name stays `simple_packing`.
 - **Releases up to 0.24.0 cannot read these objects**: they refuse the unknown
   encoding, so they cannot read them as wrong values. Files that 0.24.0 damaged
   are still refused.
@@ -23,17 +24,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   range read trusted them and could return the values of another part of the
   array. An object with nothing to compress (no elements, or 0 bits) must have an
   empty payload and empty or no offsets.
+- `szip_rsi`, `szip_block_size` and `szip_flags` outside the limits of
+  WIRE_FORMAT §6.5.7 are refused by every writer, every reader and `validate`,
+  also at 0 bits. Before, `encode_pre_encoded` stored them.
 - `encode_pre_encoded` accepts the empty `szip_block_offsets` that `encode`
   writes for an empty array.
+- Fixed: on 32-bit targets (WebAssembly), `encode_pre_encoded` refused the
+  offsets of szip payloads of 512 MiB and more.
 - Fixed: `decode_range` could panic (in debug builds) on several ranges whose
   sizes add up to more than the address space.
 - tensogram-anemoi: `compression="szip"` failed for want of the szip parameters;
-  it now passes them.
+  it now passes them. With tensogram 0.24.0, which would store wrong values, it
+  refuses packing with szip at bit counts that are not divisible by 8.
 - Rust (`tensogram-encodings`): `EncodingType::SimplePackingAligned` and
   `SimplePackingAlignedFloat32`, `EncodingType::packing_params`,
   `pipeline::{SIMPLE_PACKING_ALIGNED, refused_aligned_packing,
-  refused_aligned_szip_flags, szip_intervals}`, `PipelineError::PackingLayout`,
-  `PackingError::BitsAboveWidth`. TypeScript: `Encoding` names the new encoding.
+  refused_aligned_szip_flags, refused_szip_rsi, SZIP_MAX_RSI, szip_intervals}`,
+  `PipelineError::PackingLayout`, `PackingError::BitsAboveWidth`.
+  `pipeline::refused_szip_block_size` now takes the flags too. TypeScript:
+  `Encoding` names the new encoding.
 
 ### Added — `float32` in `simple_packing`
 
@@ -477,7 +486,7 @@ container are now sign-extended, as by libaec.
 **Now refused**, when writing, reading and validating:
 
 - `simple_packing` of more than 32 bits, or after the `shuffle` filter at a bit
-  count other than 8, 16, 24 or 32; reading a `simple_packing` object of another
+  count other than 0, 8, 16, 24 or 32; reading a `simple_packing` object of another
   bit count that 0.24.0 wrote (new ones are stored as
   `simple_packing_aligned`, see above); unencoded, unshuffled elements of more
   than 4 bytes, or bitmasks.

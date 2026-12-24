@@ -71,9 +71,12 @@ Some parameters are refused too:
 - `szip_flags` must not contain `AEC_PAD_RSI` (32), because the values would
   come back wrong, nor `AEC_RESTRICTED` (16), which is for samples of up to 4
   bits. A flag libaec does not define, such as 128, has no effect.
-- `szip_block_size` is at most 64.
-- `simple_packing_aligned`, the name under which other bit counts than 8, 16, 24
-  and 32 are stored, takes only `szip_flags` made of 2, 4, 8, 64 and 128.
+- `szip_rsi` is 1 to 4096.
+- `szip_block_size` is 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in
+  `szip_flags`, any even number from 2 to 64.
+- `simple_packing_aligned`, the name under which the bit counts from 1 to 31
+  other than 8, 16 and 24 are stored, takes only `szip_flags` made of 2, 4, 8,
+  64 and 128.
 
 Everything else is refused, with an error that says what to use instead: fewer
 bits, or `zstd`, `lz4` or `blosc2`.

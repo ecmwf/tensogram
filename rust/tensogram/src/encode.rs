@@ -1150,7 +1150,12 @@ fn unsupported_szip_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<S
     let flags = u32_param(desc, "szip_flags");
     if let Some(reason) = flags
         .and_then(pipeline::refused_szip_flags)
-        .or_else(|| u32_param(desc, "szip_block_size").and_then(pipeline::refused_szip_block_size))
+        .or_else(|| u32_param(desc, "szip_rsi").and_then(pipeline::refused_szip_rsi))
+        .or_else(|| {
+            u32_param(desc, "szip_block_size")
+                .zip(flags)
+                .and_then(|(size, flags)| pipeline::refused_szip_block_size(size, flags))
+        })
     {
         return Some(reason);
     }
@@ -1718,16 +1723,8 @@ pub(crate) fn validate_szip_block_offsets(
         ));
     }
 
-    let bit_bound = encoded_bytes_len.checked_mul(8).ok_or_else(|| {
-        TensogramError::Metadata(format!(
-            "encoded byte length {encoded_bytes_len} overflows bit-bound calculation"
-        ))
-    })?;
-    let bit_bound_u64 = u64::try_from(bit_bound).map_err(|_| {
-        TensogramError::Metadata(format!(
-            "bit-bound {bit_bound} derived from {encoded_bytes_len} bytes does not fit in u64"
-        ))
-    })?;
+    // In `u128`: `usize` cannot count the bits of 512 MiB on 32-bit targets.
+    let bit_bound = encoded_bytes_len as u128 * 8;
 
     let mut parsed_offsets = Vec::with_capacity(offsets.len());
     for (idx, item) in offsets.iter().enumerate() {
@@ -1748,9 +1745,9 @@ pub(crate) fn validate_szip_block_offsets(
         };
 
         // An interval starts inside the encoded bytes, never at their end.
-        if offset >= bit_bound_u64 {
+        if u128::from(offset) >= bit_bound {
             return Err(TensogramError::Metadata(format!(
-                "szip_block_offsets[{idx}] = {offset} exceeds bit bound {bit_bound_u64} (encoded_bytes_len = {encoded_bytes_len} bytes, {bit_bound_u64} bits)"
+                "szip_block_offsets[{idx}] = {offset} exceeds bit bound {bit_bound} (encoded_bytes_len = {encoded_bytes_len} bytes, {bit_bound} bits)"
             )));
         }
 
@@ -2863,6 +2860,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("800") && err.contains("801"), "error: {err}");
+    }
+
+    /// `usize` counts the bits of at most 512 MiB on 32-bit targets, so the
+    /// bit bound of a payload is not one.
+    #[test]
+    fn test_validate_szip_block_offsets_of_more_bits_than_usize_holds() {
+        let mut params = BTreeMap::new();
+        params.insert(
+            "szip_block_offsets".to_string(),
+            ciborium::Value::Array(vec![0u64, 100].into_iter().map(|n| n.into()).collect()),
+        );
+
+        assert!(validate_szip_block_offsets(&params, usize::MAX).is_ok());
     }
 
     #[test]

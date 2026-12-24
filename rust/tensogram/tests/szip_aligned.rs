@@ -25,6 +25,9 @@ use tensogram::{
     ValidationLevel, apply_pipeline, decode, decode_object, decode_range, decode_with_masks,
     encode, encode_pre_encoded, objects, validate_message,
 };
+use tensogram_encodings::pipeline::{
+    CompressionType, EncodingType, FilterType, PipelineConfig, encode_pipeline,
+};
 use tensogram_encodings::simple_packing::compute_params;
 
 const ALIGNED: &str = "simple_packing_aligned";
@@ -1334,6 +1337,148 @@ fn oversized_ranges_are_refused() {
                 assert!(error.contains("exceeds"), "{error}");
             }
         }
+    }
+}
+
+// ── szip parameters ──────────────────────────────────────────────────────────
+
+/// `szip_rsi`, `szip_block_size` and `szip_flags` that the specification does
+/// not allow (WIRE_FORMAT §6.5.7), with what a refusal says.
+const BAD_PARAMETERS: [(u64, u64, u64, &str); 8] = [
+    (0, 16, 8, "szip_rsi 0"),
+    (4097, 16, 8, "szip_rsi 4097"),
+    (4, 0, 8, "szip_block_size 0"),
+    (4, 12, 8, "szip_block_size 12"),
+    (4, 128, 8, "szip_block_size 128"),
+    (4, 0, 8 | 64, "szip_block_size 0"),
+    (4, 13, 8 | 64, "szip_block_size 13"),
+    (4, 66, 8 | 64, "szip_block_size 66"),
+];
+
+fn with_parameters(
+    desc: &DataObjectDescriptor,
+    (rsi, block_size, flags): (u64, u64, u64),
+) -> DataObjectDescriptor {
+    let mut desc = desc.clone();
+    for (key, value) in [
+        ("szip_rsi", rsi),
+        ("szip_block_size", block_size),
+        ("szip_flags", flags),
+    ] {
+        desc.params.insert(key.to_string(), int(value));
+    }
+    desc
+}
+
+/// Also where there is nothing to compress, so that no codec looks at the
+/// parameters.
+#[test]
+fn szip_parameters_outside_the_specification_are_refused() {
+    let mut unencoded = request(N, Dtype::Uint8, 16, (4, 16));
+    unencoded.encoding = "none".to_string();
+    unencoded.params.remove("sp_bits_per_value");
+    let floats = element_bytes(Dtype::Float64, &noise(N));
+    let kinds = [
+        (
+            "0 bits",
+            request(N, Dtype::Float64, 0, (4, 16)),
+            floats.clone(),
+        ),
+        (
+            "12 bits",
+            request(N, Dtype::Float64, 12, (4, 16)),
+            floats.clone(),
+        ),
+        ("16 bits", request(N, Dtype::Float64, 16, (4, 16)), floats),
+        (
+            "no elements",
+            request(0, Dtype::Float64, 12, (4, 16)),
+            Vec::new(),
+        ),
+        ("uint8", unencoded, vec![7; N]),
+    ];
+    let meta = GlobalMetadata::default();
+    let options = EncodeOptions::default();
+    for (kind, desc, data) in kinds {
+        let (written, payload) = stored(&write(&desc, &data, CompressionBackend::Auto));
+        for (rsi, block_size, flags, expected) in BAD_PARAMETERS {
+            let parameters = (rsi, block_size, flags);
+            let what = format!("{kind}, {parameters:?}");
+
+            let broken = with_parameters(&written, parameters);
+            assert_refused(&what, &broken, &payload, expected);
+            let message = message_of(&broken, &payload);
+            assert_invalid(&what, &message, &ALL_LEVELS, &[expected]);
+
+            let broken = with_parameters(&desc, parameters);
+            let mut stream = StreamingEncoder::new(Vec::new(), &meta, &options).unwrap();
+            for result in [
+                encode(&meta, &[(&broken, &data)], &options).map(|_| ()),
+                stream.write_object(&broken, &data),
+            ] {
+                let error = result.expect_err(&what).to_string();
+                assert!(error.contains(expected), "{what}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn szip_parameters_at_the_limits_are_accepted() {
+    let data = element_bytes(Dtype::Float64, &noise(N));
+    for parameters in [
+        (1, 8, 8),
+        (4096, 32, 8),
+        (4096, 64, 8),
+        (3, 2, 8 | 64),
+        (5, 62, 8 | 64),
+        (2, 64, 8 | 64),
+    ] {
+        for bits in [0, 12, 16] {
+            let desc = with_parameters(&request(N, Dtype::Float64, bits, (4, 16)), parameters);
+            let expected = uncompressed(&desc, &data);
+            for &backend in backends() {
+                let what = format!("{parameters:?}, {bits} bits, {backend:?}");
+                let message = write(&desc, &data, backend);
+                assert!(read(&message, backend) == expected, "{what}");
+                let report = validate_message(&message, &ValidateOptions::default());
+                assert!(report.issues.is_empty(), "{what}: {:?}", report.issues);
+                let all = [(0, N as u64)];
+                let (_, parts) = decode_range(&message, 0, &all, &read_options(backend)).unwrap();
+                assert!(parts[0] == expected, "{what}: range");
+            }
+        }
+    }
+}
+
+/// A caller of the pipeline itself is held to the same parameters when there
+/// are no values for the codec to look at.
+#[test]
+fn the_pipeline_checks_szip_parameters_at_0_bits() {
+    let data = element_bytes(Dtype::Float64, &[1.0; 4]);
+    for (rsi, block_size, flags, expected) in BAD_PARAMETERS {
+        let config = PipelineConfig {
+            encoding: EncodingType::SimplePacking(compute_params(&[1.0], 0, 0).unwrap()),
+            filter: FilterType::None,
+            compression: CompressionType::Szip {
+                rsi: rsi as u32,
+                block_size: block_size as u32,
+                flags: flags as u32,
+                bits_per_sample: 0,
+            },
+            num_values: 4,
+            byte_order: ByteOrder::native(),
+            dtype_byte_width: 8,
+            swap_unit_size: 8,
+            compression_backend: CompressionBackend::Auto,
+            intra_codec_threads: 0,
+            compute_hash: false,
+        };
+        let error = encode_pipeline(&data, &config)
+            .err()
+            .expect(expected)
+            .to_string();
+        assert!(error.contains(expected), "{error}");
     }
 }
 

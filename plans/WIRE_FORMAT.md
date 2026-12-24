@@ -885,7 +885,8 @@ be recognised from a file.
 
 #### 6.5.7 szip parameters and block offsets
 
-These hold for every object with `compression = "szip"`.
+These hold for every object with `compression = "szip"`, also one with
+nothing to compress.
 
 | Key | Allowed values |
 |---|---|

@@ -13,7 +13,7 @@ Do NOT use this API for ordinary encoding. Use `encode()` instead.
 
 > **WARNING**: When using `compression="szip"`, the `szip_block_offsets` parameter
 > contains **bit offsets**, not byte offsets. The first offset must be 0 and
-> every offset must satisfy `offset <= encoded_bytes_len * 8`. This matches
+> every offset must satisfy `offset < encoded_bytes_len * 8`. This matches
 > the libaec/szip wire format. See [cbor-metadata.md](../format/cbor-metadata.md#szip-block-offsets)
 > for the format reference.
 >
@@ -88,7 +88,8 @@ Before encoding, the library validates:
    - It's a CBOR Array of u64.
    - First offset is 0.
    - Strictly monotonically increasing.
-   - All bit offsets `<= bytes_len * 8`.
+   - All bit offsets `< bytes_len * 8`.
+   - One offset for each reference sample interval.
 5. If `szip_block_offsets` is supplied but `compression != "szip"`, rejected.
 
 These are **structural** checks only. The library does NOT trial-decode the
@@ -108,9 +109,15 @@ size. Wrap such payloads in at least `simple_packing` or another encoding.
 reference sample interval of `szip_rsi * szip_block_size` values. It is needed
 for `decode_range` only. When you give it, it must have one offset for each
 interval, start at 0, increase, and stay inside your bytes; otherwise the object
-is refused. With `simple_packing` at a bit count other than 8, 16, 24 or 32,
-pack each value into `ceil(bits / 8)` bytes before szip and give the encoding
-`simple_packing_aligned` (see [With szip](../encodings/simple-packing.md#with-szip)).
+is refused. With `simple_packing` at a bit count from 1 to 31 other than 8, 16
+or 24, pack each value into `ceil(bits / 8)` bytes before szip and give the
+encoding `simple_packing_aligned` (see
+[With szip](../encodings/simple-packing.md#with-szip)). At 0 bits there is
+nothing to compress: the encoding stays `simple_packing`, and your bytes and
+offsets are empty.
+
+`szip_rsi`, `szip_block_size` and `szip_flags` must be values that szip takes
+(see [What szip takes](../encodings/compression.md#what-szip-takes)).
 
 ## Worked example: simple_packing + szip with decode_range
 
