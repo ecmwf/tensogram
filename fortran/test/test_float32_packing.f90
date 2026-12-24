@@ -84,7 +84,8 @@ contains
       call assert(e64 == TGM_ERROR_OK, 'copy of the section OK')
       call assert(transfer(ref32, 0_c_int64_t) == transfer(ref64, 0_c_int64_t) .and. &
                   bsf32 == bsf64, 'a section has the parameters of its copy')
-      call assert(real(ref32, c_float) == minval(part), 'reference value of the section')
+      call assert(transfer(ref32, 0_c_int64_t) == transfer(real(minval(part), c_double), &
+                  0_c_int64_t), 'reference value of the section')
 
       ! Another rank, and the decimal scale factor is 0 when absent.
       call tensogram_simple_packing_compute_params(reshape(field, [NI * NJ]), BITS, &
