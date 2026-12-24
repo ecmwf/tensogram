@@ -411,28 +411,35 @@ no UB (ASan)** on any input.
   `tensogram-sz3` API where the caller owns the buffer. Logged for a
   future `Result`-returning cleanup.
 
-### SEC-013 — MEDIUM — FIXED
+### SEC-013 — MEDIUM — PARTLY FIXED
 
 - **Surface:** every decompressor; `rust/tensogram-encodings/src/pipeline.rs`,
-  `compression/`, `bitmask/codecs.rs`; `rust/tensogram-szip/src/decoder.rs`.
+  `compression/`, `libaec.rs`, `bitmask/codecs.rs`;
+  `rust/tensogram-szip/src/decoder.rs`.
 - **Class:** C/D (decompression bomb, unbounded allocation). The size of the
   output was taken from the payload and not compared with the descriptor:
   zstd, blosc2 and SZ3 produced whatever the payload held; LZ4 reserved the
   4-byte size in front of the block (a damaged one ended the WebAssembly
   module); RLE and Roaring expanded their bit count before comparing it; the
   pure-Rust szip reader expanded a zero-block run past its reference sample
-  interval.
-- **Mitigation:** the descriptor's size is a ceiling in every decompressor,
-  sizes recorded in a payload are compared before memory is reserved for them,
-  and the pipeline requires the exact size after decompression.
-- **Verification:** `decoded_size` and `decode_allocations` tests of
-  `tensogram-encodings`, `decoded_size` tests of `tensogram`,
-  `fuzz_codec_decode` (now with rle and roaring).
-- **Residual:** the descriptor itself has no size limit (see §10,
-  resource-limit knobs). The C libraries allocate from stream metadata inside:
-  SZ3's internal zstd buffer and c-blosc2's frame index. The pure-Rust zstd
-  decoder holds a window of up to 128 MiB, as the frame header asks. szip and
-  ZFP streams record no number of values (`docs/src/edge-cases.md`).
+  interval; szip payloads holding further values were read as their first ones.
+- **Fixed:** the result of decoding never holds more than the descriptor says,
+  and Tensogram's own code reserves nothing from a size or count claimed by the
+  payload before comparing it with the descriptor.
+- **Not fixed** (decided: damaged files are not covered here), memory that
+  libraries reserve from numbers in the payload:
+  - SZ3 `Lossless_zstd.hpp`: `malloc(dstLen)`, unchecked, any size the stream
+    states;
+  - ruzstd (pure-Rust zstd): the frame's window, up to 128 MiB.
+- **Open** (found while writing this, by reading the source; not decided):
+  c-blosc2 `frame_to_schunk` reserves two arrays of 8 bytes per chunk that
+  the frame header counts, up to about 16 GiB each, when the frame is opened,
+  without checking the results.
+- **Limits of the size check:** the descriptor itself has no size limit (see
+  §10, resource-limit knobs). szip and ZFP streams record no number of values
+  (`docs/src/edge-cases.md`).
+- **Verification:** `decoded_size`, `decode_allocations` and `szip_stream_end`
+  tests of `tensogram-encodings`, `decoded_size` tests of `tensogram`.
 
 _(first audit pass complete — zero HIGH remaining)_
 

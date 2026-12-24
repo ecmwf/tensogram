@@ -63,8 +63,7 @@ impl Compressor for RoaringCompressor {
         check_bit_count("roaring", n_elements, expected_size)?;
         let bits = roaring::decode(blob, n_elements)
             .map_err(|e| CompressionError::Unknown(format!("Roaring decode: {e}")))?;
-        packing::pack(&bits)
-            .map_err(|e| CompressionError::Unknown(format!("Roaring repack: {e}")))
+        packing::pack(&bits).map_err(|e| CompressionError::Unknown(format!("Roaring repack: {e}")))
     }
 
     fn decompress_range(

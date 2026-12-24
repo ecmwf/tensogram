@@ -876,26 +876,25 @@ mod tests {
         use tensogram_encodings::bitmask::MaskMethod;
 
         let bits: Vec<bool> = (0..4096).map(|i| i % 97 < 13).collect();
-        #[allow(unused_mut)]
-        let mut blobs = vec![
+        let blobs = vec![
             (MaskMethod::None, bitmask::codecs::encode_none(&bits)),
             (MaskMethod::Rle, Ok(bitmask::rle::encode(&bits))),
+            #[cfg(feature = "lz4")]
+            (MaskMethod::Lz4, bitmask::codecs::encode_lz4(&bits)),
+            #[cfg(feature = "zstd")]
+            (
+                MaskMethod::Zstd { level: None },
+                bitmask::codecs::encode_zstd(&bits, None),
+            ),
+            #[cfg(feature = "blosc2")]
+            (
+                MaskMethod::Blosc2 {
+                    codec: tensogram_encodings::Blosc2Codec::Lz4,
+                    level: 5,
+                },
+                bitmask::codecs::encode_blosc2(&bits, tensogram_encodings::Blosc2Codec::Lz4, 5),
+            ),
         ];
-        #[cfg(feature = "lz4")]
-        blobs.push((MaskMethod::Lz4, bitmask::codecs::encode_lz4(&bits)));
-        #[cfg(feature = "zstd")]
-        blobs.push((
-            MaskMethod::Zstd { level: None },
-            bitmask::codecs::encode_zstd(&bits, None),
-        ));
-        #[cfg(feature = "blosc2")]
-        blobs.push((
-            MaskMethod::Blosc2 {
-                codec: tensogram_encodings::Blosc2Codec::Lz4,
-                level: 5,
-            },
-            bitmask::codecs::encode_blosc2(&bits, tensogram_encodings::Blosc2Codec::Lz4, 5),
-        ));
 
         for (method, blob) in blobs {
             let blob = blob.unwrap();

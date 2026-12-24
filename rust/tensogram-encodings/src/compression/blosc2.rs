@@ -268,6 +268,8 @@ pub(crate) fn decompress_to_size(
     // sequentially and rely on the compress path for axis-B wins.
     // Compress is the expensive direction; blosc2 decompress is
     // largely memory-bound anyway.
+    // Opening the frame already reserves c-blosc2's chunk index, of the size
+    // the frame header claims.
     let mut schunk = SChunk::from_buffer(data.into()).map_err(map_err)?;
     // Before any chunk is decompressed: `Chunk::decompress` allocates the
     // size in the chunk's header, infallibly.

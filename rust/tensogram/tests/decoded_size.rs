@@ -35,6 +35,7 @@ const N: u64 = 4096;
 #[derive(Clone, Copy)]
 struct Codec {
     compression: &'static str,
+    encoding: &'static str,
     filter: &'static str,
     dtype: Dtype,
     /// Whether `decode_range` can tell the size of the payload.
@@ -44,16 +45,25 @@ struct Codec {
 const fn codec(compression: &'static str, dtype: Dtype, ranged: bool) -> Codec {
     Codec {
         compression,
+        encoding: "none",
         filter: "none",
         dtype,
         ranged,
     }
 }
 
-const CODECS: [Codec; 10] = [
+const CODECS: [Codec; 11] = [
     codec("none", Dtype::Float32, true),
     Codec {
         compression: "none",
+        encoding: "simple_packing",
+        filter: "none",
+        dtype: Dtype::Float64,
+        ranged: true,
+    },
+    Codec {
+        compression: "none",
+        encoding: "none",
         filter: "shuffle",
         dtype: Dtype::Float32,
         ranged: false,
@@ -75,6 +85,9 @@ fn descriptor(codec: Codec, n: u64) -> DataObjectDescriptor {
     };
     if codec.filter == "shuffle" {
         set("shuffle_element_size", Value::Integer(4.into()));
+    }
+    if codec.encoding == "simple_packing" {
+        set("sp_bits_per_value", Value::Integer(16.into()));
     }
     match codec.compression {
         "szip" => {
@@ -99,7 +112,7 @@ fn descriptor(codec: Codec, n: u64) -> DataObjectDescriptor {
         strides: vec![1],
         dtype: codec.dtype,
         byte_order: ByteOrder::native(),
-        encoding: "none".into(),
+        encoding: codec.encoding.into(),
         filter: codec.filter.into(),
         compression: codec.compression.into(),
         masks: None,
@@ -165,7 +178,7 @@ fn size_refusal<T>(result: Result<T, TensogramError>, context: &str) {
         Ok(_) => panic!("{context}: decoded"),
         Err(TensogramError::Encoding(reason)) => {
             // Uncompressed payloads are refused by their length, before
-            // decoding; an szip stream runs out.
+            // decoding; an szip stream that stops early is an szip error.
             assert!(
                 reason.contains("decoded size mismatch")
                     || reason.contains("decoded byte(s) but frame payload")
@@ -183,7 +196,8 @@ fn every_way_of_decoding_refuses_a_payload_of_another_size() {
     for codec in CODECS {
         let name = codec.compression;
         let (written, _) = messages(codec, N);
-        let (_, whole) = decode(&written, &options).unwrap();
+        let (_, whole) = decode(&written, &options)
+            .unwrap_or_else(|e| panic!("{name}, filter {}: {e}", codec.filter));
         let expected = match codec.dtype {
             Dtype::Bitmask => N as usize / 8,
             dtype => N as usize * dtype.byte_width(),
@@ -191,11 +205,6 @@ fn every_way_of_decoding_refuses_a_payload_of_another_size() {
         assert_eq!(whole[0].1.len(), expected, "{name}");
 
         for n in [N - 1000, N - 64, N + 64, N + 1000] {
-            // An szip stream does not record its length: the first values of a
-            // longer one decode.
-            if name == "szip" && n < N {
-                continue;
-            }
             let (_, wrong) = messages(codec, n);
             assert_eq!(
                 tensogram::decode_descriptors(&wrong).unwrap().1[0].shape,
@@ -217,33 +226,55 @@ fn every_way_of_decoding_refuses_a_payload_of_another_size() {
 #[test]
 fn the_validator_reports_a_payload_of_another_size() {
     for codec in CODECS {
-        let name = codec.compression;
-        for max_level in [ValidationLevel::Integrity, ValidationLevel::Fidelity] {
-            let options = ValidateOptions {
-                max_level,
-                ..ValidateOptions::default()
-            };
-            let (written, wrong) = messages(codec, N + 1000);
-            assert!(
-                validate_message(&written, &options).is_ok(),
-                "{name}, {max_level:?}"
-            );
-            let report = validate_message(&wrong, &options);
-            // Uncompressed payloads are only decoded, and their size compared,
-            // by the fidelity level; an szip stream that runs out is a failed
-            // decode.
-            if (name == "none" && max_level == ValidationLevel::Integrity) || name == "szip" {
-                continue;
-            }
-            assert!(
-                report
+        for n in [N - 1000, N + 1000] {
+            for max_level in [ValidationLevel::Integrity, ValidationLevel::Fidelity] {
+                let options = ValidateOptions {
+                    max_level,
+                    ..ValidateOptions::default()
+                };
+                let (written, wrong) = messages(codec, n);
+                let context = format!(
+                    "{}, {}, {}, {n} of {N} values, {max_level:?}",
+                    codec.compression, codec.encoding, codec.filter
+                );
+                assert!(validate_message(&written, &options).is_ok(), "{context}");
+                let report = validate_message(&wrong, &options);
+                let found: Vec<IssueCode> = report
                     .issues
                     .iter()
-                    .any(|i| i.code == IssueCode::DecodedSizeMismatch),
-                "{name}, filter {}, {max_level:?}: {:?}",
-                codec.filter,
-                report.issues
-            );
+                    .map(|i| i.code)
+                    .filter(|code| {
+                        matches!(
+                            code,
+                            IssueCode::DecodedSizeMismatch
+                                | IssueCode::DecodePipelineFailed
+                                | IssueCode::DecodeObjectFailed
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    found.first().copied(),
+                    reported(codec, n, max_level),
+                    "{context}: {:?}",
+                    report.issues
+                );
+            }
         }
     }
+}
+
+/// The code the validator gives a payload of [`N`] values described as holding
+/// `n`: `DecodedSizeMismatch`, but for the cases below.
+fn reported(codec: Codec, n: u64, level: ValidationLevel) -> Option<IssueCode> {
+    let plain = codec.compression == "none" && codec.filter == "none";
+    if plain && codec.encoding == "none" {
+        // Only the fidelity level looks at objects stored as they are.
+        return (level == ValidationLevel::Fidelity).then_some(IssueCode::DecodedSizeMismatch);
+    }
+    // Refused by its length before decoding, or an szip stream that stops
+    // before the last value: a failed decode.
+    if plain || (codec.compression == "szip" && n > N) {
+        return Some(IssueCode::DecodePipelineFailed);
+    }
+    Some(IssueCode::DecodedSizeMismatch)
 }

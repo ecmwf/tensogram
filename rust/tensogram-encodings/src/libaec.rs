@@ -201,7 +201,11 @@ unsafe fn encode_stream(
     }
 }
 
-/// Decompress an entire AEC-compressed stream.
+/// Decompress an entire AEC-compressed stream of `expected_size` bytes.
+///
+/// A stream that goes on after them is refused: one in which a 1 bit follows
+/// the block, or the run of zero blocks, that holds the last sample.  What is
+/// coded together with that sample cannot be told from padding.
 ///
 /// # Trust model
 ///
@@ -232,15 +236,20 @@ pub fn aec_decompress(
     match (expected_size, data.is_empty()) {
         (0, true) => return Ok(Vec::new()),
         (0, false) => {
-            return Err(CompressionError::Szip(
-                "expected_size=0 with non-empty compressed stream (malformed descriptor)"
+            return Err(CompressionError::PayloadSizeMismatch {
+                codec: "szip",
+                reason: "expected_size=0 with non-empty compressed stream (malformed descriptor)"
                     .to_string(),
-            ));
+            });
         }
         (_, true) => {
-            return Err(CompressionError::Szip(format!(
-                "expected_size={expected_size} with empty compressed stream (truncated or malformed payload)"
-            )));
+            return Err(CompressionError::PayloadSizeMismatch {
+                codec: "szip",
+                reason: format!(
+                    "expected_size={expected_size} with empty compressed stream (truncated or \
+                     malformed payload)"
+                ),
+            });
         }
         _ => {}
     }
@@ -291,6 +300,15 @@ pub fn aec_decompress(
         strm.flags = flags;
 
         check_aec(aec_decode_init(&mut strm), "aec_decode_init")?;
+        // Where the reference sample intervals start, for the check of the
+        // end of the stream.
+        if let Err(e) = check_aec(
+            aec_decode_enable_offsets(&mut strm),
+            "aec_decode_enable_offsets",
+        ) {
+            aec_decode_end(&mut strm);
+            return Err(e);
+        }
 
         let rc = aec_decode(&mut strm, AEC_FLUSH as _);
         if rc != AEC_OK as _ {
@@ -326,10 +344,176 @@ pub fn aec_decompress(
                 "aec_decode wrote {decoded_len} bytes, expected {expected_size} (truncated or malformed stream)"
             )));
         }
-        check_aec(aec_decode_end(&mut strm), "aec_decode_end")?;
+        let offsets = decode_offsets(&mut strm);
+        let ended = check_aec(aec_decode_end(&mut strm), "aec_decode_end");
+        let offsets = offsets?;
+        ended?;
 
         out.set_len(decoded_len);
+        check_stream_end(data, &offsets, expected_size, params)?;
         Ok(out)
+    }
+}
+
+/// The bit offsets of the reference sample intervals a stream has read.
+///
+/// # Safety
+///
+/// `strm` must be initialised by `aec_decode_init`, with offsets enabled.
+unsafe fn decode_offsets(strm: &mut libaec_sys::aec_stream) -> Result<Vec<u64>, CompressionError> {
+    use libaec_sys::*;
+
+    // SAFETY: upheld by the caller; `offsets` holds the `count` entries asked
+    // for.
+    unsafe {
+        let mut count: usize = 0;
+        check_aec(
+            aec_decode_count_offsets(strm, &mut count),
+            "aec_decode_count_offsets",
+        )?;
+        let mut offsets = vec![0usize; count];
+        if count > 0 {
+            check_aec(
+                aec_decode_get_offsets(strm, offsets.as_mut_ptr(), count),
+                "aec_decode_get_offsets",
+            )?;
+        }
+        Ok(offsets.into_iter().map(|offset| offset as u64).collect())
+    }
+}
+
+/// Refuse a stream that goes on after the `decompressed_size` bytes just
+/// decoded from it: one in which a 1 bit follows the block, or the run of zero
+/// blocks, that holds the last sample.  Every further block holds one, and
+/// padding holds none.
+///
+/// The stream records no number of samples, so what is coded together with the
+/// last one cannot be told from padding: the rest of its block, and the rest of
+/// a run of zero blocks (with preprocessing, constant values; a run ends at the
+/// next 64 blocks or at the end of the reference sample interval).
+///
+/// `block_offsets` are those the decoder recorded, which give the start of the
+/// interval holding the last sample: only that interval is read again.  Those a
+/// writer returns cannot be used, as libaec records some of them too early.
+fn check_stream_end(
+    data: &[u8],
+    block_offsets: &[u64],
+    decompressed_size: usize,
+    params: &AecParams,
+) -> Result<(), CompressionError> {
+    let flags = effective_flags(params);
+    let sample_bytes = sample_byte_width(params.bits_per_sample, flags);
+    let samples = decompressed_size / sample_bytes;
+    // At most 4096 x 64 samples, by `validate_params`.
+    let samples_per_rsi = params.rsi as usize * params.block_size as usize;
+
+    // Read from the start of the interval holding the last sample to the end of
+    // the block of that sample.
+    let last = samples.saturating_sub(1) / samples_per_rsi;
+    let start = last.min(block_offsets.len().saturating_sub(1));
+    let offset = block_offsets.get(start).copied().unwrap_or(0);
+    let first_byte = usize::try_from(offset / 8).unwrap_or(usize::MAX);
+    let Some(tail) = data.get(first_byte..) else {
+        return Ok(());
+    };
+    // libaec tells no position, so the last 1 bit of the stream is cleared:
+    // the values up to the end of that block stay the same only if it is not
+    // one of theirs.
+    let Some(last_one) = tail.iter().rposition(|&byte| byte != 0) else {
+        return Ok(());
+    };
+    let surplus = CompressionError::PayloadSizeMismatch {
+        codec: "szip",
+        reason: format!(
+            "the stream goes on after the {decompressed_size} byte(s) the descriptor says"
+        ),
+    };
+    let samples = samples - start * samples_per_rsi;
+    if samples == 0 {
+        return Err(surplus);
+    }
+    let wanted = samples
+        .checked_next_multiple_of(params.block_size as usize)
+        .and_then(|n| n.checked_mul(sample_bytes))
+        .ok_or_else(|| CompressionError::Szip("szip stream end: size overflow".to_string()))?;
+
+    let mut cleared: Vec<u8> = Vec::new();
+    cleared.try_reserve_exact(tail.len()).map_err(|e| {
+        CompressionError::Szip(format!(
+            "failed to reserve {} bytes for the szip stream end: {e}",
+            tail.len()
+        ))
+    })?;
+    cleared.extend_from_slice(tail);
+    cleared[last_one] &= cleared[last_one] - 1;
+
+    let bit = (offset % 8) as usize;
+    match read_tail(tail, bit, wanted, params)? {
+        Tail::Short => Ok(()),
+        Tail::GoesOn => Err(surplus),
+        Tail::Values(values) => match read_tail(&cleared, bit, wanted, params)? {
+            Tail::Values(without) if without == values => Err(surplus),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// What [`read_tail`] found.
+enum Tail {
+    /// The stream does not hold the bytes asked for.
+    Short,
+    /// The bytes asked for, and nothing libaec could not read after them.
+    Values(Vec<u8>),
+    /// The bytes asked for, and then a 1 bit that starts no block which fits.
+    /// Padding holds no 1 bit, and libaec waits for one, so zero bits after
+    /// the values are never an error.
+    GoesOn,
+}
+
+/// Decode `wanted` bytes of whole samples from bit `offset` of `data`, the
+/// start of a reference sample interval.
+fn read_tail(
+    data: &[u8],
+    offset: usize,
+    wanted: usize,
+    params: &AecParams,
+) -> Result<Tail, CompressionError> {
+    use libaec_sys::*;
+
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(wanted).map_err(|e| {
+        CompressionError::Szip(format!(
+            "failed to reserve {wanted} bytes for the szip stream end: {e}"
+        ))
+    })?;
+
+    // SAFETY: the stream reads `data` and writes at most `wanted` bytes into
+    // the capacity of `out`, both of which outlive it.  `set_len` runs only
+    // once libaec has succeeded and written all of them.
+    unsafe {
+        let mut strm: aec_stream = std::mem::zeroed();
+        strm.next_in = data.as_ptr();
+        strm.avail_in = data.len();
+        strm.next_out = out.as_mut_ptr();
+        strm.avail_out = wanted;
+        strm.bits_per_sample = params.bits_per_sample;
+        strm.block_size = params.block_size;
+        strm.rsi = params.rsi;
+        strm.flags = effective_flags(params);
+
+        check_aec(aec_decode_init(&mut strm), "aec_decode_init")?;
+        let sought = aec_buffer_seek(&mut strm, offset) == AEC_OK as i32;
+        let decoded = sought && aec_decode(&mut strm, AEC_FLUSH as _) == AEC_OK as i32;
+        let filled = sought && strm.avail_out == 0;
+        check_aec(aec_decode_end(&mut strm), "aec_decode_end")?;
+        match (filled, decoded) {
+            (false, _) => Ok(Tail::Short),
+            (true, false) => Ok(Tail::GoesOn),
+            (true, true) => {
+                out.set_len(wanted);
+                Ok(Tail::Values(out))
+            }
+        }
     }
 }
 

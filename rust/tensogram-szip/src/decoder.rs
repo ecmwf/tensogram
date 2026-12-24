@@ -67,7 +67,20 @@ pub(crate) fn decode(
 
     let mut reader = BitReader::new(data);
     let samples = decode_samples(&mut reader, expected_size / byte_width, p)?;
+    require_stream_end(&reader)?;
     write_samples(&samples, byte_width, flags)
+}
+
+/// Require that only zero bits follow what `reader` has read, the block
+/// holding the last sample asked for: an encoder pads with zero bits, and every
+/// block of a stream holds a 1.
+fn require_stream_end(reader: &BitReader<'_>) -> Result<(), AecError> {
+    if reader.one_left() {
+        return Err(AecError::Surplus(
+            "the stream goes on after the last sample".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Decode a partial range using RSI block offsets.

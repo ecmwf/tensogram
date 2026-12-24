@@ -498,23 +498,37 @@ section.
 ### Payload of Another Size Than the Descriptor Says
 
 The descriptor (`shape`, `dtype`, and `sp_bits_per_value` for
-`simple_packing`) says how many bytes a payload decompresses to. Decoding
-never returns more, and a payload that holds another number of bytes is an
-error, from `decode`, `decode_object`, `decode_range` and the iterators. It
-reaches callers as `TensogramError::Encoding`; `validate` reports it as
-`DecodedSizeMismatch`. The reason says one of:
+`simple_packing`) says how many bytes a payload decompresses to. The result of
+decoding never holds more, and a payload found to hold another number of bytes
+is an error, from `decode`, `decode_object`, `decode_range` and the iterators.
+It reaches callers as `TensogramError::Encoding`. The reason says one of:
 
 - `descriptor claims … decoded byte(s) but frame payload is …`: an
   uncompressed, unfiltered payload, compared before decoding.
 - `decoded size mismatch: …`: a compressed or filtered payload.
 - an `szip error`: an szip stream that ends before the last value.
 
-Sizes that a payload records itself (the LZ4, RLE and Roaring prefixes, blosc2
-chunk headers, the SZ3 value count) are compared with the descriptor before
-any memory is reserved for them.
+`validate` reports such an object as `DecodedSizeMismatch` from the integrity
+level (the default) up, except in these cases (a quick or checksum-only
+validation decodes nothing):
 
-Two streams record no number of values, so some differences cannot be seen.
-See [the edge cases](../edge-cases.md#descriptor-size-inconsistent-with-payload).
+| Case | What `validate` reports |
+|---|---|
+| object stored as it is (no encoding, filter or compression), integrity level | nothing: only the fidelity level compares its size, as `DecodedSizeMismatch` |
+| uncompressed, unfiltered `simple_packing` | `DecodePipelineFailed` |
+| szip stream that ends before the last value | `DecodePipelineFailed` |
+| payload that the decompressor cannot read (most truncated or damaged ones) | `DecodePipelineFailed` |
+| NaN or Infinity mask that cannot be read, fidelity level | `DecodeObjectFailed` |
+
+A size or a count that a payload records itself (the LZ4, RLE and Roaring
+prefixes, blosc2 chunk headers, the SZ3 value count) is compared with the
+descriptor before Tensogram reserves memory for it. The SZ3, c-blosc2 and pure
+Rust zstd libraries also reserve memory of their own from numbers in the
+payload, which this does not limit.
+
+szip and ZFP streams record no number of values, so some differences cannot be
+seen. The limits, and the library allocations, are listed in
+[the edge cases](../edge-cases.md#descriptor-size-inconsistent-with-payload).
 
 ### Malformed Descriptor — Pathological Tensor Size
 
@@ -522,9 +536,9 @@ A corrupted or hostile `.tgm` file whose tensor descriptor declares an
 unrealistic element count (for example, `shape: [2^40]`) drives
 `num_values × dtype_byte_width` to a multi-terabyte value on decode.
 
-Decoding reserves at most what the descriptor says, apart from the working
-buffers of the codec libraries. There is **no limit on what the descriptor may
-say**: a size that the system grants is used, and a small payload can be valid
+The memory Tensogram's own code reserves follows from the descriptor and the
+length of the payload. The codec libraries have buffers of their own (see
+above). There is **no limit on what the descriptor may say**: a size that the system grants is used, and a small payload can be valid
 for a large one (a constant field compresses very well, and `simple_packing`
 with 0 bits has no payload). A service that reads untrusted files should look
 at the shapes with `decode_descriptors` before it decodes.
@@ -559,7 +573,8 @@ The allocations derived from the descriptor are fallible:
   when the host is close to OOM.
 - **lz4, zstd, blosc2**: the output buffer is reserved fallibly and is never
   larger than the descriptor says. LZ4 and blosc2 compare the size in the
-  payload first; zstd also reserves no more than the payload can fill.
+  payload first. The C zstd library's buffer is also no larger than the payload
+  can fill; the pure Rust decoder's grows with what it decodes.
 
 A size that cannot be reserved therefore surfaces through the normal error channel as
 a typed error. The specific variants and their message prefixes:

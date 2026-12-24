@@ -43,25 +43,49 @@ allocation is attempted, so there is no risk of an out-of-memory abort.
 
 **Compressed and filtered objects:** their length on disk is not determined by
 the descriptor, so the number of bytes is compared after decompression, or
-before it where the payload records it. Decompression stops at the size the
-descriptor says: a payload that holds more is refused without being expanded.
-No compression-ratio ceiling is imposed (it would refuse legitimately
+before it where the payload records it. The result never holds more than the
+descriptor says, and a payload found to hold another number of bytes is an
+error. No compression-ratio ceiling is imposed (it would refuse legitimately
 highly-compressible scientific data).
+
+**What this does not cover: memory the codec libraries reserve.** Tensogram's
+own code reserves nothing from a size or a count that the payload claims before
+comparing it with the descriptor. Three libraries do, on their own:
+
+| Library | What it reserves | How much |
+|---|---|---|
+| SZ3 (C++) | the buffer of its inner zstd step | whatever the stream states, without a limit |
+| c-blosc2 | its chunk index, when a frame is opened | two arrays of 8 bytes per chunk that the frame header counts, up to about 16 GiB each |
+| ruzstd (pure Rust zstd: WebAssembly, `TENSOGRAM_COMPRESSION_BACKEND=pure`) | the window of the frame | what the frame header asks, up to 128 MiB |
+
+A damaged or hostile payload can therefore still use far more memory than its
+descriptor says, or end the process, although the result is never larger.
 
 **Where a difference cannot be seen.** szip and ZFP streams do not record
 their number of values:
 
-- **szip**, described as holding *fewer* values than were written, decodes the
-  first of them. With *more* values it is an error once the stream runs out,
-  but up to the end of the last block (at most 63 values, or further if the
-  data ends in a run of repeated values) it decodes values that were not
-  written.
+- **szip**, decoded whole, is refused when the stream goes on after the block
+  that holds the last value of the descriptor. What is coded together with that
+  value cannot be told from padding:
+  - the rest of its block (at most 63 values);
+  - where that block belongs to a run of blocks coded as one (equal values with
+    preprocessing, the default; zeros without it), the rest of the run. A run
+    ends after 64 blocks at most, or with the reference sample interval.
+
+  A descriptor with *fewer* values within these limits decodes the first values
+  of the payload. One with *more* values decodes values that were not written
+  up to the same limits, and is an error beyond them. Zero bytes after a stream
+  are padding and are accepted.
+- **szip, `decode_range`**, reads only the intervals it needs. It refuses the
+  payload only when the block offsets list more reference sample intervals than
+  the descriptor's values take. One entry more is accepted if it lies within the
+  last block of the stream, as the list of libaec ends with the end of the
+  stream.
 - **ZFP** compares the length of the stream with the length that the decoded
   values take. That shows nothing within one block of 4 values. In the
   fixed-precision and fixed-accuracy modes a block of zeros takes one bit, so
   up to 63 blocks (252 values) can fit into the last word of the stream. A
-  `decode_range` of ZFP compares the same way; one of szip reads only the
-  intervals it needs.
+  `decode_range` of ZFP compares the same way.
 
 The same holds where a bit count is not a multiple of 8: a `bitmask` of 4095
 and one of 4096 elements take the same bytes. A NaN or Infinity mask stored as

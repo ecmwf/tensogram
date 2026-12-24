@@ -86,7 +86,8 @@ impl Compressor for Sz3Compressor {
             _ => {}
         }
         // Before the values are reserved: the count in the stream is only the
-        // payload's claim.
+        // payload's claim.  SZ3 itself still sizes the buffer of its inner
+        // zstd step from the stream.
         let held = tensogram_sz3::decompressed_len(data).map_err(map_err)?;
         if held != self.num_values {
             return Err(CompressionError::DecodedSizeMismatch {

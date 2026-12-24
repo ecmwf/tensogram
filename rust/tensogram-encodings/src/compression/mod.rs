@@ -93,10 +93,7 @@ pub enum CompressionError {
     /// The length of the payload does not fit the number of values of the
     /// descriptor, for a codec whose payload records no decoded size.
     #[error("{codec} error: decoded size mismatch: {reason}")]
-    PayloadSizeMismatch {
-        codec: &'static str,
-        reason: String,
-    },
+    PayloadSizeMismatch { codec: &'static str, reason: String },
     #[error("range decode not supported for this compressor")]
     RangeNotSupported,
     #[error("unknown compression: {0}")]
@@ -116,9 +113,10 @@ pub trait Compressor {
     /// Decompress `data`, which the descriptor says holds `expected_size`
     /// bytes.
     ///
-    /// `expected_size` is a ceiling: an implementation never returns more,
-    /// and reserves no memory for a size found in `data` before comparing it
-    /// with `expected_size`.  The pipeline refuses a shorter result.
+    /// `expected_size` is a ceiling: an implementation never returns more, and
+    /// its own code reserves no memory for a size found in `data` before
+    /// comparing it with `expected_size`.  The libraries it calls may: see
+    /// the edge cases guide.  The pipeline refuses a shorter result.
     fn decompress(&self, data: &[u8], expected_size: usize) -> Result<Vec<u8>, CompressionError>;
 
     fn decompress_range(
@@ -142,6 +140,52 @@ pub trait Compressor {
     ) -> Result<Vec<u8>, CompressionError> {
         self.decompress_range(data, block_offsets, byte_pos, byte_size)
     }
+}
+
+/// Refuse an szip range read of an array of `decoded_size` bytes whose block
+/// offsets list a further reference sample interval.
+///
+/// Only the offsets are compared, and no position is taken from them: libaec,
+/// which writes them, records an interval too early when the one before ends in
+/// zero blocks and one more block.  Where the stream ends can then only be told
+/// by reading all of it, which complete decoding does.
+///
+/// libaec's own list ends with the end of the stream; one such entry, within
+/// the last block of the stream, is accepted.
+#[cfg(any(feature = "szip", feature = "szip-pure"))]
+pub(crate) fn check_szip_offsets(
+    data_len: usize,
+    block_offsets: &[u64],
+    decoded_size: usize,
+    rsi: u32,
+    block_size: u32,
+    bits_per_sample: u32,
+) -> Result<(), CompressionError> {
+    let sample_bytes = bits_per_sample.div_ceil(8) as usize;
+    let interval = (rsi as usize)
+        .saturating_mul(block_size as usize)
+        .saturating_mul(sample_bytes);
+    // Parameters the codec refuses anyway.
+    if interval == 0 {
+        return Ok(());
+    }
+    let intervals = decoded_size.div_ceil(interval);
+    let Some(&extra) = block_offsets.get(intervals) else {
+        return Ok(());
+    };
+    // The largest coded block, and the padding of the last byte.
+    let block_bits = 5 + u64::from(block_size) * u64::from(bits_per_sample) + 7;
+    let after = (data_len as u64).saturating_mul(8).saturating_sub(extra);
+    if block_offsets.len() == intervals + 1 && after <= block_bits {
+        return Ok(());
+    }
+    Err(CompressionError::PayloadSizeMismatch {
+        codec: "szip",
+        reason: format!(
+            "the block offsets list more reference sample intervals than the {decoded_size} \
+             byte(s) the descriptor says take"
+        ),
+    })
 }
 
 pub struct NoopCompressor;

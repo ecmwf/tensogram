@@ -64,6 +64,14 @@ pub fn aec_compress_no_offsets(data: &[u8], params: &AecParams) -> Result<Vec<u8
 /// Decompress an entire AEC-compressed stream.
 ///
 /// `expected_size` is the expected decompressed size in bytes.
+///
+/// A stream that goes on after them is refused with [`AecError::Surplus`]: one
+/// in which a 1 bit follows the block, or the run of zero blocks, that holds
+/// the last sample.  Every further block holds one, and padding holds none.
+/// The stream records no number of samples, so what is coded together with the
+/// last one cannot be told from padding: the rest of its block, and the rest of
+/// a run of zero blocks (with preprocessing, constant values; a run ends at the
+/// next 64 blocks or at the end of the reference sample interval).
 pub fn aec_decompress(
     data: &[u8],
     expected_size: usize,

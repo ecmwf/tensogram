@@ -20,7 +20,8 @@ pub struct ZstdPureCompressor {
 /// Read `decoder` to its end, into at most `expected_size` bytes.
 ///
 /// The buffer grows with the output, from a first guess based on the length of
-/// the payload, and never past `expected_size`.
+/// the payload, and never past `expected_size`.  The decoder's own window is
+/// not bounded by it: ruzstd reserves what a frame header asks, up to 128 MiB.
 fn read_up_to(
     mut decoder: impl Read,
     payload_len: usize,

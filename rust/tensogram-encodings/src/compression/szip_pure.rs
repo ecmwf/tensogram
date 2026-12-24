@@ -6,9 +6,9 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-use tensogram_szip::AecParams;
+use tensogram_szip::{AecError, AecParams};
 
-use super::{CompressResult, CompressionError, Compressor};
+use super::{CompressResult, CompressionError, Compressor, check_szip_offsets};
 
 pub struct SzipPureCompressor {
     pub rsi: u32,
@@ -29,20 +29,8 @@ impl Compressor for SzipPureCompressor {
     }
 
     fn decompress(&self, data: &[u8], expected_size: usize) -> Result<Vec<u8>, CompressionError> {
-        // The decoder reads until it has the bytes asked for, so asked for none
-        // it would take any payload.  The libaec backend refuses this too.
-        if expected_size == 0 && !data.is_empty() {
-            return Err(CompressionError::PayloadSizeMismatch {
-                codec: "szip",
-                reason: format!(
-                    "a {}-byte stream for a descriptor with no values",
-                    data.len()
-                ),
-            });
-        }
         let params = self.aec_params();
-        tensogram_szip::aec_decompress(data, expected_size, &params)
-            .map_err(|e| CompressionError::Szip(e.to_string()))
+        tensogram_szip::aec_decompress(data, expected_size, &params).map_err(map_err)
     }
 
     fn decompress_range(
@@ -54,7 +42,37 @@ impl Compressor for SzipPureCompressor {
     ) -> Result<Vec<u8>, CompressionError> {
         let params = self.aec_params();
         tensogram_szip::aec_decompress_range(data, block_offsets, byte_pos, byte_size, &params)
-            .map_err(|e| CompressionError::Szip(e.to_string()))
+            .map_err(map_err)
+    }
+
+    fn decompress_range_sized(
+        &self,
+        data: &[u8],
+        block_offsets: &[u64],
+        byte_pos: usize,
+        byte_size: usize,
+        decoded_size: usize,
+    ) -> Result<Vec<u8>, CompressionError> {
+        check_szip_offsets(
+            data.len(),
+            block_offsets,
+            decoded_size,
+            self.rsi,
+            self.block_size,
+            self.bits_per_sample,
+        )?;
+        self.decompress_range(data, block_offsets, byte_pos, byte_size)
+    }
+}
+
+/// Surplus data is reported as for every other codec.
+fn map_err(e: AecError) -> CompressionError {
+    match e {
+        AecError::Surplus(reason) => CompressionError::PayloadSizeMismatch {
+            codec: "szip",
+            reason,
+        },
+        other => CompressionError::Szip(other.to_string()),
     }
 }
 

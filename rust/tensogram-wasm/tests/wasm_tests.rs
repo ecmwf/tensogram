@@ -975,8 +975,9 @@ fn lz4_size_prefix_above_the_descriptor_returns_error() {
         let message = tensogram::framing::decode_message(&msg).unwrap();
         message.objects[0].1.as_ptr() as usize - msg.as_ptr() as usize
     };
-    // Reserving this much would end the module, not return.
-    msg[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    // Far more than the descriptor says; reserving the largest value the
+    // prefix can hold would end the module, not return.
+    msg[at..at + 4].copy_from_slice(&(32_u32 << 20).to_le_bytes());
 
     let reason = refusal(tensogram_wasm::decode(&msg, None, None));
     assert!(reason.contains("decoded size mismatch"), "{reason}");

@@ -29,9 +29,7 @@ pub(crate) fn decompress_to_size(
         });
     }
     let mut out = try_zeroed(size).ok_or_else(|| {
-        CompressionError::Lz4(format!(
-            "failed to reserve {size} bytes for decompression"
-        ))
+        CompressionError::Lz4(format!("failed to reserve {size} bytes for decompression"))
     })?;
     let written = lz4_flex::block::decompress_into(block, &mut out).map_err(|e| failed(&e))?;
     out.truncate(written);

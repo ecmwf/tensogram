@@ -7,12 +7,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed — size of decoded data
 
-- Decoding an object never returns or reserves more than its descriptor says:
-  a payload that holds another number of bytes is an error. Before, zstd, lz4,
-  blosc2 and shuffled payloads could be returned at another size, and a damaged
-  LZ4 size prefix ended the WebAssembly module. szip and ZFP streams record no
-  number of values, so some differences cannot be seen (see the edge cases in
-  the documentation).
+- The result of decoding an object never holds more than its descriptor says,
+  and a payload found to hold another number of bytes is an error. Before,
+  zstd, lz4, blosc2 and shuffled payloads could be returned at another size, and
+  a damaged LZ4 size prefix ended the WebAssembly module.
+- An szip payload that goes on after the values of its descriptor is refused.
+  Before, its first values were returned.
+- Not covered: szip and ZFP streams record no number of values, so some
+  differences cannot be seen; and the SZ3, c-blosc2 and pure-Rust zstd libraries
+  still reserve memory from numbers in the payload. See the edge cases in the
+  documentation.
 
 ### Fixed — wrong values with szip
 

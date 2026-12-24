@@ -20,14 +20,18 @@ use tensogram_encodings::simple_packing;
 
 /// The number of values of the payloads decoded with a wrong count.
 const N: usize = 4096;
+/// A large size for a damaged payload to claim.  Small enough that a decoder
+/// which believes it does no harm.
+const CLAIM: u32 = 32 << 20;
 
 /// What the stream of a codec tells about the number of values it holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Records {
     /// Another count is a decoded size mismatch.
     Size,
-    /// szip does not record its length: a stream decoded with fewer values
-    /// gives the first of them; with more, it runs out.
+    /// szip does not record its length: fewer values than it holds are a
+    /// decoded size mismatch; with more, the stream runs out, an szip error.
+    #[cfg(any(feature = "szip", feature = "szip-pure"))]
     Szip,
 }
 
@@ -131,103 +135,118 @@ impl Codec {
     }
 }
 
+/// Every codec compiled in.
 fn codecs() -> Vec<Codec> {
-    #[allow(unused_mut)]
-    let mut codecs = vec![
-        Codec {
-            shuffled: true,
-            ..Codec::new("shuffle", 4, || CompressionType::None)
-        },
-        Codec {
-            step: 8,
-            ..Codec::new("rle", 0, || CompressionType::Rle)
-        },
-        Codec {
-            step: 8,
-            ..Codec::new("roaring", 0, || CompressionType::Roaring)
-        },
-    ];
-    #[cfg(feature = "lz4")]
-    {
-        let lz4 = Codec::new("lz4", 4, || CompressionType::Lz4);
-        codecs.push(lz4);
-        codecs.push(Codec {
-            name: "simple_packing+lz4",
-            width: 8,
-            packed_bits: 16,
-            ..lz4
-        });
-    }
-    #[cfg(any(feature = "zstd", feature = "zstd-pure"))]
-    {
-        let zstd = Codec::new("zstd", 4, || CompressionType::Zstd { level: 3 });
-        let mut backends = Vec::new();
-        #[cfg(feature = "zstd")]
-        backends.push(zstd);
-        #[cfg(feature = "zstd-pure")]
-        backends.push(Codec {
-            name: "zstd-pure",
-            backend: CompressionBackend::Pure,
-            ..zstd
-        });
-        for codec in backends {
-            codecs.push(codec);
-            codecs.push(Codec {
-                width: 8,
-                packed_bits: 16,
-                ..codec
-            });
-        }
-    }
-    #[cfg(feature = "blosc2")]
-    {
-        let blosc2 = Codec::new("blosc2", 4, || CompressionType::Blosc2 {
-            codec: tensogram_encodings::Blosc2Codec::Lz4,
-            clevel: 5,
-            typesize: 4,
-        });
-        codecs.push(blosc2);
-        codecs.push(Codec {
-            name: "simple_packing+blosc2",
-            width: 8,
-            packed_bits: 16,
-            ..blosc2
-        });
-    }
-    #[cfg(any(feature = "szip", feature = "szip-pure"))]
-    {
-        let szip = Codec {
-            records: Records::Szip,
-            step: 16,
-            ..Codec::new("szip", 4, || CompressionType::Szip {
-                rsi: 128,
-                block_size: 16,
-                flags: 8,
-                bits_per_sample: 32,
-            })
-        };
-        let packed = Codec {
-            name: "simple_packing+szip",
-            width: 8,
-            packed_bits: 16,
-            compression: || CompressionType::Szip {
-                rsi: 128,
-                block_size: 16,
-                flags: 8,
-                bits_per_sample: 16,
+    [
+        vec![
+            Codec {
+                shuffled: true,
+                ..Codec::new("shuffle", 4, || CompressionType::None)
             },
-            ..szip
-        };
+            Codec {
+                step: 8,
+                ..Codec::new("rle", 0, || CompressionType::Rle)
+            },
+            Codec {
+                step: 8,
+                ..Codec::new("roaring", 0, || CompressionType::Roaring)
+            },
+        ],
+        #[cfg(feature = "lz4")]
+        lz4_codecs(),
+        #[cfg(feature = "zstd")]
+        zstd_codecs("zstd", CompressionBackend::Ffi),
+        #[cfg(feature = "zstd-pure")]
+        zstd_codecs("zstd-pure", CompressionBackend::Pure),
+        #[cfg(feature = "blosc2")]
+        blosc2_codecs(),
         #[cfg(feature = "szip")]
-        codecs.extend([szip, packed]);
+        szip_codecs(CompressionBackend::Ffi),
         #[cfg(feature = "szip-pure")]
-        codecs.extend([szip, packed].map(|codec| Codec {
-            backend: CompressionBackend::Pure,
-            ..codec
-        }));
-    }
-    #[cfg(feature = "zfp")]
-    codecs.extend([
+        szip_codecs(CompressionBackend::Pure),
+        #[cfg(feature = "zfp")]
+        zfp_codecs(),
+        #[cfg(feature = "sz3")]
+        vec![Codec::new("sz3", 8, || CompressionType::Sz3 {
+            error_bound: tensogram_encodings::Sz3ErrorBound::Absolute(1e-4),
+        })],
+    ]
+    .concat()
+}
+
+#[cfg(feature = "lz4")]
+fn lz4_codecs() -> Vec<Codec> {
+    let lz4 = Codec::new("lz4", 4, || CompressionType::Lz4);
+    let packed = Codec {
+        name: "simple_packing+lz4",
+        width: 8,
+        packed_bits: 16,
+        ..lz4
+    };
+    vec![lz4, packed]
+}
+
+#[cfg(any(feature = "zstd", feature = "zstd-pure"))]
+fn zstd_codecs(name: &'static str, backend: CompressionBackend) -> Vec<Codec> {
+    let zstd = Codec {
+        backend,
+        ..Codec::new(name, 4, || CompressionType::Zstd { level: 3 })
+    };
+    let packed = Codec {
+        width: 8,
+        packed_bits: 16,
+        ..zstd
+    };
+    vec![zstd, packed]
+}
+
+#[cfg(feature = "blosc2")]
+fn blosc2_codecs() -> Vec<Codec> {
+    let blosc2 = Codec::new("blosc2", 4, || CompressionType::Blosc2 {
+        codec: tensogram_encodings::Blosc2Codec::Lz4,
+        clevel: 5,
+        typesize: 4,
+    });
+    let packed = Codec {
+        name: "simple_packing+blosc2",
+        width: 8,
+        packed_bits: 16,
+        ..blosc2
+    };
+    vec![blosc2, packed]
+}
+
+#[cfg(any(feature = "szip", feature = "szip-pure"))]
+fn szip_codecs(backend: CompressionBackend) -> Vec<Codec> {
+    let szip = Codec {
+        records: Records::Szip,
+        step: 16,
+        backend,
+        ..Codec::new("szip", 4, || CompressionType::Szip {
+            rsi: 128,
+            block_size: 16,
+            flags: 8,
+            bits_per_sample: 32,
+        })
+    };
+    let packed = Codec {
+        name: "simple_packing+szip",
+        width: 8,
+        packed_bits: 16,
+        compression: || CompressionType::Szip {
+            rsi: 128,
+            block_size: 16,
+            flags: 8,
+            bits_per_sample: 16,
+        },
+        ..szip
+    };
+    vec![szip, packed]
+}
+
+#[cfg(feature = "zfp")]
+fn zfp_codecs() -> Vec<Codec> {
+    vec![
         Codec {
             step: 4,
             ..Codec::new("zfp-rate", 8, || CompressionType::Zfp {
@@ -246,12 +265,7 @@ fn codecs() -> Vec<Codec> {
                 mode: tensogram_encodings::ZfpMode::FixedAccuracy { tolerance: 1e-6 },
             })
         },
-    ]);
-    #[cfg(feature = "sz3")]
-    codecs.push(Codec::new("sz3", 8, || CompressionType::Sz3 {
-        error_bound: tensogram_encodings::Sz3ErrorBound::Absolute(1e-4),
-    }));
-    codecs
+    ]
 }
 
 #[test]
@@ -287,22 +301,13 @@ fn a_payload_with_more_values_than_the_descriptor_says_is_refused() {
                 ..written.clone()
             };
             let context = format!("{} ({:?}), {n} of {N} values", codec.name, codec.backend);
-            match (codec.records, decode_pipeline(&payload, &config, true)) {
-                (Records::Size, Err(e)) => {
+            match decode_pipeline(&payload, &config, true) {
+                Err(e) => {
                     if !e.to_string().contains("decoded size mismatch") {
                         failures.push(format!("{context}: other error: {e}"));
                     }
                 }
-                (Records::Size, Ok(out)) => {
-                    failures.push(format!("{context}: decoded {} bytes", out.len()));
-                }
-                // No record of the length: never more than asked for.
-                (Records::Szip, Ok(out)) => {
-                    if out.len() != codec.decoded_len(n) {
-                        failures.push(format!("{context}: decoded {} bytes", out.len()));
-                    }
-                }
-                (Records::Szip, Err(_)) => {}
+                Ok(out) => failures.push(format!("{context}: decoded {} bytes", out.len())),
             }
         }
     }
@@ -392,7 +397,7 @@ fn zfp_refuses_bytes_after_the_last_value() {
 fn lz4_size_prefix_is_compared_before_it_is_used() {
     let codec = Codec::new("lz4", 4, || CompressionType::Lz4);
     let (payload, _, config) = codec.encode(16);
-    for prefix in [u32::MAX, 0, 63, 65] {
+    for prefix in [CLAIM, 0, 63, 65] {
         let mut damaged = payload.clone();
         damaged[..4].copy_from_slice(&prefix.to_le_bytes());
         let error = decode_pipeline(&damaged, &config, true)
@@ -419,7 +424,7 @@ fn bit_count_prefix_is_compared_before_it_is_used() {
         .filter(|c| c.name == "rle" || c.name == "roaring")
     {
         let (payload, _, config) = codec.encode(64);
-        for prefix in [u32::MAX, 0, 56, 72] {
+        for prefix in [CLAIM, 0, 56, 72] {
             let mut damaged = payload.clone();
             damaged[..4].copy_from_slice(&prefix.to_be_bytes());
             let error = decode_pipeline(&damaged, &config, true)
@@ -500,34 +505,32 @@ mod masks {
 
     fn blobs() -> Vec<(&'static str, Vec<u8>, Decode)> {
         let bits: Vec<bool> = (0..BITS).map(|i| i % 97 < 13).collect();
-        #[allow(unused_mut)]
-        let mut blobs: Vec<(&'static str, Vec<u8>, Decode)> = vec![
+        vec![
             (
                 "none",
                 codecs::encode_none(&bits).unwrap(),
-                codecs::decode_none,
+                codecs::decode_none as Decode,
             ),
             ("rle", rle::encode(&bits), rle::decode),
-        ];
-        #[cfg(feature = "lz4")]
-        blobs.push((
-            "lz4",
-            codecs::encode_lz4(&bits).unwrap(),
-            codecs::decode_lz4,
-        ));
-        #[cfg(feature = "zstd")]
-        blobs.push((
-            "zstd",
-            codecs::encode_zstd(&bits, None).unwrap(),
-            codecs::decode_zstd,
-        ));
-        #[cfg(feature = "blosc2")]
-        blobs.push((
-            "blosc2",
-            codecs::encode_blosc2(&bits, tensogram_encodings::Blosc2Codec::Lz4, 5).unwrap(),
-            codecs::decode_blosc2,
-        ));
-        blobs
+            #[cfg(feature = "lz4")]
+            (
+                "lz4",
+                codecs::encode_lz4(&bits).unwrap(),
+                codecs::decode_lz4,
+            ),
+            #[cfg(feature = "zstd")]
+            (
+                "zstd",
+                codecs::encode_zstd(&bits, None).unwrap(),
+                codecs::decode_zstd,
+            ),
+            #[cfg(feature = "blosc2")]
+            (
+                "blosc2",
+                codecs::encode_blosc2(&bits, tensogram_encodings::Blosc2Codec::Lz4, 5).unwrap(),
+                codecs::decode_blosc2,
+            ),
+        ]
     }
 
     #[test]
@@ -554,7 +557,7 @@ mod masks {
     #[test]
     fn lz4_mask_prefix_is_compared_before_it_is_used() {
         let mut blob = codecs::encode_lz4(&[true; 64]).unwrap();
-        blob[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        blob[..4].copy_from_slice(&super::CLAIM.to_le_bytes());
         let error = codecs::decode_lz4(&blob, 64).unwrap_err().to_string();
         assert!(error.contains("decoded size mismatch"), "{error}");
     }
