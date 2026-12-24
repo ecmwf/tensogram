@@ -20,6 +20,7 @@
 //! `decompress_range` returns
 //! [`CompressionError::RangeNotSupported`].
 
+use super::rle::check_bit_count;
 use super::{CompressResult, CompressionError, Compressor};
 use crate::bitmask::{packing, roaring};
 
@@ -58,18 +59,12 @@ impl Compressor for RoaringCompressor {
             ));
         };
         let n_elements = u32::from_be_bytes(*prefix) as usize;
+        // Before the bits are reserved: the prefix is only the payload's claim.
+        check_bit_count("roaring", n_elements, expected_size)?;
         let bits = roaring::decode(blob, n_elements)
             .map_err(|e| CompressionError::Unknown(format!("Roaring decode: {e}")))?;
-        let packed = packing::pack(&bits)
-            .map_err(|e| CompressionError::Unknown(format!("Roaring repack: {e}")))?;
-        if packed.len() != expected_size {
-            return Err(CompressionError::Unknown(format!(
-                "Roaring decompressed size {} != expected {}",
-                packed.len(),
-                expected_size
-            )));
-        }
-        Ok(packed)
+        packing::pack(&bits)
+            .map_err(|e| CompressionError::Unknown(format!("Roaring repack: {e}")))
     }
 
     fn decompress_range(
@@ -141,13 +136,17 @@ mod tests {
         let err = RoaringCompressor
             .decompress(&blob, 99)
             .expect_err("size mismatch must be rejected");
-        match err {
-            CompressionError::Unknown(msg) => assert!(
-                msg.contains("!= expected"),
-                "expected a size-mismatch diagnostic, got: {msg}"
+        assert!(
+            matches!(
+                err,
+                CompressionError::DecodedSizeMismatch {
+                    expected: 99,
+                    actual: 2,
+                    ..
+                }
             ),
-            other => panic!("expected Unknown, got: {other:?}"),
-        }
+            "expected a size mismatch, got: {err:?}"
+        );
     }
 
     /// Partial range decode is structurally unsupported for roaring.

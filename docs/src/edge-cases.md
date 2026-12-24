@@ -41,14 +41,34 @@ trailing bytes is now rejected rather than silently tolerated.
 claiming a terabyte-scale tensor is caught here structurally — no
 allocation is attempted, so there is no risk of an out-of-memory abort.
 
-**Compressed objects:** Codecs such as `zstd`, `szip`, `blosc2`, `zfp`,
-and `sz3` are *not* subject to this exact check — their on-disk length is
-the compressed length, which the descriptor does not determine. No fixed
-compression-ratio ceiling is imposed (it would risk false-rejecting
-legitimately highly-compressible scientific data). A malformed
-compressed descriptor instead fails gracefully at the fallible
-decompression allocation, surfacing a structured error rather than
-aborting the process.
+**Compressed and filtered objects:** their length on disk is not determined by
+the descriptor, so the number of bytes is compared after decompression, or
+before it where the payload records it. Decompression stops at the size the
+descriptor says: a payload that holds more is refused without being expanded.
+No compression-ratio ceiling is imposed (it would refuse legitimately
+highly-compressible scientific data).
+
+**Where a difference cannot be seen.** szip and ZFP streams do not record
+their number of values:
+
+- **szip**, described as holding *fewer* values than were written, decodes the
+  first of them. With *more* values it is an error once the stream runs out,
+  but up to the end of the last block (at most 63 values, or further if the
+  data ends in a run of repeated values) it decodes values that were not
+  written.
+- **ZFP** compares the length of the stream with the length that the decoded
+  values take. That shows nothing within one block of 4 values. In the
+  fixed-precision and fixed-accuracy modes a block of zeros takes one bit, so
+  up to 63 blocks (252 values) can fit into the last word of the stream. A
+  `decode_range` of ZFP compares the same way; one of szip reads only the
+  intervals it needs.
+
+The same holds where a bit count is not a multiple of 8: a `bitmask` of 4095
+and one of 4096 elements take the same bytes. A NaN or Infinity mask stored as
+`roaring` lists positions, not a length: it shows a difference only if a
+position lies past the last element.
+
+Use [integrity hashes](guide/error-handling.md) to detect damaged files.
 
 ## NaN in Simple Packing
 

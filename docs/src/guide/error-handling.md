@@ -495,13 +495,41 @@ silent corruption path where an `i32::MAX`-saturated
 with `0.0` and records their positions in a bitmask companion
 section.
 
+### Payload of Another Size Than the Descriptor Says
+
+The descriptor (`shape`, `dtype`, and `sp_bits_per_value` for
+`simple_packing`) says how many bytes a payload decompresses to. Decoding
+never returns more, and a payload that holds another number of bytes is an
+error, from `decode`, `decode_object`, `decode_range` and the iterators. It
+reaches callers as `TensogramError::Encoding`; `validate` reports it as
+`DecodedSizeMismatch`. The reason says one of:
+
+- `descriptor claims … decoded byte(s) but frame payload is …`: an
+  uncompressed, unfiltered payload, compared before decoding.
+- `decoded size mismatch: …`: a compressed or filtered payload.
+- an `szip error`: an szip stream that ends before the last value.
+
+Sizes that a payload records itself (the LZ4, RLE and Roaring prefixes, blosc2
+chunk headers, the SZ3 value count) are compared with the descriptor before
+any memory is reserved for them.
+
+Two streams record no number of values, so some differences cannot be seen.
+See [the edge cases](../edge-cases.md#descriptor-size-inconsistent-with-payload).
+
 ### Malformed Descriptor — Pathological Tensor Size
 
 A corrupted or hostile `.tgm` file whose tensor descriptor declares an
 unrealistic element count (for example, `shape: [2^40]`) drives
 `num_values × dtype_byte_width` to a multi-terabyte value on decode.
 
-Every descriptor-derived allocation on the decode path is fallible:
+Decoding reserves at most what the descriptor says, apart from the working
+buffers of the codec libraries. There is **no limit on what the descriptor may
+say**: a size that the system grants is used, and a small payload can be valid
+for a large one (a constant field compresses very well, and `simple_packing`
+with 0 bits has no payload). A service that reads untrusted files should look
+at the shapes with `decode_descriptors` before it decodes.
+
+The allocations derived from the descriptor are fallible:
 
 - **szip** (both C FFI and pure-Rust backends): `Vec::try_reserve_exact`
   on the output buffer, the per-RSI scratch buffer and the sample
@@ -529,10 +557,11 @@ Every descriptor-derived allocation on the decode path is fallible:
 - **Shuffle filter**: `unshuffle` reserves its output buffer fallibly
   so a large decompressed stage cannot abort the shuffle stage even
   when the host is close to OOM.
-- **blosc2**: ignores the caller-supplied hint entirely and reserves
-  fallibly per chunk against its own frame-trailer metadata.
+- **lz4, zstd, blosc2**: the output buffer is reserved fallibly and is never
+  larger than the descriptor says. LZ4 and blosc2 compare the size in the
+  payload first; zstd also reserves no more than the payload can fill.
 
-A hostile size therefore surfaces through the normal error channel as
+A size that cannot be reserved therefore surfaces through the normal error channel as
 a typed error. The specific variants and their message prefixes:
 
 | Codec / stage | Error variant (as seen from `TensogramError`) | Prefix |
@@ -543,6 +572,8 @@ a typed error. The specific variants and their message prefixes:
 | zfp | `CompressionError::Zfp` | `"failed to reserve"` |
 | sz3 | `CompressionError::Sz3` | `"failed to reserve"` |
 | blosc2 | `CompressionError::Blosc2` | `"failed to reserve"` |
+| lz4 | `CompressionError::Lz4` | `"failed to reserve"` |
+| zstd | `CompressionError::Zstd` | `"failed to reserve"` |
 | shuffle | `ShuffleError::AllocationFailed` | `"failed to reserve"` |
 | pipeline f64↔bytes + range math | `PipelineError::Range` | `"failed to reserve"` / `"overflow"` / `"exceeds usize"` |
 
@@ -551,10 +582,10 @@ but the wrapper in `tensogram-encodings/src/compression/szip_pure.rs`
 converts it to `CompressionError::Szip` at the trait boundary, so
 callers always see the FFI form.
 
-This means a caller processing untrusted `.tgm` input (remote reads,
-user uploads, multi-tenant services) can rely on the normal
-`Result<_, TensogramError>` / exception channel to signal the problem.
-No defensive size-cap is needed at the call site.
+These errors use the normal `Result<_, TensogramError>` / exception channel.
+They do not replace a limit on the size of untrusted input: where the system
+grants more memory than it has, a large reservation succeeds and the process
+can be stopped for lack of memory when the values are written.
 
 ### File Not Found / Permission Denied
 

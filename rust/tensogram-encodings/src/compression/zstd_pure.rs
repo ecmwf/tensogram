@@ -8,10 +8,100 @@
 
 use super::{CompressResult, CompressionError, Compressor};
 
-use std::io::Read;
+use std::io::{self, Read};
+
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
 pub struct ZstdPureCompressor {
     pub level: i32,
+}
+
+/// Read `decoder` to its end, into at most `expected_size` bytes.
+///
+/// The buffer grows with the output, from a first guess based on the length of
+/// the payload, and never past `expected_size`.
+fn read_up_to(
+    mut decoder: impl Read,
+    payload_len: usize,
+    expected_size: usize,
+) -> Result<Vec<u8>, CompressionError> {
+    let failed = |e: io::Error| CompressionError::Zstd(e.to_string());
+    let mut out: Vec<u8> = Vec::new();
+    let mut step = payload_len.saturating_mul(4).max(64 * 1024);
+    while out.len() < expected_size {
+        let room = step.min(expected_size - out.len());
+        out.try_reserve_exact(room).map_err(|e| {
+            CompressionError::Zstd(format!(
+                "failed to reserve {room} more bytes for decompression: {e}"
+            ))
+        })?;
+        let read = (&mut decoder)
+            .take(room as u64)
+            .read_to_end(&mut out)
+            .map_err(failed)?;
+        if read < room {
+            return Ok(out);
+        }
+        step = out.len();
+    }
+    // The decoder must be at its end: this also reads what follows the last
+    // output, so that a damaged tail is reported.
+    if decoder.read(&mut [0]).map_err(failed)? != 0 {
+        return Err(CompressionError::DecodedSizeExceeded {
+            codec: "zstd",
+            expected: expected_size,
+        });
+    }
+    Ok(out)
+}
+
+/// The content of every zstd frame of a payload, one after the other, as
+/// libzstd reads them.  Skippable frames hold no content.
+struct Frames<'a> {
+    /// What the decoder has not read yet.
+    rest: &'a [u8],
+    decoder: FrameDecoder,
+}
+
+impl Frames<'_> {
+    /// Start the next frame, or step over a skippable one.
+    fn start_frame(&mut self) -> io::Result<()> {
+        match self.decoder.reset(&mut self.rest) {
+            Ok(()) => Ok(()),
+            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                length,
+                ..
+            })) => {
+                self.rest = usize::try_from(length)
+                    .ok()
+                    .and_then(|length| self.rest.get(length..))
+                    .ok_or_else(|| io::Error::other("truncated skippable frame"))?;
+                Ok(())
+            }
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+}
+
+impl Read for Frames<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
+                self.decoder
+                    .decode_blocks(&mut self.rest, BlockDecodingStrategy::UptoBlocks(1))
+                    .map_err(io::Error::other)?;
+            }
+            let read = self.decoder.read(buf)?;
+            if read > 0 || self.rest.is_empty() {
+                return Ok(read);
+            }
+            self.start_frame()?;
+        }
+    }
 }
 
 impl Compressor for ZstdPureCompressor {
@@ -31,15 +121,12 @@ impl Compressor for ZstdPureCompressor {
         })
     }
 
-    fn decompress(&self, data: &[u8], _expected_size: usize) -> Result<Vec<u8>, CompressionError> {
-        let cursor = std::io::Cursor::new(data);
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(cursor)
-            .map_err(|e| CompressionError::Zstd(e.to_string()))?;
-        let mut output = Vec::new();
-        decoder
-            .read_to_end(&mut output)
-            .map_err(|e| CompressionError::Zstd(e.to_string()))?;
-        Ok(output)
+    fn decompress(&self, data: &[u8], expected_size: usize) -> Result<Vec<u8>, CompressionError> {
+        let frames = Frames {
+            rest: data,
+            decoder: FrameDecoder::new(),
+        };
+        read_up_to(frames, data.len(), expected_size)
     }
 
     fn decompress_range(

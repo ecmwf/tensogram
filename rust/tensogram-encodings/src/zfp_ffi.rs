@@ -19,6 +19,13 @@ fn err(msg: impl Into<String>) -> CompressionError {
     CompressionError::Zfp(msg.into())
 }
 
+fn size_mismatch(reason: String) -> CompressionError {
+    CompressionError::PayloadSizeMismatch {
+        codec: "zfp",
+        reason,
+    }
+}
+
 /// Compress f64 values using ZFP.
 ///
 /// Data is treated as a 1D array of `num_values` doubles.
@@ -82,13 +89,13 @@ pub fn zfp_decompress_f64(
     match (num_values, compressed.is_empty()) {
         (0, true) => return Ok(Vec::new()),
         (0, false) => {
-            return Err(err(
+            return Err(size_mismatch(
                 "num_values=0 with non-empty compressed stream (malformed zfp descriptor)"
                     .to_string(),
             ));
         }
         (_, true) => {
-            return Err(err(format!(
+            return Err(size_mismatch(format!(
                 "num_values={num_values} with empty compressed stream (truncated or malformed payload)"
             )));
         }
@@ -157,7 +164,7 @@ pub fn zfp_decompress_f64(
         let max_size = zfp_sys_cc::zfp_stream_maximum_size(zfp, field) as usize;
         if max_size == 0 || compressed.len() > max_size {
             cleanup(field, zfp, None);
-            return Err(err(format!(
+            return Err(size_mismatch(format!(
                 "zfp stream length {} inconsistent with descriptor (max {max_size} for \
                  {num_values} values) — truncated or malformed payload",
                 compressed.len()
@@ -194,6 +201,19 @@ pub fn zfp_decompress_f64(
         }
 
         cleanup(field, zfp, Some(stream));
+
+        // A zfp stream does not record its number of values, but `ret` is the
+        // length of the stream those decoded here take, in whole words of up to
+        // 8 bytes: the compressor returns exactly that.  Another length means
+        // the payload holds another number of values.  A difference within one
+        // block of 4 values, or within one word, cannot show.
+        if ret != compressed.len().next_multiple_of(8) {
+            return Err(size_mismatch(format!(
+                "zfp stream length {} inconsistent with descriptor ({num_values} values take \
+                 {ret} bytes of it) — truncated or malformed payload",
+                compressed.len()
+            )));
+        }
     }
 
     Ok(output)

@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — size of decoded data
+
+- Decoding an object never returns or reserves more than its descriptor says:
+  a payload that holds another number of bytes is an error. Before, zstd, lz4,
+  blosc2 and shuffled payloads could be returned at another size, and a damaged
+  LZ4 size prefix ended the WebAssembly module. szip and ZFP streams record no
+  number of values, so some differences cannot be seen (see the edge cases in
+  the documentation).
+
 ### Fixed — wrong values with szip
 
 All of these affect 0.24.0 and earlier. "Native" means the libaec library, the

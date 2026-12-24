@@ -37,6 +37,24 @@
 use super::{CompressResult, CompressionError, Compressor};
 use crate::bitmask::{packing, rle};
 
+/// Require the `n_elements` bits a payload says it holds to pack into
+/// `expected_size` bytes.
+pub(super) fn check_bit_count(
+    codec: &'static str,
+    n_elements: usize,
+    expected_size: usize,
+) -> Result<(), CompressionError> {
+    let packed = n_elements.div_ceil(8);
+    if packed != expected_size {
+        return Err(CompressionError::DecodedSizeMismatch {
+            codec,
+            expected: expected_size,
+            actual: packed as u64,
+        });
+    }
+    Ok(())
+}
+
 /// RLE compressor over bitmask-packed bytes.
 pub struct RleCompressor;
 
@@ -73,18 +91,11 @@ impl Compressor for RleCompressor {
             ));
         };
         let n_elements = u32::from_be_bytes(*prefix) as usize;
+        // Before the bits are reserved: the prefix is only the payload's claim.
+        check_bit_count("rle", n_elements, expected_size)?;
         let bits = rle::decode(rle_bytes, n_elements)
             .map_err(|e| CompressionError::Unknown(format!("RLE decode: {e}")))?;
-        let packed = packing::pack(&bits)
-            .map_err(|e| CompressionError::Unknown(format!("RLE repack: {e}")))?;
-        if packed.len() != expected_size {
-            return Err(CompressionError::Unknown(format!(
-                "RLE decompressed size {} != expected {}",
-                packed.len(),
-                expected_size
-            )));
-        }
-        Ok(packed)
+        packing::pack(&bits).map_err(|e| CompressionError::Unknown(format!("RLE repack: {e}")))
     }
 
     fn decompress_range(
@@ -162,13 +173,17 @@ mod tests {
         let err = RleCompressor
             .decompress(&blob, 3)
             .expect_err("size mismatch must be rejected");
-        match err {
-            CompressionError::Unknown(msg) => assert!(
-                msg.contains("!= expected"),
-                "expected a size-mismatch diagnostic, got: {msg}"
+        assert!(
+            matches!(
+                err,
+                CompressionError::DecodedSizeMismatch {
+                    expected: 3,
+                    actual: 2,
+                    ..
+                }
             ),
-            other => panic!("expected Unknown, got: {other:?}"),
-        }
+            "expected a size mismatch, got: {err:?}"
+        );
     }
 
     /// Partial range decode is structurally unsupported for RLE.

@@ -868,6 +868,57 @@ mod tests {
         );
     }
 
+    /// A mask of another number of elements than the descriptor says is
+    /// refused.  Roaring lists positions, not a length, so only a position
+    /// past the last element shows.
+    #[test]
+    fn decode_mask_set_refuses_a_mask_of_another_size() {
+        use tensogram_encodings::bitmask::MaskMethod;
+
+        let bits: Vec<bool> = (0..4096).map(|i| i % 97 < 13).collect();
+        #[allow(unused_mut)]
+        let mut blobs = vec![
+            (MaskMethod::None, bitmask::codecs::encode_none(&bits)),
+            (MaskMethod::Rle, Ok(bitmask::rle::encode(&bits))),
+        ];
+        #[cfg(feature = "lz4")]
+        blobs.push((MaskMethod::Lz4, bitmask::codecs::encode_lz4(&bits)));
+        #[cfg(feature = "zstd")]
+        blobs.push((
+            MaskMethod::Zstd { level: None },
+            bitmask::codecs::encode_zstd(&bits, None),
+        ));
+        #[cfg(feature = "blosc2")]
+        blobs.push((
+            MaskMethod::Blosc2 {
+                codec: tensogram_encodings::Blosc2Codec::Lz4,
+                level: 5,
+            },
+            bitmask::codecs::encode_blosc2(&bits, tensogram_encodings::Blosc2Codec::Lz4, 5),
+        ));
+
+        for (method, blob) in blobs {
+            let blob = blob.unwrap();
+            let decode = |n: u64| {
+                let mut desc = make_descriptor(vec![n], Dtype::Float64);
+                desc.masks = Some(MasksMetadata {
+                    nan: Some(MaskDescriptor {
+                        method: method.name().to_string(),
+                        offset: 0,
+                        length: blob.len() as u64,
+                        params: BTreeMap::new(),
+                    }),
+                    ..Default::default()
+                });
+                decode_mask_set(&desc, &blob)
+            };
+            assert_eq!(decode(4096).unwrap().nan.unwrap(), bits, "{method:?}");
+            for n in [4096 - 64, 4096 + 64] {
+                assert!(decode(n).is_err(), "{method:?}, {n} elements");
+            }
+        }
+    }
+
     #[test]
     fn decode_mask_set_restores_offsets_relative_to_region_base() {
         // Build an artificial frame: 4 f64 elements, nan mask at

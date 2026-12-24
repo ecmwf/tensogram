@@ -386,9 +386,8 @@ no UB (ASan)** on any input.
   `decoded_len <= expected_size`. libaec honours `avail_in` (input is
   bounded), unlike zfp/sz3. Fuzz-clean. **No finding.**
 - **blosc2:** uses the safe `blosc2` Rust crate over the self-describing
-  c-blosc2 frame format (internal size validation); per-chunk
-  `try_reserve`; documented `items_num()` over-report mitigation.
-  Fuzz-clean. **No finding.**
+  c-blosc2 frame format (internal size validation); documented `items_num()`
+  over-report mitigation. Fuzz-clean. See SEC-013 for the size of its output.
 - **C FFI input boundary (`tensogram-ffi/lib.rs`):** every
   `slice::from_raw_parts(buf, buf_len)` on the decode/scan/range path is
   preceded by an `is_null` guard (and the range path null-checks the
@@ -411,6 +410,29 @@ no UB (ASan)** on any input.
   `decompress` (SEC-011-fixed), not this variant, which is a direct
   `tensogram-sz3` API where the caller owns the buffer. Logged for a
   future `Result`-returning cleanup.
+
+### SEC-013 — MEDIUM — FIXED
+
+- **Surface:** every decompressor; `rust/tensogram-encodings/src/pipeline.rs`,
+  `compression/`, `bitmask/codecs.rs`; `rust/tensogram-szip/src/decoder.rs`.
+- **Class:** C/D (decompression bomb, unbounded allocation). The size of the
+  output was taken from the payload and not compared with the descriptor:
+  zstd, blosc2 and SZ3 produced whatever the payload held; LZ4 reserved the
+  4-byte size in front of the block (a damaged one ended the WebAssembly
+  module); RLE and Roaring expanded their bit count before comparing it; the
+  pure-Rust szip reader expanded a zero-block run past its reference sample
+  interval.
+- **Mitigation:** the descriptor's size is a ceiling in every decompressor,
+  sizes recorded in a payload are compared before memory is reserved for them,
+  and the pipeline requires the exact size after decompression.
+- **Verification:** `decoded_size` and `decode_allocations` tests of
+  `tensogram-encodings`, `decoded_size` tests of `tensogram`,
+  `fuzz_codec_decode` (now with rle and roaring).
+- **Residual:** the descriptor itself has no size limit (see §10,
+  resource-limit knobs). The C libraries allocate from stream metadata inside:
+  SZ3's internal zstd buffer and c-blosc2's frame index. The pure-Rust zstd
+  decoder holds a window of up to 128 MiB, as the frame header asks. szip and
+  ZFP streams record no number of values (`docs/src/edge-cases.md`).
 
 _(first audit pass complete — zero HIGH remaining)_
 

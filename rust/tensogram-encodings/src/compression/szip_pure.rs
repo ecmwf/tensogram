@@ -29,6 +29,17 @@ impl Compressor for SzipPureCompressor {
     }
 
     fn decompress(&self, data: &[u8], expected_size: usize) -> Result<Vec<u8>, CompressionError> {
+        // The decoder reads until it has the bytes asked for, so asked for none
+        // it would take any payload.  The libaec backend refuses this too.
+        if expected_size == 0 && !data.is_empty() {
+            return Err(CompressionError::PayloadSizeMismatch {
+                codec: "szip",
+                reason: format!(
+                    "a {}-byte stream for a descriptor with no values",
+                    data.len()
+                ),
+            });
+        }
         let params = self.aec_params();
         tensogram_szip::aec_decompress(data, expected_size, &params)
             .map_err(|e| CompressionError::Szip(e.to_string()))

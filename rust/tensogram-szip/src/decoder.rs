@@ -313,6 +313,16 @@ fn decode_rsi(
                     zero_block_count -= 1; // undo encoder's as-is encoding
                 }
 
+                // A run ends within its reference sample interval, as libaec
+                // requires: a longer one would be pushed far past it.
+                let blocks_left = rsi_blocks - rsi_buffer.len() / block_size;
+                if zero_block_count as usize > blocks_left {
+                    return Err(AecError::Data(format!(
+                        "zero-block run of {zero_block_count} blocks, but {blocks_left} are left \
+                         in the reference sample interval"
+                    )));
+                }
+
                 // Push zero samples for all zero blocks
                 // The first zero block already had its ref pushed (if any)
                 let zero_samples =

@@ -36,7 +36,8 @@ fuzz_target!(|data: &[u8]| {
     let shift = (num_exp as u32) % max_shift;
     let num_values: usize = 1usize << shift; // up to ~512 GiB claim
 
-    let compression = match codec_sel % 8 {
+    let selected = codec_sel % 9;
+    let compression = match selected {
         0 => CompressionType::None,
         1 => CompressionType::Lz4,
         2 => CompressionType::Zstd { level: 3 },
@@ -57,12 +58,18 @@ fuzz_target!(|data: &[u8]| {
         6 => CompressionType::Sz3 {
             error_bound: pipeline::Sz3ErrorBound::Absolute(1e-3),
         },
-        _ => CompressionType::None,
+        7 => CompressionType::Rle,
+        _ => CompressionType::Roaring,
     };
 
     // zfp and sz3 take float64 elements only; any other width is refused
-    // before their decoders run.
-    let width = if matches!(codec_sel % 8, 5 | 6) { 8 } else { 4 };
+    // before their decoders run.  rle and roaring are for bitmasks, whose
+    // width is zero.
+    let width = match selected {
+        5 | 6 => 8,
+        7 | 8 => 0,
+        _ => 4,
+    };
 
     let config = PipelineConfig {
         encoding: EncodingType::None,
