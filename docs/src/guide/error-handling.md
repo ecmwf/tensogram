@@ -447,8 +447,11 @@ frames.
 
 This holds for every decode function that has the whole message or the
 whole frame, `decode_with_masks` and the object iterators included. A
-range decode (`decode_range`) also checks the whole object first, so with
-verification on it reads all of the payload. Two cases cannot check:
+range decode (`decode_range`) checks the whole object first, because the
+hash covers all of it. That costs the computation of the hash and nothing
+else: a range read from a file already has the whole frame, and a remote
+range read through the index fetches the whole frame of the object anyway.
+There is no second read or download. Two cases cannot check:
 
 - Rust `decode_range_from_payload` is given the payload alone, which holds
   no hash. It ignores `verify_hash`.

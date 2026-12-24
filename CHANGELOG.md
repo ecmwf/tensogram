@@ -169,9 +169,9 @@ emits its header before any data object exists.
 (`decode_range`, `decode_range_from_frame`, `TensogramFile::decode_range` and
 the batches, local and remote) ignored `verify_hash`, so damaged data was
 returned without an error. They now check the hashes, with the errors of
-`decode`. A verified range read hashes the whole object, so it reads all of
-its payload. Only `decode_range_from_payload`, which has no frame, cannot
-check.
+`decode`. A verified range read hashes the whole object; file and remote range
+reads fetch the whole frame already, so nothing more is read. Only
+`decode_range_from_payload`, which has no frame, cannot check.
 
 - Python takes `verify_hash` in `decode_with_masks`, `decode_range`,
   `objects`, `file_decode_range` and `file_decode_range_batch`, and
@@ -192,7 +192,8 @@ check.
 - C++ `encode_pre_encoded` throws `invalid_arg_error` when a mask field of
   `encode_options` is set, instead of ignoring it.
 - Python `file_decode_object`, `file_decode_range` and the two batch methods
-  take `restore_non_finite`, on both file classes.
+  take `restore_non_finite`, on both file classes, and so does
+  `AsyncTensogramFile.decode_message`.
 - TypeScript `messageDescriptors` decoded every payload of an in-memory, local
   or downloaded file. It now reads the descriptors only.
 

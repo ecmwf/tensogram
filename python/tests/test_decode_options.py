@@ -81,8 +81,13 @@ def _element_of_parts(parts) -> float:
     return float(parts[0][1])
 
 
-# name -> (call on a file, read element 1, takes verify_hash, remote only)
+# name -> (call on a file, read element 1, remote only)
 FILE_READS = {
+    "decode_message": (
+        lambda f, **kw: f.decode_message(0, **kw),
+        lambda message: float(message.objects[0][1][1]),
+        False,
+    ),
     "file_decode_object": (
         lambda f, **kw: f.file_decode_object(0, 0, **kw),
         _element_of_object,
@@ -162,3 +167,27 @@ def test_file_reads_verify_hashes(source_of, name, read):
     with pytest.raises(tensogram.HashMismatchError) as mismatch:
         read(tampered, name, verify_hash=True)
     assert mismatch.value.object_index == 0
+
+
+# ── The two file classes ─────────────────────────────────────────────
+
+
+def test_the_file_classes_take_the_same_arguments():
+    def methods(cls) -> set[str]:
+        return {name for name in dir(cls) if not name.startswith("_")}
+
+    sync, asynchronous = tensogram.TensogramFile, tensogram.AsyncTensogramFile
+    for name in methods(sync) & methods(asynchronous):
+        expected = getattr(sync, name).__text_signature__
+        assert getattr(asynchronous, name).__text_signature__ == expected, name
+
+    # The Rust core has no asynchronous form of append, create and open_mmap.
+    # It has one of message_layouts, which is a gap listed in plans/TODO.md.
+    # Prefetching prepares concurrent reads.
+    assert methods(sync) - methods(asynchronous) == {
+        "append",
+        "create",
+        "message_layouts",
+        "open_mmap",
+    }
+    assert methods(asynchronous) - methods(sync) == {"prefetch_layouts"}

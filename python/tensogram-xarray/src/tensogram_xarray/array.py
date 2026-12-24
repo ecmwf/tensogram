@@ -261,6 +261,9 @@ class TensogramBackendArray(BackendArray):
 
     def _read_from_file(self, f, key: tuple, tensogram) -> np.ndarray:
         if self.supports_range and _is_contiguous_slice(key):
+            # Passed only when asked for: tensogram 0.24.0, which this
+            # package allows, has no `verify_hash` on a range read.
+            verification = {"verify_hash": True} if self.verify_hash else {}
             try:
                 flat_ranges, out_shape = _nd_slice_to_flat_ranges(self.shape, key)
                 total_requested = sum(c for _, c in flat_ranges)
@@ -273,9 +276,20 @@ class TensogramBackendArray(BackendArray):
                         ranges=flat_ranges,
                         join=True,
                         native_byte_order=True,
-                        verify_hash=self.verify_hash,
+                        **verification,
                     )
                     return np.asarray(arr).reshape(out_shape)
+            except TypeError as exc:
+                # A tensogram that cannot verify a range: read the whole
+                # object below, which it can verify.
+                if "verify_hash" not in str(exc):
+                    raise
+                logger.debug(
+                    "no verified range read in this tensogram, reading msg=%d obj=%d of %s whole",
+                    self.msg_index,
+                    self.obj_index,
+                    self.file_path,
+                )
             except (ValueError, RuntimeError, OSError) as exc:
                 logger.debug(
                     "decode_range failed for %s msg=%d obj=%d, falling back to full decode: %s",

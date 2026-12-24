@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 import tensogram
 import xarray as xr
+from tensogram_xarray.array import TensogramBackendArray
 
 
 def _build_unhashed_message(tmp_path) -> str:
@@ -130,5 +131,62 @@ class TestPartialReadVerifyHash:
     def test_partial_read_raises_missing_hash_on_unhashed(self, tmp_path):
         path = _build_unhashed_message(tmp_path)
         assert self._first_value(path) == 1.0
+        with pytest.raises(tensogram.MissingHashError):
+            self._first_value(path, verify_hash=True)
+
+
+class _OldRangeSignature:
+    """A file handle whose range read is that of tensogram 0.24.0, which
+    this package allows: it has no ``verify_hash``."""
+
+    def __init__(self, file, range_reads: list) -> None:
+        self._file = file
+        self._range_reads = range_reads
+
+    def file_decode_range(
+        self, msg_index, obj_index, ranges, join=False, native_byte_order=True, threads=0
+    ):
+        self._range_reads.append(ranges)
+        return self._file.file_decode_range(
+            msg_index,
+            obj_index,
+            ranges,
+            join=join,
+            native_byte_order=native_byte_order,
+            threads=threads,
+        )
+
+    def __getattr__(self, name):
+        return getattr(self._file, name)
+
+
+class TestRangeReadOfAnOlderTensogram:
+    @pytest.fixture
+    def range_reads(self, monkeypatch) -> list:
+        """Read through the old signature; collect the ranges it serves."""
+        served: list = []
+        read = TensogramBackendArray._read_from_file
+
+        def through_old_file(array, file, key, module):
+            return read(array, _OldRangeSignature(file, served), key, module)
+
+        monkeypatch.setattr(TensogramBackendArray, "_read_from_file", through_old_file)
+        return served
+
+    def _first_value(self, path: str, **kwargs) -> float:
+        with xr.open_dataset(path, engine="tensogram", **kwargs) as ds:
+            return float(ds[next(iter(ds.data_vars))][:1].values[0])
+
+    def test_unverified_partial_read_is_a_range_read(self, tmp_path, range_reads):
+        assert self._first_value(_build_hashed_message(tmp_path)) == 1.0
+        assert len(range_reads) == 1
+
+    def test_verified_partial_read_reads_the_whole_object(self, tmp_path, range_reads):
+        path = _build_hashed_message(tmp_path)
+        assert self._first_value(path, verify_hash=True) == 1.0
+        assert range_reads == []
+
+    def test_verified_partial_read_still_verifies(self, tmp_path, range_reads):
+        path = _build_unhashed_message(tmp_path)
         with pytest.raises(tensogram.MissingHashError):
             self._first_value(path, verify_hash=True)

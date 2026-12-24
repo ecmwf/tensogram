@@ -55,6 +55,10 @@ interface WbgDescriptors {
  * self-contained — its payload has already been copied to the JS heap,
  * so it needs no `.close()` and stays valid across later WASM calls.
  *
+ * With `verifyHash` every object is checked before the first one is yielded,
+ * and before any descriptor is parsed, so damaged bytes are reported as what
+ * they are.
+ *
  * @param buf  - Wire-format bytes of a single message.
  * @param opts - Decode options; forwarded to each per-object decode.
  *               See {@link DecodeOptions}.
@@ -62,6 +66,8 @@ interface WbgDescriptors {
  * @throws {FramingError}   if the buffer is not a valid message.
  * @throws {MetadataError}  if CBOR metadata is malformed.
  * @throws {CompressionError} on decompression failure.
+ * @throws {MissingHashError} on `verifyHash=true` + an object without a hash.
+ * @throws {HashMismatchError} on `verifyHash=true` + slot disagrees.
  */
 export function* objects(
   buf: Uint8Array,
@@ -73,6 +79,11 @@ export function* objects(
   const verifyHash = opts?.verifyHash ?? false;
   const nativeByteOrder = opts?.nativeByteOrder ?? true;
 
+  // Each object is checked again when it is decoded: the caller may change
+  // `buf` between two steps.
+  if (verifyHash) {
+    rethrowTyped(() => wbg.verify_object_hashes(buf));
+  }
   const count = objectCount(buf);
   for (let i = 0; i < count; i++) {
     // `decode_object` is an O(1) seek to frame `i` via the binary

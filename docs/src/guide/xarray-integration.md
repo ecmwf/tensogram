@@ -610,8 +610,11 @@ Common error scenarios and their messages:
 
 When `verify_hash=True` is passed, every read of a lazily-loaded array is
 checked against the object's xxh3 hash, whether it takes the whole object
-or a range of it.  The hash covers the whole payload, so a verified
-partial read reads all of it, and only decodes the part asked for.
+or a range of it.  The hash covers the whole payload.  A partial read
+fetches the whole object anyway, so verification costs only the computation
+of the hash, with no second download.  It still decodes only the part asked
+for, except with `tensogram` 0.24.0, which cannot verify a partial read:
+there the whole object is decoded.
 
 ### Logging
 

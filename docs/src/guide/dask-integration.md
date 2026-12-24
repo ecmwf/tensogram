@@ -404,6 +404,8 @@ become scalar `xr.Variable` objects in the dataset.
 ### Hash Verification with Partial Reads
 
 When `verify_hash=True` is set, every read is verified: full object
-reads and partial reads alike.  The hash covers the whole payload, so a
-verified partial read reads all of it, and only decodes the part asked
-for.
+reads and partial reads alike.  The hash covers the whole payload.  A
+partial read fetches the whole object anyway, so verification costs only
+the computation of the hash, with no second download.  It still decodes
+only the part asked for, except with `tensogram` 0.24.0, which cannot
+verify a partial read: there the whole object is decoded.

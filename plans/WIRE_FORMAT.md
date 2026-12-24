@@ -994,8 +994,9 @@ responsibility (see §11.2).  The decode-time path is scoped to
 the data-object integrity that the user actually loads.
 
 The inline hash covers the whole post-encoding body of the source
-frame, so a verified range read hashes all of it and gives up the saving
-of a partial read.  A range read from a bare payload
+frame, so a verified range read hashes all of it.  A reader that fetches
+the whole frame for a range read, as the file and indexed remote readers
+do, pays only that computation.  A range read from a bare payload
 (`decode_range_from_payload`) has no hash to compare with.
 
 ### 11.2 Fast integrity scan (`tensogram validate --checksum`)

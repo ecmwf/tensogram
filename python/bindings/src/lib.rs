@@ -3405,13 +3405,15 @@ impl PyAsyncTensogramFile {
     ///
     /// Returns ``Message(metadata, objects)`` — identical to the sync
     /// :meth:`TensogramFile.decode_message`.
-    #[pyo3(signature = (index,  native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
+    #[pyo3(signature = (index, native_byte_order=true, threads=0, restore_non_finite=true, verify_hash=false, parallel_threshold_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
     fn decode_message<'py>(
         &self,
         py: Python<'py>,
         index: usize,
         native_byte_order: bool,
         threads: u32,
+        restore_non_finite: bool,
         verify_hash: bool,
         parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -3420,6 +3422,7 @@ impl PyAsyncTensogramFile {
             native_byte_order,
             threads,
             parallel_threshold_bytes,
+            restore_non_finite,
             verify_hash,
             ..Default::default()
         };

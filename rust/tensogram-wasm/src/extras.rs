@@ -48,6 +48,22 @@ pub fn decode_descriptors(buf: &[u8]) -> Result<JsValue, JsValue> {
     Ok(result.into())
 }
 
+// ── verify_object_hashes ─────────────────────────────────────────────────────
+
+/// Check the hash of every data-object frame before anything in the frames
+/// is parsed, as [`tensogram::objects`] does.  Backs the TypeScript
+/// `objects()` iterator when it is asked to verify.
+///
+/// @param buf - Raw .tgm message bytes.
+#[wasm_bindgen]
+pub fn verify_object_hashes(buf: &[u8]) -> Result<(), JsValue> {
+    let options = DecodeOptions {
+        verify_hash: true,
+        ..Default::default()
+    };
+    core::objects(buf, options).map(drop).map_err(js_err)
+}
+
 // ── scan_with_options ────────────────────────────────────────────────────────
 
 /// Scan a multi-message buffer for message boundaries with explicit

@@ -315,7 +315,7 @@ except tensogram.IntegrityError as e:
     print(f"object {e.object_index} failed the integrity check: {e}")
 ```
 
-`decode_object`, `decode_range`, `decode_with_masks`, `objects`, `iter_messages`, `TensogramFile.decode_message`, `file_decode_object`, `file_decode_range` and the two batch methods take `verify_hash` too, on `TensogramFile` and `AsyncTensogramFile` alike. A verified range read checks the whole object first, so it reads all of its payload. `decode_range_from_payload` has no hash to check. Indexing and iterating a `TensogramFile` (`f[0]`, `for msg in f`) do not verify hashes.
+`decode_object`, `decode_range`, `decode_with_masks`, `objects`, `iter_messages`, `TensogramFile.decode_message`, `file_decode_object`, `file_decode_range` and the two batch methods take `verify_hash` too, on `TensogramFile` and `AsyncTensogramFile` alike. A verified range read checks the whole object first. A file or remote range read has the whole frame already, so this costs only the computation of the hash, with no second download. `decode_range_from_payload` has no hash to check. Indexing and iterating a `TensogramFile` (`f[0]`, `for msg in f`) do not verify hashes.
 
 The `file_decode_*` methods also take `restore_non_finite` (default `True`), like `decode`.
 

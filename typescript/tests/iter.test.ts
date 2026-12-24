@@ -10,10 +10,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   decode,
+  decodeObject,
+  decodeWithMasks,
   encode,
+  frames,
+  HashMismatchError,
   init,
+  MetadataError,
   objects,
   objectsMetadata,
+  TensogramFile,
   type DataObjectDescriptor,
 } from '../src/index.js';
 import { getWbg } from '../src/init.js';
@@ -147,6 +153,45 @@ describe('objects (lazy per-object iterator)', () => {
       // @ts-expect-error deliberate wrong type
       [...objects('nope')];
     }).toThrow(/Uint8Array/);
+  });
+});
+
+describe('verifyHash on a damaged descriptor', () => {
+  /** Object 1 of 3 with the first byte of its CBOR descriptor changed. */
+  function damagedDescriptorMessage(): Uint8Array {
+    const msg = threeObjectMessage();
+    const frame = frames(msg).filter((f) => f.frameType === 'NTensorFrame')[1];
+    // The frame footer starts with the offset of the CBOR descriptor.
+    const footer = new DataView(msg.buffer, msg.byteOffset + frame.offset + frame.length - 20);
+    msg[frame.offset + Number(footer.getBigUint64(0))] = 0xff;
+    return msg;
+  }
+
+  const readers: Array<[string, (msg: Uint8Array) => unknown]> = [
+    ['objects', (msg) => objects(msg, { verifyHash: true }).next()],
+    ['decode', (msg) => decode(msg, { verifyHash: true })],
+    ['decodeObject', (msg) => decodeObject(msg, 1, { verifyHash: true })],
+    ['decodeWithMasks', (msg) => decodeWithMasks(msg, { verifyHash: true })],
+  ];
+
+  it.each(readers)('%s reports the hash, not the CBOR it breaks', async (_name, read) => {
+    await init();
+    const msg = damagedDescriptorMessage();
+    expect(() => [...objects(msg)]).toThrow(MetadataError);
+    expect(() => read(msg)).toThrow(HashMismatchError);
+    expect(() => read(msg)).toThrow(expect.objectContaining({ objectIndex: 1 }));
+  });
+
+  it('TensogramFile reports the hash too', async () => {
+    await init();
+    const file = TensogramFile.fromBytes(damagedDescriptorMessage());
+    for (const read of [
+      () => file.message(0, { verifyHash: true }),
+      () => file.messageObject(0, 1, { verifyHash: true }),
+    ]) {
+      await expect(read()).rejects.toThrow(HashMismatchError);
+    }
+    file.close();
   });
 });
 

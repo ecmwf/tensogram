@@ -92,8 +92,10 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
             against the object's inline xxh3 hash;
             ``MissingHashError`` / ``HashMismatchError`` from the
             underlying tensogram bindings propagate to the caller's
-            first read.  A verified range read hashes the whole object,
-            so it reads all of its payload.
+            first read.  A range read fetches the whole object anyway, so
+            verification costs only the computation of the hash.  With
+            tensogram 0.24.0, which cannot verify a range read, the whole
+            object is decoded instead.
 
         Returns
         -------

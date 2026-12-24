@@ -189,7 +189,7 @@ features; a feature-gated function counts as present.
 | 2 | Encode pre-encoded | ● | ● | ● | ● | ● | ● |
 | 3 | Encode options (hash, aggregate hash, backend, threads, byte order, masks, simple packing) | ● | ◐ B | ◐ B | ◐ O | ◐ L O | ◐ O B |
 | 4 | Decode (full) and its options | ● | ◐ B | ◐ B | ● | ◐ L | ◐ O B |
-| 5 | Decode variants (object, range, descriptors, masks, metadata) | ● | ◐ B | ◐ B | ● | ◐ O | ◐ O B |
+| 5 | Decode variants (object, range, descriptors, masks, metadata) | ● | ◐ B | ◐ O B | ● | ◐ O | ◐ O B |
 | 6 | Metadata read (value cursor, dot path) | ● | ● | ● | ● | ● | ● |
 | 7 | Metadata build and write | ● | ● | ● | ● | ● | ◐ L |
 | 8 | Object access (shape, dtype, strides, byte order, hash) | ● | ● | ● | ● | ● | ● |
@@ -377,7 +377,7 @@ Each data object specifies an independent pipeline: **encode → filter → comp
   * `verify_hash=true` and `HASH_PRESENT` is set on object *i* but the slot disagrees with the recomputed digest → `TensogramError::HashMismatch { object_index: Some(i), expected, actual }`.
   * `verify_hash=false` (default) → no verification, decode is pure deserialisation; the per-frame flag and the slot value are both ignored.
 
-  **Every entry point that has the frame verifies it.**  This includes `decode_with_masks`, the object iterator and the range reads.  The inline hash covers the whole post-encoding payload of the source frame, so a verified range read hashes all of it: the caller who asks for integrity gives up the saving of a partial read.  The one exception is `decode_range_from_payload`, which is given the payload alone and has no hash to compare with; the option reaches it only inside `DecodeOptions`, so it is documented there rather than refused.
+  **Every entry point that has the frame verifies it.**  This includes `decode_with_masks`, the object iterator and the range reads.  The inline hash covers the whole post-encoding payload of the source frame, so a verified range read hashes all of it.  File and indexed remote range reads fetch the whole frame anyway, so verification costs them only that computation, with no second read or download.  The one exception is `decode_range_from_payload`, which is given the payload alone and has no hash to compare with; the option reaches it only inside `DecodeOptions`, so it is documented there rather than refused.
 - **Threading invariant:** hashing runs in the calling thread *after* any intra-codec parallelism (axis B) has joined, and each object's hasher is owned by one thread (axis A).  Transparent codecs produce byte-identical hashes across thread counts; opaque codecs (blosc2, zstd with workers) hash their worker-completion-ordered output and round-trip losslessly.  This matches the determinism contract of the multi-threaded pipeline itself.
 
 ### Multi-Threaded Pipeline
