@@ -32,80 +32,26 @@ jobs:
 
       - run: mkdir -p "$TMPDIR"
 
-      - name: Install system dependencies (libeccodes + libnetcdf + libhdf5)
+      # The CI image has no Python; `make version-check` needs `python3`.
+      - name: Install system dependencies (libeccodes + libnetcdf + libhdf5 + python3)
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            libeccodes-dev libnetcdf-dev libhdf5-dev
+            libeccodes-dev libnetcdf-dev libhdf5-dev python3
           apt-get clean && rm -rf /var/lib/apt/lists/*
 
+      # `make version-check` compares every manifest, lock file and dependency
+      # range with the VERSION file (scripts/bump_version.py).
       - name: Check version consistency
         env:
           EXPECTED: ${{ inputs.version }}
         run: |
-          echo "Expected version: $EXPECTED"
-          ERRORS=0
-
-          check_version() {
-            local file="$1" actual="$2"
-            if [ "$actual" != "$EXPECTED" ]; then
-              echo "::error file=$file::Version mismatch: got '$actual', expected '$EXPECTED'"
-              ERRORS=$((ERRORS + 1))
-            fi
-          }
-
-          check_version "VERSION" "$(cat VERSION)"
-
-          # Workspace root [workspace.package] version. Since #74 the in-workspace
-          # member crates (rust/tensogram, rust/tensogram-encodings,
-          # rust/tensogram-szip, rust/tensogram-sz3, rust/tensogram-sz3-sys,
-          # rust/tensogram-cli, rust/tensogram-ffi, rust/benchmarks,
-          # examples/rust) inherit via `version.workspace = true`, so this single
-          # check covers all of them.
-          WS_VER=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
-          check_version "Cargo.toml [workspace.package]" "$WS_VER"
-
-          # Excluded crates: not workspace members (PyO3 needs the Python
-          # linker, GRIB/NetCDF/WASM each link against incompatible C libs /
-          # target the wasm32 platform). Each has an explicit
-          # `version = "X.Y.Z"` that must be bumped individually.
-          for toml in \
-            python/bindings/Cargo.toml \
-            rust/tensogram-grib/Cargo.toml \
-            rust/tensogram-netcdf/Cargo.toml \
-            rust/tensogram-wasm/Cargo.toml; do
-            VER=$(grep '^version' "$toml" | head -1 | sed 's/.*"\(.*\)"/\1/')
-            check_version "$toml" "$VER"
-          done
-
-          for pytoml in \
-            python/bindings/pyproject.toml \
-            python/tensogram-xarray/pyproject.toml \
-            python/tensogram-zarr/pyproject.toml \
-            python/tensogram-anemoi/pyproject.toml; do
-            VER=$(grep '^version' "$pytoml" | head -1 | sed 's/.*"\(.*\)"/\1/')
-            check_version "$pytoml" "$VER"
-          done
-
-          for pkgjson in \
-            typescript/package.json \
-            examples/typescript/package.json; do
-            VER=$(grep -m1 '"version"' "$pkgjson" | sed -E 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
-            check_version "$pkgjson" "$VER"
-          done
-
-          # Fortran binding manifests (on the VERSION single-source list in
-          # AGENTS.md): fpm.toml `version` and the CMake `project(... VERSION ...)`.
-          FPM_VER=$(grep '^version' fortran/fpm.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
-          check_version "fortran/fpm.toml" "$FPM_VER"
-          FCM_VER=$(grep -E '^project\(' fortran/CMakeLists.txt | head -1 | sed -E 's/.*VERSION[[:space:]]+([^ )]+).*/\1/')
-          check_version "fortran/CMakeLists.txt project(VERSION)" "$FCM_VER"
-
-          if [ "$ERRORS" -gt 0 ]; then
-            echo "::error::$ERRORS version mismatches found"
+          actual=$(tr -d '[:space:]' < VERSION)
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo "::error file=VERSION::VERSION says '$actual', expected '$EXPECTED'"
             exit 1
           fi
-          echo "All versions match $EXPECTED"
+          make version-check
 
       - name: cargo fmt
         run: make rust-fmt
