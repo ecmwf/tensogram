@@ -18,13 +18,12 @@ A release passes through three gates, in order. All three are required.
    [container image scan](#the-container-image-scan). Run it **after** a green
    `make all`.
 3. **`release-preflight.yml`** (GitHub Actions, `workflow_dispatch`) — the
-   authoritative pre-tag gate. It builds and tests on a clean checkout, covers
-   GRIB and NetCDF, and does a real dry-run publish of the two leaf crates,
-   `tensogram-szip` and `tensogram-sz3-sys`. The other crates are only listed
-   (`cargo package --list`). It runs on Linux only; macOS is tested by
-   `ci.yml`. It does not run `make version-check`: it compares its own, shorter
-   list of manifests with the version you give it, and no lock files or
-   dependency ranges. It must be green before the tag.
+   authoritative pre-tag gate. On a clean checkout, it checks that `VERSION`
+   holds the version you give it and runs `make version-check`. It builds and
+   tests, covers GRIB and NetCDF, and does a real dry-run publish of the two
+   leaf crates, `tensogram-szip` and `tensogram-sz3-sys`. The other crates are
+   only listed (`cargo package --list`). It runs on Linux only; macOS is tested
+   by `ci.yml`. It must be green before the tag.
 
 The image scan is a required step of every release. **A red scan stops the
 release.**
@@ -89,6 +88,11 @@ command (wrapping `scripts/bump_version.py`) rewrites:
 - with `RANGES=1` only, every dependency range on a tensogram package, in
   `python/*/pyproject.toml` and in the `pyproject.toml`, `environment.yml` and
   `requirements*.txt` files of `examples/*/`, to `>=X.Y.0,<X.(Y+1)`.
+
+It works out and checks every new content before it writes the first file, so a
+tree with a missing file or version entry is left as it is. It writes `VERSION`
+last. If a write fails or you interrupt it, it puts the files back, and names
+any that it could not. If the process is killed, run the same command again.
 
 It then lists the other lines that still mention the old version. Check that
 each one is history, such as "files written by versions up to X.Y.Z". Do not

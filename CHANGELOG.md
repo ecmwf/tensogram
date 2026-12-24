@@ -437,7 +437,8 @@ Mutation testing is now run by hand (`make mutants-*`). See
 Cargo and npm lock files, and with `RANGES=1` rewrites the dependency ranges on
 tensogram packages to `>=X.Y.0,<X.(Y+1)`. `make version-check` also checks the
 lock entries and fails on a range that does not admit the version, naming file
-and line. The Jupyter `environment.yml`, still at `<0.16`, is corrected.
+and line; `release-preflight` runs the same check. The Jupyter
+`environment.yml`, still at `<0.16`, is corrected.
 
 ### Security — container image scan
 

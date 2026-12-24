@@ -6,8 +6,10 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+import yaml
 from conftest import REPO, Tree, clean_env
 
 sys.path.insert(0, str(REPO / "scripts"))
@@ -16,14 +18,22 @@ import bump_version
 SCRIPT = "bump_version.py"
 CURRENT = bump_version.read_current_version()
 MAJOR, MINOR, MICRO = (int(part) for part in CURRENT.split("."))
-NEXT_MINOR = f"{MAJOR}.{MINOR + 1}.0"
 NEXT_MICRO = f"{MAJOR}.{MINOR}.{MICRO + 1}"
+NEXT_MINOR = f"{MAJOR}.{MINOR + 1}.0"
+NEXT_MAJOR = f"{MAJOR + 1}.0.0"
 NEXT_RANGE = f">={NEXT_MINOR},<{MAJOR}.{MINOR + 2}"
 
 LOCKS = [rel for rel, _ in bump_version.LOCK_TARGETS]
+CRATE_MANIFESTS = sorted(
+    path.relative_to(REPO).as_posix()
+    for pattern in ("rust/*/Cargo.toml", "*/*/Cargo.toml", "fuzz/Cargo.toml")
+    for path in REPO.glob(pattern)
+    if "target" not in path.parts
+)
 VERSIONED = sorted(
     {rel for rel, _ in bump_version.TARGETS + bump_version.LOCK_TARGETS}
     | {path.relative_to(REPO).as_posix() for path in bump_version.range_files()}
+    | set(CRATE_MANIFESTS)
     | {"VERSION"}
 )
 
@@ -54,10 +64,45 @@ def corrupt(tree: Tree, rel: str, after: str, old: str, new: str) -> int:
     return index + 1
 
 
-def changed_lines(before: str, after: str) -> list[tuple[str, str]]:
+def corrupt_range(tree: Tree, rel: str, after: str, spec: str) -> int:
+    """Give the first range at or after the line holding ``after`` the range ``spec``.
+
+    Whatever the range was: its lower limit follows the minor version, not the
+    current version, and a maintainer may have raised it.
+    """
+    lines = read(tree, rel).splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if after in line)
+    index, found = next(
+        (i, match)
+        for i in range(start, len(lines))
+        if (match := bump_version.RANGE_RE.search(lines[i]))
+    )
+    begin, end = found.span("spec")
+    lines[index] = lines[index][:begin] + spec + lines[index][end:]
+    tree.write(rel, "".join(lines))
+    return index + 1
+
+
+def changed_lines(before: str, after: str) -> list[tuple[int, str, str]]:
+    """The lines that differ, as (index, old, new)."""
     old, new = before.splitlines(keepends=True), after.splitlines(keepends=True)
     assert len(old) == len(new)
-    return [(a, b) for a, b in zip(old, new) if a != b]
+    return [(i, a, b) for i, (a, b) in enumerate(zip(old, new)) if a != b]
+
+
+def snapshot(tree: Tree) -> dict[str, bytes]:
+    return {
+        path.relative_to(tree.root).as_posix(): path.read_bytes()
+        for path in tree.root.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+def add_third_party_npm_entry(tree: Tree, rel: str, version: str) -> str:
+    entry = f'"node_modules/other": {{\n      "version": "{version}"\n    }},\n    '
+    text = read(tree, rel).replace('"node_modules/', entry + '"node_modules/', 1)
+    tree.write(rel, text)
+    return entry
 
 
 def make(tree: Tree, *args: str):
@@ -117,22 +162,70 @@ def test_bump_with_ranges_leaves_nothing_for_the_check(copy):
     assert set(ranges) == {NEXT_RANGE}
 
 
-def test_bump_changes_only_our_own_lock_entries(copy):
-    assert copy.run(SCRIPT, NEXT_MINOR).returncode == 0
+@pytest.mark.parametrize("target", [NEXT_MICRO, NEXT_MINOR, NEXT_MAJOR])
+def test_bump_changes_only_our_own_lock_entries(copy, target):
+    # A third-party package may already have the version that we move to.
+    add_third_party_npm_entry(copy, "typescript/package-lock.json", target)
+    before = {rel: read(copy, rel) for rel in LOCKS}
+    assert copy.run(SCRIPT, target).returncode == 0
     for rel in LOCKS:
-        before = (REPO / rel).read_text(encoding="utf-8")
         after = read(copy, rel)
         lines = after.splitlines()
-        changes = changed_lines(before, after)
+        changes = changed_lines(before[rel], after)
         assert changes, rel
-        for old, new in changes:
-            assert old.replace(CURRENT, NEXT_MINOR) == new, rel
-        for number, line in enumerate(lines):
-            if NEXT_MINOR not in line:
-                continue
+        for index, old, new in changes:
+            assert old.replace(CURRENT, target) == new, rel
             # The top of an npm lock file and its blocks name the package on
             # the line above, as a `[[package]]` of a Cargo lock file does.
-            assert re.search(r"tensogram|tensoscope", lines[number - 1]), (rel, line)
+            assert re.search(r"tensogram|tensoscope", lines[index - 1]), (rel, new)
+
+
+@pytest.mark.parametrize("rel", ["Cargo.toml", "rust/tensogram-cli/Cargo.toml"])
+def test_a_third_party_exact_pin_is_left_alone(copy, rel):
+    pins = (
+        f'\nother = {{ version = "={CURRENT}" }}\n'
+        f'tensogramish = {{ version = "={CURRENT}", features = [] }}\n'
+        f'\n[dependencies.other-table]\nversion = "={CURRENT}"\n'
+    )
+    copy.write(rel, read(copy, rel) + pins)
+
+    result = copy.run(SCRIPT, NEXT_MINOR, "--ranges")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert read(copy, rel).endswith(pins)
+
+    check = copy.run(SCRIPT, "--check")
+    assert check.returncode == 0, check.stderr
+
+
+def test_a_pin_of_our_own_crate_is_bumped_in_every_form(copy):
+    rel = "rust/tensogram-cli/Cargo.toml"
+    pins = (
+        f'\ntensogram-szip = {{ path = "x", features = [\n  "a",\n], version = "={CURRENT}" }}\n'
+        f"\n[target.'cfg(unix)'.dependencies.tensogram-sz3]\n"
+        f'path = "y"\nversion = "={CURRENT}"\n'
+    )
+    copy.write(rel, read(copy, rel) + pins)
+    assert copy.run(SCRIPT, NEXT_MINOR).returncode == 0
+    assert read(copy, rel).endswith(pins.replace(CURRENT, NEXT_MINOR))
+
+
+def test_the_crates_of_the_workspace_say_which_pins_are_ours(copy):
+    before = read(copy, "Cargo.toml")
+    with_member = before.replace("members = [", 'members = [\n    "rust/new",', 1)
+    pin = f'\ntensogram-new = {{ path = "rust/new", version = "={CURRENT}" }}\n'
+    copy.write("Cargo.toml", with_member + pin)
+    copy.write("rust/new/Cargo.toml", '[package]\nname = "tensogram-new"\n')
+    assert copy.run(SCRIPT, NEXT_MINOR).returncode == 0
+    assert read(copy, "Cargo.toml").endswith(pin.replace(CURRENT, NEXT_MINOR))
+
+
+def test_bump_covers_the_earthkit_package(copy):
+    rel = "python/tensogram-earthkit/pyproject.toml"
+    assert copy.run(SCRIPT, NEXT_MINOR, "--ranges").returncode == 0
+    text = read(copy, rel)
+    assert f'\nversion = "{NEXT_MINOR}"\n' in text
+    assert f'"tensogram{NEXT_RANGE}"' in text
+    assert f'"tensogram-xarray{NEXT_RANGE}"' in text
 
 
 def test_third_party_entries_at_the_same_version_are_byte_identical(copy):
@@ -144,9 +237,7 @@ def test_third_party_entries_at_the_same_version_are_byte_identical(copy):
     )
     copy.write("Cargo.lock", read(copy, "Cargo.lock") + crates)
     rel = "typescript/package-lock.json"
-    npm = f'"node_modules/other": {{\n      "version": "{CURRENT}"\n    }},\n    '
-    text = read(copy, rel).replace('"node_modules/', npm + '"node_modules/', 1)
-    copy.write(rel, text)
+    npm = add_third_party_npm_entry(copy, rel, CURRENT)
 
     assert copy.run(SCRIPT, NEXT_MINOR).returncode == 0
 
@@ -191,6 +282,109 @@ def test_bump_says_when_it_cannot_search_for_other_uses(copy):
     assert "did not search" in result.stdout
 
 
+# ── A bump that cannot be completed ──────────────────────────────────────
+
+
+@pytest.fixture
+def in_copy(copy: Tree, monkeypatch: pytest.MonkeyPatch) -> Tree:
+    """The copy, for calling the script in this process."""
+    monkeypatch.setattr(bump_version, "REPO", copy.root)
+    return copy
+
+
+def intercept_writes(monkeypatch: pytest.MonkeyPatch, before_write) -> None:
+    for method in ("write_text", "write_bytes"):
+        real = getattr(Path, method)
+
+        def write(path, data, *args, real=real, **kwargs):
+            before_write(path)
+            return real(path, data, *args, **kwargs)
+
+        monkeypatch.setattr(Path, method, write)
+
+
+def failing_on(name: str, error: BaseException):
+    def before_write(path: Path) -> None:
+        if path.name.startswith(name):
+            raise error
+
+    return before_write
+
+
+@pytest.mark.parametrize(
+    ("rel", "damage"),
+    [
+        ("fortran/fpm.toml", lambda path: path.write_text("name = 'x'\n")),
+        ("Cargo.lock", lambda path: path.unlink()),
+        ("examples/jupyter/environment.yml", lambda path: path.write_bytes(b"\xff\n")),
+    ],
+    ids=["no version entry", "missing file", "unreadable file"],
+)
+def test_a_tree_that_cannot_be_bumped_is_left_alone(in_copy, capsys, rel, damage):
+    damage(in_copy.root / rel)
+    before = snapshot(in_copy)
+
+    assert bump_version.run_bump(CURRENT, NEXT_MINOR, ranges=True) == 1
+
+    assert snapshot(in_copy) == before
+    err = capsys.readouterr().err
+    assert "Nothing was changed" in err
+    assert Path(rel).name in err
+
+
+def test_a_write_error_leaves_every_file_as_it_was(in_copy, monkeypatch, capsys):
+    before = snapshot(in_copy)
+    intercept_writes(monkeypatch, failing_on("fpm.toml", OSError("disk full")))
+
+    assert bump_version.run_bump(CURRENT, NEXT_MINOR, ranges=True) == 1
+
+    assert snapshot(in_copy) == before
+    err = capsys.readouterr().err
+    assert "Could not write fortran/fpm.toml: disk full" in err
+    assert "Every file is as it was before" in err
+
+
+def test_an_interrupted_bump_leaves_every_file_as_it_was(in_copy, monkeypatch, capsys):
+    before = snapshot(in_copy)
+    intercept_writes(monkeypatch, failing_on("fpm.toml", KeyboardInterrupt()))
+
+    with pytest.raises(KeyboardInterrupt):
+        bump_version.run_bump(CURRENT, NEXT_MINOR, ranges=True)
+
+    assert snapshot(in_copy) == before
+    assert "Interrupted while writing fortran/fpm.toml" in capsys.readouterr().err
+
+
+def test_files_that_cannot_be_put_back_are_named(in_copy, monkeypatch, capsys):
+    writes_of_cargo_toml: list[Path] = []
+
+    def before_write(path: Path) -> None:
+        if path.name.startswith("fpm.toml"):
+            raise OSError("disk full")
+        if path.parent == in_copy.root and path.name.startswith("Cargo.toml"):
+            writes_of_cargo_toml.append(path)
+            if len(writes_of_cargo_toml) > 1:
+                raise OSError("disk full")
+
+    intercept_writes(monkeypatch, before_write)
+
+    assert bump_version.run_bump(CURRENT, NEXT_MINOR, ranges=True) == 1
+
+    err = capsys.readouterr().err
+    assert "could not be put back:\n  Cargo.toml\n" in err
+    assert "git restore -- Cargo.toml\n" in err
+    assert read(in_copy, "VERSION") == CURRENT + "\n"
+
+
+def test_version_is_written_last(in_copy, monkeypatch):
+    written: list[str] = []
+    intercept_writes(monkeypatch, lambda path: written.append(path.name))
+
+    assert bump_version.run_bump(CURRENT, NEXT_MINOR, ranges=True) == 0
+
+    assert [name for name in written if name.startswith("VERSION")] == written[-1:]
+
+
 # ── Checking ─────────────────────────────────────────────────────────────
 
 
@@ -231,20 +425,6 @@ def test_bump_says_when_it_cannot_search_for_other_uses(copy):
             "0.0.1",
         ),
         ("tensoscope/package-lock.json", '"../typescript"', CURRENT, "0.0.1"),
-        # Ranges.
-        ("examples/jupyter/environment.yml", "- pip:", f"<{MAJOR}.{MINOR + 1}", "<0.1"),
-        (
-            "python/bindings/pyproject.toml",
-            "zarr = [",
-            f">={CURRENT}",
-            f">={NEXT_MINOR}",
-        ),
-        (
-            "python/tensogram-xarray/pyproject.toml",
-            "dependencies",
-            f">={CURRENT},<{MAJOR}.{MINOR + 1}",
-            "==0.0.1",
-        ),
     ],
 )
 def test_check_names_the_file_and_line_that_is_wrong(copy, rel, after, old, new):
@@ -254,9 +434,24 @@ def test_check_names_the_file_and_line_that_is_wrong(copy, rel, after, old, new)
     assert f"{rel}:{number}: " in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("rel", "after", "spec"),
+    [
+        ("examples/jupyter/environment.yml", "- pip:", "<0.1"),
+        ("python/bindings/pyproject.toml", "zarr = [", f">={NEXT_MAJOR}"),
+        ("python/tensogram-xarray/pyproject.toml", "dependencies", "==0.0.1"),
+    ],
+)
+def test_check_names_the_file_and_line_of_a_wrong_range(copy, rel, after, spec):
+    number = corrupt_range(copy, rel, after, spec)
+    result = copy.run(SCRIPT, "--check")
+    assert result.returncode == 1, result.stdout
+    assert f"{rel}:{number}: " in result.stderr
+
+
 def test_check_reports_a_range_that_it_cannot_read(copy):
     rel = "examples/jupyter/environment.yml"
-    number = corrupt(copy, rel, "- pip:", f">={CURRENT}", "==1.0rc1,")
+    number = corrupt_range(copy, rel, "- pip:", "==1.0rc1")
     result = copy.run(SCRIPT, "--check")
     assert result.returncode == 1
     assert f"{rel}:{number}: cannot read the range" in result.stderr
@@ -324,6 +519,19 @@ def test_admits(spec, version, expected):
 def test_admits_refuses_what_it_cannot_judge(spec):
     with pytest.raises(ValueError, match=r"."):
         bump_version.admits(spec, "7.4.0")
+
+
+# ── The release preflight ────────────────────────────────────────────────
+
+
+def test_the_preflight_installs_python_before_the_version_check():
+    """The CI image has no Python of its own: `make version-check` needs one."""
+    path = REPO / ".github" / "workflows" / "release-preflight.yml"
+    steps = yaml.safe_load(path.read_text())["jobs"]["preflight"]["steps"]
+    runs = [step.get("run", "") for step in steps]
+    check = next(i for i, run in enumerate(runs) if "make version-check" in run)
+    installed = " ".join(run for run in runs[:check] if "apt-get install" in run)
+    assert "python3" in installed.split()
 
 
 # ── The Makefile targets ─────────────────────────────────────────────────

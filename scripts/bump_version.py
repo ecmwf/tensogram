@@ -13,6 +13,10 @@ script rewrites it, every manifest, and the entries of the project's own
 packages in the lock files. It then lists the other lines that still mention
 the old version.
 
+All new contents are worked out and checked before the first file is written,
+and ``VERSION`` is written last. If a write fails or is interrupted, the files
+are put back.
+
 Usage:
     python3 scripts/bump_version.py X.Y.Z [--ranges]
     python3 scripts/bump_version.py --check
@@ -36,7 +40,9 @@ NOT edited here — they are regenerated from the crate version at build time.
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
 import subprocess
 import sys
 from functools import partial
@@ -63,9 +69,41 @@ def _cargo_workspace_version() -> list[Spec]:
     return [("[workspace.package] version", rf'(?m)^version\s*=\s*"{_VERSION}"')]
 
 
+def crate_manifests() -> list[str]:
+    """The manifest of every crate that the root ``Cargo.toml`` lists."""
+    text = re.sub(r"(?m)#.*", "", (REPO / "Cargo.toml").read_text(encoding="utf-8"))
+    lists = re.findall(r"(?ms)^(?:members|exclude)\s*=\s*\[(.*?)\]", text)
+    folders = re.findall(r'"([^"]+)"', "".join(lists))
+    return [f"{folder}/Cargo.toml" for folder in folders]
+
+
+def own_crates() -> list[str]:
+    """The names of the crates in this tree, as their manifests give them."""
+    names = []
+    for rel in crate_manifests():
+        path = REPO / rel
+        if path.exists():
+            name = re.search(
+                r'(?m)^\[package\][^\n]*\n(?:(?!\[)[^\n]*\n)*?name\s*=\s*"([^"]+)"',
+                path.read_text(encoding="utf-8"),
+            )
+            if name:
+                names.append(name[1])
+    return names
+
+
 def _cargo_pinned_internal_deps() -> list[Spec]:
-    # Pinned internal workspace deps: version = "=X.Y.Z"
-    return [("pin of an internal crate", rf'version\s*=\s*"={_VERSION}"')]
+    # Pinned internal workspace deps: version = "=X.Y.Z". A third-party crate
+    # may be pinned exactly too, so the dependency must have one of our names.
+    names = "|".join(map(re.escape, own_crates())) or "(?!)"
+    pattern = (
+        # name = { ..., version = "=X.Y.Z" }
+        rf"(?m)^(?:(?:{names})\s*=\s*\{{[^{{}}]*?"
+        # [dependencies.name], then its version line
+        rf"|\[[^\n]*dependencies\.(?:{names})\]\n(?:(?!\[)[^\n]*\n)*?)"
+        rf'\bversion\s*=\s*"={_VERSION}"'
+    )
+    return [("pin of an internal crate", pattern)]
 
 
 def _toml_version() -> list[Spec]:
@@ -202,35 +240,47 @@ def _with_version(match: re.Match[str], new: str) -> str:
     return match[0][:start] + new + match[0][end:]
 
 
-def apply_edits(new: str) -> list[str]:
-    """Rewrite manifests and lock files. Returns the files actually changed.
+def _text(rel: str, planned: dict[str, str]) -> str:
+    """The content of ``rel``: the planned one if it is to be rewritten."""
+    if rel in planned:
+        return planned[rel]
+    try:
+        return (REPO / rel).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise OSError(f"{rel} is not UTF-8: {error.reason}") from error
+
+
+def apply_edits(new: str, planned: dict[str, str]) -> list[str]:
+    """Plan the new manifests and lock files. Returns the files that change.
 
     A missing file or entry is left to :func:`check_versions` to report.
     """
     changed: list[str] = []
     for rel, specs in TARGETS + LOCK_TARGETS:
-        path = REPO / rel
-        if not path.exists():
+        if not (REPO / rel).exists():
             continue
-        text = original = path.read_text(encoding="utf-8")
+        text = original = _text(rel, planned)
         for _, pattern in specs:
             text = re.sub(pattern, partial(_with_version, new=new), text)
         if text != original:
-            path.write_text(text, encoding="utf-8")
+            planned[rel] = text
             if rel not in changed:
                 changed.append(rel)
     return changed
 
 
-def check_versions(current: str) -> list[str]:
+def check_versions(current: str, planned: dict[str, str] | None = None) -> list[str]:
     """Problems in the manifests and lock files, as ``file:line: message``."""
-    problems: list[str] = []
+    problems = [
+        f"{rel}: listed crate manifest is missing"
+        for rel in crate_manifests()
+        if not (REPO / rel).exists()
+    ]
     for rel, specs in TARGETS + LOCK_TARGETS:
-        path = REPO / rel
-        if not path.exists():
+        if not (REPO / rel).exists():
             problems.append(f"{rel}: listed file is missing")
             continue
-        text = path.read_text(encoding="utf-8")
+        text = _text(rel, planned or {})
         for label, pattern in specs:
             matches = list(re.finditer(pattern, text))
             if not matches:
@@ -250,12 +300,14 @@ def range_files() -> list[Path]:
     return sorted({path for pattern in RANGE_FILES for path in REPO.glob(pattern)})
 
 
-def find_ranges() -> list[tuple[str, int, re.Match[str]]]:
+def find_ranges(
+    planned: dict[str, str] | None = None,
+) -> list[tuple[str, int, re.Match[str]]]:
     """Every range on a tensogram package, as (file, line number, match)."""
     found: list[tuple[str, int, re.Match[str]]] = []
     for path in range_files():
         rel = path.relative_to(REPO).as_posix()
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        for number, line in enumerate(_text(rel, planned or {}).splitlines(), 1):
             for match in RANGE_RE.finditer(_COMMENT_RE.sub("", line)):
                 found.append((rel, number, match))
     return found
@@ -326,13 +378,14 @@ def policy_range(version: str) -> str:
     return f">={major}.{minor}.0,<{major}.{int(minor) + 1}"
 
 
-def rewrite_ranges(new: str) -> list[str]:
-    """Set every range on a tensogram package to the range of ``new``."""
+def rewrite_ranges(new: str, planned: dict[str, str]) -> list[str]:
+    """Plan the range of ``new`` for every range on a tensogram package."""
     spec = policy_range(new)
     rewritten: list[str] = []
     for path in range_files():
         rel = path.relative_to(REPO).as_posix()
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        original = _text(rel, planned)
+        lines = original.splitlines(keepends=True)
         for index, line in enumerate(lines):
             # From the right, so that the offsets of earlier matches stay true.
             matches = list(RANGE_RE.finditer(_COMMENT_RE.sub("", line)))
@@ -343,9 +396,61 @@ def rewrite_ranges(new: str) -> list[str]:
                 lines[index] = lines[index][:start] + spec + lines[index][end:]
                 rewritten.append(f"{rel}:{index + 1}")
         text = "".join(lines)
-        if text != path.read_text(encoding="utf-8"):
-            path.write_text(text, encoding="utf-8")
+        if text != original:
+            planned[rel] = text
     return rewritten
+
+
+def _replace(path: Path, data: bytes) -> None:
+    """Give ``path`` new content in one step, so it is never half written."""
+    temporary = path.with_name(path.name + ".bump-tmp")
+    try:
+        temporary.write_bytes(data)
+        shutil.copymode(path, temporary)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _put_back(originals: dict[str, bytes]) -> list[str]:
+    """Restore the files that differ from before. Returns those that could not."""
+    stuck: list[str] = []
+    for rel, data in originals.items():
+        try:
+            if (REPO / rel).read_bytes() != data:
+                _replace(REPO / rel, data)
+        except OSError:
+            stuck.append(rel)
+    return stuck
+
+
+def write_files(planned: dict[str, str]) -> None:
+    """Write every planned file, in order, or leave all of them as they were."""
+    originals = {rel: (REPO / rel).read_bytes() for rel in planned}
+    writing = ""
+    try:
+        for writing, text in planned.items():
+            _replace(REPO / writing, text.encode("utf-8"))
+    except BaseException as error:
+        stuck = _put_back(originals)
+        if isinstance(error, KeyboardInterrupt):
+            print(f"Interrupted while writing {writing}.", file=sys.stderr)
+        else:
+            print(f"Could not write {writing}: {error}", file=sys.stderr)
+        if stuck:
+            _print_list(
+                "These files are changed and could not be put back:",
+                stuck,
+                file=sys.stderr,
+            )
+            print(
+                "Put them back with this (it also drops your other uncommitted "
+                f"changes in them):\n  git restore -- {' '.join(stuck)}",
+                file=sys.stderr,
+            )
+        else:
+            print("Every file is as it was before the bump.", file=sys.stderr)
+        raise
 
 
 def scan_for_stragglers(old: str) -> list[str] | None:
@@ -408,11 +513,26 @@ def run_check(current: str) -> int:
 
 def run_bump(current: str, new: str, *, ranges: bool) -> int:
     print(f"Bumping version {current} -> {new}")
-    (REPO / "VERSION").write_text(new + "\n")
-    changed = apply_edits(new)
+    planned: dict[str, str] = {}
+    try:
+        changed = apply_edits(new, planned)
+        rewritten = rewrite_ranges(new, planned) if ranges else []
+        problems = check_versions(new, planned)
+    except OSError as error:
+        problems = [str(error)]
+    if problems:
+        _print_list("Nothing was changed. Fix these first:", problems, file=sys.stderr)
+        return 1
+
+    # Last, so that a bump that was cut short still reads as the old version.
+    planned["VERSION"] = new + "\n"
+    try:
+        write_files(planned)
+    except OSError:
+        return 1
+
     _print_list(f"Updated {len(changed)} manifest(s) and lock file(s):", changed)
     if ranges:
-        rewritten = rewrite_ranges(new)
         _print_list(
             f"Rewrote {len(rewritten)} dependency range(s) to {policy_range(new)}:",
             rewritten,
@@ -433,10 +553,6 @@ def run_bump(current: str, new: str, *, ranges: bool) -> int:
             print(f"No other line says {current}.")
         print()
 
-    problems = check_versions(new)
-    if problems:
-        _print_list("NOT bumped, fix these by hand:", problems, file=sys.stderr)
-
     excluded = check_ranges(new)
     if excluded:
         _print_list(
@@ -453,7 +569,7 @@ def run_bump(current: str, new: str, *, ranges: bool) -> int:
     print("Next steps (not done automatically):")
     print("  - add a new release entry header to CHANGELOG.md")
     print("  - run `make version-check`, review the diff and commit")
-    return 1 if problems else 0
+    return 0
 
 
 def main() -> int:
