@@ -458,4 +458,3 @@ describe('the frame on screen', () => {
     expect(cache.get(onScreen)).toBeDefined();
   });
 });
-
