@@ -2670,6 +2670,34 @@ fn simple_packing_compute_params_zero_bits() {
     assert_eq!(bpv, 0.0);
 }
 
+#[wasm_bindgen_test]
+fn simple_packing_compute_params_f32_matches_f64() {
+    let narrow = [200.1f32, 210.7, -3.25, 230.0, 1.0e-3];
+    let wide: Vec<f64> = narrow.iter().map(|&v| f64::from(v)).collect();
+    let a = tensogram_wasm::simple_packing_compute_params_f32(&narrow, 16, 2).unwrap();
+    let b = tensogram_wasm::simple_packing_compute_params(&wide, 16, 2).unwrap();
+    for key in [
+        "sp_reference_value",
+        "sp_binary_scale_factor",
+        "sp_decimal_scale_factor",
+        "sp_bits_per_value",
+    ] {
+        let get = |obj: &wasm_bindgen::JsValue| {
+            js_sys::Reflect::get(obj, &key.into())
+                .unwrap()
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(get(&a), get(&b), "{key}");
+    }
+}
+
+#[wasm_bindgen_test]
+fn simple_packing_compute_params_f32_nan_rejected() {
+    let values = [1.0f32, f32::NAN, 3.0];
+    assert!(tensogram_wasm::simple_packing_compute_params_f32(&values, 16, 0).is_err());
+}
+
 // -- encode_pre_encoded -----------------------------------------------------
 
 #[wasm_bindgen_test]

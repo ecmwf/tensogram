@@ -63,3 +63,4 @@ npx tsx 01_encode_decode.ts
 | [`19_file_create_masks.ts`](19_file_create_masks.ts) | `TensogramFile.create` empty-file factory + `append` with NaN/Inf mask options (`allowNan` / `allowInf` / `*MaskMethod`), read back with restoration |
 | [`20_masks_and_iterators.ts`](20_masks_and_iterators.ts) | `decodeWithMasks` (raw NaN / Inf masks) + lazy `objects` / `objectsMetadata` iterators + `scanWithOptions` / `dataObjectInlineHashes` |
 | [`21_frame_walker.ts`](21_frame_walker.ts) | `frames` / `messageHeader` — structural introspection of one message (frame chain, offsets, typed envelope), per-message slicing with `scan`, and `aggregateHash` placement seen on the wire |
+| [`22_simple_packing.ts`](22_simple_packing.ts) | `simple_packing` of float64 and float32 data: `simplePackingComputeParams`, encode, decode to the same type |

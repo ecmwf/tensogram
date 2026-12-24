@@ -47,6 +47,22 @@ Each GRIB message becomes a separate Tensogram message with one data object. All
 tensogram convert-grib forecast.grib -o forecast.tgm --split
 ```
 
+## Packing and Compression
+
+The importer takes the same `--encoding`/`--bits`/`--filter`/`--compression`
+flags as [`convert-netcdf`](../guide/convert-netcdf.md#encoding-pipeline-flags).
+To keep fields small, pack them and compress with szip, at the bit count that
+your precision needs (any up to 32):
+
+```bash
+tensogram convert-grib forecast.grib -o forecast.tgm \
+  --encoding simple_packing --bits 12 --compression szip
+```
+
+At other bit counts than 8, 16, 24 and 32 the objects are stored with the
+encoding `simple_packing_aligned`, which **releases up to 0.24.0 cannot read**.
+See [With szip](../encodings/simple-packing.md#with-szip) for sizes.
+
 ## Rust API
 
 ```rust

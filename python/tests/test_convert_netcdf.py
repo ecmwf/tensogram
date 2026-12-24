@@ -421,6 +421,89 @@ def test_py_api_packed_unpacks_to_float64(tmp_path: Path) -> None:
 
 
 @requires_netcdf
+@pytest.mark.parametrize("allow_nan", [False, True])
+def test_py_api_accepts_nan_whatever_allow_nan_says(tmp_path: Path, allow_nan: bool) -> None:
+    """NetCDF marks missing values with NaN, so the converter always takes it."""
+    nc_path = tmp_path / "nan_api.nc"
+    with nc4.Dataset(nc_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 3)
+        ds.createVariable("data", "f8", ("x",))[:] = np.array([1.0, np.nan, 3.0])
+
+    messages = tensogram.convert_netcdf(str(nc_path), allow_nan=allow_nan)
+
+    _meta, objects = tensogram.decode(messages[0])
+    np.testing.assert_array_equal(objects[0][1], [1.0, np.nan, 3.0])
+
+
+@requires_netcdf
+def test_py_api_allow_inf(tmp_path: Path) -> None:
+    nc_path = tmp_path / "inf_api.nc"
+    with nc4.Dataset(nc_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 3)
+        ds.createVariable("data", "f4", ("x",))[:] = np.array([1.0, np.inf, -np.inf], "f4")
+
+    with pytest.raises(ValueError, match="Inf"):
+        tensogram.convert_netcdf(str(nc_path))
+    with pytest.raises(ValueError, match="Inf"):
+        tensogram.convert_netcdf(str(nc_path), allow_nan=True)
+
+    messages = tensogram.convert_netcdf(str(nc_path), allow_inf=True)
+
+    _meta, objects = tensogram.decode(messages[0])
+    assert objects[0][1].dtype == np.float32
+    np.testing.assert_array_equal(objects[0][1], [1.0, np.inf, -np.inf])
+
+
+@requires_netcdf
+def test_py_api_packs_float32_and_keeps_coordinates(tmp_path: Path) -> None:
+    """float32 data is packed and decodes to float32; a coordinate is not packed."""
+    nc_path = tmp_path / "float32_api.nc"
+    values = (273.15 + np.sin(np.arange(12) / 3.0)).astype(np.float32).reshape(3, 4)
+    with nc4.Dataset(nc_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("lat", 3)
+        ds.createDimension("lon", 4)
+        ds.createVariable("lat", "f4", ("lat",))[:] = np.array([60.1, 50.2, 40.3], "f4")
+        ds.createVariable("temperature", "f4", ("lat", "lon"))[:] = values
+
+    messages = tensogram.convert_netcdf(str(nc_path), encoding="simple_packing", bits=16)
+
+    meta, objects = tensogram.decode(messages[0])
+    by_name = {entry["name"]: obj for entry, obj in zip(meta.base, objects, strict=True)}
+    lat_desc, lat = by_name["lat"]
+    assert lat_desc.encoding == "none"
+    np.testing.assert_array_equal(lat, np.array([60.1, 50.2, 40.3], "f4"))
+    desc, decoded = by_name["temperature"]
+    assert (desc.encoding, desc.dtype) == ("simple_packing", "float32")
+    assert decoded.dtype == np.float32
+    assert decoded.shape == (3, 4)
+    np.testing.assert_allclose(decoded, values, atol=1e-4)
+
+
+@requires_netcdf
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_py_api_szip_at_12_bits(tmp_path: Path, dtype: type) -> None:
+    nc_path = tmp_path / "szip12_api.nc"
+    values = (273.15 + 20.0 * np.sin(np.arange(240) / 7.0)).astype(dtype).reshape(6, 40)
+    with nc4.Dataset(nc_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("y", 6)
+        ds.createDimension("x", 40)
+        ds.createVariable("temperature", values.dtype, ("y", "x"))[:] = values
+
+    messages = tensogram.convert_netcdf(
+        str(nc_path), encoding="simple_packing", bits=12, compression="szip"
+    )
+
+    _, [(desc, decoded)] = tensogram.decode(messages[0])
+    assert (desc.encoding, desc.compression) == ("simple_packing_aligned", "szip")
+    assert desc.params["sp_bits_per_value"] == 12
+    assert (decoded.dtype, decoded.shape) == (values.dtype, values.shape)
+    # The values span 40, so a 12-bit step is at most 2**-6.
+    np.testing.assert_allclose(decoded, values, rtol=0, atol=2.0**-7 + 2.0**-16)
+    part = tensogram.decode_range(messages[0], 0, [(100, 5)], join=True)
+    np.testing.assert_array_equal(part, decoded.ravel()[100:105])
+
+
+@requires_netcdf
 def test_py_api_cf_flag(tmp_path: Path) -> None:
     """cf=True populates base[i]['cf']."""
     nc_path = tmp_path / "cf_api.nc"
@@ -509,4 +592,4 @@ def test_py_api_stub_when_feature_missing() -> None:
     if _has_netcdf_feature():
         pytest.skip("feature is enabled in this build")
     with pytest.raises(RuntimeError, match="built without NetCDF support"):
-        tensogram.convert_netcdf("anything.nc")
+        tensogram.convert_netcdf("anything.nc", allow_nan=True, allow_inf=True)

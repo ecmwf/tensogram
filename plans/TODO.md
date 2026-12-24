@@ -235,7 +235,7 @@ Remove an entry here and update the matrix when a gap is closed.
   `restore_non_finite` and, for range reads, `verify_hash` (the
   `_with_options` functions); message, file and object iterators; file path and raw append; preceder and pre-encoded writes of the
   streaming encoder; the object index of a hash error
-  (`tgm_last_error_object_index`); computation of simple-packing parameters.
+  (`tgm_last_error_object_index`).
 - [ ] **TypeScript gaps** — an async streaming encoder (`onBytes` is
   synchronous); scanning a file without reading it whole; range decoding from a
   bare payload; byte-order, restore and `verifyHash` options of `decodeRange`;
@@ -246,8 +246,8 @@ Remove an entry here and update the matrix when a gap is closed.
   `bfloat16` and complex data, masks, scan options and files, metadata access by
   path, `compute_common`. C++: `float16`, `bfloat16` and complex data,
   `compute_common`. Python: doctor, `decode_with_masks`, metadata access by
-  path. TypeScript: doctor, `float16`, `bfloat16` and complex data,
-  `simplePackingComputeParams`. Fortran: doctor, the metadata value cursor,
+  path. TypeScript: doctor, `float16`, `bfloat16` and complex data.
+  Fortran: doctor, the metadata value cursor,
   remote open, range decoding.
 
 ## Integration with other software

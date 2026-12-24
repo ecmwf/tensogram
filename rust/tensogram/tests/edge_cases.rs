@@ -437,16 +437,19 @@ fn unreasonable_binary_scale_factor_rejected() {
         err.contains("binary_scale_factor"),
         "error must name the field: {err}"
     );
-    assert!(err.contains("256"), "error must quote the threshold: {err}");
+    assert!(
+        err.contains("1023"),
+        "error must quote the threshold: {err}"
+    );
 }
 
 #[test]
 fn binary_scale_factor_at_threshold_accepted() {
-    // Threshold is inclusive: `|bsf| == 256` passes the safety net.
+    // Threshold is inclusive: `|bsf| == 1023` passes the safety net.
     let mut desc = make_simple_packing_desc(0.0);
     desc.params.insert(
         "sp_binary_scale_factor".to_string(),
-        ciborium::Value::Integer(256i64.into()),
+        ciborium::Value::Integer(1023i64.into()),
     );
     let data: Vec<u8> = [1.0_f64, 2.0, 3.0, 4.0]
         .iter()
@@ -457,7 +460,7 @@ fn binary_scale_factor_at_threshold_accepted() {
         &[(&desc, &data)],
         &EncodeOptions::default(),
     )
-    .expect("bsf=256 must be accepted");
+    .expect("bsf=1023 must be accepted");
 }
 
 #[test]

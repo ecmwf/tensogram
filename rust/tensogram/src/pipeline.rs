@@ -18,7 +18,7 @@
 //! ## Usage
 //!
 //! ```no_run
-//! use tensogram::pipeline::{apply_pipeline, DataPipeline};
+//! use tensogram::pipeline::{DataPipeline, PackingValues, apply_pipeline};
 //! use tensogram::types::{ByteOrder, DataObjectDescriptor};
 //! use tensogram::Dtype;
 //! use std::collections::BTreeMap;
@@ -43,14 +43,16 @@
 //! };
 //!
 //! let values = [1.0_f64, 2.0, 3.0, 4.0];
-//! apply_pipeline(&mut desc, Some(&values), &pipeline, "my_var").unwrap();
+//! let values = Some(PackingValues::Float64(&values));
+//! apply_pipeline(&mut desc, values, &pipeline, "my_var").unwrap();
 //! assert_eq!(desc.compression, "zstd");
 //! ```
 
 use ciborium::Value as CborValue;
 use tensogram_encodings::simple_packing;
 
-use crate::encode::unsupported_codec_input;
+use crate::Dtype;
+use crate::encode::{name_packing_for_compression, unsupported_codec_input};
 use crate::types::DataObjectDescriptor;
 
 /// Default bit count for `simple_packing` when the caller did not
@@ -98,16 +100,27 @@ impl Default for DataPipeline {
     }
 }
 
+/// The values `simple_packing` computes its parameters from, in the float type
+/// the caller holds them in.
+///
+/// The parameters of float32 values are those of the same values as float64.
+#[derive(Debug, Clone, Copy)]
+pub enum PackingValues<'a> {
+    Float32(&'a [f32]),
+    Float64(&'a [f64]),
+}
+
 /// Apply a [`DataPipeline`] to a [`DataObjectDescriptor`] by setting its
 /// `encoding` / `filter` / `compression` fields and populating `params`.
 ///
-/// `values` carries the float64 payload when available — `simple_packing`
-/// is a float64-only encoding, so this parameter is `Some(&[f64])` when
-/// the caller has typed f64 values and `None` otherwise (e.g. integer
-/// variables in a mixed NetCDF file). When `pipeline.encoding ==
-/// "simple_packing"` but `values` is `None`, the encoding stage is
-/// skipped with a stderr warning and the conversion continues with
-/// `encoding = "none"`.
+/// `values` carries the data that `simple_packing` computes its parameters
+/// from.  It is ignored by every other encoding, and may then be `None`.
+/// `simple_packing` packs float32 and float64 objects only, as
+/// `desc.dtype` says.  On any error `desc` is unchanged: nothing is skipped,
+/// downgraded or left half applied.
+///
+/// With `simple_packing` and szip compression, a bit count from 1 to 32 that
+/// does not fill whole bytes sets the encoding `simple_packing_aligned`.
 ///
 /// `var_label` is embedded in error messages for human-readable
 /// diagnostics — typically the variable name (`"temperature"`) or
@@ -118,23 +131,37 @@ impl Default for DataPipeline {
 /// Returns a human-readable error string when:
 /// - `pipeline.encoding`, `pipeline.filter`, or `pipeline.compression`
 ///   is not one of the recognised values.
-/// - `pipeline.encoding == "simple_packing"` is requested but `values`
-///   is `None` (non-f64 payload).  Caller decides whether to fall back
-///   to `encoding = "none"` themselves and rerun, or to skip the
-///   variable entirely.
-/// - `simple_packing::compute_params` rejects the input (NaN, Inf, or
-///   `bits_per_value > 64`).
-/// - The compression cannot take the object: `szip` works with samples of
-///   8, 16, 24 or 32 bits only.
+/// - `pipeline.encoding == "simple_packing"` is requested for a dtype other
+///   than float32 and float64.
+/// - `pipeline.encoding == "simple_packing"` is requested but `values` is
+///   `None`.
+/// - `simple_packing::compute_params` rejects the input (NaN, Inf,
+///   `bits_per_value > 64`, or a range of values that no scale factor fits).
+/// - The compression cannot take the object: `szip` works with
+///   `simple_packing` of 0 to 32 bits and no filter, or else with samples of
+///   8, 16, 24 or 32 bits.
 ///
-/// Strict-input contract: this helper does not silently downgrade.
-/// Earlier versions wrote a stderr warning and continued with
-/// `encoding = "none"` when `simple_packing` was requested on a
-/// non-f64 payload, hiding data-quality / configuration mistakes from
-/// callers.
+/// Strict-input contract: this helper does not silently downgrade, which
+/// would hide data-quality and configuration mistakes from callers.
 pub fn apply_pipeline(
     desc: &mut DataObjectDescriptor,
-    values: Option<&[f64]>,
+    values: Option<PackingValues<'_>>,
+    pipeline: &DataPipeline,
+    var_label: &str,
+) -> Result<(), String> {
+    // The stages are applied to a copy, which replaces `desc` only when all of
+    // them succeed.
+    let mut staged = desc.clone();
+    apply_stages(&mut staged, values, pipeline, var_label)?;
+    *desc = staged;
+    Ok(())
+}
+
+/// The stages of [`apply_pipeline`], applied in order to `desc`.  An error
+/// leaves the stages before it in place.
+fn apply_stages(
+    desc: &mut DataObjectDescriptor,
+    values: Option<PackingValues<'_>>,
     pipeline: &DataPipeline,
     var_label: &str,
 ) -> Result<(), String> {
@@ -142,59 +169,59 @@ pub fn apply_pipeline(
     let mut applied_simple_packing = false;
     match pipeline.encoding.as_str() {
         "none" => {}
-        "simple_packing" => match values {
-            None => {
-                // Strict-input contract: simple_packing is f64-only.
-                // Asking for it on a non-f64 payload is a configuration
-                // mistake the caller needs to address — earlier
-                // versions wrote a stderr warning and silently
-                // downgraded to encoding="none", which hid both the
-                // intent mismatch and any subsequent data-quality
-                // questions about that variable.
+        "simple_packing" => {
+            if !matches!(desc.dtype, Dtype::Float32 | Dtype::Float64) {
                 return Err(format!(
-                    "simple_packing requires float64 payload for {var_label}, \
-                     but the variable's dtype is not float64. \
-                     Either pre-cast the values to float64, or pick \
-                     encoding=\"none\" for this variable."
+                    "simple_packing cannot pack {var_label}: its dtype is {}, and only \
+                     float32 and float64 can be packed. Use encoding=\"none\" for this \
+                     variable.",
+                    desc.dtype
                 ));
             }
-            Some(values) => {
-                let bits = pipeline.bits.unwrap_or(DEFAULT_SIMPLE_PACKING_BITS);
-                // Hard-fail on any `compute_params` error — most often
-                // NaN or Inf in the input data.  Pre-0.17 behaviour
-                // soft-downgraded silently to `encoding="none"` with
-                // only a stderr warning, which hid data-quality
-                // problems from callers.  The remedy hint is
-                // appropriate for every failure mode: fix the data
-                // (NaN/Inf) or pick a different encoding (which also
-                // covers `BitsPerValueTooLarge` via `--bits`).
-                let params = simple_packing::compute_params(values, bits, 0).map_err(|e| {
-                    format!(
-                        "simple_packing failed for {var_label}: {e}. \
-                         Pre-process the data or choose a different \
-                         encoding (e.g. encoding=\"none\")."
-                    )
-                })?;
-                desc.encoding = "simple_packing".to_string();
-                desc.params.insert(
-                    "sp_reference_value".to_string(),
-                    CborValue::Float(params.reference_value),
-                );
-                desc.params.insert(
-                    "sp_binary_scale_factor".to_string(),
-                    CborValue::Integer((i64::from(params.binary_scale_factor)).into()),
-                );
-                desc.params.insert(
-                    "sp_decimal_scale_factor".to_string(),
-                    CborValue::Integer((i64::from(params.decimal_scale_factor)).into()),
-                );
-                desc.params.insert(
-                    "sp_bits_per_value".to_string(),
-                    CborValue::Integer((i64::from(params.bits_per_value)).into()),
-                );
-                applied_simple_packing = true;
+            let Some(values) = values else {
+                return Err(format!(
+                    "simple_packing was asked for {var_label}, but no values were given to \
+                     compute its parameters from. Pass the values, or use encoding=\"none\" \
+                     for this variable."
+                ));
+            };
+            let bits = pipeline.bits.unwrap_or(DEFAULT_SIMPLE_PACKING_BITS);
+            // Hard-fail on any `compute_params` error — most often NaN or Inf
+            // in the input data.  The remedy hint fits every failure mode:
+            // fix the data, or pick a different encoding (which also covers
+            // `BitsPerValueTooLarge` via `--bits`).
+            let params = match values {
+                PackingValues::Float32(values) => {
+                    simple_packing::compute_params_f32(values, bits, 0)
+                }
+                PackingValues::Float64(values) => simple_packing::compute_params(values, bits, 0),
             }
-        },
+            .map_err(|e| {
+                format!(
+                    "simple_packing failed for {var_label}: {e}. \
+                     Pre-process the data or choose a different \
+                     encoding (e.g. encoding=\"none\")."
+                )
+            })?;
+            desc.encoding = "simple_packing".to_string();
+            desc.params.insert(
+                "sp_reference_value".to_string(),
+                CborValue::Float(params.reference_value),
+            );
+            desc.params.insert(
+                "sp_binary_scale_factor".to_string(),
+                CborValue::Integer((i64::from(params.binary_scale_factor)).into()),
+            );
+            desc.params.insert(
+                "sp_decimal_scale_factor".to_string(),
+                CborValue::Integer((i64::from(params.decimal_scale_factor)).into()),
+            );
+            desc.params.insert(
+                "sp_bits_per_value".to_string(),
+                CborValue::Integer((i64::from(params.bits_per_value)).into()),
+            );
+            applied_simple_packing = true;
+        }
         other => {
             return Err(format!(
                 "unknown encoding '{other}'; expected 'none' or 'simple_packing'"
@@ -275,6 +302,8 @@ pub fn apply_pipeline(
         }
     }
 
+    name_packing_for_compression(desc);
+
     // Refuse here what encoding would refuse, so that a converter stops
     // before it has written anything.
     if let Some(reason) = unsupported_codec_input(desc, desc.dtype) {
@@ -289,7 +318,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::Dtype;
     use crate::types::ByteOrder;
 
     fn mk_desc() -> DataObjectDescriptor {
@@ -334,7 +362,13 @@ mod tests {
     fn default_pipeline_leaves_descriptor_unchanged() {
         let mut desc = mk_desc();
         let values = [1.0, 2.0, 3.0, 4.0];
-        apply_pipeline(&mut desc, Some(&values), &DataPipeline::default(), "x").unwrap();
+        apply_pipeline(
+            &mut desc,
+            Some(PackingValues::Float64(&values)),
+            &DataPipeline::default(),
+            "x",
+        )
+        .unwrap();
         assert_eq!(desc.encoding, "none");
         assert_eq!(desc.filter, "none");
         assert_eq!(desc.compression, "none");
@@ -352,7 +386,7 @@ mod tests {
             ..Default::default()
         };
         let values = [0.0_f64, 1.0, 2.0, 3.0];
-        apply_pipeline(&mut desc, Some(&values), &p, "test").unwrap();
+        apply_pipeline(&mut desc, Some(PackingValues::Float64(&values)), &p, "test").unwrap();
         assert_eq!(desc.encoding, "simple_packing");
         assert_eq!(int_param(&desc, "sp_bits_per_value"), 16);
         assert_eq!(int_param(&desc, "sp_decimal_scale_factor"), 0);
@@ -360,27 +394,126 @@ mod tests {
         assert!(desc.params.contains_key("sp_binary_scale_factor"));
     }
 
-    #[test]
-    fn simple_packing_with_no_values_is_a_hard_error() {
-        // Strict-input contract (Wave 1.8): simple_packing is f64-only.
-        // Asking for it on a non-f64 payload (`values = None`) used
-        // to silently downgrade to encoding="none" with a stderr
-        // warning.  The new contract surfaces it as an error so the
-        // caller's intent mismatch is visible.
-        let mut desc = mk_desc();
-        let p = DataPipeline {
+    fn packing_16_bits() -> DataPipeline {
+        DataPipeline {
             encoding: "simple_packing".to_string(),
+            bits: Some(16),
             ..Default::default()
-        };
-        let err = apply_pipeline(&mut desc, None, &p, "int_var").unwrap_err();
-        assert!(
-            err.contains("simple_packing requires float64"),
-            "msg: {err}"
-        );
-        assert!(err.contains("int_var"), "should name the variable: {err}");
-        // Descriptor must be unchanged on error — no half-baked state.
-        assert_eq!(desc.encoding, "none");
-        assert!(desc.params.is_empty());
+        }
+    }
+
+    #[test]
+    fn simple_packing_of_another_dtype_names_the_two_supported_ones() {
+        let values = [1.0_f64, 2.0, 3.0, 4.0];
+        for values in [None, Some(PackingValues::Float64(&values))] {
+            for dtype in [Dtype::Int32, Dtype::Float16, Dtype::Complex64] {
+                let mut desc = mk_desc();
+                desc.dtype = dtype;
+                let err =
+                    apply_pipeline(&mut desc, values, &packing_16_bits(), "int_var").unwrap_err();
+                for word in [
+                    "simple_packing",
+                    "int_var",
+                    "float32",
+                    "float64",
+                    &dtype.to_string(),
+                ] {
+                    assert!(err.contains(word), "{word}: {err}");
+                }
+                assert!(!err.contains("no values"), "{err}");
+                // Descriptor must be unchanged on error — no half-baked state.
+                assert_eq!(desc.encoding, "none");
+                assert!(desc.params.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn simple_packing_without_values_says_that_none_were_given() {
+        for dtype in [Dtype::Float32, Dtype::Float64] {
+            let mut desc = mk_desc();
+            desc.dtype = dtype;
+            let err = apply_pipeline(&mut desc, None, &packing_16_bits(), "float_var").unwrap_err();
+            assert!(err.contains("simple_packing"), "{err}");
+            assert!(err.contains("float_var"), "{err}");
+            assert!(err.contains("no values"), "{err}");
+            assert!(!err.contains("cast"), "{err}");
+            assert_eq!(desc.encoding, "none");
+            assert!(desc.params.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_error_in_a_later_stage_leaves_the_descriptor_unchanged() {
+        let values = [1.0_f64, 2.0, 3.0, 4.0];
+        for encoding in ["none", "simple_packing"] {
+            for (filter, compression) in [
+                ("wibble", "none"),
+                ("none", "bogus"),
+                ("shuffle", "bogus"),
+                ("wibble", "zstd"),
+            ] {
+                let mut desc = mk_desc();
+                desc.params
+                    .insert("note".to_string(), CborValue::Text("kept".to_string()));
+                let before = desc.clone();
+                let p = DataPipeline {
+                    encoding: encoding.to_string(),
+                    filter: filter.to_string(),
+                    compression: compression.to_string(),
+                    ..Default::default()
+                };
+                let values = Some(PackingValues::Float64(&values));
+                apply_pipeline(&mut desc, values, &p, "x").unwrap_err();
+                assert_eq!(desc.encoding, before.encoding, "{encoding} {filter}");
+                assert_eq!(desc.filter, before.filter, "{encoding} {filter}");
+                assert_eq!(desc.compression, before.compression);
+                assert_eq!(desc.params, before.params, "{encoding} {filter}");
+            }
+        }
+    }
+
+    #[test]
+    fn float32_values_give_the_parameters_of_the_same_values_as_float64() {
+        let narrow = [270.0_f32, 273.15, 281.4, 300.0];
+        let wide = narrow.map(f64::from);
+        let mut desc32 = mk_desc();
+        desc32.dtype = Dtype::Float32;
+        let mut desc64 = mk_desc();
+        let p = packing_16_bits();
+        apply_pipeline(&mut desc32, Some(PackingValues::Float32(&narrow)), &p, "x").unwrap();
+        apply_pipeline(&mut desc64, Some(PackingValues::Float64(&wide)), &p, "x").unwrap();
+        assert_eq!(desc32.encoding, "simple_packing");
+        assert_eq!(desc32.params, desc64.params);
+
+        // The descriptor encodes the float32 values it was built from.
+        let data: Vec<u8> = narrow.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let message = crate::encode(
+            &Default::default(),
+            &[(&desc32, &data)],
+            &Default::default(),
+        )
+        .unwrap();
+        let (_, objects) = crate::decode(&message, &Default::default()).unwrap();
+        for (&value, bytes) in narrow.iter().zip(objects[0].1.chunks_exact(4)) {
+            let out = f32::from_ne_bytes(bytes.try_into().unwrap());
+            assert!((value - out).abs() < 0.001, "{value} -> {out}");
+        }
+    }
+
+    #[test]
+    fn float32_values_with_nan_fail_as_float64_values_do() {
+        let mut desc = mk_desc();
+        desc.dtype = Dtype::Float32;
+        let values = [1.0_f32, f32::NAN];
+        let err = apply_pipeline(
+            &mut desc,
+            Some(PackingValues::Float32(&values)),
+            &packing_16_bits(),
+            "nan_var",
+        )
+        .unwrap_err();
+        assert!(err.contains("nan_var") && err.contains("NaN"), "{err}");
     }
 
     #[test]
@@ -394,7 +527,13 @@ mod tests {
             ..Default::default()
         };
         let values = [1.0_f64, f64::NAN, 3.0];
-        let err = apply_pipeline(&mut desc, Some(&values), &p, "nan_var").unwrap_err();
+        let err = apply_pipeline(
+            &mut desc,
+            Some(PackingValues::Float64(&values)),
+            &p,
+            "nan_var",
+        )
+        .unwrap_err();
         assert!(
             err.contains("simple_packing"),
             "error should name the encoding: {err}"
@@ -420,7 +559,13 @@ mod tests {
             ..Default::default()
         };
         let values = [1.0_f64, f64::INFINITY, 3.0];
-        let err = apply_pipeline(&mut desc, Some(&values), &p, "inf_var").unwrap_err();
+        let err = apply_pipeline(
+            &mut desc,
+            Some(PackingValues::Float64(&values)),
+            &p,
+            "inf_var",
+        )
+        .unwrap_err();
         assert!(
             err.contains("simple_packing"),
             "error should name the encoding: {err}"
@@ -446,7 +591,13 @@ mod tests {
             ..Default::default()
         };
         let values = [1.0_f64, 2.0, 3.0, 4.0];
-        apply_pipeline(&mut desc, Some(&values), &p, "clean_var").unwrap();
+        apply_pipeline(
+            &mut desc,
+            Some(PackingValues::Float64(&values)),
+            &p,
+            "clean_var",
+        )
+        .unwrap();
         assert_eq!(desc.encoding, "simple_packing");
         assert!(desc.params.contains_key("sp_reference_value"));
     }
@@ -490,7 +641,7 @@ mod tests {
             ..Default::default()
         };
         let values = [0.0_f64, 1.0, 2.0, 3.0];
-        apply_pipeline(&mut desc, Some(&values), &p, "x").unwrap();
+        apply_pipeline(&mut desc, Some(PackingValues::Float64(&values)), &p, "x").unwrap();
         assert_eq!(desc.filter, "shuffle");
         assert_eq!(
             int_param(&desc, "shuffle_element_size"),
@@ -509,7 +660,7 @@ mod tests {
             ..Default::default()
         };
         let values = [0.0_f64, 1.0, 2.0, 3.0];
-        apply_pipeline(&mut desc, Some(&values), &p, "x").unwrap();
+        apply_pipeline(&mut desc, Some(PackingValues::Float64(&values)), &p, "x").unwrap();
         assert_eq!(int_param(&desc, "shuffle_element_size"), 3);
     }
 
@@ -619,7 +770,7 @@ mod tests {
             compression_level: Some(5),
         };
         let values = [1.0_f64, 2.0, 3.0, 4.0];
-        apply_pipeline(&mut desc, Some(&values), &p, "x").unwrap();
+        apply_pipeline(&mut desc, Some(PackingValues::Float64(&values)), &p, "x").unwrap();
         assert_eq!(desc.encoding, "simple_packing");
         assert_eq!(desc.filter, "shuffle");
         assert_eq!(desc.compression, "zstd");

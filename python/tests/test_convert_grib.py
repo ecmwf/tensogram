@@ -24,6 +24,9 @@ the exact URLs.
 
 from __future__ import annotations
 
+import shutil
+import struct
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -202,8 +205,24 @@ def test_pipeline_simple_packing_and_zstd() -> None:
     desc, arr = objects[0]
     assert desc.encoding == "simple_packing"
     assert desc.compression == "zstd"
-    # simple_packing round-trip always returns float64.
+    # GRIB data is float64, so the round-trip returns float64.
     assert arr.dtype == np.float64
+
+
+@requires_grib
+def test_pipeline_szip_at_12_bits() -> None:
+    path = str(_testdata("2t.grib2"))
+    _, plain = tensogram.decode(tensogram.convert_grib(path)[0])
+    messages = tensogram.convert_grib(path, encoding="simple_packing", bits=12, compression="szip")
+
+    _, packed = tensogram.decode(messages[0])
+
+    (desc, values), (_, expected) = packed[0], plain[0]
+    assert (desc.encoding, desc.compression) == ("simple_packing_aligned", "szip")
+    assert desc.params["sp_bits_per_value"] == 12
+    assert (values.dtype, values.shape) == (expected.dtype, expected.shape)
+    step = 2.0 ** desc.params["sp_binary_scale_factor"]
+    np.testing.assert_allclose(values, expected, rtol=0, atol=step / 2 + 1e-9)
 
 
 @requires_grib
@@ -408,6 +427,95 @@ def test_convert_grib_invalid_hash() -> None:
 
 
 # ── Strict-finite flag parity with CLI convert-grib ─────────────────────────
+
+
+@pytest.fixture(scope="module")
+def non_finite_grib(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """GRIB files whose first value is NaN, or +Inf.
+
+    IEEE packing stores the floats as they are, so the value is written over
+    the first one of the data section.
+    """
+    if shutil.which("grib_set") is None:
+        pytest.skip("grib_set (ecCodes tools) is not installed")
+    directory = tmp_path_factory.mktemp("grib_non_finite")
+    ieee = directory / "ieee.grib2"
+    subprocess.run(
+        [
+            "grib_set",
+            "-r",
+            "-s",
+            "packingType=grid_ieee",
+            str(_testdata("lsm.grib2")),
+            str(ieee),
+        ],
+        check=True,
+    )
+    message = ieee.read_bytes()
+    # Section 0 takes 16 bytes; every later one starts with its length and number.
+    position = 16
+    while message[position + 4] != 7:
+        position += int.from_bytes(message[position : position + 4], "big")
+    first = position + 5
+
+    paths = {}
+    for name, value in (("nan", float("nan")), ("inf", float("inf"))):
+        patched = bytearray(message)
+        patched[first : first + 4] = struct.pack(">f", value)
+        paths[name] = directory / f"{name}.grib2"
+        paths[name].write_bytes(bytes(patched))
+    return paths
+
+
+def _convert(source: str, path: Path, **kwargs) -> np.ndarray:
+    """Convert from the file or from a buffer and return the decoded field."""
+    if source == "file":
+        messages = tensogram.convert_grib(str(path), **kwargs)
+    else:
+        messages = tensogram.convert_grib_buffer(path.read_bytes(), **kwargs)
+    return tensogram.decode(messages[0]).objects[0][1].ravel()
+
+
+@requires_grib
+@pytest.mark.parametrize("source", ["file", "buffer"])
+def test_convert_grib_allow_nan(source: str, non_finite_grib: dict[str, Path]) -> None:
+    path = non_finite_grib["nan"]
+    with pytest.raises(ValueError, match="NaN"):
+        _convert(source, path)
+    with pytest.raises(ValueError, match="NaN"):
+        _convert(source, path, allow_inf=True)
+
+    values = _convert(source, path, allow_nan=True)
+
+    assert np.isnan(values[0])
+    assert np.isfinite(values[1:]).all()
+
+
+@requires_grib
+@pytest.mark.parametrize("source", ["file", "buffer"])
+def test_convert_grib_allow_inf(source: str, non_finite_grib: dict[str, Path]) -> None:
+    path = non_finite_grib["inf"]
+    with pytest.raises(ValueError, match="Inf"):
+        _convert(source, path)
+    with pytest.raises(ValueError, match="Inf"):
+        _convert(source, path, allow_nan=True)
+
+    values = _convert(source, path, allow_inf=True)
+
+    assert values[0] == np.inf
+    assert np.isfinite(values[1:]).all()
+
+
+@requires_grib
+def test_convert_grib_simple_packing_refuses_non_finite_with_the_flags(
+    non_finite_grib: dict[str, Path],
+) -> None:
+    """The packing parameters are computed from the values as they are."""
+    for path in non_finite_grib.values():
+        with pytest.raises(ValueError, match="simple_packing"):
+            _convert("file", path, encoding="simple_packing", allow_nan=True, allow_inf=True)
+
+
 def test_convert_grib_stub_when_feature_missing() -> None:
     """When the build lacks the 'grib' feature, the stub explains how to fix it."""
     if _has_grib_feature():
@@ -415,4 +523,4 @@ def test_convert_grib_stub_when_feature_missing() -> None:
     with pytest.raises(RuntimeError, match="built without GRIB support"):
         tensogram.convert_grib("anything.grib2")
     with pytest.raises(RuntimeError, match="built without GRIB support"):
-        tensogram.convert_grib_buffer(b"anything")
+        tensogram.convert_grib_buffer(b"anything", allow_nan=True, allow_inf=True)

@@ -45,8 +45,12 @@ export type Dtype =
 /** Endianness of payload bytes on the wire. */
 export type ByteOrder = 'big' | 'little';
 
-/** Stage 1 of the encoding pipeline. */
-export type Encoding = 'none' | 'simple_packing' | (string & {});
+/**
+ * Stage 1 of the encoding pipeline.  `simple_packing_aligned` is what
+ * `simple_packing` with `szip` is stored as at bit counts that do not fill
+ * whole bytes: ask for `simple_packing`, and read either name.
+ */
+export type Encoding = 'none' | 'simple_packing' | 'simple_packing_aligned' | (string & {});
 
 /** Stage 2 of the encoding pipeline. */
 export type Filter = 'none' | 'shuffle' | (string & {});
@@ -849,6 +853,8 @@ export interface PreEncodedInput {
  * const params = await simplePackingComputeParams(values, 16, 0);
  * const desc = { encoding: "simple_packing", shape: [N], dtype: "float64", ...params };
  * ```
+ *
+ * `dtype` is `"float32"` or `"float64"`; the object decodes to that type.
  *
  * The encoder also auto-computes these values when the descriptor
  * carries only `sp_bits_per_value` (and optionally

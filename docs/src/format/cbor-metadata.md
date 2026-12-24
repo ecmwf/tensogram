@@ -182,7 +182,7 @@ Each data object frame contains its own CBOR descriptor. This descriptor fully d
 | `strides` | array of uint | Yes | Element stride per dimension |
 | `dtype` | text | Yes | Data type string (see [Data Types](dtypes.md)) |
 | `byte_order` | text | No | `"big"` or `"little"`. The library always writes it; a reader takes a missing key as its own native order |
-| `encoding` | text | Yes | `"none"` or `"simple_packing"` |
+| `encoding` | text | Yes | `"none"`, `"simple_packing"`, or `"simple_packing_aligned"` (only with szip: see [With szip](../encodings/simple-packing.md#with-szip)) |
 | `filter` | text | Yes | `"none"` or `"shuffle"` |
 | `compression` | text | Yes | `"none"`, `"szip"`, `"zstd"`, `"lz4"`, `"blosc2"`, `"zfp"`, `"sz3"`, `"rle"`, or `"roaring"` (last two `bitmask` dtype only) |
 | `masks` | map | No | NaN / Inf bitmask companion descriptors (see below) |
@@ -241,10 +241,10 @@ The `params` field in `DataObjectDescriptor` is for encoding parameters only (e.
 
 | Key | Type | Description |
 |-----|------|-------------|
-| `szip_rsi` | uint | Reference sample interval |
-| `szip_block_size` | uint | Block size (typically 8 or 16) |
+| `szip_rsi` | uint | Reference sample interval, in blocks: 1 to 4096 |
+| `szip_block_size` | uint | Samples per block: 8, 16, 32 or 64 (any even number up to 64 with flag 64) |
 | `szip_flags` | uint | AEC encoding flags |
-| `szip_block_offsets` | array of uint | Bit offsets of RSI block boundaries (computed by the library or provided via `encode_pre_encoded`, see [Pre-encoded Payloads](../guide/encode-pre-encoded.md)) |
+| `szip_block_offsets` | array of uint | Bit offsets of RSI block boundaries (computed by the library or provided via `encode_pre_encoded`, see [Pre-encoded Payloads](../guide/encode-pre-encoded.md)); needed for partial reads only |
 
 **zstd:**
 

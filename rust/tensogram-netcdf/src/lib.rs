@@ -31,9 +31,11 @@
 //! ```
 
 pub mod converter;
+mod coordinates;
 pub mod error;
 pub mod export;
 pub mod metadata;
+mod unpack;
 
 pub use converter::{ConvertOptions, SplitBy, convert_netcdf_file};
 pub use error::NetcdfError;

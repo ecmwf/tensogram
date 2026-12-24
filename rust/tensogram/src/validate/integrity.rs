@@ -308,6 +308,7 @@ pub(crate) fn validate_integrity(
                     desc.dtype,
                     tensogram_encodings::pipeline::CompressionBackend::default(),
                     0,
+                    obj.payload.len(),
                 ) {
                     Ok(config) => {
                         match tensogram_encodings::pipeline::decode_pipeline(

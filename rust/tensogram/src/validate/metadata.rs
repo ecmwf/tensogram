@@ -12,6 +12,7 @@ use crate::encode::unreadable_codec_input;
 use crate::metadata;
 use crate::types::GlobalMetadata;
 use crate::wire::FrameType;
+use tensogram_encodings::pipeline::SIMPLE_PACKING_ALIGNED;
 
 use super::structure::FrameWalkResult;
 use super::types::*;
@@ -277,7 +278,10 @@ pub(crate) fn validate_metadata(
             ));
         }
 
-        if !matches!(desc.encoding.as_str(), "none" | "simple_packing") {
+        if !matches!(
+            desc.encoding.as_str(),
+            "none" | "simple_packing" | SIMPLE_PACKING_ALIGNED
+        ) {
             issues.push(err(
                 IssueCode::UnknownEncoding,
                 ValidationLevel::Metadata,

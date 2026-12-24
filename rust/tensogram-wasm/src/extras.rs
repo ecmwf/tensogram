@@ -228,7 +228,8 @@ struct SimplePackingParamsJs {
 }
 
 /// Compute the simple-packing parameters (reference value, binary/decimal
-/// scale factors, bits-per-value) for a float64 array.
+/// scale factors, bits-per-value) for a float64 array.  For float32 values
+/// use [`simple_packing_compute_params_f32`].
 ///
 /// @param values - `Float64Array` — finite, non-NaN.
 /// @param bits_per_value - Quantization depth (0–64; 0 denotes a
@@ -252,8 +253,35 @@ pub fn simple_packing_compute_params(
     bits_per_value: u32,
     decimal_scale_factor: i32,
 ) -> Result<JsValue, JsValue> {
-    let params = simple_packing::compute_params(values, bits_per_value, decimal_scale_factor)
-        .map_err(|e| JsValue::from(js_sys::Error::new(&format!("encoding error: {e}"))))?;
+    params_to_js(simple_packing::compute_params(
+        values,
+        bits_per_value,
+        decimal_scale_factor,
+    ))
+}
+
+/// [`simple_packing_compute_params`] for a float32 array, without a widened
+/// copy of it.  The parameters are those of the same values given as float64.
+///
+/// @param values - `Float32Array` — finite, non-NaN.
+#[wasm_bindgen]
+pub fn simple_packing_compute_params_f32(
+    values: &[f32],
+    bits_per_value: u32,
+    decimal_scale_factor: i32,
+) -> Result<JsValue, JsValue> {
+    params_to_js(simple_packing::compute_params_f32(
+        values,
+        bits_per_value,
+        decimal_scale_factor,
+    ))
+}
+
+fn params_to_js(
+    params: Result<simple_packing::SimplePackingParams, simple_packing::PackingError>,
+) -> Result<JsValue, JsValue> {
+    let params =
+        params.map_err(|e| JsValue::from(js_sys::Error::new(&format!("encoding error: {e}"))))?;
     to_js(&SimplePackingParamsJs {
         sp_reference_value: params.reference_value,
         sp_binary_scale_factor: params.binary_scale_factor,

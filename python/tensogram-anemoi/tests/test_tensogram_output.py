@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from tensogram_anemoi import output as output_module
 from tensogram_anemoi.output import TensogramOutput
 
 tensogram = pytest.importorskip("tensogram", reason="tensogram not installed")
@@ -206,7 +207,111 @@ def test_simple_packing_encoding(tmp_path):
     _, objects = tgm_file[0]
     _, decoded = objects[2]
 
+    expected = np.float32 if output_module._packs_float32() else np.float64
+    assert decoded.dtype == expected
     np.testing.assert_allclose(decoded, values, atol=0.002)
+
+
+def _write_one_packed_field(tmp_path, values, **kwargs):
+    """Write one float32 field with 16-bit packing; return its descriptor and data."""
+    path = tmp_path / "packed32.tgm"
+    output = TensogramOutput(
+        _make_context(["2t"]), str(path), encoding="simple_packing", bits=16, **kwargs
+    )
+    state = _make_state(field_names=["2t"], n_grid=values.shape[0])
+    state["fields"]["2t"] = values
+    output.open(state)
+    output.write_step(state)
+    output.close()
+    _, objects = tensogram.TensogramFile.open(str(path))[0]
+    return objects[2]
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_simple_packing_keeps_float32_where_tensogram_can(tmp_path, stacked):
+    """With a tensogram that packs float32, a float32 field stays float32."""
+    if not output_module._packs_float32():
+        pytest.skip("the installed tensogram packs float64 only")
+    values = (np.random.default_rng(7).random(N_GRID) * 50 + 250).astype(np.float32)
+
+    desc, decoded = _write_one_packed_field(tmp_path, values, stack_pressure_levels=stacked)
+
+    assert desc.encoding == "simple_packing"
+    assert desc.dtype == "float32"
+    assert decoded.dtype == np.float32
+    assert decoded.shape == (N_GRID,)
+    np.testing.assert_allclose(decoded, values, atol=0.002)
+
+
+def test_simple_packing_uses_float64_where_tensogram_cannot_pack_float32(tmp_path, monkeypatch):
+    """With tensogram 0.24.0, which refuses float32 packing, the field is float64."""
+    monkeypatch.setattr(output_module, "_packs_float32", lambda: False)
+    values = (np.random.default_rng(7).random(N_GRID) * 50 + 250).astype(np.float32)
+
+    desc, decoded = _write_one_packed_field(tmp_path, values)
+
+    assert desc.encoding == "simple_packing"
+    assert desc.dtype == "float64"
+    assert decoded.dtype == np.float64
+    assert decoded.shape == (N_GRID,)
+    np.testing.assert_allclose(decoded, values, atol=0.002)
+
+
+def test_float32_capability_is_asked_of_the_installed_tensogram(monkeypatch):
+    """A tensogram that refuses float32 packing is recognised by its refusal."""
+
+    def refuse(*_args, **_kwargs):
+        raise ValueError("encoding error: simple_packing only supports float64 dtype")
+
+    monkeypatch.setattr(tensogram, "encode", refuse)
+    output_module._packs_float32.cache_clear()
+    try:
+        assert not output_module._packs_float32()
+    finally:
+        output_module._packs_float32.cache_clear()
+
+
+def test_simple_packing_accepts_a_strided_field(tmp_path):
+    """A field that is a view with strides is written with its own values."""
+    values = (np.random.default_rng(7).random(2 * N_GRID) * 50 + 250).astype(np.float32)[::2]
+
+    _, decoded = _write_one_packed_field(tmp_path, values)
+
+    np.testing.assert_allclose(decoded, values, atol=0.002)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_simple_packing_with_szip_at_12_bits(tmp_path, dtype, stacked):
+    """12 bits with szip are stored as simple_packing_aligned."""
+    path = tmp_path / "szip12.tgm"
+    output = TensogramOutput(
+        _make_context(["2t"]),
+        str(path),
+        encoding="simple_packing",
+        bits=12,
+        compression="szip",
+        dtype=dtype,
+        stack_pressure_levels=stacked,
+    )
+    state = _make_state(field_names=["2t"])
+    values = (np.random.default_rng(7).random(N_GRID) * 50 + 250).astype(dtype)
+    state["fields"]["2t"] = values
+    output.open(state)
+    output.write_step(state)
+    output.close()
+
+    file = tensogram.TensogramFile.open(str(path))
+    _, objects = file[0]
+    desc, decoded = objects[2]
+    assert (desc.encoding, desc.compression) == ("simple_packing_aligned", "szip")
+    assert desc.params["sp_bits_per_value"] == 12
+    assert (desc.dtype, desc.shape) == (dtype, [N_GRID])
+    assert decoded.dtype == np.dtype(dtype)
+    # The values span 50, so a 12-bit step is at most 2**-6.
+    np.testing.assert_allclose(decoded, values, rtol=0, atol=2.0**-7 + 2.0**-16)
+    part = file.file_decode_range(0, 2, [(10, 4)], join=True)
+    np.testing.assert_array_equal(part, decoded[10:14])
 
 
 def test_simple_packing_requires_bits(tmp_path):

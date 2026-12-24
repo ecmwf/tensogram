@@ -18,6 +18,132 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   still reserve memory from numbers in the payload. See the edge cases in the
   documentation.
 
+### Added — `simple_packing` with szip at every bit count from 0 to 32
+
+- `compression: "szip"` with `simple_packing` works at any `sp_bits_per_value`
+  from 0 to 32, also in `convert-grib` and `convert-netcdf`
+  (`--bits 12 --compression szip`). 8, 16, 24 and 32 bits are stored as before,
+  byte for byte.
+- Other bit counts are stored under a new encoding name,
+  `simple_packing_aligned`, with each packed integer in 1 to 4 whole bytes. The
+  encoders write the name themselves (WIRE_FORMAT §6.5.6).
+- **Releases up to 0.24.0 cannot read these objects**: they refuse the unknown
+  encoding, so they cannot read them as wrong values. Files that 0.24.0 damaged
+  are still refused.
+- `szip_block_offsets`, where present, are now checked by every read, by
+  `validate` and by `encode_pre_encoded`: one for each reference sample
+  interval, the first 0, strictly increasing, all inside the payload. Before, a
+  range read trusted them and could return the values of another part of the
+  array. An object with nothing to compress (no elements, or 0 bits) must have an
+  empty payload and empty or no offsets.
+- `encode_pre_encoded` accepts the empty `szip_block_offsets` that `encode`
+  writes for an empty array.
+- Fixed: `decode_range` could panic (in debug builds) on several ranges whose
+  sizes add up to more than the address space.
+- tensogram-anemoi: `compression="szip"` failed for want of the szip parameters;
+  it now passes them.
+- Rust (`tensogram-encodings`): `EncodingType::SimplePackingAligned` and
+  `SimplePackingAlignedFloat32`, `EncodingType::packing_params`,
+  `pipeline::{SIMPLE_PACKING_ALIGNED, refused_aligned_packing,
+  refused_aligned_szip_flags, szip_intervals}`, `PipelineError::PackingLayout`,
+  `PackingError::BitsAboveWidth`. TypeScript: `Encoding` names the new encoding.
+
+### Added — `float32` in `simple_packing`
+
+`simple_packing` accepts `float32` data and decodes it as `float32`, in every
+binding. The packed integers and `sp_*` parameters are those of the same values
+as `float64`. No infinity is produced: values that would read back as one, near
+the largest `float32`, are refused. Releases up to 0.24.0 refuse such objects
+with "simple_packing only supports float64 dtype".
+
+- **Core (Rust)**: `EncodingType::SimplePackingFloat32`, `PackingValues`,
+  `compute_params_f32`, `compute_params_f32_with_threads` and
+  `simple_packing::validate_params`.
+- **Python**: `encode` and every decoding call take `float32`;
+  `compute_packing_params` takes a `float32` or `float64` array.
+- **TypeScript**: objects decode to `Float32Array`, and
+  `simplePackingComputeParams` takes a `Float32Array`.
+- **C**: `tgm_simple_packing_compute_params_f32`.
+- **C++**: `compute_simple_packing_params` for `float` samples.
+- **Fortran**: `tensogram_simple_packing_compute_params`, new, for `real32` and
+  `real64` arrays of rank 0 to 7. New example
+  `examples/fortran/simple_packing.f90`.
+- **tensogram-anemoi**: packed `float32` fields are stored as `float32`, or as
+  `float64` when the installed `tensogram` cannot pack `float32` (0.24.0).
+  Fields that are views with strides are written too.
+
+### Added — `allow_nan` and `allow_inf` in the Python converters
+
+`convert_grib`, `convert_grib_buffer` and `convert_netcdf` take `allow_nan` and
+`allow_inf`, as `--allow-nan` and `--allow-inf` on the command line. The NetCDF
+converter accepts NaN anyway; `simple_packing` of GRIB data still refuses NaN
+and Inf.
+
+### Changed — `simple_packing`
+
+- `apply_pipeline` takes `Option<PackingValues>` instead of `Option<&[f64]>`. It
+  says whether the dtype cannot be packed or no values were given, and leaves the
+  descriptor unchanged when it fails.
+- With packed bits, `sp_binary_scale_factor` may be from -1023 to 1023 (was ±256
+  when writing) and `sp_decimal_scale_factor` from -308 to 308. Their combined
+  step must be finite and not zero. Constant fields (0 bits) accept any factors.
+- `encode_pre_encoded` and `write_object_pre_encoded` refuse parameters that no
+  reader accepts.
+- `compute_params` reports an error when no accepted scale factor fits the data.
+- Data whose length does not match the shape is refused.
+- **Refused now, read by releases up to 0.24.0:** objects with packed bits whose
+  scale factors are outside these ranges or give an infinite or zero step, and
+  values that overflow `float64`. They used to read as the reference value,
+  infinity or NaN.
+
+### Fixed — `simple_packing`
+
+- Extreme scale factors such as the smallest 32-bit integer no longer cause a
+  panic or a wrapped value.
+- Damaged parameters never give infinity or NaN, and no values are written that
+  would read back as infinity.
+
+### Changed — NetCDF import with `simple_packing`
+
+- `float32` and `float64` data variables are packed. Coordinate variables are
+  never packed.
+- A data variable that cannot be packed is stored without `simple_packing`, with
+  one warning, and the conversion goes on. This covers integer variables;
+  variables with NaN (for example at missing points), or with infinity when
+  `--allow-inf` is given; float variables that contain their `_FillValue` or
+  `missing_value`; variables without `_FillValue` that contain the NetCDF default
+  fill value of their stored type; variables with an unusable packing attribute,
+  such as a text `missing_value`, whether they are scaled or not; and values that
+  no packing parameters can hold.
+- The number of bits must be 1 to 64. That, and any other setting the encoder
+  refuses, is an error even if no variable would be packed.
+
+### Changed — NetCDF import with `szip`
+
+`--compression szip` without a filter works with 8-byte variables (`float64`,
+`int64`, `uint64`) that are not packed: the importer shuffles them first.
+
+### Fixed — missing and unsigned values in NetCDF import
+
+- `_FillValue` and `missing_value` of every numeric type are recognised,
+  including several values and both attributes together. Before, `byte` and
+  unsigned fill values were scaled like data.
+- Missing points are found on the stored values, so 64-bit integers next to the
+  fill value are no longer turned into NaN.
+- `scale_factor` and `add_offset` of every numeric type are applied.
+- `_Unsigned = "true"` is applied when a variable is unpacked. Before, large
+  values came out negative.
+- A variable with a text or otherwise unusable packing attribute is stored as it
+  is in the file, with a warning, and with all the attributes the importer can
+  read. It is never packed.
+- With `--cf`, `valid_min`, `valid_max` and `valid_range` are no longer copied
+  for unpacked variables: they are in packed units.
+
+### Fixed — `to-netcdf` along the unlimited dimension
+
+`to-netcdf` no longer fails with "buffer size mismatch" when the first variable
+it writes along the unlimited dimension has two or more dimensions.
+
 ### Fixed — building with Rust 1.100 and later
 
 - The crates build with Rust 1.100 and later again. From crates.io, 0.19.0 to
@@ -349,7 +475,7 @@ without libaec, or `TENSOGRAM_COMPRESSION_BACKEND=pure`).
 **Damaged files: encode them again from the source.**
 
 - `simple_packing` with `szip` stored wrong values, without an error, for most
-  bit counts. Only 8, 16, 24 and 32 bits round-trip. The values of other files
+  bit counts. Only 8, 16, 24 and 32 bits round-tripped. The values of other files
   cannot be recovered.
 - The pure-Rust writer stored wrong values for 32-bit samples that do not
   compress (packed, `int32`, `uint32` or `float32`). The file does not show it:
@@ -363,8 +489,11 @@ container are now sign-extended, as by libaec.
 
 **Now refused**, when writing, reading and validating:
 
-- `simple_packing` at another bit count than 8, 16, 24 or 32; unencoded,
-  unshuffled elements of more than 4 bytes, or bitmasks.
+- `simple_packing` of more than 32 bits, or after the `shuffle` filter at a bit
+  count other than 8, 16, 24 or 32; reading a `simple_packing` object of another
+  bit count that 0.24.0 wrote (new ones are stored as
+  `simple_packing_aligned`, see above); unencoded, unshuffled elements of more
+  than 4 bytes, or bitmasks.
 - `szip_flags` containing 16 (`AEC_RESTRICTED`) or 32. The pure-Rust writer
   ignored 16. Such a file can hold the other errors listed here: encode it again
   from the source. If you no longer have the source, read the file with 0.24.0
@@ -389,7 +518,7 @@ container are now sign-extended, as by libaec.
   is gone; 128 has no effect, as in libaec. A stream of 1 to 4 bit samples
   that the former version wrote with 128 uses the restricted options: read it
   with 16, or it can give wrong values without an error. `tensogram` wrote such
-  samples only for `simple_packing` with 1 to 4 bits, which it refuses now
+  samples only for `simple_packing` with 1 to 4 bits, which it refuses to read
   because those values are damaged anyway.
 
 ### Fixed — constant fields
@@ -488,11 +617,9 @@ a script that has not read a tensogram source must first
 ### Fixed — documentation
 
 The guides now name the Python exceptions for failed hash checks
-(`HashMismatchError` and `MissingHashError`, not `RuntimeError`), say that a
-message without hashes is an error with `verify_hash=True`, and no longer show
-`allow_nan` / `allow_inf` for the Python converters, which do not have them. The
-hash examples (Python, C++, Rust) show both errors, and the Python one runs to
-its end again.
+(`HashMismatchError` and `MissingHashError`, not `RuntimeError`), and say that a
+message without hashes is an error with `verify_hash=True`. The hash examples
+(Python, C++, Rust) show both errors, and the Python one runs to its end again.
 
 The format pages and the encoding and decoding guides now match the code (postamble size, `EncodeOptions`, `DecodeOptions`, error behaviour and other details).
 

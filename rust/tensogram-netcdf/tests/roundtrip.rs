@@ -369,3 +369,78 @@ fn cf_packed_export_drops_packing_attrs() {
     );
     let _ = std::fs::remove_file(&out);
 }
+
+/// Convert `source` split by `split_by`, write it back with `to-netcdf`, and
+/// compare the two files object by object.
+fn assert_goes_back(source: &std::path::Path, split_by: SplitBy) {
+    let options = ConvertOptions {
+        split_by,
+        ..Default::default()
+    };
+    let msgs = convert_netcdf_file(source, &options).expect("convert source");
+    let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let out = dir.path().join("out.nc");
+    to_netcdf_messages(&refs, &out).expect("to_netcdf");
+
+    let again = convert_netcdf_file(&out, &ConvertOptions::default()).expect("convert result");
+    let original = convert_netcdf_file(source, &ConvertOptions::default()).expect("convert source");
+    assert_eq!(named_objects(&again[0]), named_objects(&original[0]));
+    let f = netcdf::open(&out).expect("open reconstructed");
+    assert!(f.dimension("time").expect("time").is_unlimited());
+}
+
+/// Write a file with the unlimited dimension `time`, `n` of 3, and each of
+/// `variables` over the dimensions given, holding `records` records.
+fn record_file(path: &std::path::Path, records: usize, variables: &[(&str, &[&str])]) {
+    let mut f = netcdf::create(path).expect("create source");
+    f.add_unlimited_dimension("time").expect("time");
+    f.add_dimension("n", 3).expect("n");
+    for (i, &(name, dims)) in variables.iter().enumerate() {
+        let extents: Vec<netcdf::Extent> = dims
+            .iter()
+            .map(|&d| netcdf::Extent::SliceCount {
+                start: 0,
+                stride: 1,
+                count: if d == "time" { records } else { 3 },
+            })
+            .collect();
+        let len = dims
+            .iter()
+            .map(|&d| if d == "time" { records } else { 3 })
+            .product();
+        let values: Vec<f64> = (0..len).map(|v: usize| (v + 100 * i) as f64).collect();
+        let mut v = f.add_variable::<f64>(name, dims).expect("variable");
+        v.put_values(&values, extents).expect("values");
+    }
+}
+
+/// The first variable written along the unlimited dimension is the one that
+/// lengthens it, whatever its number of dimensions and wherever `time` stands.
+#[test]
+fn roundtrip_variables_of_several_dimensions_along_the_unlimited_one() {
+    let cases: [&[(&str, &[&str])]; 5] = [
+        &[("v", &["time", "n"])],
+        &[("v", &["n", "time"])],
+        &[("v", &["time", "n", "n"])],
+        &[
+            ("v", &["time", "n"]),
+            ("w", &["n", "time"]),
+            ("x", &["time", "n"]),
+        ],
+        &[
+            ("fixed", &["n"]),
+            ("v", &["n", "time"]),
+            ("time", &["time"]),
+        ],
+    ];
+    for variables in cases {
+        for records in [2, 1, 0] {
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let source = dir.path().join("source.nc");
+            record_file(&source, records, variables);
+            assert_goes_back(&source, SplitBy::File);
+            assert_goes_back(&source, SplitBy::Variable);
+        }
+    }
+}

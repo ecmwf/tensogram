@@ -587,7 +587,8 @@ digest only when `HASH_PRESENT` is set in the frame header
 
   ; Encoding pipeline
   "byte_order": "big" | "little",           ; optional — absent ⇒ native
-  "encoding":   "none" | "simple_packing",
+  "encoding":   "none" | "simple_packing"   ; see §6.5.5
+             |  "simple_packing_aligned",   ; only with szip, see §6.5.6
   "filter":     "none" | "shuffle",
   "compression":"none" | "szip" | "zstd" | "lz4" | "blosc2"
              |  "zfp"  | "sz3"
@@ -717,6 +718,211 @@ encode.  Callers needing bit-exact NaN preservation must
 pre-process the payload and encode with `allow_nan=false`, then
 ship the semantics in their own data layer.
 
+#### 6.5.5 `simple_packing` — dtypes and arithmetic
+
+`encoding = "simple_packing"` quantises floating-point values to
+unsigned integers of `B` bits (GRIB-style).  It takes two dtypes,
+`float32` and `float64`; every other dtype is refused.  The
+descriptor's `dtype` stays that of the data, so shape, strides,
+masks and partial range decode count elements of 4 or 8 bytes.  The
+packed integers and parameters of `float32` data are those of the
+same values given as `float64`.
+
+| Key | Symbol | Value |
+|---|---|---|
+| `sp_reference_value` | `R` | finite float |
+| `sp_binary_scale_factor` | `E` | integer; -1023 to 1023 when `B > 0` |
+| `sp_decimal_scale_factor` | `D` | integer; -308 to 308 when `B > 0` |
+| `sp_bits_per_value` | `B` | 0 to 64 |
+
+All arithmetic is IEEE 754 `float64`.
+
+**Accepted parameters.**  `R` must be finite and `B` at most 64.  When
+`B > 0`, `E` and `D` must be within the ranges above, at which `2^E`,
+`2^-E`, `10^D` and `10^-D` are all finite, non-zero `float64` numbers,
+for data of any magnitude; and `10^D * 2^-E` and `2^E * 10^-D` must
+both be finite and non-zero.  When `B = 0` every value is `R`: `E` and
+`D` take no part and may be any 32-bit integers.  A `float32` object
+must also have an `R` that does not round to `+infinity` as a
+`float32`, and with `B = 0` one that rounds to a finite `float32`.
+
+Writers and readers check all of this from the descriptor alone, also
+for a payload that the caller has already encoded, and report an error.
+
+**Refused now, read before.**  Releases up to 0.24.0 did not check the
+scale factors when reading.  With `B > 0` and factors outside these
+ranges, or with an infinite or zero step, they returned values: usually
+`R` in every element, infinity or NaN.  They also returned infinity for
+a value that overflows `float64`.  Such objects are now an error.
+Constant fields (`B = 0`) read as before.
+
+**Default parameters.**  A writer may give `R` and `E`.  Otherwise the
+encoder computes them from the data, for the `D` given (`0` by
+default):
+
+```text
+R = the smallest value
+s = (largest - smallest) * 10^D / (2^B - 1)
+E = ceil(log2(s)),  or 0 when largest = smallest
+```
+
+`2^B - 1` is taken as a `float64`.  When `B = 0` or there are no
+values, `R` is the first value (`0.0` without one) and `E = 0`; every
+element then reads back as `R`.  The encoder reports an error, and
+does not adjust `E` or `D`, when `(largest - smallest) * 10^D` is not
+finite, when `s` is zero although the values differ, or when `E` or
+the steps above fall outside the accepted range: the values span too
+wide or too narrow a range for `B` bits.
+
+**Packing.**  A `float32` value is first widened to `float64`
+(exact).  Then, for each value `v`:
+
+```text
+q = round((v - R) * (10^D * 2^-E)), limited to 0 ..= 2^B - 1
+```
+
+`round` goes to the nearest integer, halves away from zero.  The
+payload holds the `q` of all `N` elements in order, `B` bits each,
+most significant bit first, with no gap between values; the unused
+bits of the last byte are zero.  It takes `ceil(N * B / 8)` bytes.
+`byte_order` does not apply to this bit stream: it is the byte order
+of the elements given to the encoder.
+
+**Unpacking.**
+
+```text
+y = R + (2^E * 10^-D) * q        (y = R when B = 0)
+```
+
+- `float64`: the value is `y`.  If `y` is not finite, the decoder
+  reports an error.
+- `float32`: the value is `y` rounded to the nearest `float32`, ties
+  to even.  If that is not a finite `float32`, the decoder reports an
+  error; it never returns an infinity for it.
+
+**Values at the end of the range.**  Rounding to the packing grid can
+lift a value near the largest number of its dtype above it
+(`[0, 3.4028235e38]` as `float32` with `B = 1` gives `2^128`).  An
+encoder refuses parameters, computed or given, under which a value it
+packs would not be read back as a finite number of that dtype.  It
+cannot check a payload that the caller has already encoded.
+
+**NaN and infinity** cannot be packed.  They are refused unless
+masked (§6.5.1), and a masked position is packed as the value `0.0`.
+Computing `R` and `E` needs finite input, so masked input needs them
+given.
+
+#### 6.5.6 `simple_packing` with `szip` — `simple_packing_aligned`
+
+The parameters and offsets of `szip` streams of every kind are
+described under "szip parameters and block offsets" in §6.5.7.
+
+`szip` (CCSDS 121.0-B-3) codes samples, and takes each one from a
+whole number of bytes.  The bit stream of §6.5.5 has no gaps, so
+`szip` can read it only when every value fills its bytes.  What is
+stored therefore depends on `B`:
+
+| `B` with `compression = "szip"` | `encoding` |
+|---|---|
+| 0 | `simple_packing`, without a szip stream |
+| 8, 16, 24, 32 | `simple_packing` |
+| any other from 1 to 32 | `simple_packing_aligned` |
+| 33 to 64 | refused |
+
+A caller asks for `simple_packing`; the encoders (buffered and
+streaming) and the converters write the name of this table into the
+descriptor, as they write the computed parameters.  A caller may also
+give `simple_packing_aligned` itself.  With a payload that the caller
+has already encoded, the caller gives the name that fits it.
+
+**Where the name is allowed.**  `simple_packing_aligned` requires
+`compression = "szip"`, `filter = "none"`, `1 <= B <= 32` and a `B`
+that is not divisible by 8.  Anything else is an error when writing,
+reading and validating.
+
+**Layout.**  Dtypes, parameters, limits, arithmetic and masks are
+those of §6.5.5; only the bytes differ.  Each element's `q`, unsigned,
+takes `w = ceil(B / 8)` bytes (1 to 4), most significant byte first,
+with `q` in the low `B` bits and the bits above zero.  `byte_order`
+does not apply.  The `N` elements make `N * w` bytes, which `szip`
+compresses; element `i` starts at byte `i * w`.
+
+For example, with `B = 12` the integers 5 and 4095 are the bytes
+`00 05 0f ff` (without gaps, as `simple_packing`, they would be
+`00 5f ff`).
+
+**szip parameters.**  `bits_per_sample` is `B`; `szip_block_size` and
+`szip_rsi` are as for other data (see "szip parameters and block
+offsets" below).
+
+- Samples are unsigned: `AEC_DATA_SIGNED` (1) is not set.
+- The most significant byte comes first (`AEC_DATA_MSB`) and samples of
+  17 to 24 bits take 3 bytes (`AEC_DATA_3BYTE`), whatever `szip_flags`
+  says.
+- `szip_flags` may hold 8 (`AEC_DATA_PREPROCESS`), 64
+  (`AEC_NOT_ENFORCE`), and 2, 4 and 128, which change nothing.  1, 16,
+  32 and any other bit are refused.
+
+**Partial reads.**  The elements `a` up to `b` are the bytes `a * w` up
+to `b * w` of the decompressed stream, and decoding them starts at
+`szip_block_offsets[floor(a / (szip_rsi * szip_block_size))]`.  The
+same holds for `simple_packing` at 8, 16, 24 and 32 bits, with
+`w = B / 8`.
+
+**Checks of a reader.**  The decompressed stream must have `N * w`
+bytes.  A `q` with a bit set above its `B` bits means damaged data and
+is an error.
+
+**Constant fields.**  With `B = 0` the encoding is `simple_packing` and
+there is nothing to compress (see below).
+
+**Releases up to 0.24.0** refuse the name `simple_packing_aligned` as
+an unknown encoding.  They accepted `simple_packing` with `szip` at any
+`B`, and stored damaged values when `B` was from 1 to 31 and not
+divisible by 8.  Such an object is refused.  Other damage that 0.24.0
+could cause (some 32-bit data written by the Rust szip library) cannot
+be recognised from a file.
+
+#### 6.5.7 szip parameters and block offsets
+
+These hold for every object with `compression = "szip"`.
+
+| Key | Allowed values |
+|---|---|
+| `szip_rsi` | blocks in a reference sample interval: 1 to 4096 |
+| `szip_block_size` | samples in a block: 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in `szip_flags`, any even number from 2 to 64 |
+| `szip_flags` | without 16 (`AEC_RESTRICTED`) and 32 (`AEC_PAD_RSI`); §6.5.6 allows less |
+| `szip_block_offsets` | array of unsigned integers, see below |
+
+**Samples.**  Of a `simple_packing` object, filtered or not, szip is
+given the packed values (§6.5.6).  Of an unencoded object it is given
+the elements, or single bytes after the `shuffle` filter.  Each sample
+takes whole bytes.
+
+**Block offsets.**  `szip_block_offsets` holds, for each reference
+sample interval, the bit position in the compressed stream where it
+starts.  An interval has `szip_rsi * szip_block_size` samples; the last
+one may be shorter.  Encoders always write the array.  It is **required
+for partial reads** and not needed to read a whole object.
+
+Where the array is present, a reader, a validator and a writer of
+already encoded bytes check, without decompressing anything, that
+
+- it holds `ceil(S / (szip_rsi * szip_block_size))` offsets for `S`
+  samples,
+- the first is 0,
+- each is larger than the one before, and
+- the last is inside the encoded bytes: below 8 times their number
+  (masks follow those bytes and do not count).
+
+A reader need not check that an offset is exactly where its interval
+starts: only decompressing the whole stream could tell.
+
+**Nothing to compress.**  An object without elements, and a
+`simple_packing` object of 0 bits, has no szip stream: its encoded
+values are empty, and `szip_block_offsets` is empty or absent (encoders
+write an empty array).
+
 ---
 
 ## 7. Postamble (24 bytes, NEW in v3)
@@ -779,10 +985,11 @@ Compression codecs split into two tiers:
   other dtype:
   `rle`, `roaring`.
 
-`szip` takes samples of 8, 16, 24 or 32 bits only: `simple_packing` at
-one of those bit counts, unfiltered elements of 1, 2 or 4 bytes, or the
-single bytes of the `shuffle` filter; anything else is refused.  So are
-`szip_flags` containing 16 or 32, and a `szip_block_size` above 64.
+`szip` takes samples from whole bytes: `simple_packing` values (§6.5.6
+says how each bit count is stored), unfiltered elements of 1, 2 or 4
+bytes, or the single bytes of the `shuffle` filter; anything else is
+refused.  So are `szip_flags` containing 16 or 32, and a
+`szip_block_size` above 64.
 
 The guard lives at pipeline-build time.  Attempting
 `compression = "rle"` or `"roaring"` on a non-bitmask dtype returns
@@ -952,7 +1159,7 @@ See `docs/src/guide/decoding.md` for the `decode_range` API.  The
 partial-decode wire contract is unchanged from v2; frame-body
 hashing (see §2.4) lives strictly at the frame boundary and does
 not interact with partial-range slicing inside a single data
-object.
+object.  For `szip`, see "Block offsets" in §6.5.6.
 
 ---
 

@@ -4,10 +4,13 @@ Simple packing is a **lossy quantisation** technique derived from GRIB's
 simple-packing method. It quantises a range of floating-point values into
 N-bit integers, dramatically reducing payload size at the cost of precision.
 
-A 16-bit simple_packing payload is 8× smaller than the equivalent float64 and
-4× smaller than float32, with precision loss typically below instrument noise
+A 16-bit simple_packing payload is 4× smaller than the equivalent float64 and
+2× smaller than float32, with precision loss typically below instrument noise
 for most bounded-range scientific measurements (temperatures, voltages,
 pressures, intensity counts).
+
+It takes `float32` and `float64` objects, and each decodes to its own type. See
+[float32 data](#float32-data).
 
 ## Quick start — auto-compute
 
@@ -90,9 +93,48 @@ When both explicit and auto-compute keys are present on the
 descriptor, **the explicit values win** — the encoder does not
 recompute them.
 
+## float32 data
+
+Set `dtype` to `float32` and pass `float32` values. Nothing else changes:
+
+```python
+import numpy as np
+import tensogram
+
+temps = (273.15 + np.random.randn(1000)).astype(np.float32)
+desc = {"type": "ntensor", "shape": [1000], "dtype": "float32",
+        "encoding": "simple_packing", "sp_bits_per_value": 16}
+[(_, decoded)] = tensogram.decode(tensogram.encode({}, [(desc, temps)])).objects
+assert decoded.dtype == np.float32
+```
+
+- Each value is widened to float64, which is exact, and packed as usual. The
+  packed integers and the four `sp_*` parameters are those of the same values
+  given as `float64`.
+- Decoding computes each value in float64 and rounds it to the nearest
+  float32. The error is at most half a packing step plus that rounding.
+- `dtype` stays `float32` in the descriptor, so shapes, strides, ranges and
+  sizes count 4 bytes per element.
+- A float32 value has 24 significant bits, so more than 24 bits per value
+  rarely help.
+- No infinity is ever produced. Near the largest float32 value, rounding to the
+  packing grid can lift a value out of the float32 range (`[0, f32::MAX]` with
+  1 bit would give 2^128). The encoder then fails; use more bits or `float64`.
+  An `sp_reference_value` above the float32 range is refused too.
+- Releases up to 0.24.0 cannot read packed `float32` objects: they refuse them
+  with "simple_packing only supports float64 dtype".
+
+Every binding computes the parameters from float32 values without a copy in
+float64 first: `compute_params_f32` (Rust), `compute_packing_params` (Python),
+`simplePackingComputeParams` (TypeScript),
+`tgm_simple_packing_compute_params_f32` (C), `compute_simple_packing_params`
+(C++) and `tensogram_simple_packing_compute_params` (Fortran).
+
+Other dtypes (`float16`, `bfloat16`, integers, complex) are refused.
+
 ## How It Works
 
-Given a set of float64 values `V[i]`:
+Given a set of values `V[i]`, in float64:
 
 1. Find the minimum value `R` (the **reference value**).
 2. Scale all values relative to R: `Y[i] = (V[i] - R) × 10^D × 2^-E`
@@ -133,12 +175,13 @@ decodes to `NaN` everywhere. Both are errors at the codec entry:
 - +Inf / -Inf → `PackingError::InfiniteValue(index)`
 
 Remove or replace non-finite values before encoding.  If you want
-to preserve them, switch to `encoding="none"` and opt in to the NaN
-/ Inf bitmask companion via `allow_nan=true` / `allow_inf=true` —
-see [NaN / Inf Handling](../guide/nan-inf-handling.md) for the full
-semantics.  Simple packing cannot represent non-finite values at
-all, so the mask companion is only available on the pass-through
-encoding path.
+to preserve them, opt in to the NaN / Inf bitmask companion via
+`allow_nan=true` / `allow_inf=true` — see
+[NaN / Inf Handling](../guide/nan-inf-handling.md) for the full
+semantics.  With `encoding="none"` nothing else is needed.  With
+simple packing, give the parameters yourself, computed with `0.0` in
+the place of the non-finite values: parameters that the encoder
+computes refuse them, even with these options.
 
 ```rust
 // Both rejected:
@@ -148,23 +191,27 @@ assert!(compute_params(&with_nan, 16, 0).is_err());
 assert!(compute_params(&with_inf, 16, 0).is_err());
 ```
 
-### Params Safety Net
+### Limits of the parameters
 
-Beyond input-value validation, `encode()` also checks the
-`SimplePackingParams` it receives:
+Encoding and decoding refuse parameters that no value could be packed or read
+with:
 
-- `sp_reference_value` must be finite (`NaN` / `±Inf` → error).
-- `|binary_scale_factor| ≤ 256`. The threshold catches the
-  `i32::MAX`-saturation fingerprint from feeding `Inf` through
-  `compute_params` indirectly; real-world data (`|bsf| ≤ 60`) fits
-  comfortably. The constant `MAX_REASONABLE_BINARY_SCALE = 256` is
-  exported from `tensogram_encodings::simple_packing`.
+- `sp_bits_per_value` above 64;
+- an `sp_reference_value` that is `NaN` or infinite.
 
-This closes the standalone-API footgun where a caller constructs or
-mutates `SimplePackingParams` directly rather than deriving them
-from `compute_params`. Both failures surface as
-`PackingError::InvalidParams { field, reason }` with a clear message
-naming the offending field.
+With packed bits (`sp_bits_per_value` above 0), also:
+
+- `sp_binary_scale_factor` outside -1023 to 1023;
+- `sp_decimal_scale_factor` outside -308 to 308;
+- a step `2^E × 10^-D`, or its inverse, that is not a finite number above zero.
+
+A constant field (0 bits) uses no scale factor, so any are accepted.
+`compute_params` returns an error when no accepted scale factor fits the data,
+and the decoder returns an error, never infinity or `NaN`, for damaged
+parameters. The limits are exported from `tensogram_encodings::simple_packing`
+as `MAX_REASONABLE_BINARY_SCALE` and `MAX_REASONABLE_DECIMAL_SCALE`, and
+`validate_params` checks them without the data. Failures of the codec are
+`PackingError::InvalidParams { field, reason }`, naming the field.
 
 ### Constant Fields
 
@@ -174,17 +221,44 @@ If all values are identical (range = 0), `compute_params()` succeeds and stores 
 
 Valid range: **0 to 64**. More than 64 bits is rejected. Zero bits is accepted — `compute_params` stores the first value as the reference value (not the minimum) and `encode` produces an empty byte buffer. Decode reconstructs the reference value for every element, so this is only lossless for constant fields. Typical range for scientific floating-point data is 8–24 bits.
 
-With `szip` compression only **8, 16, 24 and 32** bits are accepted, because
-szip reads every value from a whole number of bytes (see
-[Compression](compression.md#what-szip-takes)). For any other bit count use
-`zstd`, `lz4` or `blosc2`.
-
-| bits_per_value | Packed values | Precision vs float64 |
+| bits_per_value | Packed values | Precision |
 |---|---|---|
 | 8 | 256 levels | Coarse (rough categories) |
 | 16 | 65,536 levels | Good for temperature, wind |
-| 24 | 16,777,216 levels | Near-float32 precision |
-| 32 | ~4 billion levels | Near-float64 for most ranges |
+| 24 | 16,777,216 levels | As fine as float32 can hold |
+| 32 | ~4 billion levels | Finer than float32; useful for float64 data only |
+
+### With szip
+
+`szip` compresses packed smooth fields well, and takes every bit count up to 32,
+so choose the bit count that your precision needs. For 100,000 values of a
+smooth field (`szip_rsi` 128, `szip_block_size` 16), in bytes:
+
+| bits_per_value | Packed | Packed, then szip |
+|---|---|---|
+| 8 | 100,000 | 16,009 |
+| 12 | 150,000 | 52,593 |
+| 16 | 200,000 | 102,374 |
+
+Noisy fields gain much less: measure on your own data.
+
+szip reads every value from a whole number of bytes. At 8, 16, 24 and 32 bits
+the packed values fill their bytes. At any other bit count from 1 to 32 each
+value is stored in 1 to 4 bytes of its own, under the encoding name
+**`simple_packing_aligned`**. The values are those of the same packing without
+compression.
+
+- You ask for `simple_packing`. The encoders and the GRIB and NetCDF importers
+  write the name.
+- You meet the name as the `encoding` of a decoded object's descriptor (also in
+  `tensogram dump`), and in the `_tensogram_encoding` attribute of a zarr array.
+- With `encode_pre_encoded`, give the name that fits the bytes you bring.
+- It needs `compression: szip` and `filter: none`.
+
+**Releases up to 0.24.0 cannot read these objects**: they refuse the name as an
+unknown encoding.
+
+szip takes at most 32 bits. For more, use `zstd`, `lz4` or `blosc2`.
 
 ## API
 
@@ -198,7 +272,7 @@ pub fn compute_params(
 ) -> Result<SimplePackingParams, PackingError>
 ```
 
-Computes the optimal packing parameters for the given data. Call this once before encoding.
+Computes the optimal packing parameters for the given data. Call this once before encoding. `compute_params_f32` takes `&[f32]` and gives the parameters of the same values as float64; `compute_params_with_threads` and `compute_params_f32_with_threads` scan on several threads.
 
 ```rust
 let values: Vec<f64> = (0..1000).map(|i| 250.0 + i as f64 * 0.01).collect();
@@ -219,6 +293,9 @@ pub fn encode(
 ```
 
 Encodes f64 values to a packed byte buffer using the given parameters.
+
+`encode` and `decode` here are the codec itself, which works on f64 values. To
+pack a float32 object, use `tensogram::encode` with a `float32` descriptor.
 
 ### decode
 

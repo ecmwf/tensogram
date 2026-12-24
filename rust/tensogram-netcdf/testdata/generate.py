@@ -178,14 +178,14 @@ def make_unlimited_time(outdir):
 
 def make_attr_type_variants(outdir):
     """NETCDF4, several variables each using a different numeric type
-    for the scale_factor / add_offset / _FillValue attributes so the
-    converter's get_f64_attr helper hits every numeric arm."""
+    for the scale_factor / add_offset attributes, which the converter
+    applies whatever their type."""
     path = os.path.join(outdir, "attr_type_variants.nc")
     rng = np.random.default_rng(42)
     with nc.Dataset(path, "w", format="NETCDF4") as ds:
         ds.createDimension("n", 4)
 
-        # Float (f32) scale_factor → hits AttributeValue::Float arm.
+        # Float (f32) scale_factor → an AttributeValue::Float.
         v_float = ds.createVariable(
             "scaled_float", "i2", ("n",), fill_value=np.int16(-9999)
         )
@@ -194,7 +194,7 @@ def make_attr_type_variants(outdir):
         v_float.setncattr("add_offset", np.float32(10.0))
         v_float[:] = rng.integers(-100, 100, 4, dtype=np.int16)
 
-        # Int (i32) scale_factor → hits AttributeValue::Int arm.
+        # Int (i32) scale_factor → an AttributeValue::Int.
         v_int = ds.createVariable(
             "scaled_int", "i2", ("n",), fill_value=np.int16(-9999)
         )
@@ -203,7 +203,7 @@ def make_attr_type_variants(outdir):
         v_int.setncattr("add_offset", np.int32(100))
         v_int[:] = rng.integers(-100, 100, 4, dtype=np.int16)
 
-        # Short (i16) scale_factor → hits AttributeValue::Short arm.
+        # Short (i16) scale_factor → an AttributeValue::Short.
         v_short = ds.createVariable(
             "scaled_short", "i2", ("n",), fill_value=np.int16(-9999)
         )
@@ -212,7 +212,7 @@ def make_attr_type_variants(outdir):
         v_short.setncattr("add_offset", np.int16(50))
         v_short[:] = rng.integers(-100, 100, 4, dtype=np.int16)
 
-        # Longlong (i64) scale_factor → hits AttributeValue::Longlong arm.
+        # Longlong (i64) scale_factor → an AttributeValue::Longlong.
         v_longlong = ds.createVariable(
             "scaled_longlong", "i2", ("n",), fill_value=np.int16(-9999)
         )
@@ -221,10 +221,8 @@ def make_attr_type_variants(outdir):
         v_longlong.setncattr("add_offset", np.int64(200))
         v_longlong[:] = rng.integers(-100, 100, 4, dtype=np.int16)
 
-        # A variable with an explicit `missing_value` attribute of a
-        # different type than _FillValue — exercises the
-        # `missing_value` → `_FillValue` fallback chain in
-        # read_and_unpack + covers the "at least one NaN" case.
+        # A variable with a `missing_value` attribute and no _FillValue:
+        # covers the "at least one NaN" case.
         v_missing = ds.createVariable("with_missing", "i2", ("n",))
         v_missing.set_auto_mask(False)
         v_missing.setncattr("scale_factor", np.float64(1.0))
@@ -233,9 +231,8 @@ def make_attr_type_variants(outdir):
         v_missing[:] = data
 
         # Variable with a non-numeric scale_factor attribute
-        # (a Str value). get_f64_attr should return None and
-        # read_and_unpack should still succeed as a raw read.
-        # This covers the `_ => None` fallback arm in get_f64_attr.
+        # (a Str value). The converter cannot apply it, and stores the
+        # variable as it is in the file.
         # We disable auto-scale so netCDF4 doesn't try to divide
         # the int values by the string attribute at write time.
         v_strscale = ds.createVariable("string_scale", "i2", ("n",))
@@ -353,14 +350,14 @@ def make_record_multi_dtype(outdir):
         time[:] = [0.0, 1.0, 2.0]
 
         # One variable per numeric dtype along the unlimited dim.
-        # Attribute types are also varied so get_f64_attr hits more arms.
+        # Attribute types are also varied for metadata coverage.
         def mk(name, nc_dtype, np_dtype, scale_attr_type=None):
             v = ds.createVariable(name, nc_dtype, ("time", "n"))
             v.set_auto_mask(False)
             v[:] = rng.integers(0, 10, (3, 3)).astype(np_dtype)
             if scale_attr_type is not None:
                 # Attach a numeric attribute in a specific type so
-                # the converter's get_f64_attr hits non-Double arms.
+                # the converter carries it through.
                 v.setncattr("scale_hint", scale_attr_type(1))
             return v
 
