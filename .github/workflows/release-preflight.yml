@@ -23,7 +23,7 @@ jobs:
     name: Validate release readiness
     runs-on: [self-hosted, platform-builder-docker]
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,3 +209,46 @@ jobs:
       - name: Cleanup
         if: always()
         run: rm -rf "$TMPDIR" target
+
+  # The scan builds the Tensoscope image, which needs a Docker daemon, and
+  # `make image-scan` builds the TypeScript and WASM parts from the checkout
+  # first, so that it never scans old files. A GitHub-hosted runner has Docker,
+  # Rust and Node.js; only wasm-pack is missing.
+  image-scan:
+    name: Scan container images
+    runs-on: ubuntu-24.04
+    env:
+      # Not the folder above: that one is inside the image build context.
+      TMPDIR: /tmp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Provides the Python that the scan runs with.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Read the wasm-pack version of the CI image
+        id: wasm-pack
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ARG WASM_PACK_VERSION=//p' .github/ci/Dockerfile)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=.github/ci/Dockerfile::no WASM_PACK_VERSION"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: wasm-pack@${{ steps.wasm-pack.outputs.version }}
+          fallback: none
+
+      # Installs the toolchain of rust-toolchain.toml too.
+      - run: rustup target add wasm32-unknown-unknown
+
+      - name: Scan the container images
+        run: make image-scan

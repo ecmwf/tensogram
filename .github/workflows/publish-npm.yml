@@ -16,7 +16,7 @@ jobs:
     name: Build and pack @ecmwf.int/tensogram
     runs-on: ubuntu-24.04
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.4.0
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
     env:
       CARGO_TERM_COLOR: always
     steps:

@@ -133,6 +133,10 @@ Header-side aggregate-hash placements (`HEADER`, `BOTH`) are buffered-mode
 only: every streaming constructor rejects them, because a streaming writer
 emits its header before any data object exists.
 
+### Fixed — documentation
+
+The format pages and the encoding and decoding guides now match the code (postamble size, `EncodeOptions`, `DecodeOptions`, error behaviour and other details).
+
 ### Removed — free-threaded Python 3.13
 
 Free-threaded CPython 3.13 (3.13t) is no longer supported, because the security
@@ -163,6 +167,14 @@ requests from forks run on GitHub-hosted runners and no longer publish a
 documentation preview. The prebuilt macOS C library needs macOS 14 or later.
 Mutation testing is now run by hand (`make mutants-*`). See
 `docs/src/dev/releasing.md`.
+
+### Security — container image scan
+
+The three container images are now scanned for known security problems. A HIGH
+or CRITICAL finding with a fix stops a release and the image push, and only a
+maintainer can approve an exception. A green `release-preflight` is now required
+before a release tag. Tensoscope is now served by nginx 1.30, and its base
+images are pinned by version and digest.
 
 ## [0.24.0] - 2026-07-23
 

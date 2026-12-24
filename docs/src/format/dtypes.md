@@ -26,7 +26,7 @@ The `dtype` field in an object descriptor names the element type of the tensor. 
 
 ## Byte Order
 
-The `byte_order` field in the payload descriptor specifies whether multi-byte elements are stored in big-endian (`"big"`) or little-endian (`"little"`) order. This applies to the **stored payload bytes** after encoding.
+The `byte_order` field in the object descriptor is `"big"` (big-endian) or `"little"` (little-endian). With `encoding: "none"` it is the order of the multi-byte elements, before any filter or compression. With `simple_packing` the packed bits are always MSB-first, and `byte_order` is the order of the `float64` values given to the encoder.
 
 Single-byte types (`int8`, `uint8`, `bitmask`) are unaffected by byte order.
 

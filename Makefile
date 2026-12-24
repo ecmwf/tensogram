@@ -21,6 +21,7 @@
         cargo-c-build cargo-c-install cargo-c-test \
         mutants-install mutants mutants-diff mutants-shard \
         wasm-build wasm-test docs-build doc-examples \
+        image-scan image-scan-one scan-exceptions-check scripts-test \
         ts-install ts-build ts-test ts-typecheck \
         remote-parity-rust-build remote-parity-ts-install remote-parity-fixtures \
         remote-parity-build remote-parity remote-parity-clean
@@ -127,11 +128,15 @@ python-test: python-build ## Run all Python tests
 	$(PYTHON) -m pytest python/tensogram-xarray/tests/ -v
 	$(PYTHON) -m pytest python/tensogram-zarr/tests/ -v
 
+# The image scan's scripts and their tests, under scripts/.
+SCAN_PY = scripts/check_scan_exceptions.py scripts/scan_images.py scripts/tests/
+PY_LINT_PATHS = python/tests/ python/tensogram-xarray/ python/tensogram-zarr/ $(SCAN_PY)
+
 python-lint: ## Run ruff check on Python code
-	$(RUFF) check --config $(RUFF_CFG) python/tests/ python/tensogram-xarray/ python/tensogram-zarr/
+	$(RUFF) check --config $(RUFF_CFG) $(PY_LINT_PATHS)
 
 python-fmt: ## Check Python formatting
-	$(RUFF) format --check --config $(RUFF_CFG) python/tests/ python/tensogram-xarray/ python/tensogram-zarr/
+	$(RUFF) format --check --config $(RUFF_CFG) $(PY_LINT_PATHS)
 
 # ── earthkit-data integration ────────────────────────────────────────────
 
@@ -333,6 +338,38 @@ docs-build: ## Build mdbook documentation
 doc-examples: ## Run the runnable code examples in docs/src (Rust + Python)
 	$(PYTHON) scripts/test_doc_examples.py
 
+# ── Container image scan ──────────────────────────────────────────────────
+#
+# Looks for known security problems in the three container images (Tensoscope,
+# ci, ci-ffi) with Trivy, pinned in scripts/trivy.sh. A HIGH or CRITICAL
+# finding that has a fix fails; exceptions are in .trivyignore.yaml. The scan
+# needs uv, network access and, to build or read a local image, docker or
+# podman. All images are linux/amd64.
+
+# The scan scripts read YAML; uv provides the parser.
+SCAN_UV = uv run --no-project --with pyyaml==6.0.3
+SCAN_PYTHON = $(SCAN_UV) python
+# `local` builds the ci and ci-ffi images from the tree and scans those, not the
+# published ones.
+CI_IMAGES ?= registry
+
+scan-exceptions-check: ## Check the exceptions of the image scan (.trivyignore.yaml)
+	$(SCAN_PYTHON) scripts/check_scan_exceptions.py
+
+# The steps are in the recipe, not prerequisites, so that `make -j` keeps their order.
+image-scan: ## Scan the three container images (CI_IMAGES=local: build ci and ci-ffi too)
+	$(MAKE) scan-exceptions-check
+	$(MAKE) ts-build
+	$(SCAN_PYTHON) scripts/scan_images.py all --ci-images "$(CI_IMAGES)"
+
+image-scan-one: ## Scan one image: make image-scan-one IMAGE=<ref> FROM=local|registry
+	@test -n "$(IMAGE)" && test -n "$(FROM)" || \
+	  { echo "usage: make image-scan-one IMAGE=<ref> FROM=local|registry"; exit 2; }
+	$(SCAN_PYTHON) scripts/scan_images.py one --image="$(IMAGE)" --from="$(FROM)"
+
+scripts-test: ## Test the image scan scripts (fake tools, no registry needed)
+	$(SCAN_UV) --with pytest python -m pytest scripts/tests/ -q
+
 # ── Remote parity harness ─────────────────────────────────────────────────
 #
 # Cross-language HTTP parity test infra under `tests/remote-parity/`.
@@ -388,8 +425,9 @@ version-check: ## Verify every manifest matches the VERSION file (CI guard)
 # so run it AFTER a green `make all`, before tagging. It mirrors the locally
 # runnable subset of .github/workflows/release-preflight.yml (the authoritative
 # pre-tag CI gate, which additionally runs the grib/netcdf + macOS matrices and
-# the real dry-run publishes on a clean checkout). Full procedure:
-# docs/src/dev/releasing.md.
+# the real dry-run publishes on a clean checkout). It also scans the container
+# images, always with the published ci and ci-ffi images; that needs docker or
+# podman and network access. Full procedure: docs/src/dev/releasing.md.
 
 # Host target triple — cargo-c emits its artefacts under target/<triple>/.
 _HOST_TRIPLE = $(shell rustc -vV | sed -n 's/^host: //p')
@@ -427,6 +465,7 @@ npm-pack-check: ts-build ## Verify the published npm tarball would include the w
 	  node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{const f=JSON.parse(d)[0].files.map(x=>x.path); if(!f.includes('wasm/tensogram_wasm_bg.wasm')){console.error('FATAL: wasm blob missing from npm tarball');process.exit(1)} console.log('ok: wasm blob present in npm tarball')})"
 
 release-check: version-check feature-tests crates-verify cargo-c-header-check python-release-check npm-pack-check ## Release-readiness gate — run AFTER `make all`, before tagging
+	$(MAKE) image-scan CI_IMAGES=registry
 	@echo ""
 	@echo "release-check: all release gates passed."
 	@echo "Next: see docs/src/dev/releasing.md for the bump / tag / publish steps."
@@ -450,8 +489,8 @@ build: rust-build python-build ts-build cpp-build wasm-build cargo-c-build ## Bu
 	rm -rf $(CURDIR)/build/fortran
 	PKG_CONFIG_PATH="$(CURDIR)/build/ffi-prefix/lib/pkgconfig:$$PKG_CONFIG_PATH" $(MAKE) fortran-build
 
-test: rust-test python-test ts-test ## Run all tests
-lint: rust-lint python-lint python-fmt ts-typecheck ## Run all lints
+test: rust-test python-test ts-test scripts-test ## Run all tests
+lint: rust-lint python-lint python-fmt ts-typecheck scan-exceptions-check ## Run all lints
 fmt: rust-fmt python-fmt ## Check all formatting
 
 # ── Cleanup ───────────────────────────────────────────────────────────────

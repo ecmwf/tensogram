@@ -1,0 +1,262 @@
+# Exceptions for the container image scan (`make image-scan`).
+#
+# A HIGH or CRITICAL finding that has a fix fails the scan. Take the fix if you
+# can. An exception is only for a fix that cannot be taken yet, and it always
+# needs the approval of a maintainer. Each entry has:
+#
+#   id          the problem id that the scan prints (CVE-... or GHSA-...)
+#   statement   why the exception is safe for now, in a sentence, and
+#               "Approved by @name" of a maintainer (an owner on the `*` line
+#               of .github/CODEOWNERS)
+#   expired_at  the end date as YYYY-MM-DD, without quotes, at most 90 days
+#               ahead; the finding blocks again on that day
+#   paths       optional: only for these files in the image
+#   purls       optional: only for these packages
+#
+# Without `paths` or `purls` the exception covers every place where the id is
+# found, in all images. No other keys are allowed.
+# `make scan-exceptions-check`, part of `make lint`, checks these rules.
+#
+# One example entry (entries replace the empty list below):
+#
+# vulnerabilities:
+#   - id: CVE-0000-00000
+#     purls:
+#       - pkg:apk/alpine/example
+#     expired_at: 2000-01-31
+#     statement: >-
+#       The viewer never calls the affected function, and the base image does
+#       not have the fixed package yet. Approved by @name
+
+vulnerabilities:
+  - id: CVE-2026-140118
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140119
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140229
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140230
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140231
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140234
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140235
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140236
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140238
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140239
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140240
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140241
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140244
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140245
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140246
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140247
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140248
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140249
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140250
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140251
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino
+  - id: CVE-2026-140252
+    paths:
+      - usr/local/lib/node_modules/npm/node_modules/tar/package.json
+    purls:
+      - pkg:npm/tar@7.5.24
+    expired_at: 2027-02-21
+    statement: >-
+      npm brings its own copy of tar 7, and no npm release has the corrected
+      tar 8 yet. It is only in the image that runs CI and packs the npm
+      package, where npm unpacks packages from the npm registry.
+      Approved by @tlmquintino

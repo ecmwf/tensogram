@@ -1,7 +1,10 @@
-# Keeps the actions used by the workflows up to date. Each one is pinned to a
-# commit SHA with a version comment; Dependabot updates both.
+# Keeps the actions used by the workflows, and the base images of Tensoscope,
+# up to date. Each action is pinned to a commit SHA with a version comment, and
+# each base image to a version and a digest; Dependabot updates both.
 # Images named in the workflows are not covered and are updated by hand: see
-# docs/src/dev/releasing.md.
+# docs/src/dev/releasing.md. The CI Dockerfiles (.github/ci, .github/ci-ffi)
+# are not covered either: each change there needs a new number in the VERSION
+# file next to it, which Dependabot cannot set.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -18,3 +21,12 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: ci
+
+  - package-ecosystem: docker
+    directory: "/tensoscope"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build

@@ -28,6 +28,27 @@ and refer to it by that name.
   - If a proper fix requires understanding unfamiliar code, read it first.
   - If you are unsure whether a fix is proper, ask before proceeding.
 
+- CRITICAL: The container image scan (`make image-scan`) is a required step of
+  every release. A red scan stops the release.
+  - First fix the image: newer base image, newer tool, package upgrade.
+  - An exception (`.trivyignore.yaml`) is only for a fix that cannot be taken
+    yet. It ALWAYS needs the approval of a maintainer (an owner on the `*` line
+    of `.github/CODEOWNERS`), a reason, and an end date at most 90 days ahead.
+  - AI agents NEVER add, change or extend an exception, or remove its limits, on
+    their own, and NEVER weaken the scan. Show the maintainer the finding, the
+    affected package and path, why the fix cannot be taken, how the code is
+    used, and the options. Write an entry only after a maintainer has clearly
+    approved it in the conversation.
+  - `make scan-exceptions-check` checks the form, the date and that the name is
+    a maintainer's. The name is only a record. GitHub requires a code-owner
+    approval of the pull request from someone other than its author, and that
+    reviewer must confirm that the approval is real. Organisation admins could
+    bypass the review: that part rests on people.
+  - When an exception ends, look at it again: take the fix, or ask a maintainer
+    for a new approval.
+  - How to read a red scan and what to do: `docs/src/dev/releasing.md`,
+    "The container image scan".
+
 - IMPORTANT: Don't worry about breaking compatibility or being backwards compatible.
     - neither for the API nor for the Wire Format
     - FTM this software has not been make public yet and there is no system using it. 
@@ -134,6 +155,7 @@ Useful focused targets (run `make help` for the complete list):
 | `make cpp-build` / `cpp-test` | C++ wrapper (CMake + GoogleTest) |
 | `make fortran-build` / `fortran-test` / `fortran-f2008-check` | Fortran binding |
 | `make wasm-test` / `doc-examples` / `docs-build` | WASM, runnable doc examples, mdBook |
+| `make image-scan` | Scan the three container images; required for every release (needs docker or podman) |
 | `make version-check` / `bump-version VERSION=X.Y.Z` | Version sync (see *Version control*) |
 
 - IMPORTANT: ALWAYS run `ruff check` and `ruff format` (via `make python-lint`
@@ -250,12 +272,15 @@ human-facing version of this list.
     4. `make release-check` — the release-only gates `make all` does NOT run
        (version-check, crate packaging + leaf-crate dry-run publish, the
        cargo-c header-drift diff, Python wheel + `twine` metadata, npm
-       wasm-blob guard). Requires `cargo-c`, `uv`, and Node on PATH.
+       wasm-blob guard, and the container image scan `make image-scan`).
+       Requires `cargo-c`, `uv`, Node, and docker or podman on PATH. A red scan
+       stops the release.
     5. Commit and push everything. STOP and warn the user if anything is
        uncommitted — a tag must point at a clean tree.
-    6. Optionally dispatch the `release-preflight` GitHub workflow — the
-       authoritative pre-tag gate, which additionally runs GRIB and NetCDF and
-       real dry-run publishes on a clean Linux checkout (macOS: `ci.yml`).
+    6. Dispatch the `release-preflight` GitHub workflow and wait until it is
+       green. This is required before the tag. It is the authoritative pre-tag
+       gate: it additionally runs GRIB and NetCDF and real dry-run publishes on
+       a clean Linux checkout (macOS: `ci.yml`), and scans the images again.
     7. `git tag X.Y.Z` (NO `v` prefix), push the tag, and create the GitHub
        release. The tag push triggers `publish-ffi`, `build-tensoscope` and
        the docs site. Run `publish-crates`, `publish-pypi` and `publish-npm` by
