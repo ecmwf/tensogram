@@ -178,7 +178,7 @@ pub struct DecodeOptions {
     /// When true (the default), write NaN / Inf back at the positions
     /// that the object's masks record.
     pub restore_non_finite: bool,
-    /// If true, verify the hash of each decoded data object frame.
+    /// If true, verify the hash of each data object frame read from.
     pub verify_hash: bool,
 }
 
@@ -238,6 +238,8 @@ let result = decode(&message, &options);
 ```
 
 > **Edge case:** If the object has no hash (i.e. the message was encoded with `hashing: false`), `verify_hash: true` returns `TensogramError::MissingHash { object_index }`.
+
+> **Range reads:** the hash covers the whole payload of an object, so `decode_range` with `verify_hash: true` hashes all of it before it decodes the ranges. A file or remote range read already has the whole frame (remote reads through the index fetch it anyway), so this costs the computation of the hash and no second read or download. `decode_range_from_payload` is given the payload alone and has no hash to compare with.
 
 ## Working with the Decoded Bytes
 

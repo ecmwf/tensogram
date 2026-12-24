@@ -42,7 +42,9 @@ pub(crate) enum AsyncOutcome {
     Inner(TensogramError),
 }
 
-use crate::{TgmBytes, TgmError, TgmMessage, TgmMetadata, set_last_error, to_error_code};
+use crate::{
+    TgmBytes, TgmError, TgmMessage, TgmMetadata, c_arg_slice, set_last_error, to_error_code,
+};
 
 // ---------------------------------------------------------------------------
 // Shared runtime
@@ -584,16 +586,23 @@ pub extern "C" fn tgm_cancellation_token_free(tok: *mut TgmCancellationToken) {
 /// callback may run inline on the caller's thread as a graceful-
 /// degradation path; bump `dispatcher_workers` via
 /// `tgm_runtime_configure` to avoid this.
+///
+/// `cb` must not be NULL: that returns [`TgmError::InvalidArg`] and
+/// registers nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_async_task_set_completion(
     task: *mut TgmAsyncTask,
-    cb: extern "C" fn(*mut c_void),
+    cb: Option<extern "C" fn(*mut c_void)>,
     userdata: *mut c_void,
 ) -> TgmError {
     if task.is_null() {
         set_last_error("null task");
         return TgmError::InvalidArg;
     }
+    let Some(cb) = cb else {
+        set_last_error("null completion callback cb");
+        return TgmError::InvalidArg;
+    };
     let t = unsafe { &*task };
 
     // Snapshot whether we should fire inline (state already Ready) or
@@ -1053,9 +1062,15 @@ pub extern "C" fn tgm_async_file_open_remote(
                 set_last_error("null storage opts pointer");
                 return TgmError::InvalidArg;
             }
-            for i in 0..nopts {
-                let kp = unsafe { *storage_keys.add(i) };
-                let vp = unsafe { *storage_values.add(i) };
+            let keys = match unsafe { c_arg_slice(storage_keys, nopts, "storage_keys") } {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let values = match unsafe { c_arg_slice(storage_values, nopts, "storage_values") } {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            for (&kp, &vp) in keys.iter().zip(values) {
                 if kp.is_null() || vp.is_null() {
                     set_last_error("null storage opt entry");
                     return TgmError::InvalidArg;
@@ -1312,12 +1327,19 @@ pub extern "C" fn tgm_async_file_decode_range(
     } else {
         Some(unsafe { &*cancel })
     };
-    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(n_ranges);
-    for i in 0..n_ranges {
-        let o = unsafe { *offsets.add(i) };
-        let c = unsafe { *counts.add(i) };
-        ranges.push((o, c));
-    }
+    let offsets = match unsafe { c_arg_slice(offsets, n_ranges, "offsets") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let counts = match unsafe { c_arg_slice(counts, n_ranges, "counts") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let ranges: Vec<(u64, u64)> = offsets
+        .iter()
+        .copied()
+        .zip(counts.iter().copied())
+        .collect();
     let opts = DecodeOptions {
         native_byte_order,
         threads,
@@ -1545,6 +1567,7 @@ fn build_tgm_message(
         encoding_strings,
         hash_type_strings,
         hash_value_strings,
+        object_masks: Vec::new(),
     }
 }
 

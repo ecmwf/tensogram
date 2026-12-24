@@ -363,6 +363,30 @@ fn assert_product_efi_parameter(
 }
 
 #[test]
+fn test_golden_files_walk_frame_by_frame() {
+    let mut files = 0;
+    for entry in std::fs::read_dir(golden_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "tgm") {
+            continue;
+        }
+        files += 1;
+        let data = std::fs::read(&path).unwrap();
+        for (offset, length) in framing::scan(&data) {
+            let message = &data[offset..offset + length];
+            let objects = tensogram::frames(message)
+                .unwrap()
+                .map(|f| f.unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+                .filter(|f| f.frame_type.is_data_object())
+                .count();
+            let decoded = decode::decode(message, &DecodeOptions::default()).unwrap();
+            assert_eq!(objects, decoded.1.len(), "{}", path.display());
+        }
+    }
+    assert!(files >= 6, "golden files are missing");
+}
+
+#[test]
 fn test_golden_simple_f32() {
     let data = std::fs::read(golden_dir().join("simple_f32.tgm")).unwrap();
     let (meta, objects) = decode::decode(&data, &DecodeOptions::default()).unwrap();

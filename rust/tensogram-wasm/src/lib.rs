@@ -24,7 +24,9 @@
 mod convert;
 mod encoder;
 mod extras;
+mod frame_walk;
 mod layout;
+mod masks;
 mod remote_scan;
 mod streaming;
 
@@ -59,15 +61,22 @@ use wasm_bindgen::prelude::*;
 ///                      payload that the TS wrapper routes to
 ///                      dedicated error classes.  See
 ///                      `plans/DESIGN.md` §"Integrity Hashing".
+/// @param native_byte_order - When true (default), decoded payloads are
+///                      converted to the host's native byte order
+///                      regardless of the wire byte order declared in
+///                      the descriptor.  Set to false to receive bytes
+///                      in the message's declared wire byte order.
 #[wasm_bindgen]
 pub fn decode(
     buf: &[u8],
     restore_non_finite: Option<bool>,
     verify_hash: Option<bool>,
+    native_byte_order: Option<bool>,
 ) -> Result<DecodedMessage, JsValue> {
     let options = DecodeOptions {
         restore_non_finite: restore_non_finite.unwrap_or(true),
         verify_hash: verify_hash.unwrap_or(false),
+        native_byte_order: native_byte_order.unwrap_or(true),
         ..Default::default()
     };
     let (metadata, objects) = core::decode(buf, &options).map_err(js_err)?;
@@ -92,16 +101,21 @@ pub fn decode_metadata(buf: &[u8]) -> Result<JsValue, JsValue> {
 /// @param restore_non_finite - Restore canonical NaN / Inf from mask companion (default: true)
 /// @param verify_hash - Per-frame hash verification (default false).
 ///                      See `decode` for the full contract.
+/// @param native_byte_order - When true (default), convert the decoded
+///                      payload to the host's native byte order.  Set to
+///                      false to receive bytes in the wire byte order.
 #[wasm_bindgen]
 pub fn decode_object(
     buf: &[u8],
     index: usize,
     restore_non_finite: Option<bool>,
     verify_hash: Option<bool>,
+    native_byte_order: Option<bool>,
 ) -> Result<DecodedMessage, JsValue> {
     let options = DecodeOptions {
         restore_non_finite: restore_non_finite.unwrap_or(true),
         verify_hash: verify_hash.unwrap_or(false),
+        native_byte_order: native_byte_order.unwrap_or(true),
         ..Default::default()
     };
     let (metadata, descriptor, data) = core::decode_object(buf, index, &options).map_err(js_err)?;
@@ -138,6 +152,12 @@ pub fn scan(buf: &[u8]) -> Result<JsValue, JsValue> {
 /// @param pos_inf_mask_method - Mask compression method for the +Inf mask
 /// @param neg_inf_mask_method - Mask compression method for the -Inf mask
 /// @param small_mask_threshold_bytes - Mask size below which method="none" is forced (default: 128)
+/// @param aggregate_hash - Where to emit the aggregate hash frame:
+///                    `"auto"` (default — a `HeaderHash` frame in this
+///                    buffered path), `"none"`, `"header"`, `"footer"`,
+///                    or `"both"`.  Ignored when `hash` is `false`:
+///                    with per-frame hashing off there is nothing to
+///                    aggregate.  Unknown names throw.
 /// @returns Uint8Array containing the encoded .tgm message
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
@@ -151,6 +171,7 @@ pub fn encode(
     pos_inf_mask_method: Option<String>,
     neg_inf_mask_method: Option<String>,
     small_mask_threshold_bytes: Option<usize>,
+    aggregate_hash: Option<String>,
 ) -> Result<js_sys::Uint8Array, JsValue> {
     let metadata = metadata_from_js(&metadata_js)?;
     let (descriptors, data_vec) = extract_descriptor_data_pairs(&objects_js)?;
@@ -167,6 +188,7 @@ pub fn encode(
         pos_inf_mask_method.as_deref(),
         neg_inf_mask_method.as_deref(),
         small_mask_threshold_bytes,
+        aggregate_hash.as_deref(),
     )?;
     let encoded = core::encode(&metadata, &pairs, &options).map_err(js_err)?;
     // Return a JS-owned copy.  We must not use `view_as_u8` here because
@@ -307,8 +329,17 @@ pub use remote_scan::{
 // ── Scope-C exports (decode_range, compute_hash, validate, …) ───────────────
 
 pub use extras::{
-    compute_hash, decode_range, encode_pre_encoded, simple_packing_compute_params, validate_buffer,
+    compute_hash, data_object_inline_hashes, decode_descriptors, decode_range, encode_pre_encoded,
+    scan_with_options, simple_packing_compute_params, validate_buffer, verify_object_hashes,
 };
+
+// ── Mask exports (decode_with_masks + mask sets) ────────────────────────────
+
+pub use masks::{DecodedMaskedMessage, decode_with_masks};
+
+// ── Structural introspection (frame walker + typed message envelope) ────────
+
+pub use frame_walk::{frames, message_header};
 
 // ── Doctor: environment diagnostics ──────────────────────────────────────────
 

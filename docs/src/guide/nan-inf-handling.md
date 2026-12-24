@@ -145,7 +145,7 @@ raw = tensogram.decode(msg, restore_non_finite=False)
 # raw.objects[0][1] → [1.0, 0.0, 3.0]
 ```
 
-The advanced `decode_with_masks` API (Rust + Python) returns both
+The advanced `decode_with_masks` API (every binding) returns both
 the zero-substituted payload AND the raw decompressed
 per-kind `Vec<bool>` masks, so callers can build custom
 missing-value representations without materialising canonical NaN

@@ -20,14 +20,27 @@ set(TENSOGRAM_TEST_SOURCES
     test_multi_dtype.cpp
     test_encode_pre_encoded.cpp
     test_validate.cpp
+    test_validate_buffer.cpp
     test_allow_nan_inf.cpp
     test_decode_verify_hash.cpp
+    test_decode_options.cpp
+    test_decode_with_masks.cpp
+    test_compute_common.cpp
+    test_canonical_cbor.cpp
+    test_scan_family.cpp
+    test_doctor.cpp
+    test_frame_walk.cpp
+    test_typed_enums.cpp
+    test_encode_options.cpp
+    test_remote.cpp
 )
 
 if(TENSOGRAM_ASYNC)
     list(APPEND TENSOGRAM_TEST_SOURCES test_async_callback.cpp)
     list(APPEND TENSOGRAM_TEST_SOURCES test_async_stdfuture.cpp)
     list(APPEND TENSOGRAM_TEST_SOURCES test_async_producer_consumer.cpp)
+    list(APPEND TENSOGRAM_TEST_SOURCES test_async_decode_object_range.cpp)
+    list(APPEND TENSOGRAM_TEST_SOURCES test_async_task_control.cpp)
 endif()
 
 # Test executable
@@ -85,4 +98,27 @@ if(TENSOGRAM_ASYNC AND TENSOGRAM_ASYNC_CORO_TESTS)
     target_link_libraries(tensogram_async_coro_tests PRIVATE
         tensogram GTest::gtest GTest::gtest_main)
     gtest_discover_tests(tensogram_async_coro_tests)
+endif()
+
+# What throws at the FFI boundary of the async frontends.  Its own
+# executable because it replaces the global operator new to fail chosen
+# allocations; C++20 to reach the coroutine frontend.
+if(TENSOGRAM_ASYNC AND TENSOGRAM_ASYNC_CORO_TESTS)
+    add_executable(tensogram_async_boundary_tests test_async_boundary.cpp)
+    set_target_properties(tensogram_async_boundary_tests PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF)
+    target_compile_options(tensogram_async_boundary_tests PRIVATE
+        -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+    target_link_libraries(tensogram_async_boundary_tests PRIVATE
+        tensogram GTest::gtest GTest::gtest_main)
+    # Count the releases of FFI buffers, where the linker can redirect them.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(tensogram_async_boundary_tests PRIVATE
+            TENSOGRAM_COUNT_RELEASES)
+        target_link_options(tensogram_async_boundary_tests PRIVATE
+            "LINKER:--wrap=tgm_bytes_free,--wrap=tgm_multi_bytes_free")
+    endif()
+    gtest_discover_tests(tensogram_async_boundary_tests)
 endif()

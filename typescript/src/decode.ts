@@ -16,12 +16,14 @@
 
 import { getWbg } from './init.js';
 import { rethrowTyped, InvalidArgumentError } from './errors.js';
+import { assertValidScanOptions } from './internal/validation.js';
 import { wrapWbgDecodedMessage, type WbgDecodedMessage } from './internal/wbgWrap.js';
 import type {
   DecodedMessage,
   DecodeOptions,
   GlobalMetadata,
   MessagePosition,
+  ScanOptions,
 } from './types.js';
 
 /**
@@ -46,6 +48,7 @@ export function decode(buf: Uint8Array, opts?: DecodeOptions): DecodedMessage {
       buf,
       opts?.restoreNonFinite ?? true,
       opts?.verifyHash ?? false,
+      opts?.nativeByteOrder ?? true,
     ) as unknown as WbgDecodedMessage,
   );
   return buildDecodedMessage(handle);
@@ -80,6 +83,7 @@ export function decodeObject(
       index,
       opts?.restoreNonFinite ?? true,
       opts?.verifyHash ?? false,
+      opts?.nativeByteOrder ?? true,
     ) as unknown as WbgDecodedMessage,
   );
   return buildDecodedMessage(handle);
@@ -97,6 +101,36 @@ export function scan(buf: Uint8Array): MessagePosition[] {
   const wbg = getWbg();
   // wbg.scan returns a JS array of [offset, length] pairs.
   const raw = rethrowTyped(() => wbg.scan(buf) as Array<[number, number]>);
+  return raw.map(([offset, length]) => ({ offset, length }));
+}
+
+/**
+ * Scan a buffer for concatenated Tensogram messages with explicit
+ * options.
+ *
+ * Mirrors the Rust core `tensogram::scan_with_options`.  {@link scan} is
+ * exactly this with the default options (`bidirectional: true`).  Set
+ * `bidirectional: false` to force a forward-only walk, or lower
+ * `maxMessageSize` to tighten corruption detection for producers that
+ * guarantee smaller messages.
+ *
+ * @param buf  - Buffer potentially containing multiple .tgm messages.
+ * @param opts - See {@link ScanOptions}.
+ * @throws {InvalidArgumentError} if `buf` is not a `Uint8Array` or
+ *   `opts.maxMessageSize` is not a non-negative safe integer.
+ */
+export function scanWithOptions(buf: Uint8Array, opts?: ScanOptions): MessagePosition[] {
+  assertUint8Array(buf, 'buf');
+  assertValidScanOptions(opts);
+  const wbg = getWbg();
+  const raw = rethrowTyped(
+    () =>
+      wbg.scan_with_options(
+        buf,
+        opts?.bidirectional,
+        opts?.maxMessageSize,
+      ) as Array<[number, number]>,
+  );
   return raw.map(([offset, length]) => ({ offset, length }));
 }
 

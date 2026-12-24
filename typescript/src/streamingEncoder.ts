@@ -36,8 +36,10 @@
 import { getWbg } from './init.js';
 import { rethrowTyped, InvalidArgumentError } from './errors.js';
 import {
+  assertValidAggregateHash,
   assertValidDescriptor,
   assertValidMetadata,
+  smallMaskThresholdForWasm,
   toUint8View,
 } from './internal/validation.js';
 import type {
@@ -92,9 +94,13 @@ export class StreamingEncoder {
    * streaming mode they flow to `opts.onBytes` immediately.
    *
    * @param metadata - Global metadata (free-form CBOR; only `base`, `_reserved_`, and `_extra_` are library-interpreted).
-   * @param opts     - Hash selection + optional `onBytes` sink.
-   * @throws {InvalidArgumentError} when `metadata` is malformed or
-   *   when `opts.onBytes` is supplied but is not a function.
+   * @param opts     - Encode options and the optional `onBytes` sink.
+   * @throws {InvalidArgumentError} when `metadata` is malformed,
+   *   when `opts.onBytes` is supplied but is not a function, when
+   *   `opts.aggregateHash` is not a known policy, or when
+   *   `opts.smallMaskThresholdBytes` is not a non-negative safe integer.
+   * @throws {EncodingError} when `opts.aggregateHash` asks for a hash
+   *   frame in the header (`"header"` or `"both"`).
    */
   constructor(metadata: GlobalMetadata, opts?: StreamingEncoderOptions) {
     assertValidMetadata(metadata);
@@ -103,6 +109,8 @@ export class StreamingEncoder {
         'StreamingEncoder: opts.onBytes must be a function',
       );
     }
+    assertValidAggregateHash(opts?.aggregateHash);
+    const smallMaskThreshold = smallMaskThresholdForWasm(opts?.smallMaskThresholdBytes);
     const wbg = getWbg();
     const hash = opts?.hash !== false;
     const sink = opts?.onBytes;
@@ -118,7 +126,8 @@ export class StreamingEncoder {
           opts?.nanMaskMethod,
           opts?.posInfMaskMethod,
           opts?.negInfMaskMethod,
-          opts?.smallMaskThresholdBytes,
+          smallMaskThreshold,
+          opts?.aggregateHash,
         ) as unknown as WbgStreamingEncoder,
     );
     registry.register(this, this.#handle, this);

@@ -52,12 +52,15 @@ pub mod async_streaming;
 
 use tensogram::encode::MaskMethod;
 use tensogram::validate::{
-    ValidateOptions, ValidationLevel, validate_file as core_validate_file, validate_message,
+    ValidateOptions, ValidationLevel, validate_buffer, validate_file as core_validate_file,
+    validate_message,
 };
 use tensogram::{
-    DataObjectDescriptor, DecodeOptions, EncodeOptions, GlobalMetadata, MetaType, MetaValue,
-    RESERVED_KEY, StreamingEncoder, TensogramError, TensogramFile, decode, decode_metadata,
-    decode_object, decode_range, encode, encode_pre_encoded, parse_hash_name, scan,
+    DataObjectDescriptor, DecodeOptions, DecodedMaskSet, EncodeOptions, GlobalMetadata, MetaType,
+    MetaValue, RESERVED_KEY, ScanOptions, StreamingEncoder, TensogramError, TensogramFile,
+    compute_common, decode, decode_metadata, decode_object, decode_range, decode_with_masks,
+    encode, encode_pre_encoded, message_header as core_message_header, parse_hash_name, scan,
+    scan_file, scan_file_with_options, scan_with_options, verify_canonical_cbor,
 };
 
 // ---------------------------------------------------------------------------
@@ -119,6 +122,9 @@ pub enum TgmError {
 }
 
 fn to_error_code(e: &TensogramError) -> TgmError {
+    // Record the offending object index (if any) alongside the code, so
+    // `tgm_last_error_object_index` can report it for the current last error.
+    LAST_ERROR_OBJECT_INDEX.with(|c| c.set(error_object_index(e)));
     match e {
         TensogramError::Framing(_) => TgmError::Framing,
         TensogramError::Metadata(_) => TgmError::Metadata,
@@ -140,15 +146,45 @@ fn to_error_code(e: &TensogramError) -> TgmError {
     }
 }
 
-// Thread-local storage for the last error message.
+// Thread-local storage for the last error message and the object index it
+// refers to (e.g. the object whose inline hash was missing or mismatched), or
+// -1 when the last error carries no object index.
 thread_local! {
     static LAST_ERROR: std::cell::RefCell<Option<CString>> = const { std::cell::RefCell::new(None) };
+    static LAST_ERROR_OBJECT_INDEX: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
+}
+
+/// The 0-based object index carried by an error, or -1 if the variant has none
+/// (or the index is unknown / out of `i64` range).
+fn error_object_index(e: &TensogramError) -> i64 {
+    let idx: Option<usize> = match e {
+        TensogramError::HashMismatch { object_index, .. } => *object_index,
+        TensogramError::MissingHash { object_index, .. } => Some(*object_index),
+        _ => None,
+    };
+    idx.and_then(|i| i64::try_from(i).ok()).unwrap_or(-1)
 }
 
 fn set_last_error(msg: &str) {
     LAST_ERROR.with(|cell| {
         *cell.borrow_mut() = CString::new(msg).ok();
     });
+    // A plain-string error carries no object index; clear it. Typed-error sites
+    // call `to_error_code` immediately after, which records the real index.
+    LAST_ERROR_OBJECT_INDEX.with(|c| c.set(-1));
+}
+
+/// Discard the thread-local last error, so [`tgm_last_error`] reports NULL.
+///
+/// Needed wherever "nothing went wrong" has to be observable *through the
+/// error channel* rather than the return value — e.g. [`tgm_frame_iter_next`]
+/// returns `false` both at a clean end and on a malformed frame, and callers
+/// tell the two apart by whether a last error is set.
+fn clear_last_error() {
+    LAST_ERROR.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    LAST_ERROR_OBJECT_INDEX.with(|c| c.set(-1));
 }
 
 /// Returns a pointer to the last error message, or NULL if no error.
@@ -160,6 +196,75 @@ pub extern "C" fn tgm_last_error() -> *const c_char {
             .as_ref()
             .map(|s| s.as_ptr())
             .unwrap_or(ptr::null())
+    })
+}
+
+/// Returns the 0-based object index the last error refers to — e.g. the object
+/// whose inline hash was missing (`TGM_ERROR_MISSING_HASH`) or mismatched
+/// (`TGM_ERROR_HASH_MISMATCH`) — or `-1` if there is no last error or it carries
+/// no object index. Valid until the next FFI call on the same thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_last_error_object_index() -> i64 {
+    LAST_ERROR_OBJECT_INDEX.with(std::cell::Cell::get)
+}
+
+// ---------------------------------------------------------------------------
+// Slices from C pointers
+// ---------------------------------------------------------------------------
+
+/// Borrow `len` values of `T` from the pointer that a C caller passed as
+/// `argument`.
+///
+/// NULL is accepted with `len == 0` only.  A size over `isize::MAX` bytes and
+/// a misaligned pointer are refused: `slice::from_raw_parts` must not be given
+/// either.
+///
+/// # Safety
+///
+/// A non-NULL, aligned `ptr` must point to `len` readable values that live and
+/// stay unchanged for `'a`.
+pub(crate) unsafe fn c_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+    argument: &str,
+) -> Result<&'a [T], String> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(format!("{argument} is NULL but its length is {len}"));
+    }
+    if len
+        .checked_mul(std::mem::size_of::<T>())
+        .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        return Err(format!(
+            "length {len} of {argument} is more than isize::MAX bytes"
+        ));
+    }
+    if !ptr.is_aligned() {
+        return Err(format!(
+            "{argument} is not aligned to {} bytes",
+            std::mem::align_of::<T>()
+        ));
+    }
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// [`c_slice`] for an argument of an FFI call: a refused one becomes the last
+/// error, and the returned code is the one to hand back.
+///
+/// # Safety
+///
+/// As for [`c_slice`].
+pub(crate) unsafe fn c_arg_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+    argument: &str,
+) -> Result<&'a [T], TgmError> {
+    unsafe { c_slice(ptr, len, argument) }.map_err(|msg| {
+        set_last_error(&msg);
+        TgmError::InvalidArg
     })
 }
 
@@ -254,6 +359,207 @@ unsafe fn apply_mask_options(
     Ok(())
 }
 
+/// Where to place the aggregate hash frame (cbindgen:
+/// `tgm_aggregate_hash_policy`, variants `TGM_AGGREGATE_HASH_POLICY_*`).
+///
+/// Mirrors [`tensogram::AggregateHashPolicy`].  `AUTO` is the zero value, so a
+/// zero-initialised [`TgmEncodeOptions`] asks the encoder to choose
+/// (`HEADER` when buffering, `FOOTER` when streaming) — the same default the
+/// Rust API has.
+///
+/// `HEADER` and `BOTH` are **buffered-mode only**: a streaming encoder writes
+/// its header before any data object exists, so the per-object hashes are not
+/// yet known.  [`tgm_streaming_encoder_create_with_encode_options`] rejects
+/// them with `TGM_ERROR_ENCODING` and an explanatory
+/// [`tgm_last_error`] message.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TgmAggregateHashPolicy {
+    /// Encoder picks: buffered → header, streaming → footer.
+    Auto = 0,
+    /// Emit no aggregate hash frame.  Per-frame inline hash slots are
+    /// unaffected.
+    None = 1,
+    /// Emit a `TGM_FRAME_TYPE_HEADER_HASH` frame.  Buffered mode only.
+    Header = 2,
+    /// Emit a `TGM_FRAME_TYPE_FOOTER_HASH` frame.  Valid in both modes.
+    Footer = 3,
+    /// Emit both a header and a footer hash frame carrying identical hash
+    /// lists.  Buffered mode only.
+    Both = 4,
+}
+
+/// The error text for an integer that is none of the constants it should be.
+fn unknown_constant(argument: &str, value: i32, constants: &str) -> String {
+    format!("invalid value {value} for {argument}: expected one of the {constants}* constants")
+}
+
+impl TgmAggregateHashPolicy {
+    fn from_c(value: i32) -> Option<Self> {
+        [
+            Self::Auto,
+            Self::None,
+            Self::Header,
+            Self::Footer,
+            Self::Both,
+        ]
+        .into_iter()
+        .find(|&p| p as i32 == value)
+    }
+}
+
+impl From<TgmAggregateHashPolicy> for tensogram::AggregateHashPolicy {
+    fn from(p: TgmAggregateHashPolicy) -> Self {
+        match p {
+            TgmAggregateHashPolicy::Auto => tensogram::AggregateHashPolicy::Auto,
+            TgmAggregateHashPolicy::None => tensogram::AggregateHashPolicy::None,
+            TgmAggregateHashPolicy::Header => tensogram::AggregateHashPolicy::Header,
+            TgmAggregateHashPolicy::Footer => tensogram::AggregateHashPolicy::Footer,
+            TgmAggregateHashPolicy::Both => tensogram::AggregateHashPolicy::Both,
+        }
+    }
+}
+
+/// Which codec implementation to use where both are compiled in (cbindgen:
+/// `tgm_compression_backend`, variants `TGM_COMPRESSION_BACKEND_*`).
+///
+/// Mirrors [`tensogram::CompressionBackend`].  `AUTO` is the zero value:
+/// consult `TENSOGRAM_COMPRESSION_BACKEND`, else the platform default (FFI on
+/// native, pure-Rust on wasm32).  `FFI` and `PURE` are explicit overrides that
+/// always win over the environment.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TgmCompressionBackend {
+    /// Consult the environment, then the platform default.
+    Auto = 0,
+    /// Use the C FFI codecs (libaec for szip, libzstd for zstd).
+    Ffi = 1,
+    /// Use the pure-Rust codecs (tensogram-szip, ruzstd).
+    Pure = 2,
+}
+
+impl TgmCompressionBackend {
+    fn from_c(value: i32) -> Option<Self> {
+        [Self::Auto, Self::Ffi, Self::Pure]
+            .into_iter()
+            .find(|&b| b as i32 == value)
+    }
+}
+
+impl From<TgmCompressionBackend> for tensogram::CompressionBackend {
+    fn from(b: TgmCompressionBackend) -> Self {
+        match b {
+            TgmCompressionBackend::Auto => tensogram::CompressionBackend::Auto,
+            TgmCompressionBackend::Ffi => tensogram::CompressionBackend::Ffi,
+            TgmCompressionBackend::Pure => tensogram::CompressionBackend::Pure,
+        }
+    }
+}
+
+/// The full encode-side option set (cbindgen: `TgmEncodeOptions`).
+///
+/// Supersedes [`TgmEncodeMaskOptions`], which stays for source compatibility:
+/// it carries the same six mask fields **plus** the hash algorithm, where the
+/// aggregate hash frame goes, and which codec backend to use.
+///
+/// Pass `NULL` to any `*_with_encode_options` entry point for the library
+/// defaults; a zero-initialised struct means the same thing, because every
+/// field's zero value *is* the default:
+///
+/// | field | `NULL` / zero | meaning |
+/// |---|---|---|
+/// | `hash` | NULL | no hashing (the FFI convention: name it to get it) |
+/// | `aggregate_hash` | `TGM_AGGREGATE_HASH_POLICY_AUTO` | encoder picks the placement |
+/// | `compression_backend` | `TGM_COMPRESSION_BACKEND_AUTO` | env, then platform default |
+/// | `allow_nan` / `allow_inf` | `false` | non-finite input is a hard error |
+/// | `*_mask_method` | NULL | the library default (`"roaring"`) |
+/// | `small_mask_threshold_bytes` | negative | the library default (128) |
+///
+/// `aggregate_hash` and `compression_backend` are plain integers that take the
+/// named constants; any other value is [`TgmError::InvalidArg`].
+///
+/// `hash` is `"xxh3"` (v3's only algorithm), `"none"`, or NULL; anything else
+/// is [`TgmError::InvalidArg`].  Each `*_mask_method` is one of `"none"`,
+/// `"rle"`, `"roaring"`, `"lz4"`, `"zstd"`, `"blosc2"`.
+/// `small_mask_threshold_bytes` is the byte count below which mask blobs are
+/// stored raw regardless of the requested method; `0` disables that
+/// auto-fallback, negative values select the library default.
+#[repr(C)]
+pub struct TgmEncodeOptions {
+    /// Hash algorithm name (`"xxh3"`, `"none"`) or NULL for no hashing.
+    pub hash: *const c_char,
+    /// Where to write the aggregate hash frame: one of the
+    /// `TGM_AGGREGATE_HASH_POLICY_*` constants ([`TgmAggregateHashPolicy`]).
+    /// Ignored when `hash` is NULL or `"none"` — there is nothing to
+    /// aggregate.
+    pub aggregate_hash: i32,
+    /// Which codec implementation to prefer for szip / zstd: one of the
+    /// `TGM_COMPRESSION_BACKEND_*` constants ([`TgmCompressionBackend`]).
+    pub compression_backend: i32,
+    /// Substitute NaN with `0.0` and record a bitmask companion frame.
+    pub allow_nan: bool,
+    /// Substitute `±Inf` with `0.0` and record per-sign bitmask companions.
+    pub allow_inf: bool,
+    /// Compression method for the NaN mask, or NULL for the default.
+    pub nan_mask_method: *const c_char,
+    /// Compression method for the `+Inf` mask, or NULL for the default.
+    pub pos_inf_mask_method: *const c_char,
+    /// Compression method for the `-Inf` mask, or NULL for the default.
+    pub neg_inf_mask_method: *const c_char,
+    /// Raw-storage threshold for mask blobs; `0` disables, negative = default.
+    pub small_mask_threshold_bytes: isize,
+}
+
+/// Apply the optional [`TgmEncodeOptions`] pointer to an [`EncodeOptions`].
+/// `NULL` is a no-op, leaving the caller's defaults in place.  Returns an
+/// error message (routed to [`set_last_error`] by the caller) when the hash
+/// algorithm or a mask method name is invalid UTF-8 or unknown, or a field
+/// that takes constants holds some other integer.
+///
+/// # Safety
+///
+/// `opts` must either be `NULL` or point to a valid `TgmEncodeOptions` whose
+/// string fields are NULL or NUL-terminated.
+unsafe fn apply_encode_options(
+    encode_opts: &mut EncodeOptions,
+    opts: *const TgmEncodeOptions,
+) -> Result<(), String> {
+    let Some(opts) = (unsafe { opts.as_ref() }) else {
+        return Ok(());
+    };
+    encode_opts.hashing = parse_hash_algo(opts.hash).map_err(|(_code, msg)| msg)?;
+    encode_opts.aggregate_hash = TgmAggregateHashPolicy::from_c(opts.aggregate_hash)
+        .ok_or_else(|| {
+            unknown_constant(
+                "options->aggregate_hash",
+                opts.aggregate_hash,
+                "TGM_AGGREGATE_HASH_POLICY_",
+            )
+        })?
+        .into();
+    encode_opts.compression_backend = TgmCompressionBackend::from_c(opts.compression_backend)
+        .ok_or_else(|| {
+            unknown_constant(
+                "options->compression_backend",
+                opts.compression_backend,
+                "TGM_COMPRESSION_BACKEND_",
+            )
+        })?
+        .into();
+    encode_opts.allow_nan = opts.allow_nan;
+    encode_opts.allow_inf = opts.allow_inf;
+    encode_opts.nan_mask_method =
+        unsafe { parse_mask_method_cstr(opts.nan_mask_method, MaskMethod::default())? };
+    encode_opts.pos_inf_mask_method =
+        unsafe { parse_mask_method_cstr(opts.pos_inf_mask_method, MaskMethod::default())? };
+    encode_opts.neg_inf_mask_method =
+        unsafe { parse_mask_method_cstr(opts.neg_inf_mask_method, MaskMethod::default())? };
+    if opts.small_mask_threshold_bytes >= 0 {
+        encode_opts.small_mask_threshold_bytes = opts.small_mask_threshold_bytes as usize;
+    }
+    Ok(())
+}
+
 /// Decode-side companion to [`TgmEncodeMaskOptions`].  Pass a pointer
 /// to opt out of canonical NaN / Inf restoration.  Pass `NULL` for
 /// the default `restore_non_finite = true`.
@@ -315,6 +621,13 @@ pub struct TgmMessage {
     hash_type_strings: Vec<Option<CString>>,
     /// Cached CStrings for hash value accessor returns (None when no hash).
     hash_value_strings: Vec<Option<CString>>,
+    /// Per-object NaN / ±Inf bitmasks, populated only by
+    /// [`tgm_decode_with_masks`].  Empty (`Vec::new()`) for every other
+    /// decode entry point — the ordinary decode paths apply
+    /// restoration in-place and never surface the raw masks.  When
+    /// present, parallel to `objects`; each entry's three kinds are
+    /// exposed through [`tgm_object_mask`] / [`tgm_object_has_masks`].
+    object_masks: Vec<DecodedMaskSet>,
 }
 
 /// Metadata-only handle (no decoded payloads).
@@ -360,6 +673,51 @@ pub struct TgmScanEntry {
 /// Opaque handle for scan results.
 pub struct TgmScanResult {
     entries: Vec<TgmScanEntry>,
+}
+
+/// Options controlling [`tgm_scan_with_options`] and
+/// [`tgm_scan_file_with_options`].  Mirrors [`tensogram::ScanOptions`]
+/// as a flat, C-visible POD so callers can build it on the stack.
+///
+/// Pass a `NULL` `TgmScanOptions*` to any `*_with_options` scanner to
+/// use the library defaults (`bidirectional = true`,
+/// `max_message_size = 4 GiB`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TgmScanOptions {
+    /// Enable the meet-in-the-middle (bidirectional) walk.  `false`
+    /// forces the pure forward scan (still correct, no hop halving).
+    pub bidirectional: bool,
+    /// Upper bound on the `total_length` a postamble may advertise;
+    /// anything larger is treated as corruption and the backward
+    /// walker yields to the forward walker.  `0` selects the library
+    /// default (4 GiB).
+    pub max_message_size: u64,
+}
+
+/// Which non-finite bitmask kind to fetch from a mask-aware decode.
+///
+/// The constants for the `kind` argument of [`tgm_object_mask`].  Mirrors the
+/// three slots of [`tensogram::DecodedMaskSet`] (`nan` / `pos_inf` /
+/// `neg_inf`).  The accessor takes a plain integer and refuses any other
+/// value.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TgmMaskKind {
+    /// Positions that held `NaN` at encode time.
+    Nan = 0,
+    /// Positions that held `+∞` at encode time.
+    PosInf = 1,
+    /// Positions that held `−∞` at encode time.
+    NegInf = 2,
+}
+
+impl TgmMaskKind {
+    fn from_c(value: i32) -> Option<Self> {
+        [Self::Nan, Self::PosInf, Self::NegInf]
+            .into_iter()
+            .find(|&k| k as i32 == value)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -701,39 +1059,14 @@ unsafe fn collect_data_slices<'a>(
     data_lens: *const usize,
     num_objects: usize,
 ) -> Result<Vec<&'a [u8]>, (TgmError, String)> {
-    if num_objects == 0 {
-        return Ok(vec![]);
-    }
-    if data_ptrs.is_null() || data_lens.is_null() {
-        return Err((
-            TgmError::InvalidArg,
-            "null data_ptrs or data_lens".to_string(),
-        ));
-    }
-    let ptrs = unsafe { slice::from_raw_parts(data_ptrs, num_objects) };
-    let lens = unsafe { slice::from_raw_parts(data_lens, num_objects) };
-    for (i, (&p, &l)) in ptrs.iter().zip(lens.iter()).enumerate() {
-        if p.is_null() && l > 0 {
-            return Err((
-                TgmError::InvalidArg,
-                format!("null data pointer at index {i}"),
-            ));
-        }
-    }
-    Ok(ptrs
-        .iter()
-        .zip(lens.iter())
-        .map(|(&p, &l)| {
-            if l == 0 {
-                // Avoid calling slice::from_raw_parts with a potentially null
-                // pointer when length is zero — that is UB even for zero-length
-                // slices per the Rust reference.
-                &[] as &[u8]
-            } else {
-                unsafe { slice::from_raw_parts(p, l) }
-            }
-        })
-        .collect())
+    let invalid = |msg| (TgmError::InvalidArg, msg);
+    let ptrs = unsafe { c_slice(data_ptrs, num_objects, "data_ptrs") }.map_err(invalid)?;
+    let lens = unsafe { c_slice(data_lens, num_objects, "data_lens") }.map_err(invalid)?;
+    ptrs.iter()
+        .zip(lens)
+        .enumerate()
+        .map(|(i, (&p, &l))| unsafe { c_slice(p, l, &format!("data_ptrs[{i}]")) }.map_err(invalid))
+        .collect()
 }
 
 /// Parse and validate the common arguments for `tgm_encode` / `tgm_file_append`.
@@ -954,6 +1287,90 @@ pub extern "C" fn tgm_encode_with_options(
     }
 }
 
+/// Encode with the full [`TgmEncodeOptions`] set.
+///
+/// Like [`tgm_encode_with_options`], but the option struct also carries the
+/// hash algorithm, the aggregate-hash placement and the compression backend —
+/// so there is no separate `hash_algo` argument here; put the algorithm name
+/// in `options->hash`.  `NULL` options behave exactly like [`tgm_encode`] with
+/// a NULL `hash_algo`: no hashing, `AUTO` placement, `AUTO` backend,
+/// non-finite input rejected.
+///
+/// On success returns `TGM_ERROR_OK` and fills `out` with the encoded bytes,
+/// which the caller frees with [`tgm_bytes_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_encode_with_encode_options(
+    metadata_json: *const c_char,
+    data_ptrs: *const *const u8,
+    data_lens: *const usize,
+    num_objects: usize,
+    threads: u32,
+    options: *const TgmEncodeOptions,
+    out: *mut TgmBytes,
+) -> TgmError {
+    if metadata_json.is_null() || out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+
+    let json_str = match unsafe { CStr::from_ptr(metadata_json) }.to_str() {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(&format!("invalid UTF-8 in metadata_json: {e}"));
+            return TgmError::InvalidArg;
+        }
+    };
+
+    // The hash algorithm now travels inside `options`; pass NULL to the
+    // shared parser and let `apply_encode_options` set `hashing`.
+    let mut parsed = match unsafe {
+        parse_encode_args(
+            json_str,
+            data_ptrs,
+            data_lens,
+            num_objects,
+            ptr::null(),
+            threads,
+        )
+    } {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            set_last_error(&msg);
+            return code;
+        }
+    };
+    if let Err(msg) = unsafe { apply_encode_options(&mut parsed.options, options) } {
+        set_last_error(&msg);
+        return TgmError::InvalidArg;
+    }
+
+    let pairs: Vec<(&DataObjectDescriptor, &[u8])> = parsed
+        .descriptors
+        .iter()
+        .zip(parsed.data_slices.iter())
+        .map(|(d, s)| (d, *s))
+        .collect();
+
+    match encode(&parsed.global_metadata, &pairs, &parsed.options) {
+        Ok(bytes) => {
+            let mut bytes = bytes.into_boxed_slice().into_vec();
+            let result = TgmBytes {
+                data: bytes.as_mut_ptr(),
+                len: bytes.len(),
+            };
+            std::mem::forget(bytes);
+            unsafe {
+                *out = result;
+            }
+            TgmError::Ok
+        }
+        Err(e) => {
+            set_last_error(&e.to_string());
+            to_error_code(&e)
+        }
+    }
+}
+
 /// Decode with explicit NaN / Inf restoration options.
 ///
 /// Like [`tgm_decode`] but takes a [`TgmDecodeMaskOptions`] pointer
@@ -975,7 +1392,10 @@ pub extern "C" fn tgm_decode_with_options(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
@@ -999,6 +1419,7 @@ pub extern "C" fn tgm_decode_with_options(
                 encoding_strings: caches.encoding_strings,
                 hash_type_strings: caches.hash_type_strings,
                 hash_value_strings: caches.hash_value_strings,
+                object_masks: Vec::new(),
             });
             unsafe {
                 *out = Box::into_raw(msg);
@@ -1103,6 +1524,87 @@ pub extern "C" fn tgm_streaming_encoder_create_with_options(
     }
 }
 
+/// Streaming-encoder constructor taking the full [`TgmEncodeOptions`] set.
+///
+/// Like [`tgm_streaming_encoder_create_with_options`], but the option struct
+/// also carries the hash algorithm, the aggregate-hash placement and the
+/// compression backend, so there is no separate `hash_algo` argument.  `NULL`
+/// options behave like [`tgm_streaming_encoder_create`] with a NULL
+/// `hash_algo`.
+///
+/// `TGM_AGGREGATE_HASH_POLICY_HEADER` and `..._BOTH` are rejected here with
+/// `TGM_ERROR_ENCODING`: a streaming writer emits its header before any data
+/// object exists, so the per-object hashes are not yet known.  Use `AUTO`
+/// (which resolves to the footer when streaming) or `FOOTER`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_streaming_encoder_create_with_encode_options(
+    path: *const c_char,
+    metadata_json: *const c_char,
+    threads: u32,
+    options: *const TgmEncodeOptions,
+    out: *mut *mut TgmStreamingEncoder,
+) -> TgmError {
+    if path.is_null() || metadata_json.is_null() || out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+    let path_str = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(&format!("invalid UTF-8 in path: {e}"));
+            return TgmError::InvalidArg;
+        }
+    };
+    let json_str = match unsafe { CStr::from_ptr(metadata_json) }.to_str() {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(&format!("invalid UTF-8 in metadata_json: {e}"));
+            return TgmError::InvalidArg;
+        }
+    };
+    let global_metadata = match parse_streaming_metadata_json(json_str) {
+        Ok(m) => m,
+        Err(e) => {
+            set_last_error(&e);
+            return TgmError::Metadata;
+        }
+    };
+    // Parse the option *names* before creating the file, so a typo'd hash
+    // algorithm or mask method cannot truncate an existing one.  Whether the
+    // aggregate-hash placement is legal in streaming mode stays core's call
+    // (`StreamingEncoder::new`), so that rule has one home.
+    let mut encode_options = EncodeOptions {
+        threads,
+        hashing: false,
+        ..Default::default()
+    };
+    if let Err(msg) = unsafe { apply_encode_options(&mut encode_options, options) } {
+        set_last_error(&msg);
+        return TgmError::InvalidArg;
+    }
+    let file = match std::fs::File::create(path_str) {
+        Ok(f) => f,
+        Err(e) => {
+            set_last_error(&e.to_string());
+            return TgmError::Io;
+        }
+    };
+    let writer = std::io::BufWriter::new(file);
+    match StreamingEncoder::new(writer, &global_metadata, &encode_options) {
+        Ok(enc) => {
+            let handle = Box::new(TgmStreamingEncoder { inner: Some(enc) });
+            unsafe {
+                *out = Box::into_raw(handle);
+            }
+            TgmError::Ok
+        }
+        Err(e) => {
+            set_last_error(&e.to_string());
+            to_error_code(&e)
+        }
+    }
+}
+
 /// Append a message to a file with explicit NaN / Inf mask-companion options.
 ///
 /// Like [`tgm_file_append`] but takes a [`TgmEncodeMaskOptions`]
@@ -1147,6 +1649,72 @@ pub extern "C" fn tgm_file_append_with_options(
         }
     };
     if let Err(msg) = unsafe { apply_mask_options(&mut parsed.options, mask_options) } {
+        set_last_error(&msg);
+        return TgmError::InvalidArg;
+    }
+    let pairs: Vec<(&DataObjectDescriptor, &[u8])> = parsed
+        .descriptors
+        .iter()
+        .zip(parsed.data_slices.iter())
+        .map(|(d, s)| (d, *s))
+        .collect();
+    let f = unsafe { &mut (*file).file };
+    match f.append(&parsed.global_metadata, &pairs, &parsed.options) {
+        Ok(()) => TgmError::Ok,
+        Err(e) => {
+            set_last_error(&e.to_string());
+            to_error_code(&e)
+        }
+    }
+}
+
+/// Append a message to a file with the full [`TgmEncodeOptions`] set.
+///
+/// Like [`tgm_file_append_with_options`], but the option struct also carries
+/// the hash algorithm, the aggregate-hash placement and the compression
+/// backend, so there is no separate `hash_algo` argument.  `NULL` options
+/// behave like [`tgm_file_append`] with a NULL `hash_algo`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tgm_file_append_with_encode_options(
+    file: *mut TgmFile,
+    metadata_json: *const c_char,
+    data_ptrs: *const *const u8,
+    data_lens: *const usize,
+    num_objects: usize,
+    threads: u32,
+    options: *const TgmEncodeOptions,
+) -> TgmError {
+    if file.is_null() || metadata_json.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+    let json_str = match unsafe { CStr::from_ptr(metadata_json) }.to_str() {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(&format!("invalid UTF-8 in metadata_json: {e}"));
+            return TgmError::InvalidArg;
+        }
+    };
+    // The hash algorithm travels inside `options`; see
+    // [`tgm_encode_with_encode_options`].
+    let mut parsed = match unsafe {
+        parse_encode_args(
+            json_str,
+            data_ptrs,
+            data_lens,
+            num_objects,
+            ptr::null(),
+            threads,
+        )
+    } {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            set_last_error(&msg);
+            return code;
+        }
+    };
+    if let Err(msg) = unsafe { apply_encode_options(&mut parsed.options, options) } {
         set_last_error(&msg);
         return TgmError::InvalidArg;
     }
@@ -1288,7 +1856,10 @@ pub extern "C" fn tgm_decode(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
@@ -1311,6 +1882,91 @@ pub extern "C" fn tgm_decode(
                 encoding_strings: caches.encoding_strings,
                 hash_type_strings: caches.hash_type_strings,
                 hash_value_strings: caches.hash_value_strings,
+                object_masks: Vec::new(),
+            });
+            unsafe {
+                *out = Box::into_raw(msg);
+            }
+            TgmError::Ok
+        }
+        Err(e) => {
+            set_last_error(&e.to_string());
+            to_error_code(&e)
+        }
+    }
+}
+
+/// Decode a message AND retain the raw per-object NaN / ±Inf bitmasks.
+///
+/// Binds [`tensogram::decode_with_masks`].  Behaves like [`tgm_decode`]
+/// for every existing accessor (`tgm_object_data`, `tgm_object_shape`,
+/// metadata, …) with one deliberate difference: restoration is **not**
+/// applied, so each object's payload holds the canonical `0.0` at every
+/// position that was non-finite at encode time.  The original NaN /
+/// `+∞` / `−∞` positions are recoverable through the companion
+/// accessors:
+///
+/// - [`tgm_object_has_masks`] — `true` when the object carried at least
+///   one mask kind.
+/// - [`tgm_object_mask`] — fetch one kind's boolean mask as a
+///   `tgm_bytes_t` (see that function for the byte layout).
+///
+/// This is the advanced entry point for callers that want to map
+/// missing values to their own sentinel, aggregate missing-count
+/// statistics, or apply the masks lazily.  Callers that just want the
+/// canonical NaN / Inf bytes restored in place should use
+/// [`tgm_decode`] (or [`tgm_decode_with_options`]).
+///
+/// On success, fills `out` with a `TgmMessage` handle — free it with
+/// `tgm_message_free`.  See `docs/src/guide/nan-inf-handling.md` and
+/// `plans/WIRE_FORMAT.md` §6.5.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_decode_with_masks(
+    buf: *const u8,
+    buf_len: usize,
+    native_byte_order: i32,
+    threads: u32,
+    verify_hash: i32,
+    out: *mut *mut TgmMessage,
+) -> TgmError {
+    if buf.is_null() || out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let options = DecodeOptions {
+        native_byte_order: native_byte_order != 0,
+        threads,
+        verify_hash: verify_hash != 0,
+        ..Default::default()
+    };
+
+    match decode_with_masks(data, &options) {
+        Ok((global_metadata, decoded)) => {
+            let mut objects = Vec::with_capacity(decoded.len());
+            let mut object_masks = Vec::with_capacity(decoded.len());
+            for obj in decoded {
+                objects.push((obj.descriptor, obj.payload));
+                object_masks.push(obj.masks);
+            }
+            let inline_hashes = extract_inline_hashes(data);
+            let caches = build_message_caches(&objects, &inline_hashes);
+            let msg = Box::new(TgmMessage {
+                global_metadata,
+                objects,
+                dtype_strings: caches.dtype_strings,
+                type_strings: caches.type_strings,
+                byte_order_strings: caches.byte_order_strings,
+                filter_strings: caches.filter_strings,
+                compression_strings: caches.compression_strings,
+                encoding_strings: caches.encoding_strings,
+                hash_type_strings: caches.hash_type_strings,
+                hash_value_strings: caches.hash_value_strings,
+                object_masks,
             });
             unsafe {
                 *out = Box::into_raw(msg);
@@ -1336,7 +1992,10 @@ pub extern "C" fn tgm_decode_metadata(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
 
     match decode_metadata(data) {
         Ok(global_metadata) => {
@@ -1371,18 +2030,51 @@ pub extern "C" fn tgm_decode_object(
     verify_hash: i32,
     out: *mut *mut TgmMessage,
 ) -> TgmError {
+    tgm_decode_object_with_options(
+        buf,
+        buf_len,
+        index,
+        native_byte_order,
+        threads,
+        verify_hash,
+        ptr::null(),
+        out,
+    )
+}
+
+/// Decode a single object by index, with decode mask options.
+///
+/// Like [`tgm_decode_object`] but takes a [`TgmDecodeMaskOptions`]
+/// pointer, as [`tgm_decode_with_options`] does.  `NULL` restores NaN /
+/// Inf, the default.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tgm_decode_object_with_options(
+    buf: *const u8,
+    buf_len: usize,
+    index: usize,
+    native_byte_order: i32,
+    threads: u32,
+    verify_hash: i32,
+    mask_options: *const TgmDecodeMaskOptions,
+    out: *mut *mut TgmMessage,
+) -> TgmError {
     if buf.is_null() || out.is_null() {
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
-    let options = DecodeOptions {
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
         verify_hash: verify_hash != 0,
         ..Default::default()
     };
+    unsafe { apply_decode_mask_options(&mut options, mask_options) };
 
     match decode_object(data, index, &options) {
         Ok((global_metadata, descriptor, obj_bytes)) => {
@@ -1400,6 +2092,7 @@ pub extern "C" fn tgm_decode_object(
                 encoding_strings: caches.encoding_strings,
                 hash_type_strings: caches.hash_type_strings,
                 hash_value_strings: caches.hash_value_strings,
+                object_masks: Vec::new(),
             });
             unsafe {
                 *out = Box::into_raw(msg);
@@ -1440,6 +2133,46 @@ pub extern "C" fn tgm_decode_range(
     out: *mut TgmBytes,
     out_count: *mut usize,
 ) -> TgmError {
+    tgm_decode_range_with_options(
+        buf,
+        buf_len,
+        object_index,
+        ranges_offsets,
+        ranges_counts,
+        num_ranges,
+        native_byte_order,
+        threads,
+        0,
+        ptr::null(),
+        join,
+        out,
+        out_count,
+    )
+}
+
+/// Decode partial ranges, with hash verification and decode mask options.
+///
+/// Like [`tgm_decode_range`].  A non-zero `verify_hash` checks the hash of
+/// the whole frame of the object first, with the errors of
+/// [`tgm_decode_object`].  `mask_options` is as in
+/// [`tgm_decode_with_options`]; `NULL` restores NaN / Inf, the default.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tgm_decode_range_with_options(
+    buf: *const u8,
+    buf_len: usize,
+    object_index: usize,
+    ranges_offsets: *const u64,
+    ranges_counts: *const u64,
+    num_ranges: usize,
+    native_byte_order: i32,
+    threads: u32,
+    verify_hash: i32,
+    mask_options: *const TgmDecodeMaskOptions,
+    join: i32,
+    out: *mut TgmBytes,
+    out_count: *mut usize,
+) -> TgmError {
     if buf.is_null() || out.is_null() || out_count.is_null() {
         set_last_error("null argument");
         return TgmError::InvalidArg;
@@ -1449,26 +2182,31 @@ pub extern "C" fn tgm_decode_range(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
-    let options = DecodeOptions {
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
+        verify_hash: verify_hash != 0,
         ..Default::default()
     };
+    unsafe { apply_decode_mask_options(&mut options, mask_options) };
 
-    let ranges: Vec<(u64, u64)> = if num_ranges == 0 {
-        vec![]
-    } else {
-        unsafe {
-            let offsets = slice::from_raw_parts(ranges_offsets, num_ranges);
-            let counts = slice::from_raw_parts(ranges_counts, num_ranges);
-            offsets
-                .iter()
-                .zip(counts.iter())
-                .map(|(&o, &c)| (o, c))
-                .collect()
-        }
+    let offsets = match unsafe { c_arg_slice(ranges_offsets, num_ranges, "ranges_offsets") } {
+        Ok(s) => s,
+        Err(code) => return code,
     };
+    let counts = match unsafe { c_arg_slice(ranges_counts, num_ranges, "ranges_counts") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let ranges: Vec<(u64, u64)> = offsets
+        .iter()
+        .copied()
+        .zip(counts.iter().copied())
+        .collect();
 
     match decode_range(data, object_index, &ranges, &options) {
         Ok((_, parts)) => {
@@ -1531,7 +2269,10 @@ pub extern "C" fn tgm_scan(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let offsets = scan(data);
     let entries: Vec<TgmScanEntry> = offsets
         .into_iter()
@@ -1599,6 +2340,220 @@ pub extern "C" fn tgm_scan_free(result: *mut TgmScanResult) {
     if !result.is_null() {
         unsafe {
             drop(Box::from_raw(result));
+        }
+    }
+}
+
+/// Box a `TgmScanResult` from raw `(offset, length)` pairs and hand
+/// ownership to `out`.  Shared by every buffer / file scanner.
+///
+/// # Safety
+///
+/// `out` must be a valid, non-null `*mut *mut TgmScanResult`.
+unsafe fn emit_scan_result(offsets: Vec<(usize, usize)>, out: *mut *mut TgmScanResult) {
+    let entries: Vec<TgmScanEntry> = offsets
+        .into_iter()
+        .map(|(offset, length)| TgmScanEntry { offset, length })
+        .collect();
+    let result = Box::new(TgmScanResult { entries });
+    unsafe {
+        *out = Box::into_raw(result);
+    }
+}
+
+/// Resolve a nullable [`TgmScanOptions`] pointer into a core
+/// [`ScanOptions`].  NULL selects the library defaults; a
+/// `max_message_size` of 0 also falls back to the default cap (4 GiB).
+///
+/// # Safety
+///
+/// `opts` must be NULL or point to a valid `TgmScanOptions`.
+unsafe fn scan_options_from_ptr(opts: *const TgmScanOptions) -> ScanOptions {
+    let default = ScanOptions::default();
+    if opts.is_null() {
+        return default;
+    }
+    let opts = unsafe { &*opts };
+    ScanOptions {
+        bidirectional: opts.bidirectional,
+        max_message_size: if opts.max_message_size == 0 {
+            default.max_message_size
+        } else {
+            opts.max_message_size
+        },
+    }
+}
+
+/// Open a file path for the scanners, checking for null / non-UTF-8
+/// and mapping I/O failure to the right FFI error + last-error string.
+fn open_scan_file(path: *const c_char) -> Result<std::fs::File, TgmError> {
+    if path.is_null() {
+        set_last_error("null argument");
+        return Err(TgmError::InvalidArg);
+    }
+    let path_str = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(&format!("invalid UTF-8 in path: {e}"));
+            return Err(TgmError::InvalidArg);
+        }
+    };
+    std::fs::File::open(path_str).map_err(|e| {
+        set_last_error(&format!("failed to open {path_str}: {e}"));
+        TgmError::Io
+    })
+}
+
+/// Scan a buffer for message boundaries with explicit options.
+///
+/// Like [`tgm_scan`] but takes a nullable [`TgmScanOptions`] pointer
+/// (`NULL` = library defaults: bidirectional walk, 4 GiB cap).
+/// Returns a `TgmScanResult` handle — free it with `tgm_scan_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_scan_with_options(
+    buf: *const u8,
+    buf_len: usize,
+    opts: *const TgmScanOptions,
+    out: *mut *mut TgmScanResult,
+) -> TgmError {
+    if buf.is_null() || out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let options = unsafe { scan_options_from_ptr(opts) };
+    unsafe { emit_scan_result(scan_with_options(data, &options), out) };
+    TgmError::Ok
+}
+
+/// Scan a `.tgm` file for message boundaries using streaming
+/// seek-and-read I/O — the whole file is never loaded into memory.
+///
+/// `path`: null-terminated UTF-8 path to the file.
+/// `out`: receives a `TgmScanResult` handle; free with `tgm_scan_free`.
+///
+/// Returns `TGM_ERROR_IO` if the file cannot be opened, seeked, or
+/// read; `TGM_ERROR_INVALID_ARG` for null pointers or a non-UTF-8 path;
+/// or the mapped framing error on a structurally impossible file size.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_scan_file(path: *const c_char, out: *mut *mut TgmScanResult) -> TgmError {
+    if out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+    let mut file = match open_scan_file(path) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    match scan_file(&mut file) {
+        Ok(offsets) => {
+            unsafe { emit_scan_result(offsets, out) };
+            TgmError::Ok
+        }
+        Err(e) => {
+            set_last_error(&e.to_string());
+            to_error_code(&e)
+        }
+    }
+}
+
+/// Scan a `.tgm` file for message boundaries with explicit options.
+///
+/// Like [`tgm_scan_file`] but takes a nullable [`TgmScanOptions`]
+/// pointer (`NULL` = library defaults).
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_scan_file_with_options(
+    path: *const c_char,
+    opts: *const TgmScanOptions,
+    out: *mut *mut TgmScanResult,
+) -> TgmError {
+    if out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+    let mut file = match open_scan_file(path) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    let options = unsafe { scan_options_from_ptr(opts) };
+    match scan_file_with_options(&mut file, &options) {
+        Ok(offsets) => {
+            unsafe { emit_scan_result(offsets, out) };
+            TgmError::Ok
+        }
+        Err(e) => {
+            set_last_error(&e.to_string());
+            to_error_code(&e)
+        }
+    }
+}
+
+/// Extract every data-object frame's inline hash slot from a single
+/// wire message, without a full CBOR decode.
+///
+/// Binds [`tensogram::data_object_inline_hashes`].  `buf` must hold a
+/// **single** message; for a multi-message buffer, locate boundaries
+/// with [`tgm_scan`] first and pass each message slice.
+///
+/// `out` receives UTF-8 **JSON array** bytes, one element per data
+/// object in frame-emission order: a 16-char lowercase-hex string for
+/// a populated slot (the xxh3-64 digest, big-endian), or JSON `null`
+/// when the slot is zero (message-wide `HASHES_PRESENT = 0`, or the
+/// frame was not hashed).  Example: `["1122334455667788",null]`.
+/// Not NUL-terminated — use `out->len` for the byte count.  Free with
+/// `tgm_bytes_free`.
+///
+/// Returns `TGM_ERROR_INVALID_ARG` for null pointers, the mapped
+/// framing error if `buf` is not a parseable message, or
+/// `TGM_ERROR_ENCODING` if JSON serialization fails.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_data_object_inline_hashes(
+    buf: *const u8,
+    buf_len: usize,
+    out: *mut TgmBytes,
+) -> TgmError {
+    if buf.is_null() || out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let hashes = match tensogram::framing::data_object_inline_hashes(data) {
+        Ok(h) => h,
+        Err(e) => {
+            set_last_error(&e.to_string());
+            return to_error_code(&e);
+        }
+    };
+    let json: Vec<serde_json::Value> = hashes
+        .iter()
+        .map(|slot| match slot {
+            Some(digest) => serde_json::Value::String(format!("{digest:016x}")),
+            None => serde_json::Value::Null,
+        })
+        .collect();
+
+    match serde_json::to_vec(&json) {
+        Ok(json_bytes) => {
+            let mut json_bytes = json_bytes.into_boxed_slice().into_vec();
+            let result = TgmBytes {
+                data: json_bytes.as_mut_ptr(),
+                len: json_bytes.len(),
+            };
+            std::mem::forget(json_bytes);
+            unsafe {
+                *out = result;
+            }
+            TgmError::Ok
+        }
+        Err(e) => {
+            set_last_error(&format!("JSON serialization failed: {e}"));
+            TgmError::Encoding
         }
     }
 }
@@ -1672,6 +2627,84 @@ pub extern "C" fn tgm_object_strides(msg: *const TgmMessage, index: usize) -> *c
     }
 }
 
+/// An element type (cbindgen: `tgm_dtype`, variants `TGM_DTYPE_*`).
+///
+/// Mirrors [`tensogram::Dtype`] one-for-one, numbered densely from `0` in core
+/// declaration order.  The wire format stores the dtype as a **string** (see
+/// `plans/WIRE_FORMAT.md` §6.1), so these codes are an FFI convenience, not a
+/// wire value — but they are part of the C ABI and therefore frozen.
+/// [`tgm_object_dtype`] returns the same information as a string; this enum is
+/// what you want in a `switch`.
+///
+/// The `impl From<Dtype>` below is an exhaustive match, so a new core variant
+/// fails the build here rather than silently mapping to something wrong.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TgmDtype {
+    Float16 = 0,
+    Bfloat16 = 1,
+    Float32 = 2,
+    Float64 = 3,
+    Complex64 = 4,
+    Complex128 = 5,
+    Int8 = 6,
+    Int16 = 7,
+    Int32 = 8,
+    Int64 = 9,
+    Uint8 = 10,
+    Uint16 = 11,
+    Uint32 = 12,
+    Uint64 = 13,
+    /// Sub-byte packed bitmask; element width is 1 bit, so the byte width of
+    /// [`tensogram::Dtype::Bitmask`] is reported as 0.
+    Bitmask = 14,
+}
+
+impl From<tensogram::Dtype> for TgmDtype {
+    fn from(d: tensogram::Dtype) -> Self {
+        match d {
+            tensogram::Dtype::Float16 => TgmDtype::Float16,
+            tensogram::Dtype::Bfloat16 => TgmDtype::Bfloat16,
+            tensogram::Dtype::Float32 => TgmDtype::Float32,
+            tensogram::Dtype::Float64 => TgmDtype::Float64,
+            tensogram::Dtype::Complex64 => TgmDtype::Complex64,
+            tensogram::Dtype::Complex128 => TgmDtype::Complex128,
+            tensogram::Dtype::Int8 => TgmDtype::Int8,
+            tensogram::Dtype::Int16 => TgmDtype::Int16,
+            tensogram::Dtype::Int32 => TgmDtype::Int32,
+            tensogram::Dtype::Int64 => TgmDtype::Int64,
+            tensogram::Dtype::Uint8 => TgmDtype::Uint8,
+            tensogram::Dtype::Uint16 => TgmDtype::Uint16,
+            tensogram::Dtype::Uint32 => TgmDtype::Uint32,
+            tensogram::Dtype::Uint64 => TgmDtype::Uint64,
+            tensogram::Dtype::Bitmask => TgmDtype::Bitmask,
+        }
+    }
+}
+
+/// A payload's byte order (cbindgen: `tgm_byte_order`, variants
+/// `TGM_BYTE_ORDER_*`).
+///
+/// Mirrors [`tensogram::ByteOrder`].  Like [`TgmDtype`] these codes are an FFI
+/// convenience — the wire stores `"little"` / `"big"` as text — and are frozen
+/// as part of the C ABI.  [`tgm_object_byte_order`] returns the same
+/// information as a string.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TgmByteOrder {
+    Little = 0,
+    Big = 1,
+}
+
+impl From<tensogram::ByteOrder> for TgmByteOrder {
+    fn from(b: tensogram::ByteOrder) -> Self {
+        match b {
+            tensogram::ByteOrder::Little => TgmByteOrder::Little,
+            tensogram::ByteOrder::Big => TgmByteOrder::Big,
+        }
+    }
+}
+
 /// Returns the dtype as a null-terminated string (e.g. "float32").
 /// The pointer is valid until the message is freed.
 #[unsafe(no_mangle)]
@@ -1681,6 +2714,27 @@ pub extern "C" fn tgm_object_dtype(msg: *const TgmMessage, index: usize) -> *con
             .and_then(|m| m.dtype_strings.get(index))
             .map(|s| s.as_ptr())
             .unwrap_or(ptr::null())
+    }
+}
+
+/// Returns the object's dtype as a [`tgm_dtype`](TgmDtype) code — the typed
+/// companion to [`tgm_object_dtype`], for callers that want to `switch`
+/// instead of `strcmp`.
+///
+/// A NULL `msg` or an out-of-range `index` records the reason in
+/// [`tgm_last_error`] and returns the zero-valued variant
+/// (`TGM_DTYPE_FLOAT16`); an enum return has no spare code to signal
+/// failure.  To bounds-check unambiguously, compare `index` against
+/// [`tgm_message_num_objects`], or call [`tgm_object_dtype`], which returns
+/// NULL for exactly the same inputs.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_object_dtype_enum(msg: *const TgmMessage, index: usize) -> TgmDtype {
+    match unsafe { as_msg(msg) }.and_then(|m| m.objects.get(index)) {
+        Some((desc, _)) => desc.dtype.into(),
+        None => {
+            set_last_error("null message handle or object index out of range");
+            TgmDtype::Float16
+        }
     }
 }
 
@@ -1799,6 +2853,24 @@ pub extern "C" fn tgm_object_byte_order(msg: *const TgmMessage, index: usize) ->
     }
 }
 
+/// Returns the object's byte order as a [`tgm_byte_order`](TgmByteOrder) code
+/// — the typed companion to [`tgm_object_byte_order`].
+///
+/// A NULL `msg` or an out-of-range `index` records the reason in
+/// [`tgm_last_error`] and returns the zero-valued variant
+/// (`TGM_BYTE_ORDER_LITTLE`); see [`tgm_object_dtype_enum`] for how to
+/// bounds-check unambiguously.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_object_byte_order_enum(msg: *const TgmMessage, index: usize) -> TgmByteOrder {
+    match unsafe { as_msg(msg) }.and_then(|m| m.objects.get(index)) {
+        Some((desc, _)) => desc.byte_order.into(),
+        None => {
+            set_last_error("null message handle or object index out of range");
+            TgmByteOrder::Little
+        }
+    }
+}
+
 /// Returns the filter string (e.g. "none", "shuffle"). Valid until message freed.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_object_filter(msg: *const TgmMessage, index: usize) -> *const c_char {
@@ -1843,6 +2915,99 @@ pub extern "C" fn tgm_object_hash_value(msg: *const TgmMessage, index: usize) ->
             .map(|s| s.as_ptr())
             .unwrap_or(ptr::null())
     }
+}
+
+/// Returns `true` when the object at `obj_index` carries at least one
+/// non-finite bitmask (NaN, `+∞`, or `−∞`).
+///
+/// Only ever `true` for a handle produced by [`tgm_decode_with_masks`];
+/// every other decode path applies restoration in place and retains no
+/// masks, so this returns `false` for their handles.  Returns `false`
+/// for a null handle or an out-of-range `obj_index`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_object_has_masks(msg: *const TgmMessage, obj_index: usize) -> bool {
+    unsafe {
+        as_msg(msg)
+            .and_then(|m| m.object_masks.get(obj_index))
+            .is_some_and(|set| !set.is_empty())
+    }
+}
+
+/// Fetch one non-finite bitmask kind for a mask-aware decoded object.
+///
+/// Returns the mask as an owned `tgm_bytes_t` with **one byte per
+/// tensor element** in row-major (descriptor-shape) order: `0x01` where
+/// the element held the requested non-finite kind at encode time,
+/// `0x00` otherwise.  `out->len` equals the element count (the shape
+/// product).  For complex dtypes a single byte covers BOTH the real and
+/// imaginary components (see `plans/WIRE_FORMAT.md` §6.5.2).  Free the
+/// returned buffer with `tgm_bytes_free`.
+///
+/// Returns an **empty** buffer (`{ data = NULL, len = 0 }`) — which
+/// `tgm_bytes_free` accepts as a no-op — in two non-error situations:
+/// the object carried no mask of that `kind`, or the handle was not
+/// produced by [`tgm_decode_with_masks`].  Distinguish "absent" from an
+/// argument error via [`tgm_last_error`]: a null handle, out-of-range
+/// `obj_index`, or an unknown `kind` set the last error and also return
+/// an empty buffer; a genuinely absent mask does not touch it.
+///
+/// `kind` is one of the `TGM_MASK_KIND_NAN` / `_POS_INF` / `_NEG_INF`
+/// constants ([`TgmMaskKind`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_object_mask(msg: *const TgmMessage, obj_index: usize, kind: i32) -> TgmBytes {
+    let empty = TgmBytes {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+
+    let Some(m) = (unsafe { as_msg(msg) }) else {
+        set_last_error("null message handle");
+        return empty;
+    };
+    if obj_index >= m.objects.len() {
+        set_last_error(&format!(
+            "object index {} out of range (num_objects={})",
+            obj_index,
+            m.objects.len()
+        ));
+        return empty;
+    }
+    let Some(kind) = TgmMaskKind::from_c(kind) else {
+        set_last_error(&unknown_constant("kind", kind, "TGM_MASK_KIND_"));
+        return empty;
+    };
+    // Only `tgm_decode_with_masks` keeps mask sets.
+    let Some(set) = m.object_masks.get(obj_index) else {
+        return empty;
+    };
+
+    let slot = match kind {
+        TgmMaskKind::Nan => &set.nan,
+        TgmMaskKind::PosInf => &set.pos_inf,
+        TgmMaskKind::NegInf => &set.neg_inf,
+    };
+
+    // Absent kind → clean empty buffer (not an error; do not touch the
+    // last-error slot so callers can tell it apart from a bad argument).
+    let Some(bits) = slot else {
+        return empty;
+    };
+
+    // `into_boxed_slice().into_vec()` guarantees capacity == len so the
+    // matching `tgm_bytes_free` (`Vec::from_raw_parts(_, len, len)`) is
+    // sound even if `collect` over-allocated.
+    let mut bytes: Vec<u8> = bits
+        .iter()
+        .map(|&b| u8::from(b))
+        .collect::<Vec<u8>>()
+        .into_boxed_slice()
+        .into_vec();
+    let result = TgmBytes {
+        data: bytes.as_mut_ptr(),
+        len: bytes.len(),
+    };
+    std::mem::forget(bytes);
+    result
 }
 
 /// Free a decoded message handle.
@@ -2748,18 +3913,45 @@ pub extern "C" fn tgm_file_decode_message(
     verify_hash: i32,
     out: *mut *mut TgmMessage,
 ) -> TgmError {
+    tgm_file_decode_message_with_options(
+        file,
+        index,
+        native_byte_order,
+        threads,
+        verify_hash,
+        ptr::null(),
+        out,
+    )
+}
+
+/// Decode message at `index` from the file, with decode mask options.
+///
+/// Like [`tgm_file_decode_message`] but takes a [`TgmDecodeMaskOptions`]
+/// pointer, as [`tgm_decode_with_options`] does.  `NULL` restores NaN /
+/// Inf, the default.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_file_decode_message_with_options(
+    file: *mut TgmFile,
+    index: usize,
+    native_byte_order: i32,
+    threads: u32,
+    verify_hash: i32,
+    mask_options: *const TgmDecodeMaskOptions,
+    out: *mut *mut TgmMessage,
+) -> TgmError {
     if file.is_null() || out.is_null() {
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
 
     let f = unsafe { &(*file).file };
-    let options = DecodeOptions {
+    let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
         verify_hash: verify_hash != 0,
         ..Default::default()
     };
+    unsafe { apply_decode_mask_options(&mut options, mask_options) };
 
     match f.decode_message(index, &options) {
         Ok((global_metadata, objects)) => {
@@ -2787,6 +3979,7 @@ pub extern "C" fn tgm_file_decode_message(
                 encoding_strings: caches.encoding_strings,
                 hash_type_strings: caches.hash_type_strings,
                 hash_value_strings: caches.hash_value_strings,
+                object_masks: Vec::new(),
             });
             unsafe {
                 *out = Box::into_raw(msg);
@@ -2848,7 +4041,10 @@ pub extern "C" fn tgm_file_append_raw(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let f = unsafe { &mut (*file).file };
 
     // Write raw bytes using std::fs
@@ -2955,6 +4151,205 @@ pub extern "C" fn tgm_file_close(file: *mut TgmFile) {
     if !file.is_null() {
         unsafe {
             drop(Box::from_raw(file));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synchronous remote access (Cargo feature `remote`)
+// ---------------------------------------------------------------------------
+//
+// A remote `.tgm` is opened into an ordinary `tgm_file_t`, so every existing
+// reader entry point (`tgm_file_message_count`, `tgm_file_read_message`,
+// `tgm_file_decode_message`, `tgm_file_iter_*`, …) works unchanged on an S3 /
+// GCS / Azure / HTTP source.  This is the blocking counterpart to
+// `tgm_async_file_open_remote`; a C caller no longer has to adopt the whole
+// async ABI just to read a remote file.
+//
+// Both entry points are exported unconditionally so consumers linking the
+// cdylib never see an undefined symbol.  Without the `remote` feature they
+// report — through `tgm_last_error()` — that the build lacks the feature,
+// exactly like the async surface does.
+
+/// `true` when `source` is a URL this build can open remotely.
+///
+/// Mirrors [`tensogram::is_remote_url`]: the recognised schemes are `s3`,
+/// `s3a`, `gs`, `az`, `azure`, `http` and `https`, compared
+/// case-insensitively.  Plain paths and `file://` URLs are **not** remote —
+/// they belong to the local backend ([`tgm_file_open`]).
+///
+/// Returns `false` — with the reason in [`tgm_last_error`] — for a NULL or
+/// non-UTF-8 `source`, and for **every** input when this build was compiled
+/// without the `remote` Cargo feature (such a build genuinely cannot open any
+/// remote URL, so "not remote for me" is the honest answer; the error message
+/// says how to fix it).
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_is_remote_url(source: *const c_char) -> bool {
+    if source.is_null() {
+        set_last_error("null argument");
+        return false;
+    }
+    let source_str = match unsafe { CStr::from_ptr(source) }.to_str() {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(&format!("invalid UTF-8 in source: {e}"));
+            return false;
+        }
+    };
+
+    #[cfg(not(feature = "remote"))]
+    {
+        let _ = source_str;
+        set_last_error(
+            "tgm_is_remote_url: this build of tensogram-ffi was compiled without \
+             the `remote` Cargo feature, so no URL can be opened remotely; \
+             rebuild with --features=remote to enable S3/GCS/Azure/HTTP support",
+        );
+        false
+    }
+
+    #[cfg(feature = "remote")]
+    {
+        tensogram::is_remote_url(source_str)
+    }
+}
+
+/// Reader-side scan-walker options for [`tgm_file_open_remote`].  Mirrors
+/// [`tensogram::RemoteScanOptions`] as a flat, C-visible POD so callers can
+/// build it on the stack.
+///
+/// Pass a `NULL` `TgmRemoteScanOptions*` to use the library defaults
+/// (`bidirectional = true`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TgmRemoteScanOptions {
+    /// Enable the meet-in-the-middle (bidirectional) remote walk, which
+    /// pairs forward preamble fetches with backward postamble fetches and
+    /// roughly halves wall-clock layout discovery on real networks.  `false`
+    /// forces a forward-only walk.
+    pub bidirectional: bool,
+}
+
+/// Marshal the parallel `keys` / `values` C arrays into the `BTreeMap` the
+/// core remote backend takes.  `n_options == 0` ignores both pointers (they
+/// may be NULL); otherwise both arrays — and every entry in them — must be
+/// non-NULL, valid UTF-8 strings.
+///
+/// # Safety
+///
+/// When `n_options > 0`, `keys` and `values` must each point to at least
+/// `n_options` readable `*const c_char`, each of which is NULL or a
+/// NUL-terminated string.
+unsafe fn collect_storage_options(
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    n_options: usize,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut storage = BTreeMap::new();
+    if n_options == 0 {
+        return Ok(storage);
+    }
+    if keys.is_null() || values.is_null() {
+        return Err(format!(
+            "storage option arrays must both be non-NULL when n_options ({n_options}) > 0"
+        ));
+    }
+    let keys = unsafe { c_slice(keys, n_options, "keys") }?;
+    let values = unsafe { c_slice(values, n_options, "values") }?;
+    for (i, (&kp, &vp)) in keys.iter().zip(values).enumerate() {
+        if kp.is_null() || vp.is_null() {
+            return Err(format!("storage option {i} has a NULL key or value"));
+        }
+        let k = unsafe { CStr::from_ptr(kp) }
+            .to_str()
+            .map_err(|e| format!("invalid UTF-8 in storage key {i}: {e}"))?;
+        let v = unsafe { CStr::from_ptr(vp) }
+            .to_str()
+            .map_err(|e| format!("invalid UTF-8 in storage value {i}: {e}"))?;
+        storage.insert(k.to_string(), v.to_string());
+    }
+    Ok(storage)
+}
+
+/// Open a remote `.tgm` (S3 / GCS / Azure / HTTP) for **synchronous** reading.
+///
+/// The blocking counterpart to `tgm_async_file_open_remote`: on success `*out`
+/// receives an ordinary [`tgm_file_t`](TgmFile), so the whole existing file
+/// API — [`tgm_file_message_count`], [`tgm_file_read_message`],
+/// [`tgm_file_decode_message`], [`tgm_file_iter_create`], … — works unchanged
+/// against the remote source.  Close it with [`tgm_file_close`] as usual.
+///
+/// `keys` / `values` are parallel arrays of `n_options` backend storage
+/// options (credentials, region, endpoint, …) forwarded verbatim to the
+/// object-store backend; pass `0` / NULL for none.  `opts` configures the scan
+/// walker; NULL selects the library defaults (`bidirectional = true`).
+///
+/// Argument validation (NULL `source` / `out`, malformed option arrays) runs
+/// **before** the feature check, so every build answers
+/// `TGM_ERROR_INVALID_ARG` to the same mistakes.  Remote failures — an
+/// unparseable URL, a missing object, a rejected storage option, transport
+/// errors — map to `TGM_ERROR_REMOTE` with the detail in [`tgm_last_error`].
+///
+/// Always exported so consumers linking the cdylib never see an undefined
+/// symbol; a build without the `remote` Cargo feature returns
+/// `TGM_ERROR_REMOTE` and explains how to enable it.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_file_open_remote(
+    source: *const c_char,
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    n_options: usize,
+    opts: *const TgmRemoteScanOptions,
+    out: *mut *mut TgmFile,
+) -> TgmError {
+    if source.is_null() || out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+    let source_str = match unsafe { CStr::from_ptr(source) }.to_str() {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(&format!("invalid UTF-8 in source: {e}"));
+            return TgmError::InvalidArg;
+        }
+    };
+    let storage = match unsafe { collect_storage_options(keys, values, n_options) } {
+        Ok(m) => m,
+        Err(msg) => {
+            set_last_error(&msg);
+            return TgmError::InvalidArg;
+        }
+    };
+
+    #[cfg(not(feature = "remote"))]
+    {
+        let _ = (source_str, storage, opts);
+        set_last_error(
+            "tgm_file_open_remote: this build of tensogram-ffi was compiled without \
+             the `remote` Cargo feature; rebuild with --features=remote to enable \
+             S3/GCS/Azure/HTTP support",
+        );
+        TgmError::Remote
+    }
+
+    #[cfg(feature = "remote")]
+    {
+        let scan_opts = unsafe { opts.as_ref() }.map(|o| tensogram::RemoteScanOptions {
+            bidirectional: o.bidirectional,
+        });
+        match TensogramFile::open_remote(source_str, &storage, scan_opts) {
+            Ok(file) => {
+                let path_string = CString::new(source_str).unwrap_or_default();
+                let handle = Box::new(TgmFile { file, path_string });
+                unsafe {
+                    *out = Box::into_raw(handle);
+                }
+                TgmError::Ok
+            }
+            Err(e) => {
+                set_last_error(&e.to_string());
+                to_error_code(&e)
+            }
         }
     }
 }
@@ -3151,7 +4546,10 @@ pub extern "C" fn tgm_simple_packing_compute_params(
         return TgmError::InvalidArg;
     }
 
-    let vals = unsafe { slice::from_raw_parts(values, num_values) };
+    let vals = match unsafe { c_arg_slice(values, num_values, "values") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
 
     match tensogram_encodings::simple_packing::compute_params(
         vals,
@@ -3168,6 +4566,100 @@ pub extern "C" fn tgm_simple_packing_compute_params(
         Err(e) => {
             set_last_error(&e.to_string());
             TgmError::Encoding
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata utilities: common-key extraction + canonical CBOR check
+// ---------------------------------------------------------------------------
+
+/// Extract the metadata keys common to every object of a message.
+///
+/// Binds [`tensogram::compute_common`].  The input is a **metadata
+/// handle** (`tgm_metadata_t*`, as returned by [`tgm_decode_metadata`]
+/// or [`tgm_message_metadata`]) — chosen over a raw wire buffer because
+/// `compute_common` operates purely on the already-parsed per-object
+/// `base` metadata array, so a handle avoids a redundant re-decode and
+/// lets callers reuse a metadata handle they already hold.
+///
+/// `out` receives UTF-8 **JSON object** bytes of the form:
+///
+/// ```json
+/// { "common": { …keys identical across ALL objects… },
+///   "remaining": [ { …object 0's varying keys… }, … ] }
+/// ```
+///
+/// `common` holds every key present with an identical value in all
+/// objects; `remaining[i]` holds object `i`'s keys that are not common.
+/// The library-managed `_reserved_` key is excluded from both (it
+/// varies per object).  With zero objects both are empty.  Not
+/// NUL-terminated — use `out->len`.  Free with `tgm_bytes_free`.
+///
+/// Returns `TGM_ERROR_INVALID_ARG` for null pointers, or
+/// `TGM_ERROR_ENCODING` if JSON serialization fails.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_compute_common(meta: *const TgmMetadata, out: *mut TgmBytes) -> TgmError {
+    if meta.is_null() || out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+
+    let m = unsafe { &*meta };
+    let (common, remaining) = compute_common(&m.global_metadata.base);
+
+    let report = serde_json::json!({
+        "common": cbor_map_to_json(&common),
+        "remaining": remaining
+            .iter()
+            .map(cbor_map_to_json)
+            .collect::<Vec<serde_json::Value>>(),
+    });
+
+    match serde_json::to_vec(&report) {
+        Ok(json_bytes) => {
+            let mut json_bytes = json_bytes.into_boxed_slice().into_vec();
+            let result = TgmBytes {
+                data: json_bytes.as_mut_ptr(),
+                len: json_bytes.len(),
+            };
+            std::mem::forget(json_bytes);
+            unsafe {
+                *out = result;
+            }
+            TgmError::Ok
+        }
+        Err(e) => {
+            set_last_error(&format!("JSON serialization failed: {e}"));
+            TgmError::Encoding
+        }
+    }
+}
+
+/// Verify that a CBOR byte string is in RFC 8949 §4.2.1 canonical form
+/// (all map keys sorted length-first, then lexicographically by their
+/// encoded bytes).
+///
+/// Binds [`tensogram::verify_canonical_cbor`].  Returns `true` when the
+/// bytes parse AND are canonical.  Returns `false` — and records the
+/// reason in [`tgm_last_error`] — when the bytes are non-canonical,
+/// fail to parse as CBOR, or when `cbor` is NULL with a non-zero
+/// `cbor_len`.  An empty input (`cbor_len == 0`) is not valid CBOR and
+/// therefore returns `false`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_verify_canonical_cbor(cbor: *const u8, cbor_len: usize) -> bool {
+    if cbor.is_null() && cbor_len > 0 {
+        set_last_error("null cbor with non-zero cbor_len");
+        return false;
+    }
+    let Ok(data) = (unsafe { c_arg_slice(cbor, cbor_len, "cbor") }) else {
+        return false;
+    };
+    match verify_canonical_cbor(data) {
+        Ok(()) => true,
+        Err(e) => {
+            set_last_error(&e.to_string());
+            false
         }
     }
 }
@@ -3199,7 +4691,10 @@ pub extern "C" fn tgm_buffer_iter_create(
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let offsets = scan(data);
     let iter = Box::new(TgmBufferIter {
         offsets,
@@ -3356,16 +4851,47 @@ pub extern "C" fn tgm_object_iter_create(
     verify_hash: i32,
     out: *mut *mut TgmObjectIter,
 ) -> TgmError {
+    tgm_object_iter_create_with_options(
+        buf,
+        buf_len,
+        native_byte_order,
+        0,
+        verify_hash,
+        ptr::null(),
+        out,
+    )
+}
+
+/// Create an object iterator with a thread budget and decode mask options.
+///
+/// Like [`tgm_object_iter_create`].  `threads` is the budget for decoding
+/// each object, as in [`tgm_decode_object`].  `mask_options` is as in
+/// [`tgm_decode_with_options`]; `NULL` restores NaN / Inf, the default.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_object_iter_create_with_options(
+    buf: *const u8,
+    buf_len: usize,
+    native_byte_order: i32,
+    threads: u32,
+    verify_hash: i32,
+    mask_options: *const TgmDecodeMaskOptions,
+    out: *mut *mut TgmObjectIter,
+) -> TgmError {
     if buf.is_null() || out.is_null() {
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
-    let options = DecodeOptions {
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
+        threads,
         verify_hash: verify_hash != 0,
         ..Default::default()
     };
+    unsafe { apply_decode_mask_options(&mut options, mask_options) };
 
     // Parse global metadata from the message header so we can attach it to
     // each yielded TgmMessage instead of fabricating a default.
@@ -3434,6 +4960,7 @@ pub extern "C" fn tgm_object_iter_next(
                 encoding_strings: caches.encoding_strings,
                 hash_type_strings: caches.hash_type_strings,
                 hash_value_strings: caches.hash_value_strings,
+                object_masks: Vec::new(),
             });
             unsafe {
                 *out = Box::into_raw(msg);
@@ -3454,19 +4981,338 @@ pub extern "C" fn tgm_object_iter_free(iter: *mut TgmObjectIter) {
 }
 
 // ---------------------------------------------------------------------------
+// Frame walker + message header
+// ---------------------------------------------------------------------------
+
+/// A frame's type identifier (cbindgen: `tgm_frame_type`, variants
+/// `TGM_FRAME_TYPE_*`).
+///
+/// Mirrors [`tensogram::FrameType`] value-for-value — these numbers are the
+/// wire's frame-type field (see `plans/WIRE_FORMAT.md` §2.2), not an FFI
+/// invention. **Type 4 is reserved** (it held the obsolete v2 data-object
+/// layout) and therefore has no variant, which is why the sequence skips from
+/// 3 to 5. `fortran/test/check_frame_type_enum.sh` guards the generated header
+/// against the core enum so the two can never drift.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TgmFrameType {
+    /// CBOR global metadata, written in the header (random-access mode).
+    HeaderMetadata = 1,
+    /// Object index, written in the header (random-access mode).
+    HeaderIndex = 2,
+    /// Aggregate hash frame, written in the header.
+    HeaderHash = 3,
+    /// Aggregate hash frame, written in the footer.
+    FooterHash = 5,
+    /// Object index, written in the footer (streaming mode).
+    FooterIndex = 6,
+    /// CBOR global metadata, written in the footer (streaming mode).
+    FooterMetadata = 7,
+    /// Per-object metadata frame immediately preceding a data-object frame.
+    PrecederMetadata = 8,
+    /// N-dimensional tensor data-object frame — the only data-object type in
+    /// v3, and the only frame type with a 20-byte footer.
+    Ntensor = 9,
+}
+
+impl From<tensogram::FrameType> for TgmFrameType {
+    fn from(t: tensogram::FrameType) -> Self {
+        match t {
+            tensogram::FrameType::HeaderMetadata => TgmFrameType::HeaderMetadata,
+            tensogram::FrameType::HeaderIndex => TgmFrameType::HeaderIndex,
+            tensogram::FrameType::HeaderHash => TgmFrameType::HeaderHash,
+            tensogram::FrameType::FooterHash => TgmFrameType::FooterHash,
+            tensogram::FrameType::FooterIndex => TgmFrameType::FooterIndex,
+            tensogram::FrameType::FooterMetadata => TgmFrameType::FooterMetadata,
+            tensogram::FrameType::PrecederMetadata => TgmFrameType::PrecederMetadata,
+            tensogram::FrameType::NTensorFrame => TgmFrameType::Ntensor,
+        }
+    }
+}
+
+/// One frame's structural description plus a **borrowed** view of its content.
+///
+/// Filled by [`tgm_frame_iter_next`] into caller-provided storage.
+///
+/// # Lifetime — read this before storing a `TgmFrame`
+///
+/// `payload` points **into the `msg` buffer the caller passed to
+/// [`tgm_frame_iter_create`]** — it is a view, never a copy, and there is
+/// nothing to free. It stays valid for exactly as long as `msg` does,
+/// independently of any later `tgm_frame_iter_next` call and of
+/// `tgm_frame_iter_free`. Copy the bytes out if you need them to outlive the
+/// message buffer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TgmFrame {
+    /// Which kind of frame this is.
+    pub frame_type: TgmFrameType,
+    /// Frame-type-specific version field from the frame header.
+    pub version: u16,
+    /// Raw 16-bit frame flags; bit 1 is `HASH_PRESENT` (see
+    /// [`tgm_frame_has_hash`]).
+    pub flags: u16,
+    /// Byte offset of the frame header, relative to the start of `msg`.
+    pub offset: usize,
+    /// Whole-frame span in bytes: frame header through `ENDF`, excluding any
+    /// alignment padding that follows.
+    pub length: usize,
+    /// Borrowed content bytes: everything between the 16-byte frame header and
+    /// the type-specific footer (20 bytes for `TGM_FRAME_TYPE_NTENSOR`, 12 for
+    /// every other type). Points into the caller's `msg` — never freed.
+    pub payload: *const u8,
+    /// Length of `payload` in bytes.
+    pub payload_len: usize,
+}
+
+/// Opaque lazy cursor over one message's frames (cbindgen:
+/// `tgm_frame_iter_t`). Created by [`tgm_frame_iter_create`], advanced with
+/// [`tgm_frame_iter_next`], released with [`tgm_frame_iter_free`].
+///
+/// # Soundness invariant
+///
+/// The handle stores the caller's message slice with a `'static` lifetime,
+/// which is a controlled fiction — exactly like the metadata value cursor's
+/// arena (see [`store_value`]). The C contract that makes it sound is stated
+/// on [`tgm_frame_iter_create`]: **`msg` must outlive the iterator**. Nothing
+/// inside the handle owns or copies the message bytes, so freeing the handle
+/// touches only the cursor; the caller's buffer is never read after
+/// [`tgm_frame_iter_free`] returns.
+pub struct TgmFrameIter {
+    /// The borrowed core cursor. Reconstructing it per call is impossible
+    /// (its position is private), so the borrow is carried in the handle.
+    inner: tensogram::FrameIter<'static>,
+}
+
+/// Start a lazy walk over the frames of one message.
+///
+/// `msg` must point at the start of a message (the `TENSOGRM` preamble magic)
+/// — typically a slice obtained from `tgm_scan`. Only the type 1–9 `FR` frames
+/// are yielded; the preamble and postamble are not frames, use
+/// [`tgm_message_header`] for the envelope.
+///
+/// Returns NULL — with the reason in `tgm_last_error` — if `msg` is NULL or
+/// the preamble does not parse (truncated buffer, wrong magic, unsupported
+/// version). Free the returned handle with [`tgm_frame_iter_free`].
+///
+/// # Lifetime contract
+///
+/// The iterator **borrows `msg`; `msg` must outlive the iterator** and must
+/// not be moved, reallocated, or mutated while the iterator lives. Each frame
+/// written by [`tgm_frame_iter_next`] carries a `payload` pointer **into
+/// `msg`**, which remains valid for as long as `msg` lives — later `next`
+/// calls and `tgm_frame_iter_free` do not invalidate it.
+///
+/// Binds [`tensogram::frames`].
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_frame_iter_create(msg: *const u8, msg_len: usize) -> *mut TgmFrameIter {
+    if msg.is_null() {
+        set_last_error("null argument");
+        return ptr::null_mut();
+    }
+    // SAFETY: `msg` is non-null and the caller guarantees `msg_len` readable
+    // bytes. Naming the borrow `'static` is the lifetime fiction documented on
+    // `TgmFrameIter`: the C contract requires `msg` to outlive the handle, and
+    // the handle never exposes the slice beyond the borrowed `payload`
+    // pointers it hands back, which carry the same contract.
+    let data: Result<&'static [u8], _> = unsafe { c_arg_slice(msg, msg_len, "msg") };
+    let Ok(data) = data else {
+        return ptr::null_mut();
+    };
+    match tensogram::frames(data) {
+        Ok(inner) => Box::into_raw(Box::new(TgmFrameIter { inner })),
+        Err(e) => {
+            set_last_error(&e.to_string());
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Advance the frame cursor, filling `*out` with the next frame.
+///
+/// Returns `true` when a frame was written. Returns `false` in three cases,
+/// which `tgm_last_error` tells apart:
+///
+/// - **clean end** — every frame has been yielded; the last error is
+///   *cleared*, so `tgm_last_error()` returns NULL;
+/// - **malformed frame** — the frame chain is truncated or inconsistent; the
+///   reason is recorded in `tgm_last_error()` and iteration stops for good;
+/// - **invalid argument** — `it` or `out` is NULL; nothing is written.
+///
+/// Calling this again after any `false` is safe and keeps returning `false`.
+///
+/// `out->payload` borrows the caller's message buffer — see the lifetime
+/// contract on [`tgm_frame_iter_create`].
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_frame_iter_next(it: *mut TgmFrameIter, out: *mut TgmFrame) -> bool {
+    if it.is_null() || out.is_null() {
+        set_last_error("null argument");
+        return false;
+    }
+    let iter = unsafe { &mut *it };
+    match iter.inner.next() {
+        Some(Ok(info)) => {
+            let frame = TgmFrame {
+                frame_type: info.frame_type.into(),
+                version: info.version,
+                flags: info.flags,
+                offset: info.offset,
+                length: info.length,
+                payload: info.payload.as_ptr(),
+                payload_len: info.payload.len(),
+            };
+            unsafe {
+                *out = frame;
+            }
+            true
+        }
+        Some(Err(e)) => {
+            set_last_error(&e.to_string());
+            false
+        }
+        None => {
+            // A clean end is not a failure: clear the thread-local error so
+            // callers can use `tgm_last_error() != NULL` to detect the
+            // malformed-frame case above.
+            clear_last_error();
+            false
+        }
+    }
+}
+
+/// Free a frame cursor. Releases only the cursor — the caller's message
+/// buffer and every `payload` pointer handed out by [`tgm_frame_iter_next`]
+/// are untouched and stay valid. NULL is a no-op.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_frame_iter_free(it: *mut TgmFrameIter) {
+    if !it.is_null() {
+        unsafe {
+            drop(Box::from_raw(it));
+        }
+    }
+}
+
+/// `true` if this frame's `HASH_PRESENT` flag is set, i.e. its inline hash
+/// slot holds a meaningful digest (see `plans/WIRE_FORMAT.md` §2.5).
+///
+/// Convenience over `frame->flags` bit 1, and the authoritative answer for a
+/// single frame — `TgmMessageHeader::has_hashes_present` is only an advisory
+/// message-wide summary. Returns `false` for a NULL `frame`.
+///
+/// Binds [`tensogram::FrameInfo::has_hash`].
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_frame_has_hash(frame: *const TgmFrame) -> bool {
+    if frame.is_null() {
+        set_last_error("null argument");
+        return false;
+    }
+    // Read the one field needed: a reference to the whole struct would also
+    // claim that `frame_type` holds a known constant, which C does not promise.
+    let flags = unsafe { ptr::addr_of!((*frame).flags).read() };
+    flags & tensogram::wire::FrameFlags::HASH_PRESENT != 0
+}
+
+/// A message's envelope (the 24-byte preamble) as a flat C POD.
+///
+/// Filled by [`tgm_message_header`].  The eight `has_*` members are the
+/// preamble's structural flags decoded into named booleans, so callers never
+/// touch a raw bitset.  Together they say whether a message is *random-access*
+/// (metadata / index / hashes in the **header**) or *streaming* (in the
+/// **footer**) without reading a single frame.
+///
+/// `total_length` is the whole-message byte count, preamble through
+/// postamble.  It is `0` in a streaming message whose length was never
+/// back-filled — not an error, just "unknown at write time".
+#[repr(C)]
+pub struct TgmMessageHeader {
+    /// Wire-format version (`TGM_WIRE_VERSION` for messages this build writes).
+    pub version: u16,
+    /// Total message length in bytes, or `0` if a streaming writer never
+    /// back-filled it.
+    pub total_length: u64,
+    /// A `HeaderMetadata` frame is present (random-access mode).
+    pub has_header_metadata: bool,
+    /// A `FooterMetadata` frame is present (streaming mode).
+    pub has_footer_metadata: bool,
+    /// A `HeaderIndex` frame is present.
+    pub has_header_index: bool,
+    /// A `FooterIndex` frame is present.
+    pub has_footer_index: bool,
+    /// A `HeaderHash` frame is present.
+    pub has_header_hashes: bool,
+    /// A `FooterHash` frame is present.
+    pub has_footer_hashes: bool,
+    /// At least one `PrecederMetadata` frame appears in the body.  Advisory in
+    /// streaming mode: the encoder sets it before it knows whether any
+    /// preceder will be written, so `true` does not guarantee a frame.
+    pub has_preceder_metadata: bool,
+    /// Advisory: every frame in this message has its per-frame `HASH_PRESENT`
+    /// bit set.  For any single frame, `tgm_frame_has_hash` stays authoritative.
+    pub has_hashes_present: bool,
+}
+
+/// Read a message's envelope without walking its frames.
+///
+/// `msg` must point at the start of a message (the `TENSOGRM` preamble magic)
+/// — typically a slice obtained from `tgm_scan`.  On success writes the decoded
+/// preamble to `*out` and returns `TGM_ERROR_OK`.
+///
+/// Returns `TGM_ERROR_INVALID_ARG` if `msg` or `out` is NULL, or the mapped
+/// error code if the preamble does not parse (message truncated, wrong magic,
+/// unsupported version); the reason is available from `tgm_last_error` and
+/// `*out` is left untouched.
+///
+/// Binds [`tensogram::message_header`].
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_message_header(
+    msg: *const u8,
+    msg_len: usize,
+    out: *mut TgmMessageHeader,
+) -> TgmError {
+    if msg.is_null() || out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+    let data = match unsafe { c_arg_slice(msg, msg_len, "msg") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match core_message_header(data) {
+        Ok(h) => {
+            let header = TgmMessageHeader {
+                version: h.version,
+                total_length: h.total_length,
+                has_header_metadata: h.has_header_metadata(),
+                has_footer_metadata: h.has_footer_metadata(),
+                has_header_index: h.has_header_index(),
+                has_footer_index: h.has_footer_index(),
+                has_header_hashes: h.has_header_hashes(),
+                has_footer_hashes: h.has_footer_hashes(),
+                has_preceder_metadata: h.has_preceder_metadata(),
+                has_hashes_present: h.has_hashes_present(),
+            };
+            unsafe {
+                *out = header;
+            }
+            TgmError::Ok
+        }
+        Err(e) => {
+            set_last_error(&e.to_string());
+            to_error_code(&e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Error code to string
 // ---------------------------------------------------------------------------
 
-/// Convert an error code to a human-readable string.
-/// Returns a static string (always valid, never NULL).
-///
-/// Accepts a raw integer and matches by value so that invalid discriminants
-/// from C callers do not trigger undefined behaviour in Rust.
+/// Convert an error code (a `TGM_ERROR_*` constant) to a human-readable
+/// string.  Returns a static string (always valid, never NULL); any other
+/// value gives `"unknown error"`.
 #[unsafe(no_mangle)]
-pub extern "C" fn tgm_error_string(err: TgmError) -> *const c_char {
-    // Convert to integer for safe matching — C callers may pass invalid values.
-    let code = err as i32;
-    let s: &[u8] = match code {
+pub extern "C" fn tgm_error_string(err: i32) -> *const c_char {
+    let s: &[u8] = match err {
         0 => b"ok\0",
         1 => b"framing error\0",
         2 => b"metadata error\0",
@@ -4465,6 +6311,585 @@ mod tests {
     }
 
     // =====================================================================
+    // validate_buffer, compute_common, verify_canonical_cbor, the scan family,
+    // and decode_with_masks with its masks.
+    // =====================================================================
+
+    /// Read a `TgmBytes` produced by an FFI call into an owned `Vec<u8>`
+    /// and free it.  Panics if the buffer is null / empty.
+    fn take_bytes(out: super::TgmBytes) -> Vec<u8> {
+        assert!(!out.data.is_null(), "expected non-null bytes");
+        assert!(out.len > 0, "expected non-empty bytes");
+        let v = unsafe { slice::from_raw_parts(out.data, out.len) }.to_vec();
+        super::tgm_bytes_free(out);
+        v
+    }
+
+    /// The thread's last error message; panics when there is none.
+    fn last_error_text() -> String {
+        let p = super::tgm_last_error();
+        assert!(!p.is_null(), "expected a last error");
+        unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string()
+    }
+
+    fn zeroed_bytes() -> super::TgmBytes {
+        super::TgmBytes {
+            data: ptr::null_mut(),
+            len: 0,
+        }
+    }
+
+    // ── tgm_validate_buffer ──────────────────────────────────────────
+
+    #[test]
+    fn tgm_validate_buffer_single_message() {
+        let msg = encode_test_message();
+        let mut out = zeroed_bytes();
+        let err = super::tgm_validate_buffer(msg.as_ptr(), msg.len(), ptr::null(), 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        let json: serde_json::Value = serde_json::from_slice(&take_bytes(out)).unwrap();
+        assert_eq!(json["file_issues"].as_array().unwrap().len(), 0);
+        assert_eq!(json["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(json["messages"][0]["object_count"], 1);
+    }
+
+    #[test]
+    fn tgm_validate_buffer_multi_message() {
+        let msg1 = encode_test_message();
+        let msg2 = encode_test_message();
+        let mut concat = msg1.clone();
+        concat.extend_from_slice(&msg2);
+
+        let mut out = zeroed_bytes();
+        let err =
+            super::tgm_validate_buffer(concat.as_ptr(), concat.len(), ptr::null(), 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        let json: serde_json::Value = serde_json::from_slice(&take_bytes(out)).unwrap();
+        assert_eq!(json["file_issues"].as_array().unwrap().len(), 0);
+        assert_eq!(json["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn tgm_validate_buffer_trailing_junk_flagged() {
+        let mut buf = encode_test_message();
+        buf.extend_from_slice(b"trailing garbage bytes");
+        let mut out = zeroed_bytes();
+        let err = super::tgm_validate_buffer(buf.as_ptr(), buf.len(), ptr::null(), 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        let json: serde_json::Value = serde_json::from_slice(&take_bytes(out)).unwrap();
+        // The message is still valid, but the trailing bytes are a
+        // file-level issue.
+        assert_eq!(json["messages"].as_array().unwrap().len(), 1);
+        assert!(!json["file_issues"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tgm_validate_buffer_empty() {
+        let mut out = zeroed_bytes();
+        let err = super::tgm_validate_buffer(ptr::null(), 0, ptr::null(), 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        let json: serde_json::Value = serde_json::from_slice(&take_bytes(out)).unwrap();
+        assert_eq!(json["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(json["file_issues"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn tgm_validate_buffer_null_out() {
+        let msg = encode_test_message();
+        let err =
+            super::tgm_validate_buffer(msg.as_ptr(), msg.len(), ptr::null(), 0, ptr::null_mut());
+        assert!(matches!(err, super::TgmError::InvalidArg));
+    }
+
+    #[test]
+    fn tgm_validate_buffer_null_buf_nonzero_len() {
+        let mut out = zeroed_bytes();
+        let err = super::tgm_validate_buffer(ptr::null(), 42, ptr::null(), 0, &mut out);
+        assert!(matches!(err, super::TgmError::InvalidArg));
+    }
+
+    #[test]
+    fn tgm_validate_buffer_invalid_level() {
+        let msg = encode_test_message();
+        let level = CString::new("bogus").unwrap();
+        let mut out = zeroed_bytes();
+        let err = super::tgm_validate_buffer(msg.as_ptr(), msg.len(), level.as_ptr(), 0, &mut out);
+        assert!(matches!(err, super::TgmError::InvalidArg));
+    }
+
+    // ── tgm_compute_common / tgm_verify_canonical_cbor ───────────────
+
+    fn text_entry(pairs: &[(&str, &str)]) -> BTreeMap<String, ciborium::Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), ciborium::Value::Text((*v).to_string())))
+            .collect()
+    }
+
+    fn meta_handle(base: Vec<BTreeMap<String, ciborium::Value>>) -> *mut super::TgmMetadata {
+        Box::into_raw(Box::new(super::TgmMetadata {
+            global_metadata: make_meta(base, BTreeMap::new()),
+            cache: std::cell::RefCell::new(BTreeMap::new()),
+            value_arena: std::cell::RefCell::new(Vec::new()),
+        }))
+    }
+
+    #[test]
+    fn tgm_compute_common_roundtrip() {
+        // Two objects sharing "centre" but differing on "param".
+        let base = vec![
+            text_entry(&[("centre", "ecmwf"), ("param", "2t")]),
+            text_entry(&[("centre", "ecmwf"), ("param", "10u")]),
+        ];
+        let handle = meta_handle(base);
+        let mut out = zeroed_bytes();
+        let err = super::tgm_compute_common(handle, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        let json: serde_json::Value = serde_json::from_slice(&take_bytes(out)).unwrap();
+
+        assert_eq!(json["common"]["centre"], "ecmwf");
+        assert!(json["common"].get("param").is_none());
+        let remaining = json["remaining"].as_array().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0]["param"], "2t");
+        assert_eq!(remaining[1]["param"], "10u");
+        assert!(remaining[0].get("centre").is_none());
+
+        super::tgm_metadata_free(handle);
+    }
+
+    #[test]
+    fn tgm_compute_common_empty_base() {
+        let handle = meta_handle(vec![]);
+        let mut out = zeroed_bytes();
+        let err = super::tgm_compute_common(handle, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        let json: serde_json::Value = serde_json::from_slice(&take_bytes(out)).unwrap();
+        assert_eq!(json["common"].as_object().unwrap().len(), 0);
+        assert_eq!(json["remaining"].as_array().unwrap().len(), 0);
+        super::tgm_metadata_free(handle);
+    }
+
+    #[test]
+    fn tgm_compute_common_null_args() {
+        let mut out = zeroed_bytes();
+        assert!(matches!(
+            super::tgm_compute_common(ptr::null(), &mut out),
+            super::TgmError::InvalidArg
+        ));
+        let handle = meta_handle(vec![]);
+        assert!(matches!(
+            super::tgm_compute_common(handle, ptr::null_mut()),
+            super::TgmError::InvalidArg
+        ));
+        super::tgm_metadata_free(handle);
+    }
+
+    fn cbor_bytes(value: &ciborium::Value) -> Vec<u8> {
+        let mut buf = Vec::new();
+        ciborium::into_writer(value, &mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn tgm_verify_canonical_cbor_scalar_true() {
+        let bytes = cbor_bytes(&ciborium::Value::Integer(42.into()));
+        assert!(super::tgm_verify_canonical_cbor(
+            bytes.as_ptr(),
+            bytes.len()
+        ));
+    }
+
+    #[test]
+    fn tgm_verify_canonical_cbor_sorted_map_true() {
+        // Keys "a" (len 1) then "bb" (len 2): canonical is length-first.
+        let map = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("a".into()),
+                ciborium::Value::Integer(1.into()),
+            ),
+            (
+                ciborium::Value::Text("bb".into()),
+                ciborium::Value::Integer(2.into()),
+            ),
+        ]);
+        let bytes = cbor_bytes(&map);
+        assert!(super::tgm_verify_canonical_cbor(
+            bytes.as_ptr(),
+            bytes.len()
+        ));
+    }
+
+    #[test]
+    fn tgm_verify_canonical_cbor_unsorted_map_false() {
+        // Longer key first violates length-first canonical ordering.
+        let map = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("bb".into()),
+                ciborium::Value::Integer(2.into()),
+            ),
+            (
+                ciborium::Value::Text("a".into()),
+                ciborium::Value::Integer(1.into()),
+            ),
+        ]);
+        let bytes = cbor_bytes(&map);
+        assert!(!super::tgm_verify_canonical_cbor(
+            bytes.as_ptr(),
+            bytes.len()
+        ));
+        assert!(!super::tgm_last_error().is_null());
+    }
+
+    #[test]
+    fn tgm_verify_canonical_cbor_garbage_false() {
+        let garbage = [0xffu8, 0xfe, 0xfd, 0xfc];
+        assert!(!super::tgm_verify_canonical_cbor(
+            garbage.as_ptr(),
+            garbage.len()
+        ));
+    }
+
+    #[test]
+    fn tgm_verify_canonical_cbor_null_and_empty_false() {
+        // Null with non-zero len is an arg error → false.
+        assert!(!super::tgm_verify_canonical_cbor(ptr::null(), 8));
+        // Empty is not valid CBOR → false.
+        assert!(!super::tgm_verify_canonical_cbor(ptr::null(), 0));
+    }
+
+    // ── tgm_scan_with_options / scan_file family ─────────────────────
+
+    #[test]
+    fn tgm_scan_with_options_null_opts_matches_scan() {
+        let msg1 = ffi_encode_single_f32_tensor(&[1.0f32], "");
+        let msg2 = ffi_encode_single_f32_tensor(&[2.0f32], "");
+        let mut concat = msg1.clone();
+        concat.extend_from_slice(&msg2);
+
+        let mut result: *mut super::TgmScanResult = ptr::null_mut();
+        let err =
+            super::tgm_scan_with_options(concat.as_ptr(), concat.len(), ptr::null(), &mut result);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert_eq!(super::tgm_scan_count(result), 2);
+        assert_eq!(super::tgm_scan_entry(result, 0).offset, 0);
+        assert_eq!(super::tgm_scan_entry(result, 1).offset, msg1.len());
+        super::tgm_scan_free(result);
+    }
+
+    #[test]
+    fn tgm_scan_with_options_forward_only() {
+        let msg1 = ffi_encode_single_f32_tensor(&[1.0f32], "");
+        let msg2 = ffi_encode_single_f32_tensor(&[2.0f32], "");
+        let mut concat = msg1.clone();
+        concat.extend_from_slice(&msg2);
+
+        let opts = super::TgmScanOptions {
+            bidirectional: false,
+            max_message_size: 0, // 0 → library default cap
+        };
+        let mut result: *mut super::TgmScanResult = ptr::null_mut();
+        let err = super::tgm_scan_with_options(concat.as_ptr(), concat.len(), &opts, &mut result);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert_eq!(super::tgm_scan_count(result), 2);
+        super::tgm_scan_free(result);
+    }
+
+    #[test]
+    fn tgm_scan_with_options_null_args() {
+        let mut result: *mut super::TgmScanResult = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_scan_with_options(ptr::null(), 0, ptr::null(), &mut result),
+            super::TgmError::InvalidArg
+        ));
+        let data = [0u8; 4];
+        assert!(matches!(
+            super::tgm_scan_with_options(data.as_ptr(), data.len(), ptr::null(), ptr::null_mut()),
+            super::TgmError::InvalidArg
+        ));
+    }
+
+    #[test]
+    fn tgm_scan_file_roundtrip() {
+        let msg1 = ffi_encode_single_f32_tensor(&[1.0f32], "");
+        let msg2 = ffi_encode_single_f32_tensor(&[2.0f32], "");
+        let mut concat = msg1.clone();
+        concat.extend_from_slice(&msg2);
+
+        let dir = std::env::temp_dir();
+        let path = dir.join("ffi_scan_file_two_messages.tgm");
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, &concat).unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+
+        // scan_file
+        let mut result: *mut super::TgmScanResult = ptr::null_mut();
+        let err = super::tgm_scan_file(c_path.as_ptr(), &mut result);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert_eq!(super::tgm_scan_count(result), 2);
+        assert_eq!(super::tgm_scan_entry(result, 1).offset, msg1.len());
+        super::tgm_scan_free(result);
+
+        // scan_file_with_options (forward-only)
+        let opts = super::TgmScanOptions {
+            bidirectional: false,
+            max_message_size: 1024 * 1024,
+        };
+        let mut result2: *mut super::TgmScanResult = ptr::null_mut();
+        let err = super::tgm_scan_file_with_options(c_path.as_ptr(), &opts, &mut result2);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert_eq!(super::tgm_scan_count(result2), 2);
+        super::tgm_scan_free(result2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tgm_scan_file_nonexistent() {
+        let path = CString::new("/nonexistent/path/missing.tgm").unwrap();
+        let mut result: *mut super::TgmScanResult = ptr::null_mut();
+        let err = super::tgm_scan_file(path.as_ptr(), &mut result);
+        assert!(matches!(err, super::TgmError::Io));
+        assert!(result.is_null());
+    }
+
+    #[test]
+    fn tgm_scan_file_null_args() {
+        let mut result: *mut super::TgmScanResult = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_scan_file(ptr::null(), &mut result),
+            super::TgmError::InvalidArg
+        ));
+        let path = CString::new("/tmp/whatever.tgm").unwrap();
+        assert!(matches!(
+            super::tgm_scan_file(path.as_ptr(), ptr::null_mut()),
+            super::TgmError::InvalidArg
+        ));
+        assert!(matches!(
+            super::tgm_scan_file_with_options(ptr::null(), ptr::null(), &mut result),
+            super::TgmError::InvalidArg
+        ));
+    }
+
+    // ── tgm_data_object_inline_hashes ────────────────────────────────
+
+    #[test]
+    fn tgm_data_object_inline_hashes_with_hash() {
+        let msg = ffi_encode_with_hash(&[1.0f32, 2.0, 3.0]);
+        let mut out = zeroed_bytes();
+        let err = super::tgm_data_object_inline_hashes(msg.as_ptr(), msg.len(), &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        let json: serde_json::Value = serde_json::from_slice(&take_bytes(out)).unwrap();
+        let arr = json.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        let hex = arr[0]
+            .as_str()
+            .expect("expected hex string for hashed object");
+        assert_eq!(hex.len(), 16);
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn tgm_data_object_inline_hashes_no_hash() {
+        let msg = ffi_encode_single_f32_tensor(&[1.0f32, 2.0], "");
+        let mut out = zeroed_bytes();
+        let err = super::tgm_data_object_inline_hashes(msg.as_ptr(), msg.len(), &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        let json: serde_json::Value = serde_json::from_slice(&take_bytes(out)).unwrap();
+        let arr = json.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert!(arr[0].is_null());
+    }
+
+    #[test]
+    fn tgm_data_object_inline_hashes_null_and_garbage() {
+        let mut out = zeroed_bytes();
+        assert!(matches!(
+            super::tgm_data_object_inline_hashes(ptr::null(), 0, &mut out),
+            super::TgmError::InvalidArg
+        ));
+        let msg = ffi_encode_single_f32_tensor(&[1.0f32], "");
+        assert!(matches!(
+            super::tgm_data_object_inline_hashes(msg.as_ptr(), msg.len(), ptr::null_mut()),
+            super::TgmError::InvalidArg
+        ));
+        // Not a parseable message → framing error (non-Ok).
+        let garbage = [0u8; 20];
+        let err = super::tgm_data_object_inline_hashes(garbage.as_ptr(), garbage.len(), &mut out);
+        assert!(!matches!(err, super::TgmError::Ok));
+    }
+
+    // ── tgm_decode_with_masks + tgm_object_mask / has_masks ──────────
+
+    /// Encode one 1-D float32 tensor, opting into NaN / ±Inf masking.
+    fn encode_masked_f32(values: &[f32], allow_nan: bool, allow_inf: bool) -> Vec<u8> {
+        let meta = GlobalMetadata::default();
+        let desc = DataObjectDescriptor {
+            obj_type: "ntensor".to_string(),
+            ndim: 1,
+            shape: vec![values.len() as u64],
+            strides: vec![1],
+            dtype: tensogram::Dtype::Float32,
+            byte_order: tensogram::ByteOrder::native(),
+            encoding: "none".to_string(),
+            filter: "none".to_string(),
+            compression: "none".to_string(),
+            params: BTreeMap::new(),
+            masks: None,
+        };
+        let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let opts = EncodeOptions {
+            allow_nan,
+            allow_inf,
+            ..Default::default()
+        };
+        tensogram::encode(&meta, &[(&desc, data.as_slice())], &opts).unwrap()
+    }
+
+    fn mask_bytes(msg: *const super::TgmMessage, idx: usize, kind: super::TgmMaskKind) -> Vec<u8> {
+        let bytes = super::tgm_object_mask(msg, idx, kind as i32);
+        if bytes.data.is_null() {
+            return Vec::new();
+        }
+        let v = unsafe { slice::from_raw_parts(bytes.data, bytes.len) }.to_vec();
+        super::tgm_bytes_free(bytes);
+        v
+    }
+
+    #[test]
+    fn tgm_decode_with_masks_roundtrip() {
+        // [finite, NaN, +Inf, -Inf, finite]
+        let msg = encode_masked_f32(
+            &[1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0],
+            true,
+            true,
+        );
+        let mut out: *mut super::TgmMessage = ptr::null_mut();
+        let err = super::tgm_decode_with_masks(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert!(!out.is_null());
+        assert_eq!(super::tgm_message_num_objects(out), 1);
+        assert!(super::tgm_object_has_masks(out, 0));
+
+        assert_eq!(mask_bytes(out, 0, super::TgmMaskKind::Nan), [0, 1, 0, 0, 0]);
+        assert_eq!(
+            mask_bytes(out, 0, super::TgmMaskKind::PosInf),
+            [0, 0, 1, 0, 0]
+        );
+        assert_eq!(
+            mask_bytes(out, 0, super::TgmMaskKind::NegInf),
+            [0, 0, 0, 1, 0]
+        );
+
+        super::tgm_message_free(out);
+    }
+
+    #[test]
+    fn tgm_decode_with_masks_nan_only() {
+        let msg = encode_masked_f32(&[1.0, f32::NAN, 2.0], true, false);
+        let mut out: *mut super::TgmMessage = ptr::null_mut();
+        let err = super::tgm_decode_with_masks(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert!(super::tgm_object_has_masks(out, 0));
+        assert_eq!(mask_bytes(out, 0, super::TgmMaskKind::Nan), [0, 1, 0]);
+        // +Inf / -Inf kinds are absent → empty buffer, no error recorded.
+        assert!(mask_bytes(out, 0, super::TgmMaskKind::PosInf).is_empty());
+        assert!(mask_bytes(out, 0, super::TgmMaskKind::NegInf).is_empty());
+        super::tgm_message_free(out);
+    }
+
+    #[test]
+    fn tgm_decode_with_masks_no_masks() {
+        // Plain finite data → decode_with_masks yields no mask sets.
+        let msg = encode_masked_f32(&[1.0, 2.0, 3.0], false, false);
+        let mut out: *mut super::TgmMessage = ptr::null_mut();
+        let err = super::tgm_decode_with_masks(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert!(!super::tgm_object_has_masks(out, 0));
+        assert!(mask_bytes(out, 0, super::TgmMaskKind::Nan).is_empty());
+        super::tgm_message_free(out);
+    }
+
+    #[test]
+    fn tgm_decode_with_masks_null_args() {
+        let mut out: *mut super::TgmMessage = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_decode_with_masks(ptr::null(), 0, 0, 0, 0, &mut out),
+            super::TgmError::InvalidArg
+        ));
+        let msg = encode_masked_f32(&[1.0, 2.0], false, false);
+        assert!(matches!(
+            super::tgm_decode_with_masks(msg.as_ptr(), msg.len(), 0, 0, 0, ptr::null_mut()),
+            super::TgmError::InvalidArg
+        ));
+    }
+
+    #[test]
+    fn tgm_object_mask_null_and_oob() {
+        // Null handle → empty + error recorded.
+        let b = super::tgm_object_mask(ptr::null(), 0, super::TgmMaskKind::Nan as i32);
+        assert!(b.data.is_null());
+        assert!(!super::tgm_last_error().is_null());
+
+        // Out-of-range index → empty + error recorded.
+        let msg = encode_masked_f32(&[1.0, f32::NAN], true, false);
+        let mut out: *mut super::TgmMessage = ptr::null_mut();
+        super::tgm_decode_with_masks(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+        let b = super::tgm_object_mask(out, 99, super::TgmMaskKind::Nan as i32);
+        assert!(b.data.is_null());
+        let err = unsafe { CStr::from_ptr(super::tgm_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(err.contains("out of range"), "got: {err}");
+        super::tgm_message_free(out);
+    }
+
+    /// A handle from a decode that keeps no masks answers like an object
+    /// without a mask: an empty buffer and no error.  Only the object number
+    /// can be wrong.
+    #[test]
+    fn tgm_object_mask_on_a_handle_without_masks_is_empty_not_an_error() {
+        let msg = encode_test_message();
+        let mut out: *mut super::TgmMessage = ptr::null_mut();
+        let err = super::tgm_decode(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+
+        super::clear_last_error();
+        assert!(mask_bytes(out, 0, super::TgmMaskKind::Nan).is_empty());
+        assert!(
+            super::tgm_last_error().is_null(),
+            "asking for an absent mask is not an error"
+        );
+
+        let objects = super::tgm_message_num_objects(out);
+        assert!(mask_bytes(out, objects, super::TgmMaskKind::Nan).is_empty());
+        assert!(last_error_text().contains("out of range"));
+        super::tgm_message_free(out);
+    }
+
+    #[test]
+    fn tgm_object_has_masks_null_handle() {
+        assert!(!super::tgm_object_has_masks(ptr::null(), 0));
+    }
+
+    #[test]
+    fn tgm_decode_plain_handle_has_no_masks() {
+        // A handle from the ordinary decode path reports no masks
+        // (purely-additive invariant for the new accessors).
+        let msg = encode_test_message();
+        let mut out: *mut super::TgmMessage = ptr::null_mut();
+        let err = super::tgm_decode(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert!(!super::tgm_object_has_masks(out, 0));
+        assert!(
+            super::tgm_object_mask(out, 0, super::TgmMaskKind::Nan as i32)
+                .data
+                .is_null()
+        );
+        super::tgm_message_free(out);
+    }
+
+    // =====================================================================
     // FFI round-trip tests — exercise #[no_mangle] extern "C" functions
     // =====================================================================
 
@@ -4739,6 +7164,21 @@ mod tests {
             last.contains("object 0"),
             "last error should name the offending object: {last}"
         );
+        // The offending object index is now reachable from C (was documented
+        // but unimplemented before).
+        assert_eq!(
+            super::tgm_last_error_object_index(),
+            0,
+            "tgm_last_error_object_index should report the MissingHash object"
+        );
+        // A subsequent error without an object index clears it back to -1.
+        let mut ignored: *mut super::TgmMessage = ptr::null_mut();
+        let _ = super::tgm_decode(ptr::null(), 0, 0, 0, 0, &mut ignored);
+        assert_eq!(
+            super::tgm_last_error_object_index(),
+            -1,
+            "a non-object error should reset the index"
+        );
         // No message handle was returned — nothing to free.
     }
 
@@ -4796,6 +7236,7 @@ mod tests {
             last.contains("object 0"),
             "last error should name the offending object: {last}"
         );
+        assert_eq!(super::tgm_last_error_object_index(), 0);
     }
 
     #[test]
@@ -6115,7 +8556,7 @@ mod tests {
     #[test]
     fn ffi_error_string_all_variants() {
         let check = |err: super::TgmError, expected: &str| {
-            let ptr = super::tgm_error_string(err);
+            let ptr = super::tgm_error_string(err as i32);
             assert!(!ptr.is_null());
             let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
             assert_eq!(s, expected);
@@ -6132,6 +8573,18 @@ mod tests {
         check(super::TgmError::InvalidArg, "invalid argument");
         check(super::TgmError::EndOfIter, "end of iteration");
         check(super::TgmError::Remote, "remote error");
+        check(super::TgmError::MissingHash, "missing hash");
+        check(super::TgmError::Timeout, "async task timed out");
+        check(super::TgmError::Cancelled, "async task cancelled");
+    }
+
+    #[test]
+    fn ffi_error_string_accepts_any_integer() {
+        for code in [-1, 14, i32::MIN, i32::MAX] {
+            let ptr = super::tgm_error_string(code);
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
+            assert_eq!(s, "unknown error", "{code}");
+        }
     }
 
     // ── tgm_bytes_free safety ──
@@ -7171,10 +9624,10 @@ mod tests {
     /// `tgm_validate` at the `integrity` / `checksum` level (the
     /// v3 integrity channel — see `plans/WIRE_FORMAT.md` §11).
     ///
-    /// `tgm_decode` in v3 does **not** verify frame-level hashes
-    /// (decode is a pure deserialisation path); the `verify_hash`
-    /// flag on decode is retained for source compatibility but is
-    /// a no-op.  Hash integrity is always a validate-level check.
+    /// Validation finds this without decoding.  A decode with
+    /// `verify_hash != 0` checks the same frame hashes and fails with
+    /// `TGM_ERROR_HASH_MISMATCH`, or `TGM_ERROR_MISSING_HASH` when a frame
+    /// records none.
     #[test]
     fn ffi_validate_detects_tampered_payload() {
         let values = vec![1.0f32; 256];
@@ -7845,6 +10298,2024 @@ mod tests {
         let mars = tgm_metadata_get(hp, CString::new("mars").unwrap().as_ptr());
         assert!(tgm_value_map_get(mars, ptr::null()).is_null());
     }
+
+    // =====================================================================
+    // Frame walker + message header (tgm_frame_iter_* / tgm_message_header)
+    // =====================================================================
+
+    /// One trivial float32 tensor: descriptor plus its raw little-endian bytes.
+    fn frame_walk_object() -> (DataObjectDescriptor, Vec<u8>) {
+        let desc = DataObjectDescriptor {
+            obj_type: "ntensor".to_string(),
+            ndim: 1,
+            shape: vec![4],
+            strides: vec![1],
+            dtype: tensogram::Dtype::Float32,
+            byte_order: tensogram::ByteOrder::native(),
+            encoding: "none".to_string(),
+            filter: "none".to_string(),
+            compression: "none".to_string(),
+            params: BTreeMap::new(),
+            masks: None,
+        };
+        let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        (desc, data)
+    }
+
+    /// A buffered (random-access) message: metadata / index / hashes all live
+    /// in the header, so every preamble flag is an exact statement about the
+    /// frames that follow.
+    fn frame_walk_buffered_message(n_objects: usize) -> Vec<u8> {
+        let (desc, data) = frame_walk_object();
+        let objects: Vec<(&DataObjectDescriptor, &[u8])> =
+            (0..n_objects).map(|_| (&desc, data.as_slice())).collect();
+        encode(
+            &GlobalMetadata::default(),
+            &objects,
+            &EncodeOptions::default(),
+        )
+        .expect("buffered encode")
+    }
+
+    /// A streaming message: index / hashes land in the footer, `total_length`
+    /// stays 0 (never back-filled by the non-seeking `finish`), and
+    /// `PRECEDER_METADATA` is set advisorily even with no preceder frame.
+    fn frame_walk_streamed_message() -> Vec<u8> {
+        let (desc, data) = frame_walk_object();
+        let mut enc = StreamingEncoder::new(
+            std::io::Cursor::new(Vec::new()),
+            &GlobalMetadata::default(),
+            &EncodeOptions::default(),
+        )
+        .expect("streaming encoder");
+        enc.write_object(&desc, &data).expect("write object");
+        enc.finish().expect("finish").into_inner()
+    }
+
+    /// A `TgmMessageHeader` with every field cleared, so a test can tell an
+    /// untouched out-param from one the callee filled in.
+    fn blank_message_header() -> super::TgmMessageHeader {
+        super::TgmMessageHeader {
+            version: 0,
+            total_length: 0,
+            has_header_metadata: false,
+            has_footer_metadata: false,
+            has_header_index: false,
+            has_footer_index: false,
+            has_header_hashes: false,
+            has_footer_hashes: false,
+            has_preceder_metadata: false,
+            has_hashes_present: false,
+        }
+    }
+
+    #[test]
+    fn ffi_message_header_reads_a_buffered_preamble() {
+        let msg = frame_walk_buffered_message(2);
+        let mut h = blank_message_header();
+        let err = super::tgm_message_header(msg.as_ptr(), msg.len(), &mut h);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert_eq!(h.version, super::TGM_WIRE_VERSION);
+        assert_eq!(h.total_length, msg.len() as u64);
+        // Random-access layout: metadata + index in the header, nothing in the
+        // footer, and no preceder frames were written.
+        assert!(h.has_header_metadata);
+        assert!(h.has_header_index);
+        assert!(!h.has_footer_metadata);
+        assert!(!h.has_footer_index);
+        assert!(!h.has_preceder_metadata);
+        assert!(h.has_hashes_present, "default encode hashes every frame");
+    }
+
+    #[test]
+    fn ffi_message_header_reads_a_streaming_preamble() {
+        let msg = frame_walk_streamed_message();
+        let mut h = blank_message_header();
+        let err = super::tgm_message_header(msg.as_ptr(), msg.len(), &mut h);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert_eq!(h.version, super::TGM_WIRE_VERSION);
+        // Streaming mode cannot know the length up front and never seeks back.
+        assert_eq!(h.total_length, 0);
+        assert!(h.has_header_metadata);
+        assert!(h.has_footer_metadata);
+        assert!(h.has_footer_index);
+    }
+
+    #[test]
+    fn ffi_message_header_null_safety() {
+        let msg = frame_walk_buffered_message(1);
+        let mut h = blank_message_header();
+        assert!(matches!(
+            super::tgm_message_header(ptr::null(), 0, &mut h),
+            super::TgmError::InvalidArg
+        ));
+        assert!(matches!(
+            super::tgm_message_header(msg.as_ptr(), msg.len(), ptr::null_mut()),
+            super::TgmError::InvalidArg
+        ));
+        // A rejected call must not have written anything.
+        assert_eq!(h.version, 0);
+    }
+
+    #[test]
+    fn ffi_message_header_rejects_a_buffer_that_is_not_a_message() {
+        let junk = b"not a tensogram message at all!!!!!!!!!!";
+        let mut h = blank_message_header();
+        let err = super::tgm_message_header(junk.as_ptr(), junk.len(), &mut h);
+        assert!(!matches!(err, super::TgmError::Ok));
+        assert!(!super::tgm_last_error().is_null(), "reason is reported");
+        assert_eq!(h.version, 0, "a failed parse leaves the out-param alone");
+
+        // A truncated preamble is rejected the same way.
+        let msg = frame_walk_buffered_message(1);
+        let err = super::tgm_message_header(msg.as_ptr(), 8, &mut h);
+        assert!(!matches!(err, super::TgmError::Ok));
+    }
+
+    /// A `TgmFrame` with every field cleared, so a test can tell an untouched
+    /// out-param from one the callee filled in (`payload` stays NULL).
+    fn blank_frame() -> super::TgmFrame {
+        super::TgmFrame {
+            frame_type: super::TgmFrameType::HeaderMetadata,
+            version: 0,
+            flags: 0,
+            offset: 0,
+            length: 0,
+            payload: ptr::null(),
+            payload_len: 0,
+        }
+    }
+
+    /// Walk `msg` to exhaustion through the C API and collect every frame.
+    /// Asserts the clean-end contract: an exhausted walk records no error.
+    fn ffi_collect_frames(msg: &[u8]) -> Vec<super::TgmFrame> {
+        let it = super::tgm_frame_iter_create(msg.as_ptr(), msg.len());
+        assert!(!it.is_null(), "iterator create failed");
+        let mut frames = Vec::new();
+        let mut f = blank_frame();
+        while super::tgm_frame_iter_next(it, &mut f) {
+            frames.push(f);
+        }
+        assert!(
+            super::tgm_last_error().is_null(),
+            "a clean end must not look like a malformed frame"
+        );
+        super::tgm_frame_iter_free(it);
+        frames
+    }
+
+    #[test]
+    fn ffi_frame_type_discriminants_match_the_core_wire_types() {
+        // The C enum carries the wire's frame-type value; drift would silently
+        // mislabel frames. `fortran/test/check_frame_type_enum.sh` guards the
+        // generated header against the same source of truth.
+        for (c, core) in [
+            (
+                super::TgmFrameType::HeaderMetadata,
+                tensogram::FrameType::HeaderMetadata,
+            ),
+            (
+                super::TgmFrameType::HeaderIndex,
+                tensogram::FrameType::HeaderIndex,
+            ),
+            (
+                super::TgmFrameType::HeaderHash,
+                tensogram::FrameType::HeaderHash,
+            ),
+            (
+                super::TgmFrameType::FooterHash,
+                tensogram::FrameType::FooterHash,
+            ),
+            (
+                super::TgmFrameType::FooterIndex,
+                tensogram::FrameType::FooterIndex,
+            ),
+            (
+                super::TgmFrameType::FooterMetadata,
+                tensogram::FrameType::FooterMetadata,
+            ),
+            (
+                super::TgmFrameType::PrecederMetadata,
+                tensogram::FrameType::PrecederMetadata,
+            ),
+            (
+                super::TgmFrameType::Ntensor,
+                tensogram::FrameType::NTensorFrame,
+            ),
+        ] {
+            assert_eq!(c as u16, core as u16, "{c:?} must mirror {core:?}");
+        }
+        assert_eq!(super::TgmFrameType::HeaderMetadata as u16, 1);
+        assert_eq!(super::TgmFrameType::Ntensor as u16, 9);
+        // 4 is reserved (the obsolete v2 data-object frame) — no variant here.
+        assert!(tensogram::FrameType::from_u16(4).is_err());
+    }
+
+    #[test]
+    fn ffi_frame_iter_mirrors_the_core_walk_exactly() {
+        let msg = frame_walk_buffered_message(2);
+        let ffi = ffi_collect_frames(&msg);
+        let core: Vec<_> = tensogram::frames(&msg)
+            .expect("core frames")
+            .map(|r| r.expect("core frame"))
+            .collect();
+        assert_eq!(ffi.len(), core.len(), "same number of frames");
+        for (f, c) in ffi.iter().zip(&core) {
+            assert_eq!(f.frame_type as u16, c.frame_type as u16);
+            assert_eq!(f.version, c.version);
+            assert_eq!(f.flags, c.flags);
+            assert_eq!(f.offset, c.offset);
+            assert_eq!(f.length, c.length);
+            assert_eq!(f.payload_len, c.payload.len());
+            assert_eq!(f.payload, c.payload.as_ptr(), "payload borrows the caller");
+        }
+    }
+
+    #[test]
+    fn ffi_frame_iter_yields_the_expected_frame_sequence() {
+        let msg = frame_walk_buffered_message(3);
+        let fs = ffi_collect_frames(&msg);
+        assert!(!fs.is_empty(), "expected frames");
+        assert_eq!(
+            fs[0].frame_type,
+            super::TgmFrameType::HeaderMetadata,
+            "a random-access message opens with its metadata frame"
+        );
+        let data_objects = fs
+            .iter()
+            .filter(|f| f.frame_type == super::TgmFrameType::Ntensor)
+            .count();
+        assert_eq!(data_objects, 3, "one data-object frame per encoded object");
+        // The preamble and the postamble are NOT frames.
+        assert!(fs[0].offset >= tensogram::wire::PREAMBLE_SIZE);
+        let last = fs.last().expect("at least one frame");
+        assert!(last.offset + last.length <= msg.len() - tensogram::wire::POSTAMBLE_SIZE);
+    }
+
+    #[test]
+    fn ffi_frame_offsets_and_lengths_tile_the_message_in_bounds() {
+        let msg = frame_walk_buffered_message(2);
+        let mut prev_end = tensogram::wire::PREAMBLE_SIZE;
+        for f in ffi_collect_frames(&msg) {
+            assert!(f.offset >= prev_end, "frames must not overlap");
+            assert!(f.offset + f.length <= msg.len(), "frame stays in bounds");
+            assert!(f.length >= tensogram::wire::FRAME_HEADER_SIZE);
+            // The whole-frame span always ends on the ENDF sentinel.
+            let end = f.offset + f.length;
+            assert_eq!(&msg[end - 4..end], b"ENDF", "length spans the footer");
+            prev_end = end;
+        }
+        assert!(
+            prev_end > tensogram::wire::PREAMBLE_SIZE,
+            "walked at least one frame"
+        );
+    }
+
+    #[test]
+    fn ffi_frame_payload_excludes_the_frame_header_and_footer() {
+        let msg = frame_walk_buffered_message(1);
+        let fs = ffi_collect_frames(&msg);
+        assert!(!fs.is_empty());
+        for f in fs {
+            let core_type =
+                tensogram::FrameType::from_u16(f.frame_type as u16).expect("known frame type");
+            // 20 bytes for a data-object frame, 12 for every other type.
+            let footer = tensogram::wire::footer_size_for(core_type);
+            assert_eq!(
+                f.payload_len,
+                f.length - tensogram::wire::FRAME_HEADER_SIZE - footer,
+                "payload_len excludes the 16-byte header and the footer"
+            );
+            let content_start = f.offset + tensogram::wire::FRAME_HEADER_SIZE;
+            assert_eq!(f.payload, unsafe { msg.as_ptr().add(content_start) });
+            let payload = unsafe { slice::from_raw_parts(f.payload, f.payload_len) };
+            assert_eq!(payload, &msg[content_start..f.offset + f.length - footer]);
+        }
+    }
+
+    #[test]
+    fn ffi_frame_payload_stays_valid_after_the_iterator_is_freed() {
+        // Documented contract: `out->payload` points INTO the caller's `msg`
+        // and lives as long as `msg` does — freeing the cursor does not
+        // invalidate it.
+        let msg = frame_walk_buffered_message(1);
+        let fs = ffi_collect_frames(&msg); // frees the iterator before returning
+        let f = fs[0];
+        assert!(f.payload_len > 0);
+        let payload = unsafe { slice::from_raw_parts(f.payload, f.payload_len) };
+        let content_start = f.offset + tensogram::wire::FRAME_HEADER_SIZE;
+        assert_eq!(payload, &msg[content_start..content_start + f.payload_len]);
+    }
+
+    #[test]
+    fn ffi_buffered_frame_set_matches_the_message_header_exactly() {
+        // Buffered mode: the encoder knows the whole message up front, so every
+        // preamble flag is an exact statement about the frames present.
+        let msg = frame_walk_buffered_message(2);
+        let mut h = blank_message_header();
+        assert!(matches!(
+            super::tgm_message_header(msg.as_ptr(), msg.len(), &mut h),
+            super::TgmError::Ok
+        ));
+        let types: Vec<super::TgmFrameType> = ffi_collect_frames(&msg)
+            .iter()
+            .map(|f| f.frame_type)
+            .collect();
+        let has = |t: super::TgmFrameType| types.contains(&t);
+        assert_eq!(
+            h.has_header_metadata,
+            has(super::TgmFrameType::HeaderMetadata)
+        );
+        assert_eq!(
+            h.has_footer_metadata,
+            has(super::TgmFrameType::FooterMetadata)
+        );
+        assert_eq!(h.has_header_index, has(super::TgmFrameType::HeaderIndex));
+        assert_eq!(h.has_footer_index, has(super::TgmFrameType::FooterIndex));
+        assert_eq!(h.has_header_hashes, has(super::TgmFrameType::HeaderHash));
+        assert_eq!(h.has_footer_hashes, has(super::TgmFrameType::FooterHash));
+        assert_eq!(
+            h.has_preceder_metadata,
+            has(super::TgmFrameType::PrecederMetadata)
+        );
+    }
+
+    #[test]
+    fn ffi_streaming_message_header_never_understates_its_frames() {
+        // Streaming mode writes the preamble before any object, so it sets
+        // PRECEDER_METADATA advisorily even with no preceder frame. Only
+        // "frame present => flag set" holds in that direction.
+        let msg = frame_walk_streamed_message();
+        let mut h = blank_message_header();
+        assert!(matches!(
+            super::tgm_message_header(msg.as_ptr(), msg.len(), &mut h),
+            super::TgmError::Ok
+        ));
+        let types: Vec<super::TgmFrameType> = ffi_collect_frames(&msg)
+            .iter()
+            .map(|f| f.frame_type)
+            .collect();
+        let has = |t: super::TgmFrameType| types.contains(&t);
+        let implies = |present: bool, flag: bool| !present || flag;
+        assert!(implies(
+            has(super::TgmFrameType::HeaderMetadata),
+            h.has_header_metadata
+        ));
+        assert!(implies(
+            has(super::TgmFrameType::FooterMetadata),
+            h.has_footer_metadata
+        ));
+        assert!(implies(
+            has(super::TgmFrameType::HeaderIndex),
+            h.has_header_index
+        ));
+        assert!(implies(
+            has(super::TgmFrameType::FooterIndex),
+            h.has_footer_index
+        ));
+        assert!(implies(
+            has(super::TgmFrameType::HeaderHash),
+            h.has_header_hashes
+        ));
+        assert!(implies(
+            has(super::TgmFrameType::FooterHash),
+            h.has_footer_hashes
+        ));
+        assert!(implies(
+            has(super::TgmFrameType::PrecederMetadata),
+            h.has_preceder_metadata
+        ));
+        // The walk still stops cleanly at the postamble even though
+        // `total_length` was never back-filled.
+        assert!(
+            has(super::TgmFrameType::FooterIndex),
+            "footer frames are reachable"
+        );
+    }
+
+    #[test]
+    fn ffi_frame_iter_is_safe_past_exhaustion() {
+        let msg = frame_walk_buffered_message(1);
+        let it = super::tgm_frame_iter_create(msg.as_ptr(), msg.len());
+        assert!(!it.is_null());
+        let mut f = blank_frame();
+        let mut n = 0usize;
+        while super::tgm_frame_iter_next(it, &mut f) {
+            n += 1;
+        }
+        assert!(n > 0, "walked at least one frame");
+        // Calling next past the end is safe, stays false, and records no error.
+        assert!(!super::tgm_frame_iter_next(it, &mut f));
+        assert!(!super::tgm_frame_iter_next(it, &mut f));
+        assert!(super::tgm_last_error().is_null());
+        super::tgm_frame_iter_free(it);
+    }
+
+    #[test]
+    fn ffi_frame_iter_reports_a_malformed_frame_chain() {
+        let msg = frame_walk_buffered_message(2);
+        let last = *ffi_collect_frames(&msg).last().expect("at least one frame");
+        // Cut *inside* the last frame: the preamble still parses, the chain does not.
+        let truncated = &msg[..last.offset + 8];
+        let it = super::tgm_frame_iter_create(truncated.as_ptr(), truncated.len());
+        assert!(!it.is_null(), "the preamble still parses");
+        let mut f = blank_frame();
+        let mut n = 0usize;
+        while super::tgm_frame_iter_next(it, &mut f) {
+            n += 1;
+        }
+        assert!(n > 0, "the frames before the cut are still yielded");
+        // Stopping on a malformed frame is distinguishable from a clean end.
+        assert!(
+            !super::tgm_last_error().is_null(),
+            "a malformed frame must record why"
+        );
+        // The cursor stays safe afterwards.
+        assert!(!super::tgm_frame_iter_next(it, &mut f));
+        super::tgm_frame_iter_free(it);
+    }
+
+    #[test]
+    fn ffi_frame_iter_rejects_a_buffer_that_is_not_a_message() {
+        let junk = b"not a tensogram message at all!!!!!!!!!!";
+        let it = super::tgm_frame_iter_create(junk.as_ptr(), junk.len());
+        assert!(it.is_null(), "a bad preamble yields no iterator");
+        assert!(!super::tgm_last_error().is_null());
+
+        // A message truncated inside its preamble is rejected the same way.
+        let msg = frame_walk_buffered_message(1);
+        assert!(super::tgm_frame_iter_create(msg.as_ptr(), 8).is_null());
+    }
+
+    #[test]
+    fn ffi_frame_iter_null_safety() {
+        assert!(super::tgm_frame_iter_create(ptr::null(), 0).is_null());
+        assert!(!super::tgm_last_error().is_null());
+
+        let mut f = blank_frame();
+        assert!(!super::tgm_frame_iter_next(ptr::null_mut(), &mut f));
+        assert!(f.payload.is_null(), "a rejected call writes nothing");
+
+        let msg = frame_walk_buffered_message(1);
+        let it = super::tgm_frame_iter_create(msg.as_ptr(), msg.len());
+        assert!(!it.is_null());
+        assert!(!super::tgm_frame_iter_next(it, ptr::null_mut()));
+        // The rejected call did not consume a frame.
+        assert!(super::tgm_frame_iter_next(it, &mut f));
+        assert!(!f.payload.is_null());
+        super::tgm_frame_iter_free(it);
+
+        // free(NULL) is a no-op.
+        super::tgm_frame_iter_free(ptr::null_mut());
+    }
+
+    #[test]
+    fn ffi_frame_has_hash_mirrors_the_per_frame_flag() {
+        let msg = frame_walk_buffered_message(1);
+        let fs = ffi_collect_frames(&msg);
+        assert!(
+            fs.iter().any(|f| super::tgm_frame_has_hash(f)),
+            "default encode hashes every frame"
+        );
+        for f in &fs {
+            // HASH_PRESENT is bit 1 of the raw frame flags.
+            assert_eq!(super::tgm_frame_has_hash(f), f.flags & (1 << 1) != 0);
+        }
+    }
+
+    #[test]
+    fn ffi_frame_has_hash_null_safety() {
+        assert!(!super::tgm_frame_has_hash(ptr::null()));
+    }
+
+    // =====================================================================
+    // Synchronous remote access (tgm_is_remote_url / tgm_file_open_remote)
+    //
+    // Every test here runs in both builds.  The ones whose *answer* depends
+    // on the `remote` Cargo feature say so with `cfg!(feature = "remote")`
+    // rather than being compiled out, so the feature-off stub path is
+    // covered by the default `cargo test -p tensogram-ffi --lib` run.
+    // =====================================================================
+
+    #[test]
+    fn ffi_is_remote_url_recognises_every_object_store_scheme() {
+        for url in [
+            "s3://bucket/key.tgm",
+            "s3a://bucket/key.tgm",
+            "gs://bucket/key.tgm",
+            "az://container/blob.tgm",
+            "azure://container/blob.tgm",
+            "http://host/file.tgm",
+            "https://host/file.tgm",
+            // Scheme matching is case-insensitive in the core predicate.
+            "S3://BUCKET/KEY.TGM",
+            "HTTPS://HOST/FILE.TGM",
+        ] {
+            let c = CString::new(url).unwrap();
+            assert_eq!(
+                super::tgm_is_remote_url(c.as_ptr()),
+                cfg!(feature = "remote"),
+                "{url}: a remote-capable build recognises it, a stub build cannot"
+            );
+        }
+    }
+
+    #[test]
+    fn ffi_is_remote_url_rejects_local_paths_in_every_build() {
+        for source in [
+            "/tmp/local.tgm",
+            "relative/path.tgm",
+            "local.tgm",
+            // `file://` is a URL but not one of the remote schemes: the
+            // local backend already handles it.
+            "file:///tmp/local.tgm",
+            "s3:/one-slash-is-not-a-url",
+            "",
+            "not a url at all",
+        ] {
+            let c = CString::new(source).unwrap();
+            assert!(
+                !super::tgm_is_remote_url(c.as_ptr()),
+                "{source} must not be treated as remote"
+            );
+        }
+    }
+
+    #[test]
+    fn ffi_is_remote_url_null_and_non_utf8_are_false_with_a_reason() {
+        assert!(!super::tgm_is_remote_url(ptr::null()));
+        let msg = unsafe { CStr::from_ptr(super::tgm_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(!msg.is_empty(), "a NULL source is reported");
+
+        // Invalid UTF-8 cannot be a URL either — reported, never a panic.
+        let bad = [0xffu8, 0xfe, 0x00];
+        assert!(!super::tgm_is_remote_url(bad.as_ptr() as *const c_char));
+        assert!(!super::tgm_last_error().is_null());
+    }
+
+    #[cfg(not(feature = "remote"))]
+    #[test]
+    fn ffi_is_remote_url_without_the_feature_explains_itself() {
+        let c = CString::new("s3://bucket/key.tgm").unwrap();
+        assert!(!super::tgm_is_remote_url(c.as_ptr()));
+        let msg = unsafe { CStr::from_ptr(super::tgm_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(msg.contains("remote"), "{msg}");
+        assert!(msg.contains("--features"), "names the fix: {msg}");
+    }
+
+    /// Two encoded messages on disk plus the `file://` URL that addresses
+    /// them.  The `TempDir` is returned so the caller keeps it alive — it
+    /// deletes the directory on drop.  `file://` goes through the same
+    /// object-store code path as `s3://` & friends, so it exercises the real
+    /// remote backend without a network.
+    #[cfg(feature = "remote")]
+    fn remote_fixture_file(values: &[f32]) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("remote_fixture.tgm");
+        let mut bytes = ffi_encode_single_f32_tensor(values, "");
+        bytes.extend_from_slice(&ffi_encode_single_f32_tensor(values, ""));
+        std::fs::write(&path, &bytes).expect("write fixture");
+        let url = format!("file://{}", path.display());
+        (dir, url)
+    }
+
+    #[test]
+    fn ffi_file_open_remote_rejects_null_source_and_out() {
+        // Argument validation runs before the feature check, so a C caller
+        // (and the C++ / Fortran wrappers) get the same answer from every
+        // build of the library.
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        let err = super::tgm_file_open_remote(
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+        assert!(file.is_null(), "the out-param is left alone");
+
+        let src = CString::new("s3://bucket/key.tgm").unwrap();
+        let err = super::tgm_file_open_remote(
+            src.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null_mut(),
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+    }
+
+    #[test]
+    fn ffi_file_open_remote_rejects_mismatched_option_arrays() {
+        let src = CString::new("s3://bucket/key.tgm").unwrap();
+        let key = CString::new("aws_region").unwrap();
+        let value = CString::new("eu-west-1").unwrap();
+        let keys = [key.as_ptr()];
+        let values = [value.as_ptr()];
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+
+        // n_options > 0 but the key array is missing.
+        let err = super::tgm_file_open_remote(
+            src.as_ptr(),
+            ptr::null(),
+            values.as_ptr(),
+            1,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+
+        // …or the value array is missing.
+        let err = super::tgm_file_open_remote(
+            src.as_ptr(),
+            keys.as_ptr(),
+            ptr::null(),
+            1,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+
+        // …or an individual entry is NULL.
+        let null_entry: [*const c_char; 1] = [ptr::null()];
+        let err = super::tgm_file_open_remote(
+            src.as_ptr(),
+            null_entry.as_ptr(),
+            values.as_ptr(),
+            1,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+        let err = super::tgm_file_open_remote(
+            src.as_ptr(),
+            keys.as_ptr(),
+            null_entry.as_ptr(),
+            1,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+
+        // …or `n_options` overruns the arrays the caller actually built:
+        // entry 1 of a 1-element array is out of bounds, which the caller
+        // must not do — but a *shorter* declared count is always safe.
+        let err = super::tgm_file_open_remote(
+            src.as_ptr(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            0,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(
+            !matches!(err, super::TgmError::InvalidArg),
+            "n_options = 0 ignores the arrays entirely"
+        );
+        assert!(file.is_null(), "no handle is produced by a failed open");
+    }
+
+    #[cfg(not(feature = "remote"))]
+    #[test]
+    fn ffi_file_open_remote_without_the_feature_is_a_clear_remote_error() {
+        let src = CString::new("s3://bucket/key.tgm").unwrap();
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        let err = super::tgm_file_open_remote(
+            src.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::Remote));
+        assert!(file.is_null());
+        let msg = unsafe { CStr::from_ptr(super::tgm_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(msg.contains("tgm_file_open_remote"), "{msg}");
+        assert!(msg.contains("remote"), "{msg}");
+        assert!(msg.contains("--features"), "names the fix: {msg}");
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn ffi_file_open_remote_round_trips_through_the_ordinary_file_api() {
+        let values = [1.5f32, 2.5, 3.5];
+        let (_dir, url) = remote_fixture_file(&values);
+        let c_url = CString::new(url.clone()).unwrap();
+
+        // NULL options => library defaults.
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        let err = super::tgm_file_open_remote(
+            c_url.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::Ok), "open {url} failed");
+        assert!(!file.is_null());
+
+        // The handle is a plain `tgm_file_t`: the whole sync reader API works.
+        let mut count: usize = 0;
+        assert!(matches!(
+            super::tgm_file_message_count(file, &mut count),
+            super::TgmError::Ok
+        ));
+        assert_eq!(count, 2);
+
+        let mut raw = zeroed_bytes();
+        assert!(matches!(
+            super::tgm_file_read_message(file, 1, &mut raw),
+            super::TgmError::Ok
+        ));
+        assert!(take_bytes(raw).len() > tensogram::wire::PREAMBLE_SIZE);
+
+        let mut msg: *mut super::TgmMessage = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_file_decode_message(file, 0, 0, 0, 0, &mut msg),
+            super::TgmError::Ok
+        ));
+        assert_eq!(super::tgm_message_num_objects(msg), 1);
+        let mut len = 0usize;
+        let data = super::tgm_object_data(msg, 0, &mut len);
+        let decoded: Vec<f32> = unsafe { slice::from_raw_parts(data, len) }
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(decoded, values);
+        super::tgm_message_free(msg);
+
+        assert_eq!(
+            unsafe { CStr::from_ptr(super::tgm_file_path(file)) }
+                .to_str()
+                .unwrap(),
+            url,
+            "the handle remembers the source it was opened from"
+        );
+        super::tgm_file_close(file);
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn ffi_file_open_remote_accepts_scan_options_and_storage_options() {
+        let values = [7.0f32, 8.0];
+        let (_dir, url) = remote_fixture_file(&values);
+        let c_url = CString::new(url).unwrap();
+        let key = CString::new("some_storage_key").unwrap();
+        let value = CString::new("some_value").unwrap();
+        let keys = [key.as_ptr()];
+        let vals = [value.as_ptr()];
+
+        for bidirectional in [true, false] {
+            let opts = super::TgmRemoteScanOptions { bidirectional };
+            let mut file: *mut super::TgmFile = ptr::null_mut();
+            let err = super::tgm_file_open_remote(
+                c_url.as_ptr(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                1,
+                &opts,
+                &mut file,
+            );
+            assert!(
+                matches!(err, super::TgmError::Ok),
+                "bidirectional = {bidirectional}"
+            );
+            let mut count: usize = 0;
+            assert!(matches!(
+                super::tgm_file_message_count(file, &mut count),
+                super::TgmError::Ok
+            ));
+            assert_eq!(count, 2, "both walkers discover the same messages");
+            super::tgm_file_close(file);
+        }
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn ffi_file_open_remote_maps_failures_to_remote_error() {
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+
+        // A URL that parses but addresses nothing.
+        let missing = CString::new("file:///nonexistent/definitely/not/here.tgm").unwrap();
+        let err = super::tgm_file_open_remote(
+            missing.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::Remote), "{err:?}");
+        assert!(file.is_null(), "no handle on failure");
+        assert!(!super::tgm_last_error().is_null());
+
+        // A source that is not a URL at all.
+        let not_a_url = CString::new("/tmp/plain/path.tgm").unwrap();
+        let err = super::tgm_file_open_remote(
+            not_a_url.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::Remote), "{err:?}");
+
+        // The storage options really do reach the backend: a known key with
+        // an unparseable value is rejected before any network I/O happens.
+        let s3 = CString::new("s3://bucket/key.tgm").unwrap();
+        let key = CString::new("aws_virtual_hosted_style_request").unwrap();
+        let value = CString::new("not-a-bool").unwrap();
+        let keys = [key.as_ptr()];
+        let vals = [value.as_ptr()];
+        let err = super::tgm_file_open_remote(
+            s3.as_ptr(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            ptr::null(),
+            &mut file,
+        );
+        assert!(matches!(err, super::TgmError::Remote), "{err:?}");
+        let msg = unsafe { CStr::from_ptr(super::tgm_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(
+            msg.contains("not-a-bool"),
+            "the option was forwarded: {msg}"
+        );
+    }
+
+    // =====================================================================
+    // Typed enums: tgm_dtype, tgm_byte_order, tgm_aggregate_hash_policy,
+    // tgm_compression_backend.
+    //
+    // Every mirror test maps its core enum through an *exhaustive* `match`
+    // with no wildcard arm, so adding a variant to the core type stops this
+    // crate compiling until the C enum, its conversion and the mirror all
+    // learn about it.  That is a stronger drift guard than grepping the
+    // generated header: it fails at build time, on the commit that
+    // introduces the variant.
+    // =====================================================================
+
+    #[test]
+    fn ffi_dtype_enum_mirrors_every_core_dtype_variant() {
+        use tensogram::Dtype;
+        const ALL: [Dtype; 15] = [
+            Dtype::Float16,
+            Dtype::Bfloat16,
+            Dtype::Float32,
+            Dtype::Float64,
+            Dtype::Complex64,
+            Dtype::Complex128,
+            Dtype::Int8,
+            Dtype::Int16,
+            Dtype::Int32,
+            Dtype::Int64,
+            Dtype::Uint8,
+            Dtype::Uint16,
+            Dtype::Uint32,
+            Dtype::Uint64,
+            Dtype::Bitmask,
+        ];
+        for core in ALL {
+            let expected = match core {
+                Dtype::Float16 => super::TgmDtype::Float16,
+                Dtype::Bfloat16 => super::TgmDtype::Bfloat16,
+                Dtype::Float32 => super::TgmDtype::Float32,
+                Dtype::Float64 => super::TgmDtype::Float64,
+                Dtype::Complex64 => super::TgmDtype::Complex64,
+                Dtype::Complex128 => super::TgmDtype::Complex128,
+                Dtype::Int8 => super::TgmDtype::Int8,
+                Dtype::Int16 => super::TgmDtype::Int16,
+                Dtype::Int32 => super::TgmDtype::Int32,
+                Dtype::Int64 => super::TgmDtype::Int64,
+                Dtype::Uint8 => super::TgmDtype::Uint8,
+                Dtype::Uint16 => super::TgmDtype::Uint16,
+                Dtype::Uint32 => super::TgmDtype::Uint32,
+                Dtype::Uint64 => super::TgmDtype::Uint64,
+                Dtype::Bitmask => super::TgmDtype::Bitmask,
+            };
+            assert_eq!(super::TgmDtype::from(core), expected, "{core}");
+        }
+
+        // The mapping is injective: 15 core variants, 15 distinct C codes,
+        // densely numbered from 0 in core declaration order.
+        let codes: Vec<i32> = ALL
+            .iter()
+            .map(|d| super::TgmDtype::from(*d) as i32)
+            .collect();
+        assert_eq!(codes, (0..15).collect::<Vec<i32>>());
+        // Frozen ABI values — the C++ / Fortran mirrors hard-code them.
+        assert_eq!(super::TgmDtype::Float16 as i32, 0);
+        assert_eq!(super::TgmDtype::Bitmask as i32, 14);
+    }
+
+    #[test]
+    fn ffi_byte_order_enum_mirrors_every_core_variant() {
+        use tensogram::ByteOrder;
+        for core in [ByteOrder::Little, ByteOrder::Big] {
+            let expected = match core {
+                ByteOrder::Little => super::TgmByteOrder::Little,
+                ByteOrder::Big => super::TgmByteOrder::Big,
+            };
+            assert_eq!(super::TgmByteOrder::from(core), expected, "{core:?}");
+        }
+        assert_eq!(super::TgmByteOrder::Little as i32, 0);
+        assert_eq!(super::TgmByteOrder::Big as i32, 1);
+    }
+
+    #[test]
+    fn ffi_aggregate_hash_policy_enum_mirrors_every_core_variant() {
+        use tensogram::AggregateHashPolicy as Core;
+        for core in [
+            Core::Auto,
+            Core::None,
+            Core::Header,
+            Core::Footer,
+            Core::Both,
+        ] {
+            let c = match core {
+                Core::Auto => super::TgmAggregateHashPolicy::Auto,
+                Core::None => super::TgmAggregateHashPolicy::None,
+                Core::Header => super::TgmAggregateHashPolicy::Header,
+                Core::Footer => super::TgmAggregateHashPolicy::Footer,
+                Core::Both => super::TgmAggregateHashPolicy::Both,
+            };
+            assert_eq!(Core::from(c), core, "{core:?} must round-trip");
+        }
+        assert_eq!(super::TgmAggregateHashPolicy::Auto as i32, 0);
+        assert_eq!(super::TgmAggregateHashPolicy::Both as i32, 4);
+        // `Auto` is the zero value, so a zero-initialised C struct means
+        // "let the encoder decide" — the same default the Rust API has.
+        assert_eq!(
+            Core::from(super::TgmAggregateHashPolicy::Auto),
+            Core::default()
+        );
+    }
+
+    #[test]
+    fn ffi_compression_backend_enum_mirrors_every_core_variant() {
+        use tensogram::CompressionBackend as Core;
+        for core in [Core::Auto, Core::Ffi, Core::Pure] {
+            let c = match core {
+                Core::Auto => super::TgmCompressionBackend::Auto,
+                Core::Ffi => super::TgmCompressionBackend::Ffi,
+                Core::Pure => super::TgmCompressionBackend::Pure,
+            };
+            assert_eq!(Core::from(c), core, "{core:?} must round-trip");
+        }
+        assert_eq!(super::TgmCompressionBackend::Auto as i32, 0);
+        assert_eq!(super::TgmCompressionBackend::Pure as i32, 2);
+        assert_eq!(
+            Core::from(super::TgmCompressionBackend::Auto),
+            Core::default(),
+            "zero-initialised C structs get the library default"
+        );
+    }
+
+    // ── typed accessors: tgm_object_dtype_enum / tgm_object_byte_order_enum ──
+
+    /// Encode one 8-element object per supplied descriptor spec and decode
+    /// the message back through the C API, so the typed accessors are
+    /// exercised against a real decoded message.
+    fn decode_objects_via_ffi(
+        specs: &[(tensogram::Dtype, tensogram::ByteOrder)],
+    ) -> *mut super::TgmMessage {
+        const N: usize = 8;
+        let descs: Vec<DataObjectDescriptor> = specs
+            .iter()
+            .map(|(dtype, byte_order)| DataObjectDescriptor {
+                obj_type: "ntensor".to_string(),
+                ndim: 1,
+                shape: vec![N as u64],
+                strides: vec![1],
+                dtype: *dtype,
+                byte_order: *byte_order,
+                encoding: "none".to_string(),
+                filter: "none".to_string(),
+                compression: "none".to_string(),
+                params: BTreeMap::new(),
+                masks: None,
+            })
+            .collect();
+        // A bitmask packs one bit per element; everything else is dense.
+        let datas: Vec<Vec<u8>> = specs
+            .iter()
+            .map(|(dtype, _)| match dtype {
+                tensogram::Dtype::Bitmask => vec![0u8; N.div_ceil(8)],
+                other => vec![0u8; N * other.byte_width()],
+            })
+            .collect();
+        let pairs: Vec<(&DataObjectDescriptor, &[u8])> = descs
+            .iter()
+            .zip(datas.iter())
+            .map(|(d, v)| (d, v.as_slice()))
+            .collect();
+        let msg = encode(
+            &GlobalMetadata::default(),
+            &pairs,
+            &EncodeOptions::default(),
+        )
+        .expect("encode fixture");
+
+        let mut out: *mut super::TgmMessage = ptr::null_mut();
+        let err = super::tgm_decode(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok), "decode fixture");
+        out
+    }
+
+    /// The string a getter returned, or `None` for the NULL that marks an
+    /// invalid handle / index.
+    fn cstr_opt(p: *const c_char) -> Option<String> {
+        if p.is_null() {
+            None
+        } else {
+            Some(
+                unsafe { CStr::from_ptr(p) }
+                    .to_str()
+                    .expect("valid UTF-8")
+                    .to_string(),
+            )
+        }
+    }
+
+    #[test]
+    fn ffi_object_dtype_enum_agrees_with_the_string_getter_for_every_dtype() {
+        use tensogram::Dtype;
+        let all = [
+            Dtype::Float16,
+            Dtype::Bfloat16,
+            Dtype::Float32,
+            Dtype::Float64,
+            Dtype::Complex64,
+            Dtype::Complex128,
+            Dtype::Int8,
+            Dtype::Int16,
+            Dtype::Int32,
+            Dtype::Int64,
+            Dtype::Uint8,
+            Dtype::Uint16,
+            Dtype::Uint32,
+            Dtype::Uint64,
+            Dtype::Bitmask,
+        ];
+        let specs: Vec<_> = all
+            .iter()
+            .map(|d| (*d, tensogram::ByteOrder::native()))
+            .collect();
+        let msg = decode_objects_via_ffi(&specs);
+        assert_eq!(super::tgm_message_num_objects(msg), all.len());
+
+        for (i, dtype) in all.iter().enumerate() {
+            let via_enum = super::tgm_object_dtype_enum(msg, i);
+            let via_string = cstr_opt(super::tgm_object_dtype(msg, i)).expect("string getter");
+            assert_eq!(
+                via_enum,
+                super::TgmDtype::from(*dtype),
+                "object {i}: {dtype} decoded to the wrong code"
+            );
+            // The two getters describe the same object: the string getter
+            // is `Dtype::to_string()`, so it must name the enum's variant.
+            assert_eq!(
+                via_string,
+                dtype.to_string(),
+                "object {i}: string getter drifted"
+            );
+        }
+        super::tgm_message_free(msg);
+    }
+
+    #[test]
+    fn ffi_object_byte_order_enum_agrees_with_the_string_getter() {
+        use tensogram::{ByteOrder, Dtype};
+        let specs = [
+            (Dtype::Uint8, ByteOrder::Little),
+            (Dtype::Uint8, ByteOrder::Big),
+        ];
+        let msg = decode_objects_via_ffi(&specs);
+        for (i, (_, order)) in specs.iter().enumerate() {
+            let via_enum = super::tgm_object_byte_order_enum(msg, i);
+            let via_string = cstr_opt(super::tgm_object_byte_order(msg, i)).expect("string getter");
+            assert_eq!(via_enum, super::TgmByteOrder::from(*order), "object {i}");
+            let expected_string = match order {
+                ByteOrder::Little => "little",
+                ByteOrder::Big => "big",
+            };
+            assert_eq!(via_string, expected_string, "object {i}");
+        }
+        super::tgm_message_free(msg);
+    }
+
+    #[test]
+    fn ffi_object_enum_accessors_are_null_and_out_of_bounds_safe() {
+        let specs = [(tensogram::Dtype::Float32, tensogram::ByteOrder::native())];
+        let msg = decode_objects_via_ffi(&specs);
+        let n = super::tgm_message_num_objects(msg);
+        assert_eq!(n, 1);
+
+        let msg_const: *const super::TgmMessage = msg;
+        for (handle, index) in [
+            (msg_const, n),          // first out-of-range index
+            (msg_const, usize::MAX), // wildly out of range
+            (ptr::null(), 0),        // NULL handle
+            (ptr::null(), 4_096),    // both wrong
+        ] {
+            // The documented fallback is the zero-valued variant …
+            assert_eq!(
+                super::tgm_object_dtype_enum(handle, index),
+                super::TgmDtype::Float16
+            );
+            assert_eq!(
+                super::tgm_object_byte_order_enum(handle, index),
+                super::TgmByteOrder::Little
+            );
+            // … and the reason is always reported, while the paired string
+            // getter returns NULL — the unambiguous way to bounds-check.
+            assert!(!super::tgm_last_error().is_null());
+            assert!(cstr_opt(super::tgm_object_dtype(handle, index)).is_none());
+            assert!(cstr_opt(super::tgm_object_byte_order(handle, index)).is_none());
+        }
+        super::tgm_message_free(msg);
+    }
+
+    // =====================================================================
+    // TgmEncodeOptions and the entry points that take it.
+    //
+    // Encoded messages embed a fresh UUID and timestamp in their reserved
+    // provenance metadata, so "same options ⇒ same output" is asserted
+    // structurally — identical frame sequences and identical decoded
+    // payloads — never by byte equality.
+    // =====================================================================
+
+    /// A `TgmEncodeOptions` holding nothing but defaults: no hash, `AUTO`
+    /// placement, `AUTO` backend, non-finite values rejected, every method
+    /// string NULL and the negative "use the library default" threshold.
+    fn blank_encode_options() -> super::TgmEncodeOptions {
+        super::TgmEncodeOptions {
+            hash: ptr::null(),
+            aggregate_hash: super::TgmAggregateHashPolicy::Auto as i32,
+            compression_backend: super::TgmCompressionBackend::Auto as i32,
+            allow_nan: false,
+            allow_inf: false,
+            nan_mask_method: ptr::null(),
+            pos_inf_mask_method: ptr::null(),
+            neg_inf_mask_method: ptr::null(),
+            small_mask_threshold_bytes: -1,
+        }
+    }
+
+    /// One-object encode JSON with a caller-chosen compression stage.
+    fn encode_json_with_compression(n: usize, compression: &str) -> CString {
+        CString::new(format!(
+            r#"{{"descriptors":[{{"type":"ntensor","ndim":1,"shape":[{n}],"strides":[1],"dtype":"float32","byte_order":"{bo}","encoding":"none","filter":"none","compression":"{compression}"}}]}}"#,
+            bo = if cfg!(target_endian = "little") {
+                "little"
+            } else {
+                "big"
+            },
+        ))
+        .unwrap()
+    }
+
+    /// Encode `values` through `tgm_encode_with_encode_options`, returning
+    /// the raw error code and (on success) the message bytes.
+    fn encode_with_encode_options(
+        values: &[f32],
+        compression: &str,
+        opts: *const super::TgmEncodeOptions,
+    ) -> (super::TgmError, Vec<u8>) {
+        let json = encode_json_with_compression(values.len(), compression);
+        let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let data_ptr: *const u8 = data.as_ptr();
+        let data_len: usize = data.len();
+        let mut out = zeroed_bytes();
+        let err = super::tgm_encode_with_encode_options(
+            json.as_ptr(),
+            &data_ptr as *const *const u8,
+            &data_len as *const usize,
+            1,
+            0,
+            opts,
+            &mut out,
+        );
+        if matches!(err, super::TgmError::Ok) {
+            (err, take_bytes(out))
+        } else {
+            (err, Vec::new())
+        }
+    }
+
+    /// The frame types of `msg`, in order, via the C frame walker.
+    fn ffi_frame_type_sequence(msg: &[u8]) -> Vec<super::TgmFrameType> {
+        ffi_collect_frames(msg)
+            .iter()
+            .map(|f| f.frame_type)
+            .collect()
+    }
+
+    /// The single object's decoded f32 payload, via the C decode API.
+    fn ffi_decode_f32s(msg: &[u8]) -> Vec<f32> {
+        let mut handle: *mut super::TgmMessage = ptr::null_mut();
+        let err = super::tgm_decode(msg.as_ptr(), msg.len(), 1, 0, 0, &mut handle);
+        assert!(matches!(err, super::TgmError::Ok), "decode failed: {err:?}");
+        let mut len = 0usize;
+        let data = super::tgm_object_data(handle, 0, &mut len);
+        let out: Vec<f32> = unsafe { slice::from_raw_parts(data, len) }
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        super::tgm_message_free(handle);
+        out
+    }
+
+    #[test]
+    fn ffi_encode_with_encode_options_null_matches_the_existing_default_encode() {
+        let values = [1.0f32, 2.0, 3.0, 4.0];
+        let baseline = ffi_encode_single_f32_tensor(&values, "");
+        let (err, with_opts) = encode_with_encode_options(&values, "none", ptr::null());
+        assert!(matches!(err, super::TgmError::Ok));
+
+        assert_eq!(
+            ffi_frame_type_sequence(&with_opts),
+            ffi_frame_type_sequence(&baseline),
+            "NULL options must reproduce tgm_encode's default frame layout"
+        );
+        assert_eq!(ffi_decode_f32s(&with_opts), values.to_vec());
+
+        // An all-defaults struct is the same thing as NULL.
+        let blank = blank_encode_options();
+        let (err, explicit) = encode_with_encode_options(&values, "none", &blank);
+        assert!(matches!(err, super::TgmError::Ok));
+        assert_eq!(
+            ffi_frame_type_sequence(&explicit),
+            ffi_frame_type_sequence(&baseline)
+        );
+    }
+
+    #[test]
+    fn ffi_encode_with_encode_options_hash_field_turns_hashing_on() {
+        let values = [1.0f32, 2.0];
+        let mut opts = blank_encode_options();
+        let (err, unhashed) = encode_with_encode_options(&values, "none", &opts);
+        assert!(matches!(err, super::TgmError::Ok));
+
+        let algo = CString::new("xxh3").unwrap();
+        opts.hash = algo.as_ptr();
+        let (err, hashed) = encode_with_encode_options(&values, "none", &opts);
+        assert!(matches!(err, super::TgmError::Ok));
+
+        let header_of = |msg: &[u8]| {
+            let mut h = blank_message_header();
+            assert!(matches!(
+                super::tgm_message_header(msg.as_ptr(), msg.len(), &mut h),
+                super::TgmError::Ok
+            ));
+            h
+        };
+        assert!(!header_of(&unhashed).has_hashes_present, "NULL hash is off");
+        assert!(
+            header_of(&hashed).has_hashes_present,
+            "\"xxh3\" turns it on"
+        );
+        assert_eq!(ffi_decode_f32s(&hashed), values.to_vec());
+    }
+
+    #[test]
+    fn ffi_encode_with_encode_options_aggregate_policy_places_the_hash_frames() {
+        use super::TgmAggregateHashPolicy as Policy;
+        use super::TgmFrameType::{FooterHash, HeaderHash};
+        let values = [1.0f32, 2.0, 3.0];
+        let algo = CString::new("xxh3").unwrap();
+
+        // (policy, expects a header hash frame, expects a footer hash frame)
+        for (policy, want_header, want_footer) in [
+            (Policy::Auto, true, false),
+            (Policy::None, false, false),
+            (Policy::Header, true, false),
+            (Policy::Footer, false, true),
+            (Policy::Both, true, true),
+        ] {
+            let mut opts = blank_encode_options();
+            opts.hash = algo.as_ptr();
+            opts.aggregate_hash = policy as i32;
+            let (err, msg) = encode_with_encode_options(&values, "none", &opts);
+            assert!(matches!(err, super::TgmError::Ok), "{policy:?}");
+
+            // Verified with the frame walker: the aggregate hash frames are
+            // exactly where the policy says they should be.
+            let frames = ffi_frame_type_sequence(&msg);
+            assert_eq!(
+                frames.contains(&HeaderHash),
+                want_header,
+                "{policy:?}: header hash frame, got {frames:?}"
+            );
+            assert_eq!(
+                frames.contains(&FooterHash),
+                want_footer,
+                "{policy:?}: footer hash frame, got {frames:?}"
+            );
+            assert_eq!(ffi_decode_f32s(&msg), values.to_vec(), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn ffi_encode_with_encode_options_carries_the_mask_fields() {
+        let values = [1.0f32, f32::NAN, 3.0];
+
+        // The default reject policy is unchanged.
+        let (err, _) = encode_with_encode_options(&values, "none", ptr::null());
+        assert!(
+            matches!(err, super::TgmError::Encoding),
+            "NaN is rejected by default, got {err:?}"
+        );
+
+        // allow_nan + an explicit mask method get through to the encoder.
+        let method = CString::new("rle").unwrap();
+        let mut opts = blank_encode_options();
+        opts.allow_nan = true;
+        opts.nan_mask_method = method.as_ptr();
+        opts.small_mask_threshold_bytes = 0; // disable the small-mask fallback
+        let (err, msg) = encode_with_encode_options(&values, "none", &opts);
+        assert!(matches!(err, super::TgmError::Ok), "{err:?}");
+        let decoded = ffi_decode_f32s(&msg);
+        assert!(decoded[1].is_nan(), "the NaN came back: {decoded:?}");
+        assert_eq!([decoded[0], decoded[2]], [1.0, 3.0]);
+    }
+
+    #[test]
+    fn ffi_encode_with_encode_options_selects_the_compression_backend() {
+        use super::TgmCompressionBackend as Backend;
+        let values = [1.0f32, 2.0, 3.0, 4.0];
+        for backend in [Backend::Auto, Backend::Ffi, Backend::Pure] {
+            let mut opts = blank_encode_options();
+            opts.compression_backend = backend as i32;
+            let (err, msg) = encode_with_encode_options(&values, "zstd", &opts);
+            assert!(matches!(err, super::TgmError::Ok), "{backend:?}: {err:?}");
+            assert_eq!(
+                ffi_decode_f32s(&msg),
+                values.to_vec(),
+                "{backend:?} must produce a decodable message"
+            );
+        }
+    }
+
+    #[test]
+    fn ffi_encode_with_encode_options_rejects_bad_names_and_null_args() {
+        let values = [1.0f32];
+
+        let bad_hash = CString::new("md5").unwrap();
+        let mut opts = blank_encode_options();
+        opts.hash = bad_hash.as_ptr();
+        let (err, _) = encode_with_encode_options(&values, "none", &opts);
+        assert!(matches!(err, super::TgmError::InvalidArg), "{err:?}");
+
+        let bad_method = CString::new("definitely-not-a-method").unwrap();
+        let mut opts = blank_encode_options();
+        opts.nan_mask_method = bad_method.as_ptr();
+        let (err, _) = encode_with_encode_options(&values, "none", &opts);
+        assert!(matches!(err, super::TgmError::InvalidArg), "{err:?}");
+        assert!(!super::tgm_last_error().is_null());
+
+        // NULL metadata / out are rejected exactly like tgm_encode's.
+        let mut out = zeroed_bytes();
+        let err = super::tgm_encode_with_encode_options(
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            0,
+            ptr::null(),
+            &mut out,
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+        let json = encode_json_with_compression(1, "none");
+        let err = super::tgm_encode_with_encode_options(
+            json.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            0,
+            ptr::null(),
+            ptr::null_mut(),
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+    }
+
+    /// Read message `index` out of an open file and return its raw bytes.
+    fn ffi_read_message(file: *mut super::TgmFile, index: usize) -> Vec<u8> {
+        let mut raw = zeroed_bytes();
+        let err = super::tgm_file_read_message(file, index, &mut raw);
+        assert!(matches!(err, super::TgmError::Ok), "read {index}: {err:?}");
+        take_bytes(raw)
+    }
+
+    #[test]
+    fn ffi_file_append_with_encode_options_round_trips_and_places_frames() {
+        use super::TgmFrameType::{FooterHash, HeaderHash};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("append_encode_options.tgm");
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_file_create(c_path.as_ptr(), &mut file),
+            super::TgmError::Ok
+        ));
+
+        let values = [5.0f32, 6.0, 7.0];
+        let json = encode_json_with_compression(values.len(), "none");
+        let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let data_ptr: *const u8 = data.as_ptr();
+        let data_len: usize = data.len();
+
+        // Message 0: NULL options => the current defaults (no hashing).
+        let err = super::tgm_file_append_with_encode_options(
+            file,
+            json.as_ptr(),
+            &data_ptr as *const *const u8,
+            &data_len as *const usize,
+            1,
+            0,
+            ptr::null(),
+        );
+        assert!(matches!(err, super::TgmError::Ok), "{err:?}");
+
+        // Message 1: hashed, with the aggregate frame written at both ends.
+        let algo = CString::new("xxh3").unwrap();
+        let mut opts = blank_encode_options();
+        opts.hash = algo.as_ptr();
+        opts.aggregate_hash = super::TgmAggregateHashPolicy::Both as i32;
+        let err = super::tgm_file_append_with_encode_options(
+            file,
+            json.as_ptr(),
+            &data_ptr as *const *const u8,
+            &data_len as *const usize,
+            1,
+            0,
+            &opts,
+        );
+        assert!(matches!(err, super::TgmError::Ok), "{err:?}");
+        super::tgm_file_close(file);
+
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_file_open(c_path.as_ptr(), &mut file),
+            super::TgmError::Ok
+        ));
+        let mut count = 0usize;
+        assert!(matches!(
+            super::tgm_file_message_count(file, &mut count),
+            super::TgmError::Ok
+        ));
+        assert_eq!(count, 2);
+
+        let defaults = ffi_frame_type_sequence(&ffi_read_message(file, 0));
+        assert!(!defaults.contains(&HeaderHash), "{defaults:?}");
+        assert!(!defaults.contains(&FooterHash), "{defaults:?}");
+
+        let both = ffi_frame_type_sequence(&ffi_read_message(file, 1));
+        assert!(both.contains(&HeaderHash), "{both:?}");
+        assert!(both.contains(&FooterHash), "{both:?}");
+
+        for index in 0..2 {
+            assert_eq!(
+                ffi_decode_f32s(&ffi_read_message(file, index)),
+                values.to_vec(),
+                "message {index}"
+            );
+        }
+        super::tgm_file_close(file);
+    }
+
+    #[test]
+    fn ffi_file_append_with_encode_options_rejects_null_args() {
+        let err = super::tgm_file_append_with_encode_options(
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            0,
+            ptr::null(),
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("append_null_json.tgm");
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_file_create(c_path.as_ptr(), &mut file),
+            super::TgmError::Ok
+        ));
+        let err = super::tgm_file_append_with_encode_options(
+            file,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            0,
+            ptr::null(),
+        );
+        assert!(matches!(err, super::TgmError::InvalidArg));
+        super::tgm_file_close(file);
+    }
+
+    /// Stream `values` as one object into `path` with the given options.
+    fn stream_one_object(
+        path: &std::path::Path,
+        values: &[f32],
+        opts: *const super::TgmEncodeOptions,
+    ) -> super::TgmError {
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let meta = CString::new(r#"{"descriptors":[]}"#).unwrap();
+        let mut enc: *mut super::TgmStreamingEncoder = ptr::null_mut();
+        let err = super::tgm_streaming_encoder_create_with_encode_options(
+            c_path.as_ptr(),
+            meta.as_ptr(),
+            0,
+            opts,
+            &mut enc,
+        );
+        if !matches!(err, super::TgmError::Ok) {
+            assert!(enc.is_null(), "no handle on failure");
+            return err;
+        }
+        let desc = CString::new(format!(
+            r#"{{"type":"ntensor","ndim":1,"shape":[{n}],"strides":[1],"dtype":"float32","byte_order":"{bo}","encoding":"none","filter":"none","compression":"none"}}"#,
+            n = values.len(),
+            bo = if cfg!(target_endian = "little") { "little" } else { "big" },
+        ))
+        .unwrap();
+        let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        assert!(matches!(
+            super::tgm_streaming_encoder_write(enc, desc.as_ptr(), data.as_ptr(), data.len()),
+            super::TgmError::Ok
+        ));
+        assert!(matches!(
+            super::tgm_streaming_encoder_finish(enc),
+            super::TgmError::Ok
+        ));
+        super::tgm_streaming_encoder_free(enc);
+        super::TgmError::Ok
+    }
+
+    #[test]
+    fn ffi_streaming_encoder_create_with_encode_options_round_trips() {
+        use super::TgmFrameType::{FooterHash, HeaderHash};
+        let dir = tempfile::tempdir().unwrap();
+        let values = [11.0f32, 22.0];
+
+        // NULL options => today's defaults.
+        let defaults_path = dir.path().join("stream_defaults.tgm");
+        assert!(matches!(
+            stream_one_object(&defaults_path, &values, ptr::null()),
+            super::TgmError::Ok
+        ));
+        let raw = std::fs::read(&defaults_path).unwrap();
+        let frames = ffi_frame_type_sequence(&raw);
+        assert!(!frames.contains(&HeaderHash), "{frames:?}");
+        assert!(!frames.contains(&FooterHash), "{frames:?}");
+        assert_eq!(ffi_decode_f32s(&raw), values.to_vec());
+
+        // Explicit footer placement is what streaming supports.
+        let algo = CString::new("xxh3").unwrap();
+        let mut opts = blank_encode_options();
+        opts.hash = algo.as_ptr();
+        opts.aggregate_hash = super::TgmAggregateHashPolicy::Footer as i32;
+        let footer_path = dir.path().join("stream_footer.tgm");
+        assert!(matches!(
+            stream_one_object(&footer_path, &values, &opts),
+            super::TgmError::Ok
+        ));
+        let raw = std::fs::read(&footer_path).unwrap();
+        let frames = ffi_frame_type_sequence(&raw);
+        assert!(frames.contains(&FooterHash), "{frames:?}");
+        assert!(
+            !frames.contains(&HeaderHash),
+            "streaming never writes a header hash: {frames:?}"
+        );
+        assert_eq!(ffi_decode_f32s(&raw), values.to_vec());
+    }
+
+    #[test]
+    fn ffi_streaming_encoder_create_with_encode_options_rejects_header_placements() {
+        let dir = tempfile::tempdir().unwrap();
+        let algo = CString::new("xxh3").unwrap();
+        for policy in [
+            super::TgmAggregateHashPolicy::Header,
+            super::TgmAggregateHashPolicy::Both,
+        ] {
+            let mut opts = blank_encode_options();
+            opts.hash = algo.as_ptr();
+            opts.aggregate_hash = policy as i32;
+            let path = dir.path().join(format!("stream_reject_{policy:?}.tgm"));
+            let err = stream_one_object(&path, &[1.0f32], &opts);
+            assert!(
+                matches!(err, super::TgmError::Encoding),
+                "{policy:?} must be rejected, got {err:?}"
+            );
+            let msg = unsafe { CStr::from_ptr(super::tgm_last_error()) }
+                .to_str()
+                .unwrap();
+            assert!(msg.contains("streaming"), "{policy:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn ffi_streaming_encoder_create_with_encode_options_rejects_null_args() {
+        let mut enc: *mut super::TgmStreamingEncoder = ptr::null_mut();
+        let meta = CString::new(r#"{"descriptors":[]}"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().join("nope.tgm").to_str().unwrap()).unwrap();
+
+        assert!(matches!(
+            super::tgm_streaming_encoder_create_with_encode_options(
+                ptr::null(),
+                meta.as_ptr(),
+                0,
+                ptr::null(),
+                &mut enc
+            ),
+            super::TgmError::InvalidArg
+        ));
+        assert!(matches!(
+            super::tgm_streaming_encoder_create_with_encode_options(
+                path.as_ptr(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                &mut enc
+            ),
+            super::TgmError::InvalidArg
+        ));
+        assert!(matches!(
+            super::tgm_streaming_encoder_create_with_encode_options(
+                path.as_ptr(),
+                meta.as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null_mut()
+            ),
+            super::TgmError::InvalidArg
+        ));
+        assert!(enc.is_null());
+    }
+
+    // ── values that C passes in ──────────────────────────────────────
+
+    #[test]
+    fn ffi_unknown_mask_kind_is_an_invalid_argument() {
+        let msg = encode_masked_f32(&[1.0, f32::NAN], true, false);
+        type Decode = extern "C" fn(
+            *const u8,
+            usize,
+            i32,
+            u32,
+            i32,
+            *mut *mut super::TgmMessage,
+        ) -> super::TgmError;
+        // With masks retained and without.
+        for decode in [super::tgm_decode_with_masks as Decode, super::tgm_decode] {
+            let mut out: *mut super::TgmMessage = ptr::null_mut();
+            let err = decode(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+            assert!(matches!(err, super::TgmError::Ok));
+            for kind in [-1, 3, i32::MAX] {
+                super::clear_last_error();
+                let mask = super::tgm_object_mask(out, 0, kind);
+                assert!(mask.data.is_null() && mask.len == 0);
+                let text = last_error_text();
+                assert!(
+                    text.contains("kind") && text.contains(&kind.to_string()),
+                    "{text:?} should name the argument and the value"
+                );
+            }
+            super::tgm_message_free(out);
+        }
+    }
+
+    #[test]
+    fn ffi_unknown_encode_option_values_are_invalid_arguments() {
+        type Spoil = fn(&mut super::TgmEncodeOptions, i32);
+        let cases: [(&str, Spoil, [i32; 2]); 2] = [
+            (
+                "options->aggregate_hash",
+                |o, v| o.aggregate_hash = v,
+                [-1, 5],
+            ),
+            (
+                "options->compression_backend",
+                |o, v| o.compression_backend = v,
+                [-1, 3],
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().join("never.tgm").to_str().unwrap()).unwrap();
+        let existing = CString::new(dir.path().join("file.tgm").to_str().unwrap()).unwrap();
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_file_create(existing.as_ptr(), &mut file),
+            super::TgmError::Ok
+        ));
+        let data = [0u8; 8];
+        let data_ptr = data.as_ptr();
+        let data_len = data.len();
+        let json = encode_json_with_compression(2, "none");
+        let meta = CString::new("{}").unwrap();
+
+        for (name, spoil, values) in cases {
+            for value in values {
+                let mut opts = blank_encode_options();
+                spoil(&mut opts, value);
+                let check = |err: super::TgmError| {
+                    assert_rejected(err, name);
+                    assert!(last_error_text().contains(&value.to_string()));
+                };
+
+                check(encode_with_encode_options(&[1.0, 2.0], "none", &opts).0);
+
+                let mut enc: *mut super::TgmStreamingEncoder = ptr::null_mut();
+                check(super::tgm_streaming_encoder_create_with_encode_options(
+                    path.as_ptr(),
+                    meta.as_ptr(),
+                    0,
+                    &opts,
+                    &mut enc,
+                ));
+                assert!(enc.is_null());
+                assert!(!dir.path().join("never.tgm").exists());
+
+                check(super::tgm_file_append_with_encode_options(
+                    file,
+                    json.as_ptr(),
+                    &data_ptr,
+                    &data_len,
+                    1,
+                    0,
+                    &opts,
+                ));
+            }
+        }
+        super::tgm_file_close(file);
+    }
+
+    #[test]
+    fn ffi_frame_has_hash_needs_only_the_flags() {
+        // C may hand in a struct it filled itself, whatever its frame type.
+        let mut frame = std::mem::MaybeUninit::<super::TgmFrame>::zeroed();
+        let p = frame.as_mut_ptr();
+        unsafe {
+            ptr::addr_of_mut!((*p).flags).write(tensogram::wire::FrameFlags::HASH_PRESENT);
+        }
+        assert!(super::tgm_frame_has_hash(p));
+    }
+
+    // ── slices built from C pointers ─────────────────────────────────
+
+    fn assert_rejected(err: super::TgmError, needle: &str) {
+        assert!(matches!(err, super::TgmError::InvalidArg), "got {err:?}");
+        let msg = last_error_text();
+        assert!(msg.contains(needle), "{msg:?} should name {needle:?}");
+    }
+
+    #[test]
+    fn ffi_byte_lengths_over_isize_max_are_rejected() {
+        let buf = [0u8; 8];
+        let p = buf.as_ptr();
+        let huge = isize::MAX as usize + 1;
+        let mut bytes = zeroed_bytes();
+        let mut msg: *mut super::TgmMessage = ptr::null_mut();
+        let mut meta: *mut super::TgmMetadata = ptr::null_mut();
+        let mut scan: *mut super::TgmScanResult = ptr::null_mut();
+        let mut buffers: *mut super::TgmBufferIter = ptr::null_mut();
+        let mut objects: *mut super::TgmObjectIter = ptr::null_mut();
+        let mut header = blank_message_header();
+        let mut count = 0usize;
+
+        assert_rejected(super::tgm_decode(p, huge, 0, 0, 0, &mut msg), "buf");
+        assert_rejected(
+            super::tgm_decode_with_options(p, huge, 0, 0, 0, ptr::null(), &mut msg),
+            "buf",
+        );
+        assert_rejected(
+            super::tgm_decode_with_masks(p, huge, 0, 0, 0, &mut msg),
+            "buf",
+        );
+        assert_rejected(super::tgm_decode_metadata(p, huge, &mut meta), "buf");
+        assert_rejected(
+            super::tgm_decode_object(p, huge, 0, 0, 0, 0, &mut msg),
+            "buf",
+        );
+        assert_rejected(
+            super::tgm_decode_range(
+                p,
+                huge,
+                0,
+                ptr::null(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                1,
+                &mut bytes,
+                &mut count,
+            ),
+            "buf",
+        );
+        assert_rejected(super::tgm_scan(p, huge, &mut scan), "buf");
+        assert_rejected(
+            super::tgm_scan_with_options(p, huge, ptr::null(), &mut scan),
+            "buf",
+        );
+        assert_rejected(
+            super::tgm_data_object_inline_hashes(p, huge, &mut bytes),
+            "buf",
+        );
+        assert_rejected(super::tgm_buffer_iter_create(p, huge, &mut buffers), "buf");
+        assert_rejected(
+            super::tgm_object_iter_create(p, huge, 0, 0, &mut objects),
+            "buf",
+        );
+        assert_rejected(super::tgm_message_header(p, huge, &mut header), "msg");
+        assert_rejected(
+            super::tgm_compute_hash(p, huge, ptr::null(), &mut bytes),
+            "data",
+        );
+        assert_rejected(
+            super::tgm_validate(p, huge, ptr::null(), 0, &mut bytes),
+            "buf",
+        );
+        assert_rejected(
+            super::tgm_validate_buffer(p, huge, ptr::null(), 0, &mut bytes),
+            "buf",
+        );
+
+        super::clear_last_error();
+        assert!(super::tgm_frame_iter_create(p, huge).is_null());
+        assert!(last_error_text().contains("msg"));
+        super::clear_last_error();
+        assert!(!super::tgm_verify_canonical_cbor(p, huge));
+        assert!(last_error_text().contains("cbor"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().join("big.tgm").to_str().unwrap()).unwrap();
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_file_create(path.as_ptr(), &mut file),
+            super::TgmError::Ok
+        ));
+        assert_rejected(super::tgm_file_append_raw(file, p, huge), "buf");
+        super::tgm_file_close(file);
+
+        let meta_json = CString::new("{}").unwrap();
+        let mut enc: *mut super::TgmStreamingEncoder = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_streaming_encoder_create(
+                path.as_ptr(),
+                meta_json.as_ptr(),
+                ptr::null(),
+                0,
+                &mut enc
+            ),
+            super::TgmError::Ok
+        ));
+        let desc = CString::new(
+            r#"{"type":"ntensor","ndim":1,"shape":[2],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}"#,
+        )
+        .unwrap();
+        assert_rejected(
+            super::tgm_streaming_encoder_write(enc, desc.as_ptr(), p, huge),
+            "data",
+        );
+        assert_rejected(
+            super::tgm_streaming_encoder_write_pre_encoded(enc, desc.as_ptr(), p, huge),
+            "data",
+        );
+        super::tgm_streaming_encoder_free(enc);
+
+        let data_ptr = p;
+        let data_len = huge;
+        let json = encode_json_with_compression(2, "none");
+        assert_rejected(
+            super::tgm_encode(
+                json.as_ptr(),
+                &data_ptr,
+                &data_len,
+                1,
+                ptr::null(),
+                0,
+                &mut bytes,
+            ),
+            "data_ptrs[0]",
+        );
+    }
+
+    #[test]
+    fn ffi_misaligned_typed_pointers_are_rejected() {
+        // Eight-byte aligned storage, so that one byte in is misaligned for
+        // every type wider than a byte.
+        let storage = [0u64; 4];
+        let off_by_one = unsafe { storage.as_ptr().cast::<u8>().add(1) };
+        let numbers = off_by_one.cast::<u64>();
+        let aligned = storage.as_ptr();
+        let mut bytes = zeroed_bytes();
+        let mut count = 0usize;
+
+        let msg = encode_test_message();
+        for (offsets, counts, name) in [
+            (numbers, aligned, "ranges_offsets"),
+            (aligned, numbers, "ranges_counts"),
+        ] {
+            assert_rejected(
+                super::tgm_decode_range(
+                    msg.as_ptr(),
+                    msg.len(),
+                    0,
+                    offsets,
+                    counts,
+                    1,
+                    0,
+                    0,
+                    1,
+                    &mut bytes,
+                    &mut count,
+                ),
+                name,
+            );
+        }
+
+        let mut reference = 0.0f64;
+        let mut scale = 0i32;
+        assert_rejected(
+            super::tgm_simple_packing_compute_params(
+                off_by_one.cast::<f64>(),
+                2,
+                16,
+                0,
+                &mut reference,
+                &mut scale,
+            ),
+            "values",
+        );
+
+        let json = encode_json_with_compression(2, "none");
+        let data_ptr = aligned.cast::<u8>();
+        let data_len = 8usize;
+        assert_rejected(
+            super::tgm_encode(
+                json.as_ptr(),
+                off_by_one.cast::<*const u8>(),
+                &data_len,
+                1,
+                ptr::null(),
+                0,
+                &mut bytes,
+            ),
+            "data_ptrs",
+        );
+        assert_rejected(
+            super::tgm_encode(
+                json.as_ptr(),
+                &data_ptr,
+                off_by_one.cast::<usize>(),
+                1,
+                ptr::null(),
+                0,
+                &mut bytes,
+            ),
+            "data_lens",
+        );
+
+        let url = CString::new("http://localhost/x.tgm").unwrap();
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert_rejected(
+            super::tgm_file_open_remote(
+                url.as_ptr(),
+                off_by_one.cast::<*const c_char>(),
+                aligned.cast::<*const c_char>(),
+                1,
+                ptr::null(),
+                &mut file,
+            ),
+            "keys",
+        );
+        assert!(file.is_null());
+    }
 }
 
 /// Compute a hash of the given data.
@@ -7884,7 +12355,10 @@ pub extern "C" fn tgm_compute_hash(
         }
     }
 
-    let input = unsafe { slice::from_raw_parts(data, data_len) };
+    let input = match unsafe { c_arg_slice(data, data_len, "data") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let hex = tensogram::hash::compute_hash(input);
     // Rebuild via boxed slice to guarantee capacity == len for tgm_bytes_free.
     let mut bytes = hex.into_bytes().into_boxed_slice().into_vec();
@@ -8201,7 +12675,10 @@ pub extern "C" fn tgm_streaming_encoder_write(
         }
     };
 
-    let data_slice = unsafe { slice::from_raw_parts(data, data_len) };
+    let data_slice = match unsafe { c_arg_slice(data, data_len, "data") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let encoder = unsafe { &mut *enc };
 
     match encoder.inner.as_mut() {
@@ -8266,7 +12743,10 @@ pub extern "C" fn tgm_streaming_encoder_write_pre_encoded(
         }
     };
 
-    let data_slice = unsafe { slice::from_raw_parts(data, data_len) };
+    let data_slice = match unsafe { c_arg_slice(data, data_len, "data") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let encoder = unsafe { &mut *enc };
 
     match encoder.inner.as_mut() {
@@ -8417,12 +12897,88 @@ pub extern "C" fn tgm_validate(
         }
     };
 
-    let data = if buf.is_null() {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(buf, buf_len) }
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
     };
     let report = validate_message(data, &options);
+
+    match serde_json::to_vec(&report) {
+        Ok(json_bytes) => {
+            let mut json_bytes = json_bytes.into_boxed_slice().into_vec();
+            let result = TgmBytes {
+                data: json_bytes.as_mut_ptr(),
+                len: json_bytes.len(),
+            };
+            std::mem::forget(json_bytes);
+            unsafe {
+                *out = result;
+            }
+            TgmError::Ok
+        }
+        Err(e) => {
+            set_last_error(&format!("JSON serialization failed: {e}"));
+            TgmError::Encoding
+        }
+    }
+}
+
+/// Validate every message in a multi-message wire buffer.
+///
+/// The in-memory companion to [`tgm_validate_file`]: where
+/// [`tgm_validate`] validates a *single* message, this scans `buf`
+/// for message boundaries (via the core [`scan`]) and validates each
+/// message, additionally reporting file-level anomalies — gaps
+/// between messages, trailing junk, or a buffer with no parseable
+/// messages.
+///
+/// `buf` / `buf_len`: the wire-format bytes, which may hold zero or
+///   more concatenated messages.  `buf` may be NULL when `buf_len` is
+///   0 (empty-buffer validation).
+/// `level`: validation depth — same string vocabulary as
+///   [`tgm_validate`] (`"quick"` / `"default"` / `"checksum"` /
+///   `"full"`).  NULL defaults to `"default"`.
+/// `check_canonical`: non-zero to check RFC 8949 CBOR key ordering.
+/// `out`: receives UTF-8 JSON bytes for a `FileValidationReport`
+///   (`{"file_issues":[…],"messages":[…]}`).  Not NUL-terminated —
+///   use `out->len` for the byte count.  Free with `tgm_bytes_free`.
+///
+/// Returns `TGM_ERROR_OK` on success (issues — including file-level
+/// ones — are carried in the JSON report). Returns
+/// `TGM_ERROR_INVALID_ARG` for argument validation failures (null
+/// `out`, null `buf` with non-zero `buf_len`, invalid level string),
+/// or `TGM_ERROR_ENCODING` if JSON serialization of the report fails.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_validate_buffer(
+    buf: *const u8,
+    buf_len: usize,
+    level: *const c_char,
+    check_canonical: i32,
+    out: *mut TgmBytes,
+) -> TgmError {
+    if out.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+    // Allow buf=NULL when buf_len=0 (empty-buffer validation).
+    if buf.is_null() && buf_len > 0 {
+        set_last_error("null buf with non-zero buf_len");
+        return TgmError::InvalidArg;
+    }
+
+    let options = match parse_validate_options(level, check_canonical) {
+        Ok(o) => o,
+        Err((code, msg)) => {
+            set_last_error(&msg);
+            return code;
+        }
+    };
+
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let report = validate_buffer(data, &options);
 
     match serde_json::to_vec(&report) {
         Ok(json_bytes) => {

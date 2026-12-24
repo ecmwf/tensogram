@@ -131,6 +131,31 @@ and refer to it by that name.
 
 Follow plans/DESIGN.md principles and the Code Style section of CONTRIBUTING.md in all code.
 
+## Cross-language interface symmetry (required)
+
+Every language binding (Rust, C, C++, Python, TypeScript, Fortran) MUST expose
+the **same user-facing capabilities**, differing only in idiom. **The Rust core
+(`rust/tensogram/src/lib.rs`) is the single reference** for names and semantics.
+See `plans/DESIGN.md` § *Cross-Language Interface Symmetry* for the authoritative
+feature × language matrix, the classes of difference, the accepted differences
+and how to add a function to all bindings.
+
+- When you **add or change a user-facing feature, mirror it across all bindings
+  in the same change** — or record the gap in DESIGN.md and `plans/TODO.md`,
+  classified as **[O]** omission (the backend has it, the binding doesn't — fix
+  in the binding) or **[B]** backend gap (the C ABI / core lacks it — widen
+  upstream first).
+- C, C++, and Fortran bind the **C ABI** (`rust/tensogram-ffi`). C++ and Fortran
+  can only be as complete as it is. Prefer **widening the C ABI** for any missing
+  capability — it unblocks all three C-family bindings at once.
+- Silent asymmetry is a bug. Only two classes of difference are accepted: **[L]**
+  language limits (the language or its runtime cannot express the feature) and
+  **[A]** architecture decisions (possible, but decided against). Each one is
+  listed in DESIGN.md with a concrete reason (not "not implemented yet"), and a
+  new [A] needs a maintainer's decision.
+- Do **not** trust docstrings/READMEs for parity claims — verify against the
+  interface code AND the backend it binds.
+
 # Build / lint / test (required before marking done)
 
 This project contains Rust, Python, C, C++, Fortran and TypeScript code. The
@@ -355,8 +380,15 @@ Create and maintain documentation under docs/.
 
 # Examples
 
-Create and maintain a sub-dir examples/<lang> 
-- 1 sub-dir per supported language of the caller Rust, C++, Python
-- Populate with examples of caller code showing how to use interfaces
-- examplify the most common cases
-- show how to use all API functions
+Maintain `examples/<lang>/` for every supported caller language: **Rust, C++,
+Python, TypeScript, Fortran** (plus `examples/jupyter/` notebooks).
+- Populate with caller code showing how to use the interfaces.
+- Exemplify the most common cases first.
+- **Cover the full public surface**: every capability a binding exposes should
+  be exercised by at least one example in that language. This is part of the
+  cross-language symmetry contract (see `plans/DESIGN.md` § *Cross-Language
+  Interface Symmetry*) — an example gap in one language while another has it is a
+  symptom of surface drift. The holes that remain are listed in `plans/TODO.md`;
+  new work must not widen them.
+- When a feature is added/mirrored across bindings, add/extend the matching
+  example in each language that supports it, in the same change.
