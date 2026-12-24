@@ -17,7 +17,7 @@ use tensogram_encodings::pipeline::{
 use tensogram_encodings::simple_packing::{
     MAX_REASONABLE_BINARY_SCALE, MAX_REASONABLE_DECIMAL_SCALE, PackingError, SimplePackingParams,
     compute_params, compute_params_f32, decode, decode_range, decode_with_threads, encode,
-    encode_with_threads,
+    encode_with_threads, validate_params,
 };
 use tensogram_encodings::{ByteOrder, CompressionType, EncodingType, FilterType, PipelineConfig};
 
@@ -58,7 +58,7 @@ fn refused_field<T: std::fmt::Debug>(result: Result<T, PackingError>) -> &'stati
 fn assert_refused_everywhere(params: &SimplePackingParams, field: &'static str) {
     let case = format!("{params:?}");
     assert_eq!(refused_field(encode(&[1.0, 2.0], params)), field, "{case}");
-    let packed = vec![1u8; 2 * params.bits_per_value.div_ceil(8) as usize];
+    let packed = vec![1u8; (2 * params.bits_per_value).div_ceil(8) as usize];
     assert_eq!(refused_field(decode(&packed, 2, params)), field, "{case}");
     assert_eq!(
         refused_field(decode_range(&packed, 0, 1, params)),
@@ -99,7 +99,7 @@ fn the_accepted_ranges_cover_the_powers_that_float64_can_hold() {
 #[test]
 fn decimal_scale_factors_out_of_range_are_refused() {
     for decimal in [i32::MIN, i32::MIN + 1, -309, 309, i32::MAX] {
-        for bits in [0u32, 16] {
+        for bits in [1u32, 16] {
             assert_refused_everywhere(&params(bits, 0.0, 0, decimal), "decimal_scale_factor");
             assert_eq!(
                 refused_field(compute_params(&[1.0, 2.0], bits, decimal)),
@@ -120,7 +120,7 @@ fn decimal_scale_factors_out_of_range_are_refused() {
 #[test]
 fn binary_scale_factors_out_of_range_are_refused() {
     for binary in [i32::MIN, i32::MIN + 1, -1024, 1024, i32::MAX] {
-        for bits in [0u32, 16] {
+        for bits in [1u32, 16] {
             assert_refused_everywhere(&params(bits, 0.0, binary, 0), "binary_scale_factor");
         }
     }
@@ -133,6 +133,54 @@ fn factors_whose_step_is_infinite_or_zero_are_refused() {
     for (binary, decimal) in [(1000, -308), (-1000, 308), (1023, -1), (-1023, 1)] {
         assert_refused_everywhere(&params(16, 0.0, binary, decimal), "binary_scale_factor");
     }
+}
+
+#[test]
+fn scale_factors_take_no_part_in_a_constant_field() {
+    // With no packed bits every value is the reference value.
+    for (binary, decimal) in [
+        (0, i32::MIN),
+        (0, i32::MAX),
+        (i32::MIN, 0),
+        (i32::MAX, i32::MIN),
+        (1000, -308),
+        (0, 400),
+    ] {
+        let p = params(0, 2.5, binary, decimal);
+        assert_eq!(encode(&[2.5; 3], &p).unwrap(), [0u8; 0], "{p:?}");
+        assert_eq!(decode(&[], 3, &p).unwrap(), [2.5; 3], "{p:?}");
+        assert_eq!(decode_with_threads(&[], 3, &p, 4).unwrap(), [2.5; 3]);
+        assert_eq!(decode_range(&[], 0, 2, &p).unwrap(), [2.5; 2], "{p:?}");
+        for (encoding, width) in [
+            (EncodingType::SimplePacking(p.clone()), 8),
+            (EncodingType::SimplePackingFloat32(p.clone()), 4),
+        ] {
+            let cfg = config(encoding, 3, width);
+            assert_eq!(decode_pipeline(&[], &cfg, false).unwrap().len(), 3 * width);
+            let range = decode_range_pipeline(&[], &cfg, &[], 1, 2, false).unwrap();
+            assert_eq!(range.len(), 2 * width);
+        }
+        let computed = compute_params(&[2.5; 3], 0, decimal).unwrap();
+        assert_eq!(computed.decimal_scale_factor, decimal);
+        assert_eq!(decode(&[], 3, &computed).unwrap(), [2.5; 3]);
+    }
+}
+
+#[test]
+fn params_can_be_checked_without_a_payload() {
+    assert!(validate_params(&params(16, 0.0, 0, 0)).is_ok());
+    assert!(matches!(
+        validate_params(&params(65, 0.0, 0, 0)),
+        Err(PackingError::BitsPerValueTooLarge(65))
+    ));
+    assert_eq!(
+        refused_field(validate_params(&params(16, f64::NAN, 0, 0))),
+        "reference_value"
+    );
+    assert_eq!(
+        refused_field(validate_params(&params(16, 0.0, 0, 309))),
+        "decimal_scale_factor"
+    );
 }
 
 #[test]

@@ -730,17 +730,30 @@ same values given as `float64`.
 | Key | Symbol | Value |
 |---|---|---|
 | `sp_reference_value` | `R` | finite float |
-| `sp_binary_scale_factor` | `E` | integer, -1023 to 1023 |
-| `sp_decimal_scale_factor` | `D` | integer, -308 to 308 |
+| `sp_binary_scale_factor` | `E` | integer; -1023 to 1023 when `B > 0` |
+| `sp_decimal_scale_factor` | `D` | integer; -308 to 308 when `B > 0` |
 | `sp_bits_per_value` | `B` | 0 to 64 |
 
 All arithmetic is IEEE 754 `float64`.
 
-**Accepted scale factors.**  Within those ranges `2^E`, `2^-E`,
-`10^D` and `10^-D` are all finite, non-zero `float64` numbers, for
-data of any magnitude.  In addition `10^D * 2^-E` and `2^E * 10^-D`
-must both be finite and non-zero.  Encoders and decoders report an
-error for any other parameters, also when `B = 0`.
+**Accepted parameters.**  `R` must be finite and `B` at most 64.  When
+`B > 0`, `E` and `D` must be within the ranges above, at which `2^E`,
+`2^-E`, `10^D` and `10^-D` are all finite, non-zero `float64` numbers,
+for data of any magnitude; and `10^D * 2^-E` and `2^E * 10^-D` must
+both be finite and non-zero.  When `B = 0` every value is `R`: `E` and
+`D` take no part and may be any 32-bit integers.  A `float32` object
+must also have an `R` that does not round to `+infinity` as a
+`float32`, and with `B = 0` one that rounds to a finite `float32`.
+
+Writers and readers check all of this from the descriptor alone, also
+for a payload that the caller has already encoded, and report an error.
+
+**Refused now, read before.**  Releases up to 0.24.0 did not check the
+scale factors when reading.  With `B > 0` and factors outside these
+ranges, or with an infinite or zero step, they returned values: usually
+`R` in every element, infinity or NaN.  They also returned infinity for
+a value that overflows `float64`.  Such objects are now an error.
+Constant fields (`B = 0`) read as before.
 
 **Default parameters.**  A writer may give `R` and `E`.  Otherwise the
 encoder computes them from the data, for the `D` given (`0` by

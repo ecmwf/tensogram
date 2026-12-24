@@ -115,8 +115,8 @@ pub enum PackingValues<'a> {
 /// `values` carries the data that `simple_packing` computes its parameters
 /// from.  It is ignored by every other encoding, and may then be `None`.
 /// `simple_packing` packs float32 and float64 objects only, as
-/// `desc.dtype` says.  On any error `desc` is left without the encoding:
-/// nothing is skipped or downgraded here.
+/// `desc.dtype` says.  On any error `desc` is unchanged: nothing is skipped,
+/// downgraded or left half applied.
 ///
 /// `var_label` is embedded in error messages for human-readable
 /// diagnostics — typically the variable name (`"temperature"`) or
@@ -137,6 +137,22 @@ pub enum PackingValues<'a> {
 /// Strict-input contract: this helper does not silently downgrade, which
 /// would hide data-quality and configuration mistakes from callers.
 pub fn apply_pipeline(
+    desc: &mut DataObjectDescriptor,
+    values: Option<PackingValues<'_>>,
+    pipeline: &DataPipeline,
+    var_label: &str,
+) -> Result<(), String> {
+    // The stages are applied to a copy, which replaces `desc` only when all of
+    // them succeed.
+    let mut staged = desc.clone();
+    apply_stages(&mut staged, values, pipeline, var_label)?;
+    *desc = staged;
+    Ok(())
+}
+
+/// The stages of [`apply_pipeline`], applied in order to `desc`.  An error
+/// leaves the stages before it in place.
+fn apply_stages(
     desc: &mut DataObjectDescriptor,
     values: Option<PackingValues<'_>>,
     pipeline: &DataPipeline,
@@ -409,6 +425,36 @@ mod tests {
             assert!(!err.contains("cast"), "{err}");
             assert_eq!(desc.encoding, "none");
             assert!(desc.params.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_error_in_a_later_stage_leaves_the_descriptor_unchanged() {
+        let values = [1.0_f64, 2.0, 3.0, 4.0];
+        for encoding in ["none", "simple_packing"] {
+            for (filter, compression) in [
+                ("wibble", "none"),
+                ("none", "bogus"),
+                ("shuffle", "bogus"),
+                ("wibble", "zstd"),
+            ] {
+                let mut desc = mk_desc();
+                desc.params
+                    .insert("note".to_string(), CborValue::Text("kept".to_string()));
+                let before = desc.clone();
+                let p = DataPipeline {
+                    encoding: encoding.to_string(),
+                    filter: filter.to_string(),
+                    compression: compression.to_string(),
+                    ..Default::default()
+                };
+                let values = Some(PackingValues::Float64(&values));
+                apply_pipeline(&mut desc, values, &p, "x").unwrap_err();
+                assert_eq!(desc.encoding, before.encoding, "{encoding} {filter}");
+                assert_eq!(desc.filter, before.filter, "{encoding} {filter}");
+                assert_eq!(desc.compression, before.compression);
+                assert_eq!(desc.params, before.params, "{encoding} {filter}");
+            }
         }
     }
 

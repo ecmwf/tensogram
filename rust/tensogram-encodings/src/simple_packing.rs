@@ -143,30 +143,36 @@ fn check_scale_factor(field: &'static str, value: i32, max: i32) -> Result<(), P
     Ok(())
 }
 
-/// Refuse params that cannot give meaningful numbers.
+/// Refuse params that no value could be packed or read with.
 ///
-/// Both encoding and decoding run it first, so the arithmetic on the scale
-/// factors that follows cannot overflow, and neither the packing scale
-/// `10^D * 2^-E` nor its inverse is infinite or zero:
+/// Encoding and decoding run it first; callers that only hold a description of
+/// packed data can run it without the data.  It requires:
 ///
-/// - `reference_value` is finite;
+/// - `bits_per_value <= 64`;
+/// - a finite `reference_value`;
+///
+/// and, when `bits_per_value > 0`:
+///
 /// - `|binary_scale_factor| <= MAX_REASONABLE_BINARY_SCALE`;
 /// - `|decimal_scale_factor| <= MAX_REASONABLE_DECIMAL_SCALE`;
-/// - both scales are finite and non-zero.
+/// - a packing scale `10^D * 2^-E` and inverse that are finite and non-zero,
+///   so the arithmetic on the factors that follows cannot overflow.
 ///
-/// Not covered here:
-/// - `bits_per_value > 64` — already [`PackingError::BitsPerValueTooLarge`].
-/// - `bits_per_value == 0` — a **legitimate** space optimisation for
-///   constant fields: the decoder reconstructs every value from
-///   `reference_value` alone and the packed-int output is empty.
-///   [`compute_params`] can produce it for a constant input, so
-///   rejecting it here would break the round-trip.
-fn validate_params(params: &SimplePackingParams) -> Result<(), PackingError> {
+/// With `bits_per_value == 0` (a constant field) the payload is empty and every
+/// value is the reference value: the scale factors take no part, and any are
+/// accepted.
+pub fn validate_params(params: &SimplePackingParams) -> Result<(), PackingError> {
+    if params.bits_per_value > 64 {
+        return Err(PackingError::BitsPerValueTooLarge(params.bits_per_value));
+    }
     if !params.reference_value.is_finite() {
         return Err(PackingError::InvalidParams {
             field: "reference_value",
             reason: format!("must be finite, got {}", params.reference_value),
         });
+    }
+    if params.bits_per_value == 0 {
+        return Ok(());
     }
     check_scale_factor(
         "binary_scale_factor",
@@ -335,11 +341,14 @@ fn params_for<T: Copy + Into<f64> + Sync>(
     if bits_per_value > 64 {
         return Err(PackingError::BitsPerValueTooLarge(bits_per_value));
     }
-    check_scale_factor(
-        "decimal_scale_factor",
-        decimal_scale_factor,
-        MAX_REASONABLE_DECIMAL_SCALE,
-    )?;
+    // A constant field uses no scale factor, so any is kept as given.
+    if bits_per_value > 0 {
+        check_scale_factor(
+            "decimal_scale_factor",
+            decimal_scale_factor,
+            MAX_REASONABLE_DECIMAL_SCALE,
+        )?;
+    }
 
     if values.is_empty() || bits_per_value == 0 {
         let reference_value = values.first().map_or(0.0, |&v| v.into());
@@ -464,12 +473,15 @@ fn misread_extreme(
 /// Whether some packed integer of `params` stands for a value beyond float64.
 /// While none does, no decoded value can overflow and none needs a look.
 fn grid_overflows(params: &SimplePackingParams) -> bool {
-    !dequantise(
-        max_packed_int(params.bits_per_value),
-        params.reference_value,
-        unpacking_scale(params),
-    )
-    .is_finite()
+    // Without packed bits every value is the finite reference value, and the
+    // scale factors, which may then be anything, are not to be used.
+    params.bits_per_value > 0
+        && !dequantise(
+            max_packed_int(params.bits_per_value),
+            params.reference_value,
+            unpacking_scale(params),
+        )
+        .is_finite()
 }
 
 /// Pack values that will be read back as float32 elements.

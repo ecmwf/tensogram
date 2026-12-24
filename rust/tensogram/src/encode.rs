@@ -851,6 +851,29 @@ fn check_simple_packing_dtype(dtype: Dtype) -> Result<()> {
     )))
 }
 
+/// Refuse `simple_packing` parameters under which an object of `dtype` could
+/// not be read, whatever its payload.
+///
+/// The pipeline configuration is built from the descriptor for encoding,
+/// pre-encoded objects, decoding and validation alike, so this keeps a writer
+/// from storing what readers refuse.
+fn check_readable(params: &SimplePackingParams, dtype: Dtype) -> Result<()> {
+    simple_packing::validate_params(params).map_err(|e| TensogramError::Encoding(e.to_string()))?;
+    // Packed integers are not negative, so no value lies below the reference
+    // value; without packed bits every value is the reference value.
+    let reference = params.reference_value as f32;
+    let unreadable = reference == f32::INFINITY
+        || (params.bits_per_value == 0 && reference == f32::NEG_INFINITY);
+    if dtype == Dtype::Float32 && unreadable {
+        return Err(TensogramError::Encoding(format!(
+            "sp_reference_value {:e} is outside the float32 range: no value of this float32 \
+             object could be read back; use float64 or another reference value",
+            params.reference_value
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve the encoding type from a descriptor.
 fn resolve_encoding(desc: &DataObjectDescriptor, dtype: Dtype) -> Result<EncodingType> {
     match desc.encoding.as_str() {
@@ -858,6 +881,7 @@ fn resolve_encoding(desc: &DataObjectDescriptor, dtype: Dtype) -> Result<Encodin
         "simple_packing" => {
             check_simple_packing_dtype(dtype)?;
             let params = extract_simple_packing_params(&desc.params)?;
+            check_readable(&params, dtype)?;
             Ok(if dtype == Dtype::Float32 {
                 EncodingType::SimplePackingFloat32(params)
             } else {

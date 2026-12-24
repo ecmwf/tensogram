@@ -15,10 +15,11 @@
 use std::collections::BTreeMap;
 
 use ciborium::Value as CborValue;
+use tensogram::framing::{EncodedObject, HashFramePolicy, encode_message};
 use tensogram::{
     ByteOrder, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions, GlobalMetadata,
-    StreamingEncoder, ValidateOptions, ValidationLevel, decode, decode_object, decode_range,
-    encode, encode_pre_encoded, validate_message,
+    IssueCode, StreamingEncoder, TensogramFile, ValidateOptions, ValidationLevel, decode,
+    decode_object, decode_range, encode, encode_pre_encoded, validate_message,
 };
 
 const ORDERS: [ByteOrder; 2] = [ByteOrder::Big, ByteOrder::Little];
@@ -158,6 +159,22 @@ fn encode_ok(desc: &DataObjectDescriptor, data: &[u8]) -> Vec<u8> {
 fn decode_one(message: &[u8]) -> (DataObjectDescriptor, Vec<u8>) {
     let (_, desc, bytes) = decode_object(message, 0, &DecodeOptions::default()).unwrap();
     (desc, bytes)
+}
+
+/// A message written below the encoder, which checks nothing: what a reader
+/// meets when the writer did not check its parameters.
+fn unchecked_message(desc: &DataObjectDescriptor, payload: &[u8]) -> Vec<u8> {
+    let object = EncodedObject {
+        descriptor: desc.clone(),
+        encoded_payload: payload.to_vec(),
+    };
+    encode_message(
+        &GlobalMetadata::default(),
+        &[object],
+        false,
+        HashFramePolicy::default(),
+    )
+    .unwrap()
 }
 
 /// Wire descriptor and packed payload of the only object.
@@ -763,7 +780,7 @@ fn float64_still_packs_values_beyond_float32() {
 
 #[test]
 fn damaged_parameters_are_an_error_and_not_infinity() {
-    // Messages a reader may meet, written around the encoder's check.
+    // Parameters or packed integers that no value can be read from.
     let damaged = [
         (16u32, 0.0, 200i64, 0i64, vec![0u8, 1, 0, 2]),
         (16, 0.0, 0, -100, vec![0, 1, 0, 2]),
@@ -779,12 +796,7 @@ fn damaged_parameters_are_an_error_and_not_infinity() {
             binary_scale,
             decimal_scale,
         );
-        let message = encode_pre_encoded(
-            &GlobalMetadata::default(),
-            &[(&desc, &payload)],
-            &EncodeOptions::default(),
-        )
-        .unwrap();
+        let message = unchecked_message(&desc, &payload);
         let case = format!("bits={bits} R={reference} E={binary_scale} D={decimal_scale}");
 
         let options = DecodeOptions::default();
@@ -834,7 +846,7 @@ fn extreme_scale_factors_are_an_error_on_encoding() {
         (Dtype::Float32, f32_bytes(&values, order)),
         (Dtype::Float64, f64_bytes(&widen(&values), order)),
     ] {
-        for bits in [0u32, 16] {
+        for bits in [1u32, 16] {
             for (binary, decimal) in EXTREME_FACTORS {
                 let desc = with_params(descriptor(dtype, 2, order, bits), 0.0, binary, decimal);
                 let case = format!("{dtype} bits={bits} E={binary} D={decimal}");
@@ -863,7 +875,7 @@ fn extreme_scale_factors_are_an_error_on_encoding() {
 fn extreme_scale_factors_are_an_error_on_decoding() {
     let options = DecodeOptions::default();
     for dtype in [Dtype::Float32, Dtype::Float64] {
-        for bits in [0u32, 16] {
+        for bits in [8u32, 16] {
             let payload = vec![1u8; bits as usize / 8 * 2];
             for (binary, decimal) in EXTREME_FACTORS {
                 let desc = with_params(
@@ -872,12 +884,7 @@ fn extreme_scale_factors_are_an_error_on_decoding() {
                     binary,
                     decimal,
                 );
-                let message = encode_pre_encoded(
-                    &GlobalMetadata::default(),
-                    &[(&desc, &payload)],
-                    &EncodeOptions::default(),
-                )
-                .unwrap();
+                let message = unchecked_message(&desc, &payload);
                 let case = format!("{dtype} bits={bits} E={binary} D={decimal}");
                 for error in [
                     decode(&message, &options).unwrap_err().to_string(),
@@ -906,6 +913,203 @@ fn a_decimal_scale_factor_of_zero_or_within_range_round_trips() {
         let message = encode_ok(&desc, &f32_bytes(&values, ByteOrder::Big));
         for (&value, &out) in values.iter().zip(&native_f32(&decode_one(&message).1)) {
             assert!((value - out).abs() < 0.001, "D={decimal}: {value} -> {out}");
+        }
+    }
+}
+
+/// Descriptors no value can be read from, whatever the payload, with a word
+/// of the refusal.
+fn unreadable_descriptors() -> Vec<(DataObjectDescriptor, &'static str)> {
+    let mut cases = Vec::new();
+    for dtype in [Dtype::Float32, Dtype::Float64] {
+        let with = |bits, reference, binary, decimal| {
+            with_params(
+                descriptor(dtype, 2, ByteOrder::Little, bits),
+                reference,
+                binary,
+                decimal,
+            )
+        };
+        for (binary, decimal) in EXTREME_FACTORS {
+            cases.push((with(16, 0.0, binary, decimal), "scale_factor"));
+        }
+        for reference in [f64::NAN, f64::INFINITY] {
+            cases.push((with(16, reference, 0, 0), "reference_value"));
+            cases.push((with(0, reference, 0, 0), "reference_value"));
+        }
+        cases.push((with(65, 0.0, 0, 0), "bits_per_value"));
+    }
+    // Every float32 value would be at least the reference value, or with no
+    // bits exactly it.
+    for (bits, reference) in [(16, 1e39), (0, 1e39), (0, -1e39)] {
+        let desc = descriptor(Dtype::Float32, 2, ByteOrder::Little, bits);
+        cases.push((with_params(desc, reference, 0, 0), "float32"));
+    }
+    cases
+}
+
+/// A payload of the length `desc` asks for.
+fn payload_for(desc: &DataObjectDescriptor) -> Vec<u8> {
+    match desc.params.get("sp_bits_per_value") {
+        Some(CborValue::Integer(bits)) => {
+            vec![0u8; (i128::from(*bits) as usize * 2).div_ceil(8)]
+        }
+        other => panic!("no bit count: {other:?}"),
+    }
+}
+
+#[test]
+fn pre_encoded_objects_that_could_not_be_read_are_refused() {
+    let meta = GlobalMetadata::default();
+    let options = EncodeOptions::default();
+    for (desc, word) in unreadable_descriptors() {
+        let payload = payload_for(&desc);
+        let case = format!("{} {:?}", desc.dtype, desc.params);
+
+        let buffered = encode_pre_encoded(&meta, &[(&desc, &payload)], &options)
+            .expect_err(&case)
+            .to_string();
+        let mut encoder = StreamingEncoder::new(Vec::new(), &meta, &options).unwrap();
+        let streaming = encoder
+            .write_object_pre_encoded(&desc, &payload)
+            .expect_err(&case)
+            .to_string();
+        for error in [buffered, streaming] {
+            assert!(error.contains(word), "{case}: {error}");
+        }
+        // Nothing of the refused object was written.
+        let message = encoder.finish().unwrap();
+        assert!(
+            decode(&message, &DecodeOptions::default())
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_streaming_refuses_the_same_pre_encoded_objects() {
+    let meta = GlobalMetadata::default();
+    let options = EncodeOptions::default();
+    let mut encoder = tensogram::AsyncStreamingEncoder::new(Vec::new(), &meta, &options)
+        .await
+        .unwrap();
+    for (desc, word) in unreadable_descriptors() {
+        let error = encoder
+            .write_object_pre_encoded(&desc, &payload_for(&desc))
+            .await
+            .expect_err(word)
+            .to_string();
+        assert!(error.contains(word), "{:?}: {error}", desc.params);
+    }
+    let message = encoder.finish().await.unwrap();
+    assert!(
+        decode(&message, &DecodeOptions::default())
+            .unwrap()
+            .1
+            .is_empty()
+    );
+}
+
+#[test]
+fn appending_to_a_file_refuses_the_same_descriptors() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("refused.tgm");
+    let mut file = TensogramFile::create(&path).unwrap();
+    for (desc, _) in unreadable_descriptors() {
+        let data = vec![0u8; 2 * desc.dtype.byte_width()];
+        let result = file.append(
+            &GlobalMetadata::default(),
+            &[(&desc, &data)],
+            &EncodeOptions::default(),
+        );
+        assert!(result.is_err(), "{:?}", desc.params);
+    }
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+}
+
+#[test]
+fn validate_reports_an_unreadable_descriptor() {
+    // The fixtures are sound apart from their parameters.
+    let sound = with_params(
+        descriptor(Dtype::Float32, 2, ByteOrder::Little, 16),
+        1.0,
+        0,
+        0,
+    );
+    let report = validate_message(
+        &unchecked_message(&sound, &[0; 4]),
+        &ValidateOptions::default(),
+    );
+    assert!(report.is_ok(), "{:?}", report.issues);
+
+    for (desc, word) in unreadable_descriptors() {
+        let message = unchecked_message(&desc, &payload_for(&desc));
+        for max_level in [ValidationLevel::Integrity, ValidationLevel::Fidelity] {
+            let options = ValidateOptions {
+                max_level,
+                ..Default::default()
+            };
+            let report = validate_message(&message, &options);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.code == IssueCode::PipelineConfigFailed
+                        && issue.description.contains(word)),
+                "{:?}: {:?}",
+                desc.params,
+                report.issues
+            );
+        }
+    }
+}
+
+#[test]
+fn a_constant_field_reads_back_whatever_its_scale_factors() {
+    // With no packed bits every value is the reference value: the scale
+    // factors take no part.
+    let order = ByteOrder::Big;
+    let values = [287.5f32; 3];
+    let odd = [(0, 400), (2000, 0), (-2000, -400)];
+    for (binary, decimal) in EXTREME_FACTORS.into_iter().chain(odd) {
+        for (dtype, data) in [
+            (Dtype::Float32, f32_bytes(&values, order)),
+            (Dtype::Float64, f64_bytes(&widen(&values), order)),
+        ] {
+            let case = format!("{dtype} E={binary} D={decimal}");
+            let desc = with_params(descriptor(dtype, 3, order, 0), 287.5, binary, decimal);
+            let messages = [
+                encode_ok(&desc, &data),
+                streamed(&desc, &data).unwrap(),
+                encode_pre_encoded(
+                    &GlobalMetadata::default(),
+                    &[(&desc, &[])],
+                    &EncodeOptions::default(),
+                )
+                .unwrap(),
+                unchecked_message(&desc, &[]),
+            ];
+            for message in messages {
+                let decoded = decode_one(&message).1;
+                let (_, parts) =
+                    decode_range(&message, 0, &[(1, 2)], &DecodeOptions::default()).unwrap();
+                if dtype == Dtype::Float32 {
+                    assert_eq!(native_f32(&decoded), values, "{case}");
+                    assert_eq!(native_f32(&parts[0]), values[1..], "{case}");
+                } else {
+                    assert_eq!(native_f64(&decoded), widen(&values), "{case}");
+                    assert_eq!(native_f64(&parts[0]), widen(&values[1..]), "{case}");
+                }
+                let options = ValidateOptions {
+                    max_level: ValidationLevel::Fidelity,
+                    ..Default::default()
+                };
+                let report = validate_message(&message, &options);
+                assert!(report.is_ok(), "{case}: {:?}", report.issues);
+            }
         }
     }
 }
