@@ -18,6 +18,93 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - The oldest supported Rust is 1.88. The crates declared 1.87, which could not
   compile `tensogram`.
 
+### Changed — tensogram
+
+- `TensogramFile::decode_descriptors` on a local file reads only the
+  metadata, the index and the descriptors, like the remote backend.
+  Messages without an index or with preceder frames are still read whole.
+  Damage in what is not read (payloads, masks, hash frames) is no longer
+  reported by this call, as for a remote file.
+
+### Changed — tensogram-xarray (results differ from 0.24.0)
+
+- With `open_datasets()` and `merge_objects=True`, nested metadata maps
+  become dotted names (`mars.step`), in dimensions and attributes.
+- Coordinates follow the `dim_names` hint, also in `xr.open_dataset`:
+  point coordinates lie along `point`, not along a `latitude` dimension.
+- A `dim_names` hint (per object, else `_extra_`) now names its axis even
+  when a coordinate has the same size; coordinates of that size no longer
+  override it.  A coordinate shares a hinted dimension when it carries the
+  same hint.
+- Objects with different names are separate variables, not stacked into
+  one along `name` or `param`.
+- Outer dimensions are ordered as they vary in the file, slowest first,
+  not alphabetically.  Known axis keys (`number`, `step`, `levelist`,
+  `date`, `time`) name a dimension before other keys that change with them.
+- Storage parameters (`sp_reference_value`, `szip_block_offsets`, …) are no
+  longer dimensions of `open_datasets()`.  Objects that only they told
+  apart are duplicates: the first is kept, with a warning.
+
+### Fixed — tensogram-xarray
+
+- Objects whose varying keys change together (an index and its label)
+  were all dropped but one, often without a warning; such keys now form
+  one dimension.  Objects that form no hypercube keep the first object,
+  always with a warning that names the objects left out.
+- Selecting one value on a stacked dimension kept the axis.
+- Of several objects of one name in a message only the last was shown,
+  silently; the first is now used and a warning names the others.
+- Stacked objects must name their dimensions alike (own `dim_names`, else
+  the message's); other names raise `ValueError` instead of one silently
+  winning.
+- A dimension made by stacking never takes the name of a variable, of any
+  variable's own dimension or of a coordinate's dimension; it gets the
+  variable's name as a suffix (`step_t`).
+- `open_datasets()` and `merge_objects=True` failed on `tensogram-anemoi`
+  files of several steps ("hypercube has a missing entry").
+- A scalar object with a coordinate name (`time`) failed to open; it is a
+  scalar coordinate now.  A coordinate of several dimensions without
+  `dim_names` still raises, with an error that says why.
+- A coordinate repeated in several messages with other values was
+  replaced by the first one; this now raises `ValueError`.
+- `merge_objects=True` ignored `drop_variables` and returned only the
+  first of several Datasets; it now applies `drop_variables` and returns
+  them as one, or raises when they do not fit in one (one variable name
+  with two shapes or dtypes, a named dimension with two sizes).
+- Opening a local file read every message, and every lazy read opened the
+  file again (scanning all messages).  Opening now reads only metadata and
+  descriptors, and one file handle is shared.
+
+### Changed — tensogram-anemoi
+
+- `grid_latitude` and `grid_longitude` are labelled with the grid dimension
+  of the fields (`values`), no longer `latitude` and `longitude`, so that
+  they and the fields open along one dimension in xarray.
+
+### Fixed — tensogram-earthkit
+
+- `to_xarray()` read only the first message; it now opens all messages as
+  one Dataset (`merge_objects=True`).  `message_index=` still reads one.
+
+### Added — tensogram-xarray
+
+- `base[i]["chunk_offset"]`: blocks of one array, in one message or
+  several, are joined and read lazily.  Blocks that overlap or leave a gap
+  raise `ValueError`.
+
+### Fixed — Tensoscope could show an outdated or wrong field
+
+- A render that finished late could replace the field on screen: an earlier
+  step or colour range came back, or the high-resolution layer reappeared after
+  it had been removed.
+- The point inspector no longer shows the previous point's values for a moment
+  after a new click, and no longer reloads the time series when only the
+  displayed field changes within one message.
+- Two different fields, or two grids, could show each other's cached picture.
+  At close zoom, so could two nearby windows.
+- A time series that is no longer wanted now stops decoding its remaining
+  steps.
+
 ### Added — structural introspection of a message in every binding
 
 A message's *structure* can now be read without decoding a payload or a byte
@@ -443,6 +530,15 @@ requests from forks run on GitHub-hosted runners and no longer publish a
 documentation preview. The prebuilt macOS C library needs macOS 14 or later.
 Mutation testing is now run by hand (`make mutants-*`). See
 `docs/src/dev/releasing.md`.
+
+### Changed — version bump
+
+`make bump-version` now updates the project's own entries in the committed
+Cargo and npm lock files, and with `RANGES=1` rewrites the dependency ranges on
+tensogram packages to `>=X.Y.0,<X.(Y+1)`. `make version-check` also checks the
+lock entries and fails on a range that does not admit the version, naming file
+and line; `release-preflight` runs the same check. The Jupyter
+`environment.yml`, still at `<0.16`, is corrected.
 
 ### Security — container image scan
 

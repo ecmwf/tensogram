@@ -16,6 +16,7 @@
         rust-check rust-build rust-test rust-lint rust-fmt rust-clippy \
         python-build python-dist python-dist-extras python-test python-lint python-fmt \
         earthkit-install earthkit-test earthkit-lint \
+        anemoi-install anemoi-test \
         cpp-build cpp-test \
         fortran-build fortran-test fortran-fpm-test fortran-f2008-check \
         cargo-c-build cargo-c-install cargo-c-test \
@@ -23,6 +24,7 @@
         wasm-build wasm-test docs-build doc-examples \
         image-scan image-scan-one scan-exceptions-check scripts-test \
         ts-install ts-build ts-test ts-typecheck \
+        tensoscope-lint \
         remote-parity-rust-build remote-parity-ts-install remote-parity-fixtures \
         remote-parity-build remote-parity remote-parity-clean
 
@@ -131,7 +133,8 @@ python-test: python-build ## Run all Python tests
 
 # The image scan's scripts and their tests, under scripts/.
 SCAN_PY = scripts/check_scan_exceptions.py scripts/scan_images.py scripts/tests/
-PY_LINT_PATHS = python/tests/ python/tensogram-xarray/ python/tensogram-zarr/ $(SCAN_PY)
+PY_LINT_PATHS = python/tests/ python/tensogram-xarray/ python/tensogram-zarr/ \
+	python/tensogram-anemoi/ $(SCAN_PY)
 
 python-lint: ## Run ruff check on Python code
 	$(RUFF) check --config $(RUFF_CFG) $(PY_LINT_PATHS)
@@ -153,6 +156,20 @@ earthkit-test: earthkit-install ## Run tensogram-earthkit tests
 earthkit-lint: ## Run ruff on the tensogram-earthkit package
 	$(RUFF) check python/tensogram-earthkit/
 	$(RUFF) format --check python/tensogram-earthkit/
+
+# ── anemoi-inference plugin ──────────────────────────────────────────────
+
+# anemoi-inference needs torch.  `--torch-backend=cpu` takes it from
+# https://download.pytorch.org/whl/cpu; the Linux wheel on PyPI would bring
+# several GB of CUDA packages.  The anemoi-inference range is the plugin's own
+# (python/tensogram-anemoi/pyproject.toml).  tensogram-xarray is installed for
+# the tests that open what the plugin writes.
+anemoi-install: ## Install the anemoi-inference plugin (editable, with dev extras, CPU torch)
+	if [ ! -d .venv ] ; then uv venv ; fi
+	uv pip install --torch-backend=cpu -e python/tensogram-xarray/ -e "python/tensogram-anemoi/[dev]"
+
+anemoi-test: anemoi-install ## Run tensogram-anemoi tests
+	$(PYTHON) -m pytest python/tensogram-anemoi/tests/ -v
 
 # ── C++ ───────────────────────────────────────────────────────────────────
 
@@ -323,6 +340,11 @@ ts-test: ts-build ## Run TypeScript wrapper tests (vitest)
 ts-typecheck: ts-build ## Strict typecheck source + tests
 	cd typescript && npx tsc --noEmit -p tsconfig.test.json
 
+# ── Tensoscope ────────────────────────────────────────────────────────────
+
+tensoscope-lint: ## Run ESLint on the Tensoscope viewer
+	cd tensoscope && (npm ci || npm install --no-audit --no-fund) && npm run lint
+
 # ── Docs ──────────────────────────────────────────────────────────────────
 
 docs: docs-build ## Build the documentation site (alias for docs-build)
@@ -413,11 +435,13 @@ remote-parity-clean: ## Remove parity-harness build artefacts (keeps fixtures)
 
 # ── Versioning ────────────────────────────────────────────────────────────
 
-bump-version: ## Bump the project version everywhere: make bump-version VERSION=X.Y.Z
-	@test -n "$(VERSION)" || { echo "usage: make bump-version VERSION=X.Y.Z"; exit 2; }
-	python3 scripts/bump_version.py $(VERSION)
+bump-version: ## Bump the version: make bump-version VERSION=X.Y.Z [RANGES=1 also rewrites dependency ranges]
+	@test -n "$(VERSION)" || { echo "usage: make bump-version VERSION=X.Y.Z [RANGES=1]"; exit 2; }
+	@test -z "$(RANGES)" || test "$(RANGES)" = 1 || \
+	  { echo "usage: make bump-version VERSION=X.Y.Z [RANGES=1]"; exit 2; }
+	python3 scripts/bump_version.py $(VERSION) $(if $(RANGES),--ranges)
 
-version-check: ## Verify every manifest matches the VERSION file (CI guard)
+version-check: ## Verify manifests, lock files and dependency ranges against VERSION
 	python3 scripts/bump_version.py --check
 
 # ── Release readiness ─────────────────────────────────────────────────────
@@ -425,10 +449,11 @@ version-check: ## Verify every manifest matches the VERSION file (CI guard)
 # `make release-check` runs the release-only gates that `make all` does NOT,
 # so run it AFTER a green `make all`, before tagging. It mirrors the locally
 # runnable subset of .github/workflows/release-preflight.yml (the authoritative
-# pre-tag CI gate, which additionally runs the grib/netcdf + macOS matrices and
-# the real dry-run publishes on a clean checkout). It also scans the container
-# images, always with the published ci and ci-ffi images; that needs docker or
-# podman and network access. Full procedure: docs/src/dev/releasing.md.
+# pre-tag CI gate, which additionally covers GRIB and NetCDF and does dry-run
+# publishes of the two leaf crates on a clean Linux checkout; macOS is tested by
+# ci.yml, not by the preflight). It also scans the container images, always with
+# the published ci and ci-ffi images; that needs docker or podman and network
+# access. Full procedure: docs/src/dev/releasing.md.
 
 # Host target triple — cargo-c emits its artefacts under target/<triple>/.
 _HOST_TRIPLE = $(shell rustc -vV | sed -n 's/^host: //p')
@@ -491,7 +516,7 @@ build: rust-build python-build ts-build cpp-build wasm-build cargo-c-build ## Bu
 	PKG_CONFIG_PATH="$(CURDIR)/build/ffi-prefix/lib/pkgconfig:$$PKG_CONFIG_PATH" $(MAKE) fortran-build
 
 test: rust-test python-test ts-test scripts-test ## Run all tests
-lint: rust-lint python-lint python-fmt ts-typecheck scan-exceptions-check ## Run all lints
+lint: rust-lint python-lint python-fmt ts-typecheck tensoscope-lint scan-exceptions-check ## Run all lints
 fmt: rust-fmt python-fmt ## Check all formatting
 
 # ── Cleanup ───────────────────────────────────────────────────────────────

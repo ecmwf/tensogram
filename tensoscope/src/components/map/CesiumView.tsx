@@ -308,14 +308,11 @@ export function CesiumView({
   // Back layer — full-globe low-resolution render.
   useEffect(() => {
     swapFieldImagery(backLayerRef, backFieldImage ?? null);
-    // swapFieldImagery is stable; no deps needed.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backFieldImage]);
 
   // Front layer — viewport at screen resolution.
   useEffect(() => {
     swapFieldImagery(frontLayerRef, fieldImage);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fieldImage]);
 
   // Toggle labels visibility.

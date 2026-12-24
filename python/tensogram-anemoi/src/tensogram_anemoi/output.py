@@ -8,20 +8,18 @@ from functools import cached_property
 from pathlib import Path
 
 import numpy as np
-
 from anemoi.inference.context import Context
 from anemoi.inference.decorators import main_argument
 from anemoi.inference.output import Output
-from anemoi.inference.types import ProcessorConfig
-from anemoi.inference.types import State
+from anemoi.inference.types import ProcessorConfig, State
 
 LOG = logging.getLogger(__name__)
 
 # Written into base[i]["name"] for lat/lon objects.  These names are
-# deliberately NOT in tensogram-xarray's KNOWN_COORD_NAMES so that lat/lon
-# objects share the same flat dimension as all field objects rather than each
-# spawning its own dimension.  The canonical names are preserved in the "anemoi"
-# namespace for downstream consumers.
+# deliberately NOT in tensogram-xarray's KNOWN_COORD_NAMES, so that lat/lon do
+# not spawn dimensions of their own: their ``dim_names`` hint puts them on the
+# flat grid dimension of the fields.  The canonical names are preserved in the
+# "anemoi" namespace for downstream consumers.
 _COORD_NAME_MAP = {
     "latitude": "grid_latitude",
     "longitude": "grid_longitude",
@@ -154,7 +152,7 @@ class TensogramOutput(Output):
                 {
                     "name": _COORD_NAME_MAP[coord_name],
                     "anemoi": {"variable": coord_name},
-                    "dim_names": [coord_name],
+                    "dim_names": ["values"],  # the grid dimension of the fields
                 }
             )
             descriptors_and_data.append(
