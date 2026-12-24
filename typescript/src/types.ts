@@ -118,7 +118,11 @@ export interface DataObjectDescriptor {
   strides: readonly number[];
   /** Element type. */
   dtype: Dtype;
-  /** Endianness of the stored payload bytes. */
+  /**
+   * Endianness of the stored payload bytes. A typed array of wider elements is
+   * converted to it on encode; `Uint8Array` and `DataView` bytes are stored as
+   * they are.
+   */
   byte_order: ByteOrder;
   /** Encoding stage (see `plans/DESIGN.md`). */
   encoding: Encoding;

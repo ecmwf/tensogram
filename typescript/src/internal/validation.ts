@@ -19,7 +19,7 @@
  * `@internal` — not re-exported from `index.ts`.
  */
 
-import { SUPPORTED_DTYPES } from '../dtype.js';
+import { DTYPE_BYTE_WIDTH, SUPPORTED_DTYPES } from '../dtype.js';
 import { InvalidArgumentError } from '../errors.js';
 import type {
   AggregateHashPolicy,
@@ -27,6 +27,9 @@ import type {
   GlobalMetadata,
   ScanOptions,
 } from '../types.js';
+
+/** Whether this JavaScript engine lays out multi-byte elements little-endian. */
+const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 /**
  * Accepted {@link AggregateHashPolicy} names, for runtime validation of
@@ -178,4 +181,38 @@ export function assertValidDescriptor(
 export function toUint8View(view: ArrayBufferView): Uint8Array {
   if (view instanceof Uint8Array) return view;
   return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+}
+
+/**
+ * The payload of one object handed to the encoder: the bytes of `data`, those
+ * of a typed array of wider elements put in the byte order that `descriptor`
+ * declares, which is the order the encoder reads them in.  The bytes of a
+ * `Uint8Array`, `Int8Array`, `Uint8ClampedArray` or `DataView` have no order of
+ * their own and are taken as they are.
+ */
+export function toPayloadView(
+  data: ArrayBufferView,
+  descriptor: DataObjectDescriptor,
+): Uint8Array {
+  const bytes = toUint8View(data);
+  const width = (data as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
+  if (width === 1 || (descriptor.byte_order === 'little') === HOST_LITTLE_ENDIAN) {
+    return bytes;
+  }
+  // Reversing the bytes of each element is right only when the array's elements
+  // are those of the descriptor: each part of a complex number is one.
+  const { dtype } = descriptor;
+  const unit = DTYPE_BYTE_WIDTH[dtype] / (dtype.startsWith('complex') ? 2 : 1);
+  if (width !== unit) {
+    throw new InvalidArgumentError(
+      `cannot set the byte order of an array of ${width}-byte elements under dtype ` +
+        `'${dtype}', whose elements have another width; pass an array of the ` +
+        `descriptor's dtype, or its bytes as a Uint8Array`,
+    );
+  }
+  const swapped = bytes.slice();
+  for (let start = 0; start < swapped.length; start += width) {
+    swapped.subarray(start, start + width).reverse();
+  }
+  return swapped;
 }

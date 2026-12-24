@@ -5,6 +5,49 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — arrays declared in the other byte order were stored wrongly
+
+**Affected: Python 0.1.0 to 0.24.0 and TypeScript 0.13.0 to 0.24.0.** With
+`byte_order` set to the order the machine does not use (`"big"` on x86 and ARM),
+the native bytes of a NumPy array, or of a TypedArray of multi-byte elements,
+were stored under that label, without an error. From 0.9.0, which converts to
+native order on decoding, such values decode wrong.
+
+A value whose swapped bytes read as NaN or Inf made such a call fail or, with
+`allow_nan` or `allow_inf`, was masked and replaced with zero.
+
+**Repair**, for files *known* to come from such a call:
+
+- With `encoding: "none"` (with any lossless filter or compression), the stored
+  bytes are those of the array. Decode them as they are:
+  `tensogram.decode(msg, native_byte_order=False, restore_non_finite=False)`, in
+  TypeScript `decode(msg, { nativeByteOrder: false, restoreNonFinite: false })`.
+  Values masked as above read as 0 and are lost.
+- With `simple_packing`, the numbers packed were wrong. Encode the data again
+  from its source.
+- With `zfp` or `sz3`, those releases read the arrays in native order: the
+  values decode right.
+
+Now the values are converted to the descriptor's `byte_order` (native without
+one). This also accepts arrays of the other order, such as `>f4`, in `encode`,
+`append`, the streaming encoders and `compute_packing_params`. Bytes,
+`uint8`/`int8` arrays, `Uint8Array` and `DataView` are stored as they are. An
+array whose elements have another width than the dtype raises an error when a
+conversion is needed.
+
+### Fixed — `tensogram-zarr` wrote no file for Zarr format 2
+
+With `zarr_format=2`, the store logged "no arrays registered", wrote nothing and
+discarded the data (0.4.0 to 0.24.0). It now raises `ValueError` as soon as a
+group or array is created. Only format 3 can be written.
+
+### Fixed — Python read a buffer of wide elements as one byte each
+
+A `memoryview` or `array.array` of multi-byte integers, with a `uint8`
+descriptor, stored one byte per element (0.1.0 to 0.24.0): values up to 255 fit,
+so there was no error. Such buffers are now refused; pass `np.asarray(data)` or
+`bytes(data)`.
+
 ### Fixed — Python stored some NumPy arrays with their values in the wrong places
 
 **Affected: every release, 0.1.0 to 0.24.0.** An array whose memory is
@@ -40,8 +83,8 @@ Now every array is stored in the order of its shape. What else changes:
 - Strided, reversed, sliced and misaligned arrays are accepted. They raised
   "The given array is not contiguous or is misaligned", also in
   `compute_packing_params`.
-- An array that is not in native byte order raises a `ValueError` that says so.
-  Some were read element by element as byte values.
+- An array that is not in native byte order is converted (see the first section
+  above). Some were read element by element as byte values.
 - `encode_pre_encoded` and `write_object_pre_encoded` accept, of the NumPy
   arrays, only one-dimensional `uint8` ones. Other 1-D integer arrays were taken
   as one byte per element.

@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 import tensogram
@@ -201,3 +203,28 @@ class TestWriteMemoryOrder:
 
         with pytest.raises(ValueError, match="transpose"):
             write()
+
+
+class TestWriteZarrFormat2:
+    """A format 2 write used to end with a warning and no file."""
+
+    @pytest.mark.parametrize(
+        "create",
+        [
+            lambda store: zarr.open_group(store=store, mode="w", zarr_format=2),
+            lambda store: zarr.group(store=store, zarr_format=2),
+            lambda store: zarr.create_array(
+                store=store, shape=(3,), dtype="float32", compressors=None, zarr_format=2
+            ),
+        ],
+        ids=["open_group", "group", "create_array"],
+    )
+    def test_is_an_error_that_says_what_to_use(self, output_path: str, create):
+        def write() -> None:
+            with TensogramStore(output_path, mode="w") as store:
+                create(store)
+
+        with pytest.raises(ValueError, match="zarr_format=3"):
+            write()
+
+        assert not os.path.exists(output_path)

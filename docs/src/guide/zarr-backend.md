@@ -150,6 +150,9 @@ store.close()
 
 The write path assembles all arrays into a single TGM message when the store is closed.
 
+Only Zarr format 3, the default, can be written. Creating a group or an array
+with `zarr_format=2` raises `ValueError`, and no file is written.
+
 ## Context manager
 
 ```python

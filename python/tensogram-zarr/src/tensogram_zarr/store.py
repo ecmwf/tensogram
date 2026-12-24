@@ -56,6 +56,10 @@ _log = logging.getLogger(__name__)
 # the virtual key space from creating spurious nested directories.
 _FORBIDDEN_KEY_CHARS = frozenset("/\\")
 
+# The metadata documents of Zarr format 2.  The write path builds the file from
+# the ``zarr.json`` documents of format 3, so a format 2 write would be lost.
+_ZARR_V2_DOCUMENTS = frozenset({".zgroup", ".zarray", ".zattrs", ".zmetadata"})
+
 
 class TensogramStore(ZarrStore):
     """Zarr v3 Store backed by a Tensogram ``.tgm`` file.
@@ -286,6 +290,11 @@ class TensogramStore(ZarrStore):
 
     async def set(self, key: str, value: Buffer) -> None:
         self._check_writable()
+        if key.rsplit("/", 1)[-1] in _ZARR_V2_DOCUMENTS:
+            raise ValueError(
+                f"TensogramStore cannot write Zarr format 2 (key {key!r}): nothing would "
+                "reach the file. Use zarr_format=3, the default"
+            )
         await self._ensure_open()
         data = value.to_bytes()
         self._keys[key] = data

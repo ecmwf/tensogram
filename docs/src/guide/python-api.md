@@ -48,9 +48,25 @@ msg = tensogram.encode(
 
 An array is stored in the order of its shape (C order) whatever its memory
 layout, so `a.T`, `np.asfortranarray(a)`, `a[:, ::2]` or `a[::-1]` need no
-`np.ascontiguousarray` first; only an array that is not C-contiguous is copied.
-It must be in native byte order. The same holds for `append` and the streaming
-encoders.
+`np.ascontiguousarray` first; only an array that is not already C-contiguous,
+aligned and in native byte order is copied. The same holds for `append` and the
+streaming encoders.
+
+**Byte order.** A NumPy array knows its own byte order, and it too does not
+matter: the values are stored in the descriptor's `byte_order`, converted if
+needed. Without `byte_order` that is the machine's own order, also for an array
+such as `>f4`. Two consequences:
+
+- `bytes`, `bytearray`, a `memoryview` of bytes and `uint8` or `int8` arrays have
+  no byte order: they are stored as they are, so they must already be in
+  `byte_order`.
+- A conversion needs the array's elements to have the width of the dtype (for
+  complex dtypes, of one part), else `encode` raises `ValueError`. Complex arrays
+  are not accepted: pass a view of their parts, `a.view(np.float32)` for
+  `complex64`.
+
+A `memoryview` or `array.array` of multi-byte elements is refused: it is neither
+bytes nor a NumPy array. Pass `np.asarray(data)`.
 
 ### Descriptor keys
 
@@ -62,7 +78,7 @@ Every object in a message is described by a dict. The three required keys define
 | `"shape"` | yes | — | Tensor dimensions, e.g. `[100, 200]` |
 | `"dtype"` | yes | — | Data type name (see [Data Types](../format/dtypes.md)) |
 | `"strides"` | no | row-major | Element strides; computed automatically if omitted |
-| `"byte_order"` | no | native | `"little"` or `"big"`; defaults to host byte order |
+| `"byte_order"` | no | native | `"little"` or `"big"`: the order of the stored bytes; defaults to host byte order |
 | `"encoding"` | no | `"none"` | Encoding stage — see below |
 | `"filter"` | no | `"none"` | Filter stage — see below |
 | `"compression"` | no | `"none"` | Compression stage — see below |
