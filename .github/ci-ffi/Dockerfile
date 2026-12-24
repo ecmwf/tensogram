@@ -13,7 +13,9 @@
 # Pre-bakes everything publish-ffi.yml's Linux leg used to install on
 # every run:
 #
-#   - Rust toolchain pinned to the same version as .github/ci/
+#   - Rust toolchain pinned by rust-toolchain.toml (same as
+#     .github/ci/), with the components that file lists, so rustup
+#     downloads nothing inside a checkout
 #   - cargo-c with --features vendored-openssl (~4 min cold install
 #     compiling openssl + ~50 transitive crates), so the publish job
 #     no longer rebuilds it on every tag push
@@ -48,15 +50,24 @@
 #     autoconf-style configure scripts in transitive C deps shell out
 #     to it.  ~80 KB defensive insurance.
 #
+# x86_64 only.  Any change here (or to rust-toolchain.toml) needs a
+# higher number in .github/ci-ffi/VERSION.
+#
 #   docker build -t tensogram-ci-ffi:test .github/ci-ffi/
 # ────────────────────────────────────────────────────────────────
 
 ARG BASE=almalinux:8
 FROM ${BASE}
 
-ARG RUST_VERSION=1.94.0
+# rust-toolchain.toml is the source of truth for the Rust version: the
+# image workflow passes it in, and fails if this default differs.
+ARG RUST_VERSION=1.96.0
 ARG CARGO_C_VERSION=0.10.21
+# Each SHA-256 belongs to the version above it: change them together.
+ARG RUSTUP_VERSION=1.29.4
+ARG RUSTUP_INIT_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
 ARG SCCACHE_VERSION=0.10.0
+ARG SCCACHE_SHA256=1fbb35e135660d04a2d5e42b59c7874d39b3deb17de56330b25b713ec59f849b
 
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
@@ -73,8 +84,14 @@ RUN set -eux \
  && ln -sfn /usr/lib/clang /usr/lib64/clang
 
 RUN set -eux \
- && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal \
+ && if [ -z "${RUST_VERSION}" ]; then echo "error: the RUST_VERSION build argument is empty" >&2; exit 1; fi \
+ && curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init \
+      "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
+ && echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+ && chmod +x /tmp/rustup-init \
+ && /tmp/rustup-init -y --default-toolchain "${RUST_VERSION}" \
+      --profile minimal -c clippy -c rustfmt \
+ && rm /tmp/rustup-init \
  && rustup target add x86_64-unknown-linux-gnu \
  && rm -rf "${RUSTUP_HOME}"/toolchains/*/share/doc \
            "${RUSTUP_HOME}"/toolchains/*/share/man
@@ -87,12 +104,18 @@ RUN set -eux \
  && rm -rf "${CARGO_HOME}"/registry "${CARGO_HOME}"/git /tmp/*
 
 RUN set -eux \
- && curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-    | tar xz --strip-components=1 -C /usr/local/bin \
-        "sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache"
+ && curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/sccache.tar.gz \
+      "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+ && echo "${SCCACHE_SHA256}  /tmp/sccache.tar.gz" | sha256sum -c - \
+ && tar xzf /tmp/sccache.tar.gz --strip-components=1 -C /usr/local/bin \
+      "sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache" \
+ && rm /tmp/sccache.tar.gz
 
 RUN set -eux \
- && rustc --version && cargo --version \
+ && rustc --version | grep -F "rustc ${RUST_VERSION} " \
+ && cargo --version \
+ && cargo clippy --version \
+ && cargo fmt --version \
  && cargo cbuild --help >/dev/null \
  && sccache --version \
  && ldd --version | head -1

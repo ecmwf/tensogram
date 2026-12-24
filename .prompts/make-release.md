@@ -39,8 +39,9 @@ make release-check  # version-check, crate packaging + leaf dry-run publish,
 
 `make all` + `make release-check` are the single source of truth for the local
 release gate — do not re-list the underlying `cargo` / `ruff` / `pytest`
-commands here. The grib/netcdf and macOS matrices and the real dry-run publishes
-run on a clean checkout in the `release-preflight` CI workflow (step 4 below).
+commands here. The GRIB and NetCDF checks and the real dry-run publishes run on
+a clean checkout in the `release-preflight` CI workflow (see *Release
+Process* below).
 
 ## Release Process
 
@@ -109,9 +110,9 @@ git tag X.Y.Z                            # on main, NO 'v' prefix
 git push origin X.Y.Z
 ```
 
-Pushing the tag also triggers `publish-ffi.yml`, which builds the four
-release tarballs (Linux x86_64/aarch64, macOS x86_64/aarch64) and
-**creates the GitHub Release** with binaries attached. This runs in
+Pushing the tag also triggers `publish-ffi.yml`, which builds the two C/C++
+tarballs (Linux x86_64, macOS arm64 for macOS 14 or later) and attaches them to
+the GitHub Release. It **creates the release** if there is none. This runs in
 parallel with the registry publishes below; you must wait for it to
 finish before editing release notes (step 6).
 
@@ -119,23 +120,32 @@ finish before editing release notes (step 6).
 
 Trigger each workflow manually and wait for completion between steps.
 All three registry workflows are `workflow_dispatch` only — none triggers
-the next automatically.
+the next automatically. Run them from the version tag (`--ref X.Y.Z`), so that
+they publish the tagged commit. Their environments only admit `main` and
+`X.Y.Z` tags.
 
-1. Run `publish-crates.yml` (workflow_dispatch) — publishes 10 Rust crates
+No registry token is stored in GitHub: all three use trusted publishing. A new
+package or crate must be registered on its registry first, and changes to the
+CI image have their own steps: see `docs/src/dev/releasing.md`.
+
+1. Run `publish-crates.yml` (`gh workflow run publish-crates.yml --ref X.Y.Z`,
+   environment `crates-io`) — publishes 10 Rust crates
    in strict dependency order: tensogram-szip → tensogram-sz3-sys →
    tensogram-sz3 → tensogram-encodings → tensogram → tensogram-grib →
    tensogram-netcdf → tensogram-ffi → tensogram-cli → tensogram-wasm.
    The workflow skips any crate whose version is already on crates.io,
    so it is safe to re-run.
 2. Smoke test: `cargo add tensogram@X.Y.Z` in a fresh project, `cargo build`
-3. Run `publish-pypi.yml` (workflow_dispatch, input `use_test_pypi=false`
-   for production, `true` for Test PyPI). This single workflow builds
+3. Run `publish-pypi.yml`
+   (`gh workflow run publish-pypi.yml --ref X.Y.Z -f use_test_pypi=false`;
+   `true` for Test PyPI). This single workflow builds
    and publishes ALL Python packages in one run:
-   - native `tensogram` wheels (Linux x86_64 + macOS arm64, CPython
-     3.11 / 3.12 / 3.13 / 3.14 + free-threaded 3.13t / 3.14t)
+   - native `tensogram` wheels (Linux x86_64 + aarch64 and macOS arm64, CPython
+     3.11 / 3.12 / 3.13 / 3.14 + free-threaded 3.14t)
    - pure-Python extras: `tensogram-xarray`, `tensogram-zarr`,
      `tensogram-anemoi` (built via `make python-dist-extras`)
-   Uses `PYPI_API_TOKEN` (production) or `PYPI_TEST_API_TOKEN` (test).
+   The publish job runs in the `pypi` environment, or `test-pypi` for Test
+   PyPI.
 4. Wait for PyPI propagation (~1–2 min), then smoke test each package:
    ```bash
    pip install tensogram==X.Y.Z
@@ -143,18 +153,13 @@ the next automatically.
    pip install tensogram-zarr==X.Y.Z
    pip install tensogram-anemoi==X.Y.Z
    ```
-5. Run `publish-npm.yml` (workflow_dispatch) — publishes
-   `@ecmwf.int/tensogram` to npmjs.com. Runs on the self-hosted
-   `platform-builder-docker-xl` runner inside the
-   `eccr.ecmwf.int/tensogram/ci:1.3.0` image (Node 22.22.2 pre-baked),
-   builds WASM + TypeScript via `make ts-install` and `make ts-build`,
-   checks `https://registry.npmjs.org/@ecmwf.int/tensogram/X.Y.Z`, and
-   only publishes if the version is missing (safe to re-run).
-   **About the token name**: the workflow reads `TEMPORARY_NPMJS_APIKEY`
-   (see `publish-npm.yml`). "Temporary" refers to the planned migration
-   to npm trusted publishing (OIDC) once it is available for the
-   `@ecmwf.int` scope — the secret itself IS the production credential
-   and is the one to use for real releases.
+5. Run `publish-npm.yml` (`gh workflow run publish-npm.yml --ref X.Y.Z`) —
+   publishes `@ecmwf.int/tensogram` to npmjs.com. A first job builds and packs
+   the tarball in the CI image (`make ts-install`, `make ts-build`,
+   `npm pack`). A second job, on a GitHub-hosted runner in the `npm`
+   environment, publishes that tarball, and only if the version is not on npm
+   yet (safe to re-run). With `-f dry_run=true` it only tests the token
+   exchange with npm and publishes nothing.
 6. Wait for npm propagation (~1 min), then smoke test:
    ```bash
    npm view @ecmwf.int/tensogram@X.Y.Z version
@@ -164,8 +169,8 @@ the next automatically.
 
 ### 6. Edit GitHub Release notes
 
-The release was already created by `publish-ffi.yml` (step 4) with the
-four binary tarballs attached. **Wait for that specific run to finish**
+`publish-ffi.yml` (started by the tag push) creates the release if needed and attaches the two
+binary tarballs. **Wait for that specific run to finish**
 before editing notes (`gh release edit` fails if the release does not
 yet exist):
 
@@ -184,7 +189,7 @@ RUN_ID=$(gh run list --workflow=publish-ffi.yml \
 test -n "$RUN_ID" || { echo "no publish-ffi.yml run for $TAG_SHA"; exit 1; }
 gh run watch "$RUN_ID"
 
-# Verify the four expected assets are attached.
+# Verify the two expected assets are attached (linux-x86_64, macos-aarch64).
 gh release view X.Y.Z --json assets --jq '.assets[].name'
 
 # Now add release notes (Highlights, Added/Changed/Fixed, Stats,
@@ -197,12 +202,14 @@ EOF
 ```
 
 If the FFI binary release workflow failed, re-trigger it manually
-before editing notes (workflow_dispatch picks up the `--ref` you pass
-on the CLI; pass the tag name so the rerun checks out the correct
-source):
+before editing notes. The `version` input must be an existing `X.Y.Z` tag, and
+the run must start from `main` or a version tag. It builds the exact commit of
+the `version` tag. `--ref` only chooses which copy of the workflow and which
+build image are used; pass the tag so that the command above finds the run:
 ```bash
 gh workflow run publish-ffi.yml --ref X.Y.Z -f version=X.Y.Z
 ```
+To rebuild an older tag, use `--ref main` (see `docs/src/dev/releasing.md`).
 
 **IMPORTANT:** Version tags are bare semver (e.g. `0.14.0`), NEVER prefixed with `v`.
 **IMPORTANT:** NEVER bump MAJOR unless the user explicitly says so.

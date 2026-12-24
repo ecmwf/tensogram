@@ -8,34 +8,27 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
+# No build cache here: this workflow judges what is released, so everything
+# is compiled from the checked-out sources.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   TMPDIR: ${{ github.workspace }}/.tmp
-  RUSTC_WRAPPER: sccache
-  SCCACHE_BUCKET: tensogram-ci-cache
-  SCCACHE_ENDPOINT: "https://object-store.os-api.cci1.ecmwf.int"
-  SCCACHE_REGION: us-east-1
-  SCCACHE_S3_USE_SSL: "true"
-  SCCACHE_S3_KEY_PREFIX: tensogram/
-  SCCACHE_BASEDIRS: ${{ github.workspace }}
-  SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-  AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-  AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
 
 jobs:
   preflight:
     name: Validate release readiness
-    runs-on: [self-hosted, Linux, platform-builder-docker-xl, platform-builder-Ubuntu-22.04]
+    runs-on: [self-hosted, platform-builder-docker]
     container:
-      image: eccr.ecmwf.int/tensogram/ci:1.3.0
-      credentials:
-        username: ${{ secrets.ECMWF_DOCKER_REGISTRY_USERNAME }}
-        password: ${{ secrets.ECMWF_DOCKER_REGISTRY_ACCESS_TOKEN }}
+      image: eccr.ecmwf.int/tensogram/ci:1.4.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          persist-credentials: false
 
       - run: mkdir -p "$TMPDIR"
 
@@ -47,8 +40,9 @@ jobs:
           apt-get clean && rm -rf /var/lib/apt/lists/*
 
       - name: Check version consistency
+        env:
+          EXPECTED: ${{ inputs.version }}
         run: |
-          EXPECTED="${{ inputs.version }}"
           echo "Expected version: $EXPECTED"
           ERRORS=0
 
@@ -211,10 +205,6 @@ jobs:
             python/bindings/target/wheels/*.whl \
             python/tensogram-xarray/dist/* \
             python/tensogram-zarr/dist/*
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-adv-stats
 
       - name: Cleanup
         if: always()

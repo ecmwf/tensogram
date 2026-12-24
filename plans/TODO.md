@@ -68,8 +68,8 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
 
 - [ ] **cpp-async follow-up: close mutation-test gaps in
       `streaming_async.rs` and `tensogram-ffi/src/async_*.rs`**
-    The `Mutants (diff)` CI job for PR #115 surfaced ~150 MISSED
-    mutants concentrated in:
+    A mutation run over the remote async write changes surfaced ~150
+    MISSED mutants concentrated in:
     - `rust/tensogram/src/streaming_async.rs`: most accessor /
       finish / write helpers can be replaced with `Ok(())` or
       `Default::default()` and the existing round-trip tests still
@@ -90,14 +90,7 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
 
     Each individual fix is small (5-15 lines of test code per missed
     mutant), but the volume justifies a separate hardening PR rather
-    than blocking this one.  The current CI run is also constrained
-    by the `Mutants (diff)` job's 30-minute timeout — a large PR
-    diff plus serialised-by-design `MUTANTS_JOBS=2` runs through
-    only ~30 mutations before the budget elapses, so even if all
-    mutations were killed locally, the CI signal would remain
-    "cancelled".  Consider either bumping the timeout to 90 min for
-    feature-PR scope, or splitting future feature PRs so each
-    sits under the typical small-diff window.
+    than blocking this one.
 
 - [ ] **cpp-async follow-up: cross-language async parity test**
     The cross-language parity goal: a C++ async **producer**
@@ -338,22 +331,13 @@ Next (needs a design call — see below):
     Rust modules.  Process reference: `docs/src/dev/mutation-testing.md`;
     per-mutant exemptions live in `.cargo/mutants.toml`; the test-shape
     map is `plans/TEST.md`.  Remaining work:
-    - **Weekly sweep triage.** The sharded weekly full sweep
-      (`.github/workflows/mutants-weekly.yml`) opens auto-issues tagged
-      `mutation-testing` for surviving mutants; triage them (~7-day
-      target) — genuine survivors get a test, equivalent/cosmetic ones
-      get an `exclude_re` entry with a one-line rationale (no mass
-      suppression).
     - **Finish critical-path coverage.** The manual critical-path sweep
       covered `hash.rs`, `error.rs`, `wire.rs`, `metadata.rs`,
       `dtype.rs`, `validate/integrity.rs`, `decode.rs`; `framing.rs`
-      (frame ordering, scan recovery, `decode_message`) was deferred to
-      the weekly machinery rather than a manual pass — confirm it reaches
-      zero unexempted survivors there.
-    - **PR-time gate.** The non-blocking `make mutants-diff` CI job can
-      flip to required-for-merge once the config has stabilised; the job
-      is currently constrained by a 30-minute budget under serialised
-      `MUTANTS_JOBS=2`, so bump the timeout or keep feature PRs small.
+      (frame ordering, scan recovery, `decode_message`) is still to do.
+      Sweep it by hand until it has zero unexempted survivors: genuine
+      survivors get a test, equivalent/cosmetic ones get an `exclude_re`
+      entry with a one-line rationale (no mass suppression).
 
 ## Viewer
 

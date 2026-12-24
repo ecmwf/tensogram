@@ -244,7 +244,7 @@ mid-run has no effect.
 
 ## Interaction with free-threaded Python
 
-`threads` is orthogonal to Python threading.  For CPython 3.13+ built
+`threads` is orthogonal to Python threading.  For CPython 3.14+ built
 with `--disable-gil`, you can combine:
 
 - **Python threads** — run multiple Tensogram calls concurrently.

@@ -1,12 +1,14 @@
 # Free-Threaded Python
 
-Tensogram supports [free-threaded Python](https://docs.python.org/3.14/whatsnew/3.13.html#free-threaded-cpython) (CPython 3.13t / 3.14t), which removes the Global Interpreter Lock (GIL) and allows true multi-threaded parallelism from Python.
+Tensogram supports [free-threaded Python](https://docs.python.org/3.14/whatsnew/3.13.html#free-threaded-cpython) (CPython 3.14t), which removes the Global Interpreter Lock (GIL) and allows true multi-threaded parallelism from Python.
+
+Free-threaded CPython 3.13t is no longer supported. Move to 3.14t, or stay on tensogram 0.24.0. GIL-enabled Python 3.13 is still supported.
 
 ## What This Means
 
 On standard CPython, the GIL serializes access to the interpreter — only one thread runs Python code at a time. Tensogram already releases the GIL during Rust computation (`py.detach()`), which helps, but the GIL is still re-acquired for numpy array construction and Python object creation.
 
-On free-threaded CPython (3.13t / 3.14t), there is no GIL at all. Multiple threads can call `tensogram.encode()` and `tensogram.decode()` in true parallel. Use the included benchmark (`rust/benchmarks/python/bench_threading.py`) to measure scaling on your hardware.
+On free-threaded CPython (3.14t), there is no GIL at all. Multiple threads can call `tensogram.encode()` and `tensogram.decode()` in true parallel. Use the included benchmark (`rust/benchmarks/python/bench_threading.py`) to measure scaling on your hardware.
 
 ## Building for Free-Threaded Python
 
@@ -92,6 +94,7 @@ Only `append()` requires exclusive access — calling it while other threads are
 
 Measured on Linux x86_64 (20 cores), NumPy 2.4.4, release build.
 Same-version paired comparisons to isolate the GIL effect.
+The 3.13t numbers were measured with an earlier release that still supported 3.13t.
 
 All scaling below comes from Python-level threading (`threading.Thread`). Each call into Rust is single-threaded — there is no rayon or internal parallelism within a single encode/decode. The speedups reflect multiple Python threads entering Rust concurrently via `py.detach()`. A future Rust-level parallel pipeline would multiply on top of these numbers.
 
@@ -234,7 +237,7 @@ Single-threaded Tensogram from Python is slower than ecCodes from C (the PyO3 bo
 
 ## Requirements
 
-- Python >= 3.13t for free-threaded mode (3.12/3.13 GIL-enabled also works)
+- Python >= 3.14t for free-threaded mode (GIL-enabled 3.11 to 3.14 also works)
 - NumPy >= 2.1 (free-threaded support)
 - maturin >= 1.8 (free-threaded wheel building)
 

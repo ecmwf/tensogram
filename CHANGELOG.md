@@ -133,6 +133,37 @@ Header-side aggregate-hash placements (`HEADER`, `BOTH`) are buffered-mode
 only: every streaming constructor rejects them, because a streaming writer
 emits its header before any data object exists.
 
+### Removed — free-threaded Python 3.13
+
+Free-threaded CPython 3.13 (3.13t) is no longer supported, because the security
+fix in PyO3 needs a version that drops it. Use 3.14t, or stay on tensogram
+0.24.0. Python 3.11 to 3.14 with the GIL is unchanged.
+
+### Security — dependency updates
+
+PyO3 0.29 (RUSTSEC-2026-0176, RUSTSEC-2026-0177); rustls and h2
+(RUSTSEC-2026-0285, RUSTSEC-2026-0258); zstd 1.6.0; ruzstd 0.9
+(RUSTSEC-2026-0344); serde_json, url, libz-sys and quinn. The npm packages of
+the TypeScript package and of Tensoscope are updated too, among them
+maplibre-gl 5.24.2 (GHSA-jrc7-96c5-q579). Existing files decode as before.
+
+### Changed — builds, packages and error messages
+
+The NetCDF converter builds with HDF5 2.x (netcdf crate 0.12.1). Tensoscope no
+longer installs the unused deck.gl packages. Python argument type errors are
+still `TypeError`, but are worded differently: the message no longer names the
+argument (it used to start with `argument 'buf':`); a note on the exception now
+says `while processing 'buf'`.
+
+### Changed — CI and release pipeline
+
+crates.io, PyPI and npm releases use trusted publishing instead of stored
+tokens. Actions are pinned to commit SHAs and updated by Dependabot. Pull
+requests from forks run on GitHub-hosted runners and no longer publish a
+documentation preview. The prebuilt macOS C library needs macOS 14 or later.
+Mutation testing is now run by hand (`make mutants-*`). See
+`docs/src/dev/releasing.md`.
+
 ## [0.24.0] - 2026-07-23
 
 ### Added — symmetric metadata access across every binding
