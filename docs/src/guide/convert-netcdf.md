@@ -189,8 +189,8 @@ fill values are **not** turned into `NaN`: they stay ordinary numbers, and the
 on decode.
 
 **±Inf stops the conversion with an error**, with or without
-`simple_packing`, unless you pass `--allow-inf`. With it, the positions are
-stored in a bitmask too.
+`simple_packing`, unless you pass `--allow-inf` (`allow_inf=True` in Python).
+With it, the positions are stored in a bitmask too.
 
 A variable that holds NaN or ±Inf is
 [not packed](#variables-that-cannot-be-packed). See

@@ -1681,7 +1681,6 @@ dependencies = [
  "blosc2",
  "blosc2-rs-sys",
  "built",
- "cc",
  "libaec-sys",
  "lz4_flex",
  "rayon",

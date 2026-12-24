@@ -16,8 +16,10 @@ including the per-object ``base[i]["dim_names"]`` opt-in convention.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
+
+from tensogram_xarray.coords import CANONICAL_DIM
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +30,12 @@ EXTRA_DIM_NAMES_KEY = "dim_names"
 # These are read by the backend to shape the Dataset but must not leak into
 # :attr:`xarray.Variable.attrs` or participate in the :mod:`merge` path's
 # hypercube grouping (otherwise hint-like keys could become outer dims).
-STRUCTURAL_META_KEYS: frozenset[str] = frozenset({PER_OBJECT_DIM_NAMES_KEY})
+#: Per-object ``base[i]["chunk_offset"]``: the object is the block of a larger
+#: array that starts at this offset (one integer per axis).  Objects whose
+#: other metadata is equal are joined into that array by ``open_datasets``.
+CHUNK_OFFSET_KEY = "chunk_offset"
+
+STRUCTURAL_META_KEYS: frozenset[str] = frozenset({PER_OBJECT_DIM_NAMES_KEY, CHUNK_OFFSET_KEY})
 
 
 def strip_structural_keys(meta: Mapping[str, Any]) -> dict[str, Any]:
@@ -144,6 +151,41 @@ def parse_extra_dim_names_hint(
     return {}
 
 
+def hinted_dim_names(
+    shape: tuple[int, ...],
+    per_object_meta: Mapping[str, Any] | None,
+    extra_dim_names_hint: Any,
+) -> tuple[str | None, ...]:
+    """Per axis, the name a hint gives it, or ``None``.
+
+    The object's own ``base[i]["dim_names"]`` wins over the message's
+    ``_extra_["dim_names"]``.
+    """
+    own = parse_per_object_dim_names(len(shape), per_object_meta)
+    if own is not None:
+        return tuple(own)
+    extra = parse_extra_dim_names_hint(len(shape), extra_dim_names_hint)
+    if isinstance(extra, list):
+        return tuple(extra)
+    return tuple(extra.get(size) for size in shape)
+
+
+def bind_hint(
+    hint: str,
+    axis_size: int,
+    coord_dim_sizes: Mapping[str, int],
+    coord_axes: Mapping[str, str],
+) -> str:
+    """The dimension that a hinted name stands for.
+
+    A hint may name a 1-d coordinate (``lat``, or ``latitude`` for one that
+    lies along ``point``): *coord_axes* maps each to its dimension, which is
+    meant when it has the size of the axis.  Else the hint is the dimension.
+    """
+    dim = coord_axes.get(CANONICAL_DIM.get(hint.lower(), hint))
+    return dim if dim and coord_dim_sizes.get(dim) == axis_size else hint
+
+
 def resolve_dims_for_axes(
     shape: tuple[int, ...],
     *,
@@ -151,19 +193,27 @@ def resolve_dims_for_axes(
     coord_dim_sizes: Mapping[str, int],
     per_object_meta: Mapping[str, Any] | None,
     extra_dim_names_hint: Any,
+    coord_axes: Mapping[str, str] | None = None,
+    bound_hints: Sequence[str | None] | None = None,
 ) -> list[tuple[str, bool]]:
     """Return ``(name, is_generic_fallback)`` per axis using the full priority chain.
 
     Priority (highest to lowest):
 
     1. ``user_dim_names`` — explicit caller kwarg.
-    2. Coord size-match — an existing coord dim whose size equals the axis size.
-    3. Per-object ``base[i]["dim_names"]`` — validated by
+    2. Per-object ``base[i]["dim_names"]`` — validated by
        :func:`parse_per_object_dim_names`.
-    4. ``_extra_["dim_names"]`` — list or size-to-name dict, parsed by
+    3. ``_extra_["dim_names"]`` — list or size-to-name dict, parsed by
        :func:`parse_extra_dim_names_hint`.
+    4. Coord size-match — an existing coord dim whose size equals the axis size.
     5. Generic ``dim_{axis}`` fallback — flagged ``is_generic_fallback=True``
        so the caller can disambiguate on collision.
+
+    A hint may name a coordinate instead of its dimension (see
+    :func:`bind_hint`).  *bound_hints*, one per axis, replaces steps 2 and 3
+    when the caller has settled them over several objects: it names
+    dimensions already, and is not bound again (a dimension may itself be an
+    alias of another coordinate).
 
     Only axes from step 5 are flagged generic; all earlier sources count as
     user-visible hints and are never auto-renamed.  A hinted-name collision
@@ -174,41 +224,115 @@ def resolve_dims_for_axes(
     if user_dim_names is not None:
         return [(name, False) for name in resolve_dim_names(ndim, user_dim_names)]
 
-    per_obj = parse_per_object_dim_names(ndim, per_object_meta)
-
-    size_to_coord: dict[int, list[str]] = {}
-    for cname, csize in coord_dim_sizes.items():
-        size_to_coord.setdefault(csize, []).append(cname)
-
-    extra_hints = parse_extra_dim_names_hint(ndim, extra_dim_names_hint)
+    if bound_hints is None:
+        bound_hints = [
+            None if hint is None else bind_hint(hint, size, coord_dim_sizes, coord_axes or {})
+            for hint, size in zip(
+                hinted_dim_names(shape, per_object_meta, extra_dim_names_hint), shape
+            )
+        ]
 
     dims: list[tuple[str, bool]] = []
     used: set[str] = set()
-    for axis, axis_size in enumerate(shape):
+    for axis, (axis_size, hint) in enumerate(zip(shape, bound_hints)):
         name: str | None = None
-        if axis_size in size_to_coord:
-            for cname in size_to_coord[axis_size]:
-                if cname not in used:
-                    name = cname
-                    break
-        if name is None and per_obj is not None:
-            candidate = per_obj[axis]
-            if candidate not in used:
-                name = candidate
-        if name is None and isinstance(extra_hints, list):
-            candidate = extra_hints[axis]
-            if candidate not in used:
-                name = candidate
-        if name is None and isinstance(extra_hints, dict) and axis_size in extra_hints:
-            candidate = extra_hints[axis_size]
-            if candidate not in used:
-                name = candidate
+        if hint is not None and hint not in used:
+            name = hint
+        if name is None:
+            name = next(
+                (c for c, size in coord_dim_sizes.items() if size == axis_size and c not in used),
+                None,
+            )
         if name is None:
             dims.append((f"dim_{axis}", True))
             continue
         dims.append((name, False))
         used.add(name)
     return dims
+
+
+def coord_dims(
+    canonical: str,
+    shape: tuple[int, ...],
+    obj_meta: Mapping[str, Any] | None,
+    extra_dim_names_hint: Any,
+    shapes: Sequence[tuple[int, ...]],
+    names: tuple[str | None, ...] | None = None,
+) -> tuple[str, ...]:
+    """Dimensions of a coordinate object.
+
+    The object's own ``dim_names`` hint wins, so coordinates of
+    unstructured points (``latitude`` and ``longitude`` both along
+    ``point``) share one dimension.  Else the message's
+    ``_extra_["dim_names"]`` applies; its list form names axes by position,
+    so only when all the objects of that rank in the coordinate's message
+    (*shapes* holds every object's) have one shape.  Else a 1-d coordinate
+    is its own dimension, named after it.  *names*, one per axis, are the
+    hinted names when the caller has them from all blocks of the coordinate.
+    """
+    ndim = len(shape)
+    if names is None:
+        names = hinted_dim_names(shape, obj_meta, extra_dim_names_hint)
+    by_position = parse_per_object_dim_names(ndim, obj_meta) is None and isinstance(
+        extra_dim_names_hint, list
+    )
+    if by_position and any(other != shape for other in shapes if len(other) == ndim):
+        names = (None,) * ndim
+    if None not in names and len(set(names)) == ndim:
+        return names
+    if ndim == 1:
+        return (canonical,)
+    msg = (
+        f"{canonical!r} is taken as a coordinate because of its name; it has {ndim} "
+        f"dimensions, so all of them need names in its base[i][{PER_OBJECT_DIM_NAMES_KEY!r}]"
+    )
+    raise ValueError(msg)
+
+
+def coord_axes(coord_vars: Mapping[str, Any]) -> dict[str, str]:
+    """The dimension of every 1-d coordinate in *coord_vars* (xarray Variables)."""
+    return {name: var.dims[0] for name, var in coord_vars.items() if var.ndim == 1}
+
+
+def describe_objects(objects: Iterable[tuple[int, int]]) -> str:
+    """Name ``(msg_index, obj_index)`` pairs in compact ranges.
+
+    Such as ``"message 3, objects 0-41; messages 4-9, object 0"``.
+    """
+    by_message: dict[int, set[int]] = {}
+    for msg_index, obj_index in objects:
+        by_message.setdefault(msg_index, set()).add(obj_index)
+
+    # Consecutive messages that leave out the same objects are named together.
+    runs: list[tuple[list[int], str]] = []
+    for msg_index in sorted(by_message):
+        named = _counted("object", by_message[msg_index])
+        if runs and runs[-1][1] == named and runs[-1][0][-1] == msg_index - 1:
+            runs[-1][0].append(msg_index)
+        else:
+            runs.append(([msg_index], named))
+    return "; ".join(f"{_counted('message', messages)}, {named}" for messages, named in runs)
+
+
+def _counted(noun: str, indices: Iterable[int]) -> str:
+    """``"object 3"``, or ``"objects 0-2, 5"``."""
+    ranges: list[list[int]] = []
+    for index in sorted(indices):
+        if ranges and ranges[-1][1] == index - 1:
+            ranges[-1][1] = index
+        else:
+            ranges.append([index, index])
+    text = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+    plural = "s" if len(ranges) > 1 or ranges[0][0] != ranges[0][1] else ""
+    return f"{noun}{plural} {text}"
+
+
+def dim_sizes(variables: Mapping[str, Any]) -> dict[str, int]:
+    """Map every dimension used by *variables* (xarray Variables) to its size."""
+    sizes: dict[str, int] = {}
+    for var in variables.values():
+        sizes.update(zip(var.dims, var.shape))
+    return sizes
 
 
 def _resolve_dotted(meta: dict[str, Any], dotted_key: str) -> Any:

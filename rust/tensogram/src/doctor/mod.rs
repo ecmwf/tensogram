@@ -528,8 +528,9 @@ fn run_lossless_f32_pipeline(
 
 /// Encode a `&[f64]` through `simple_packing + szip`, decode it, and
 /// assert the decoded payload is 8 bytes per value (the size of the float64
-/// dtype used here).  szip itself requires the simple_packing
-/// front-end so this is a single combined test.
+/// dtype used here).  `simple_packing` also takes float32; the two differ only
+/// in the conversion of the values, so one dtype is tested.  `szip` packs the
+/// integers of `simple_packing` here, so this is a single combined test.
 #[cfg(feature = "szip")]
 fn run_simple_packing_szip(data: &[f64]) -> Result<(), SelfTestError> {
     let mut params = Params::new();

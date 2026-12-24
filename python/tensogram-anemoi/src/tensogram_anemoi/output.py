@@ -4,28 +4,50 @@
 # which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
 
 import logging
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 
 import numpy as np
-
 from anemoi.inference.context import Context
 from anemoi.inference.decorators import main_argument
 from anemoi.inference.output import Output
-from anemoi.inference.types import ProcessorConfig
-from anemoi.inference.types import State
+from anemoi.inference.types import ProcessorConfig, State
 
 LOG = logging.getLogger(__name__)
 
 # Written into base[i]["name"] for lat/lon objects.  These names are
-# deliberately NOT in tensogram-xarray's KNOWN_COORD_NAMES so that lat/lon
-# objects share the same flat dimension as all field objects rather than each
-# spawning its own dimension.  The canonical names are preserved in the "anemoi"
-# namespace for downstream consumers.
+# deliberately NOT in tensogram-xarray's KNOWN_COORD_NAMES, so that lat/lon do
+# not spawn dimensions of their own: their ``dim_names`` hint puts them on the
+# flat grid dimension of the fields.  The canonical names are preserved in the
+# "anemoi" namespace for downstream consumers.
 _COORD_NAME_MAP = {
     "latitude": "grid_latitude",
     "longitude": "grid_longitude",
 }
+
+
+@cache
+def _packs_float32() -> bool:
+    """Whether the installed ``tensogram`` stores float32 with ``simple_packing``.
+
+    Releases up to 0.24.0 take float64 only and raise ``ValueError``, so this
+    asks the library itself, once per process, rather than reading its version.
+    """
+    import tensogram
+
+    descriptor = {
+        "type": "ntensor",
+        "shape": [1],
+        "dtype": "float32",
+        "encoding": "simple_packing",
+        "sp_bits_per_value": 16,
+    }
+    try:
+        message = tensogram.encode({}, [(descriptor, np.zeros(1, dtype=np.float32))])
+    except ValueError:
+        return False
+    _, objects = tensogram.decode(message)
+    return objects[0][1].dtype == np.float32
 
 
 @main_argument("path")
@@ -154,7 +176,7 @@ class TensogramOutput(Output):
                 {
                     "name": _COORD_NAME_MAP[coord_name],
                     "anemoi": {"variable": coord_name},
-                    "dim_names": [coord_name],
+                    "dim_names": ["values"],  # the grid dimension of the fields
                 }
             )
             descriptors_and_data.append(
@@ -271,8 +293,12 @@ class TensogramOutput(Output):
     # ------------------------------------------------------------------
 
     def _prepare_array(self, values: np.ndarray) -> np.ndarray:
-        arr = np.asarray(values, dtype=self._numpy_dtype)
-        if self.encoding == "simple_packing":
+        arr = np.ascontiguousarray(values, dtype=self._numpy_dtype)
+        if self.encoding == "simple_packing" and not (
+            arr.dtype == np.float32 and _packs_float32()
+        ):
+            # ``simple_packing`` takes float64, and float32 where the
+            # installed tensogram can.
             arr = arr.astype(np.float64)
         return arr
 

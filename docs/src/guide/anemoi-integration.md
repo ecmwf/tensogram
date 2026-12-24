@@ -130,7 +130,11 @@ fld_desc, fld_arr = objects[2]   # first field
 The coordinate names `"grid_latitude"` and `"grid_longitude"` are intentionally
 distinct from the standard `"latitude"` / `"longitude"` names so that all objects
 in a message share a single flat grid dimension rather than each coordinate
-spawning its own dimension.
+spawning its own dimension.  Their `dim_names` hint is `["values"]`, the grid
+dimension of the fields, so xarray shows latitude, longitude and fields along
+one dimension (`ds.set_coords(["grid_latitude", "grid_longitude"])` makes them
+coordinates).  In files written by 0.24.0 they are labelled `latitude` and
+`longitude` instead, and open along two dimensions of their own.
 
 ### `base[i]` — per-object metadata
 
@@ -263,8 +267,13 @@ print(desc.compression)  # "zstd", "lz4", etc.
 ```
 
 Coordinate arrays are always `float64` regardless of the `dtype` setting.
-Field arrays use the configured `dtype` (`"float32"` by default), promoted to
-`float64` automatically when `encoding="simple_packing"`.
+Field arrays use the configured `dtype` (`"float32"` by default), also with
+`encoding="simple_packing"`: packed `float32` fields are stored and decode as
+`float32`.
+
+The plugin also works with `tensogram` 0.24.0, whose `simple_packing` takes
+`float64` only. It asks the installed library once whether it can pack
+`float32`; if it cannot, packed fields are stored and decode as `float64`.
 
 ### Full inspection example
 

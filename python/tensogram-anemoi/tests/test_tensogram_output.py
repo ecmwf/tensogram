@@ -5,13 +5,12 @@
 
 """Tests for TensogramOutput."""
 
-from datetime import datetime
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-
+from tensogram_anemoi import output as output_module
 from tensogram_anemoi.output import TensogramOutput
 
 tensogram = pytest.importorskip("tensogram", reason="tensogram not installed")
@@ -205,8 +204,78 @@ def test_simple_packing_encoding(tmp_path):
     output.close()
 
     tgm_file = tensogram.TensogramFile.open(str(path))
-    meta, objects = tgm_file[0]
+    _, objects = tgm_file[0]
     _, decoded = objects[2]
+
+    expected = np.float32 if output_module._packs_float32() else np.float64
+    assert decoded.dtype == expected
+    np.testing.assert_allclose(decoded, values, atol=0.002)
+
+
+def _write_one_packed_field(tmp_path, values, **kwargs):
+    """Write one float32 field with 16-bit packing; return its descriptor and data."""
+    path = tmp_path / "packed32.tgm"
+    output = TensogramOutput(
+        _make_context(["2t"]), str(path), encoding="simple_packing", bits=16, **kwargs
+    )
+    state = _make_state(field_names=["2t"], n_grid=values.shape[0])
+    state["fields"]["2t"] = values
+    output.open(state)
+    output.write_step(state)
+    output.close()
+    _, objects = tensogram.TensogramFile.open(str(path))[0]
+    return objects[2]
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_simple_packing_keeps_float32_where_tensogram_can(tmp_path, stacked):
+    """With a tensogram that packs float32, a float32 field stays float32."""
+    if not output_module._packs_float32():
+        pytest.skip("the installed tensogram packs float64 only")
+    values = (np.random.default_rng(7).random(N_GRID) * 50 + 250).astype(np.float32)
+
+    desc, decoded = _write_one_packed_field(tmp_path, values, stack_pressure_levels=stacked)
+
+    assert desc.encoding == "simple_packing"
+    assert desc.dtype == "float32"
+    assert decoded.dtype == np.float32
+    assert decoded.shape == (N_GRID,)
+    np.testing.assert_allclose(decoded, values, atol=0.002)
+
+
+def test_simple_packing_uses_float64_where_tensogram_cannot_pack_float32(tmp_path, monkeypatch):
+    """With tensogram 0.24.0, which refuses float32 packing, the field is float64."""
+    monkeypatch.setattr(output_module, "_packs_float32", lambda: False)
+    values = (np.random.default_rng(7).random(N_GRID) * 50 + 250).astype(np.float32)
+
+    desc, decoded = _write_one_packed_field(tmp_path, values)
+
+    assert desc.encoding == "simple_packing"
+    assert desc.dtype == "float64"
+    assert decoded.dtype == np.float64
+    assert decoded.shape == (N_GRID,)
+    np.testing.assert_allclose(decoded, values, atol=0.002)
+
+
+def test_float32_capability_is_asked_of_the_installed_tensogram(monkeypatch):
+    """A tensogram that refuses float32 packing is recognised by its refusal."""
+
+    def refuse(*_args, **_kwargs):
+        raise ValueError("encoding error: simple_packing only supports float64 dtype")
+
+    monkeypatch.setattr(tensogram, "encode", refuse)
+    output_module._packs_float32.cache_clear()
+    try:
+        assert not output_module._packs_float32()
+    finally:
+        output_module._packs_float32.cache_clear()
+
+
+def test_simple_packing_accepts_a_strided_field(tmp_path):
+    """A field that is a view with strides is written with its own values."""
+    values = (np.random.default_rng(7).random(2 * N_GRID) * 50 + 250).astype(np.float32)[::2]
+
+    _, decoded = _write_one_packed_field(tmp_path, values)
 
     np.testing.assert_allclose(decoded, values, atol=0.002)
 
@@ -277,9 +346,9 @@ def test_remote_write_via_memory_fs():
     messages = tensogram.scan(raw)
     assert len(messages) == 2
 
-    for i, (offset, length) in enumerate(messages):
+    for offset, length in messages:
         msg_bytes = raw[offset : offset + length]
-        meta, objects = tensogram.decode(msg_bytes)
+        _, objects = tensogram.decode(msg_bytes)
         assert len(objects) == 5
 
 
@@ -295,7 +364,7 @@ def test_dtype_float64(tmp_path):
     output.close()
 
     tgm_file = tensogram.TensogramFile.open(str(path))
-    meta, objects = tgm_file[0]
+    _, objects = tgm_file[0]
     desc, arr = objects[2]
     assert desc.dtype == "float64"
     assert arr.dtype == np.float64
@@ -330,14 +399,14 @@ def test_dim_names_in_metadata(tmp_path):
     assert str(N_GRID) in dim_names
     assert dim_names[str(N_GRID)] == "values"
 
-    # Coord entries pin their axis to the canonical coord name.
+    # Coord entries lie along the grid dimension of the fields.
     coord_entries = {
         entry.get("anemoi", {}).get("variable"): entry
         for entry in meta.base
         if entry.get("anemoi", {}).get("variable") in {"latitude", "longitude"}
     }
-    assert coord_entries.get("latitude", {}).get("dim_names") == ["latitude"]
-    assert coord_entries.get("longitude", {}).get("dim_names") == ["longitude"]
+    assert coord_entries.get("latitude", {}).get("dim_names") == ["values"]
+    assert coord_entries.get("longitude", {}).get("dim_names") == ["values"]
 
     # Flat field entries use the 'values' dim.
     field_entries = [
@@ -348,6 +417,37 @@ def test_dim_names_in_metadata(tmp_path):
     assert field_entries, "expected at least one field entry"
     for entry in field_entries:
         assert entry.get("dim_names") == ["values"], entry
+
+
+@pytest.mark.parametrize("merge_objects", [False, True])
+def test_xarray_shows_the_grid_along_the_fields(tmp_path, merge_objects):
+    """Opened with tensogram-xarray, latitude, longitude and fields share one dim."""
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("tensogram_xarray")
+    path = tmp_path / "grid.tgm"
+    output = TensogramOutput(_make_context(), str(path))
+    states = [_make_state(h, seed=h) for h in (1, 2)]
+    output.open(states[0])
+    for state in states:
+        output.write_step(state)
+    output.close()
+
+    ds = xr.open_dataset(path, engine="tensogram", merge_objects=merge_objects)
+
+    for name, key in [("grid_latitude", "latitudes"), ("grid_longitude", "longitudes")]:
+        assert ds[name].dims == ("values",)
+        np.testing.assert_array_equal(ds[name].values, states[0][key])
+    field = ds["2t"].isel({"mars.step": -1}) if merge_objects else ds["2t"]
+    assert field.dims == ("values",)
+    np.testing.assert_array_equal(field.values, states[-1 if merge_objects else 0]["fields"]["2t"])
+
+    # So a selection on the grid applies to the fields, point by point ...
+    north = field.where(ds["grid_latitude"] > 0, drop=True)
+    assert north.dims == ("values",)
+    assert north.size == int((states[0]["latitudes"] > 0).sum())
+    # ... and both can be attached to them as coordinates.
+    attached = ds.set_coords(["grid_latitude", "grid_longitude"])["2t"]
+    assert {"grid_latitude", "grid_longitude"} <= set(attached.coords)
 
 
 def test_stacked_dim_names_in_metadata(tmp_path):
@@ -434,7 +534,7 @@ def test_stack_object_count(tmp_path):
     output.close()
 
     tgm_file = tensogram.TensogramFile.open(str(path))
-    meta, objects = tgm_file[0]
+    _, objects = tgm_file[0]
 
     assert len(objects) == 2 + len(PL_PARAMS)
 
@@ -451,10 +551,10 @@ def test_stack_shape(tmp_path):
     output.close()
 
     tgm_file = tensogram.TensogramFile.open(str(path))
-    meta, objects = tgm_file[0]
+    _, objects = tgm_file[0]
 
     for obj_idx in range(2, 2 + len(PL_PARAMS)):
-        desc, arr = objects[obj_idx]
+        _, arr = objects[obj_idx]
         assert arr.shape == (N_GRID, len(PL_LEVELS)), (
             f"expected ({N_GRID}, {len(PL_LEVELS)}), got {arr.shape}"
         )

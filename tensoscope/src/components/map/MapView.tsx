@@ -8,7 +8,8 @@ import { ColorBar } from './ColorBar';
 import { ColorScaleControls } from './ColorScaleControls';
 import { RenderModePicker } from './RenderModePicker';
 import type { FieldOverlayProps, ViewBounds } from './FieldOverlay';
-import { ProjectionPicker, PROJECTION_PRESETS, type ProjectionPreset } from './ProjectionPicker';
+import { ProjectionPicker } from './ProjectionPicker';
+import { PROJECTION_PRESETS, type ProjectionPreset } from './projectionPresets';
 import type { CustomStop } from './colormaps';
 
 // Lazy-load CesiumView -- Cesium is ~2.5 MB of JS plus skybox textures,
@@ -448,7 +449,7 @@ export function MapView(props: MapViewProps) {
           initialViewState={{ longitude: cameraCenter.lon, latitude: cameraCenter.lat, zoom: 1.5 }}
           maxZoom={maxZoom}
           mapStyle={BASEMAP_STYLE}
-          projection={activePreset.type as any}
+          projection={activePreset.type}
           style={{ width: '100%', height: '100%' }}
           onLoad={handleMapLoad}
           onMoveEnd={captureViewport}

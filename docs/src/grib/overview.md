@@ -4,7 +4,8 @@ Tensogram provides `tensogram-grib`, a dedicated crate for importing GRIB
 (GRIdded Binary) messages into Tensogram format. GRIB is widely used in
 operational weather forecasting; this importer lets you bring existing GRIB
 data into Tensogram pipelines while preserving the full MARS namespace
-metadata. Conversion is one-way: GRIB → Tensogram.
+metadata. The reverse direction, `tensogram to-grib`, works only for some of
+these files (see [Scope](#scope)).
 
 ## System Requirement
 
@@ -72,9 +73,21 @@ let messages = convert_grib_file(Path::new("forecast.grib"), &options)?;
 
 ## Scope
 
-Only GRIB → Tensogram import is supported. Tensogram → GRIB is out of scope
-because Tensogram's N-tensor data model is a superset of GRIB's 2-D-field
-model; a faithful down-conversion is often impossible.
+`tensogram to-grib` (Rust: `tensogram_grib::to_grib`) rebuilds GRIB from a
+Tensogram file:
+
+```bash
+tensogram to-grib forecast.tgm -o forecast.grib
+```
+
+It is much narrower than the import, because Tensogram's N-tensor data model is
+a superset of GRIB's 2-D-field model:
+
+- The file must come from `convert-grib`. The export needs the `grib_repro`
+  keys that the import stores in each `base[i]` entry.
+- Every object must be `float64`.
+- Only `regular_ll` grids with `grid_simple`, `grid_ieee` or `grid_ccsds`
+  packing are covered.
 
 ## See also
 

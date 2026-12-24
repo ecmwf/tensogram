@@ -146,7 +146,7 @@ jobs:
         run: make rust-lint
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-audit
 
@@ -200,6 +200,74 @@ jobs:
       - name: Cleanup
         if: always()
         run: rm -rf "$TMPDIR" target
+
+  # ── Linux: the latest stable Rust, and the oldest supported one ──
+  # rust-toolchain.toml pins the Rust version, also for the jobs that ask for
+  # `stable`. Only this job sets the pin aside, to see whether users with the
+  # newest Rust, or with the oldest version we support (`rust-version` in
+  # Cargo.toml), can build every published crate. It checks, it does not test,
+  # and warnings do not fail it (no `-D warnings`).
+  latest-rust:
+    name: Build (latest and oldest Rust)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
+    container:
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
+    env: *build_cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: mkdir -p "$TMPDIR"
+
+      - name: Install system dependencies (libeccodes + libnetcdf + libhdf5)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libeccodes-dev libnetcdf-dev libhdf5-dev
+          apt-get clean && rm -rf /var/lib/apt/lists/*
+
+      # rustfmt as in a default installation: bindgen runs it in build scripts.
+      - name: Install the latest stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component rustfmt --target wasm32-unknown-unknown
+          rustc +stable -V
+
+      - name: Check with the latest stable Rust
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          rustc -V
+          cargo -V
+          cargo check --workspace --all-targets
+          cargo check -p tensogram-ffi --all-targets --features "remote,async,async-remote"
+          cargo check -p tensogram-cli --features grib,netcdf
+          cargo check --manifest-path rust/tensogram-wasm/Cargo.toml --target wasm32-unknown-unknown
+          # The Python bindings need an interpreter to build against.
+          uv python install 3.13
+          uv venv .venv --python 3.13
+          . .venv/bin/activate
+          cargo check --manifest-path python/bindings/Cargo.toml
+
+      - name: Check with the oldest supported Rust
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal \
+            --component rustfmt --target wasm32-unknown-unknown
+          rustc "+$oldest" -V
+          cargo "+$oldest" check --workspace
+          cargo "+$oldest" check -p tensogram-cli --features grib,netcdf
+          cargo "+$oldest" check --manifest-path rust/tensogram-wasm/Cargo.toml \
+            --target wasm32-unknown-unknown
+
+      - name: sccache stats
+        if: always() && env.RUSTC_WRAPPER != ''
+        run: sccache --show-adv-stats
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$TMPDIR" .venv target rust/tensogram-wasm/target python/bindings/target
 
   # ── Linux: Python 3.13 bindings ────────────────────────────────
   test-python:
@@ -260,6 +328,7 @@ jobs:
           cd python/bindings && maturin develop && cd ../..
           uv pip install -e "python/tensogram-xarray/[dask]"
           python -m pytest python/tensogram-xarray/tests/ -v
+          python examples/python/22_xarray_point_cloud.py
           uv pip install -e python/tensogram-zarr/
           python -m pytest python/tensogram-zarr/tests/ -v
 
@@ -340,6 +409,41 @@ jobs:
         run: |
           . .venv/bin/activate
           python examples/python/18_earthkit_integration.py
+
+      - name: sccache stats
+        if: always() && env.RUSTC_WRAPPER != ''
+        run: sccache --show-adv-stats
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$TMPDIR" .venv target
+
+  # ── Linux: anemoi-inference plugin ─────────────────────────────
+  # A job of its own: anemoi-inference needs torch, and an earthkit-data
+  # older than 1.0, which the earthkit integration cannot use.
+  test-anemoi:
+    name: Test (anemoi-inference plugin)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
+    container:
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
+    env: *build_cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: mkdir -p "$TMPDIR"
+
+      - name: tensogram-anemoi (3.12)
+        run: |
+          uv python install 3.12
+          uv venv .venv --python 3.12
+          . .venv/bin/activate
+          uv pip install maturin numpy ruff
+          cd python/bindings && maturin develop && cd ../..
+          ruff check --config python/bindings/pyproject.toml python/tensogram-anemoi/
+          ruff format --check --config python/bindings/pyproject.toml python/tensogram-anemoi/
+          make anemoi-test
 
       - name: sccache stats
         if: always() && env.RUSTC_WRAPPER != ''
@@ -889,6 +993,7 @@ jobs:
           npx tsx 19_file_create_masks.ts
           npx tsx 20_masks_and_iterators.ts
           npx tsx 21_frame_walker.ts
+          npx tsx 22_simple_packing.ts
 
       - name: sccache stats
         if: always() && env.RUSTC_WRAPPER != ''
@@ -922,6 +1027,10 @@ jobs:
       - name: Install tensoscope deps
         working-directory: tensoscope
         run: npm ci || npm install --no-audit --no-fund
+
+      - name: Lint (eslint)
+        working-directory: tensoscope
+        run: npm run lint
 
       - name: npm audit (tensoscope)
         working-directory: tensoscope
