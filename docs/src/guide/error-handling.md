@@ -121,12 +121,15 @@ StreamingEncoder
   ├─ write_preceder(_reserved_) ──► Metadata error
   ├─ write_preceder twice ─────────► Framing error (no intervening write_object)
   ├─ finish() with pending prec ──► Framing error (dangling preceder)
+  ├─ base.len() > objects written ► Metadata error (finish; nothing written)
+  ├─ Call after a failed write ───► Framing error (output ends inside an object)
   ├─ write_object invalid shape ──► Metadata error
   ├─ Encoding pipeline failure ───► Encoding error
   └─ I/O write failure ───────────► I/O error
 ```
 
-After an I/O write failure, part of a frame may already be in the sink.
+After an I/O write failure, part of a frame may already be in the sink,
+and the encoder refuses every later call.
 
 ### CLI Operations
 

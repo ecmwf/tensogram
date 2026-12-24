@@ -403,6 +403,38 @@ async fn a_dropped_write_makes_the_encoder_unusable() {
 }
 
 #[tokio::test]
+async fn async_stream_with_more_base_entries_than_objects_is_not_finished() {
+    let meta = GlobalMetadata {
+        base: vec![entry(), entry()],
+        ..Default::default()
+    };
+    let desc = make_descriptor(vec![4], Dtype::Float32);
+    for objects in [0, 1] {
+        for backfill in [false, true] {
+            let mut output = Cursor::new(Vec::new());
+            let mut enc = AsyncStreamingEncoder::new(&mut output, &meta, &EncodeOptions::default())
+                .await
+                .unwrap();
+            for _ in 0..objects {
+                enc.write_object(&desc, &finite_values()).await.unwrap();
+            }
+            let written = enc.bytes_written();
+            let result = if backfill {
+                enc.finish_with_backfill().await.map(drop)
+            } else {
+                enc.finish().await.map(drop)
+            };
+            let expected = format!("2 entries but the stream has {objects} data objects");
+            assert!(
+                matches!(&result, Err(tensogram::TensogramError::Metadata(m)) if m.contains(&expected)),
+                "{result:?}"
+            );
+            assert_eq!(output.into_inner().len() as u64, written);
+        }
+    }
+}
+
+#[tokio::test]
 async fn async_streaming_with_hash_round_trip() {
     let meta = GlobalMetadata::default();
     let desc = make_descriptor(vec![16], Dtype::Float32);

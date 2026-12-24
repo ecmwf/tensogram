@@ -507,8 +507,8 @@ You cannot know this from the cancelled call:
 
 - **Whether a cancelled write is in the message.** This holds for
   `write_object`, `write_object_pre_encoded` and `write_preceder`. Do not just
-  write it again: it could end up there twice. A preceder that was written
-  belongs to the next object. `object_count()` can still change while the
+  write it again: it could end up there twice. The keys of a
+  `write_preceder` that did run are held for the next object. `object_count()` can still change while the
   cancelled write has not ended. If the exact content matters, discard the
   encoder and its output and start again; otherwise read the finished message
   to see what it holds.

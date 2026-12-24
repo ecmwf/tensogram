@@ -25,11 +25,10 @@ and a **footer** (optional frames + postamble).
 ├────────────────────────────────────────────────────────────────────┤
 │  HEADER HASH FRAME         CBOR object hashes        (optional)    │
 ├────────────────────────────────────────────────────────────────────┤
-│  PRECEDER METADATA FRAME   per-object metadata       (optional)    │
+│  PRECEDER METADATA FRAME   per-object metadata       (streamed)    │
 │  DATA OBJECT FRAME 0       header + payload + descriptor           │
-│  PRECEDER METADATA FRAME   per-object metadata       (optional)    │
+│  PRECEDER METADATA FRAME   per-object metadata       (streamed)    │
 │  DATA OBJECT FRAME 1       ...                                     │
-│  DATA OBJECT FRAME 2       (no preceder)                           │
 │  ...                       (any number of objects)                 │
 ├────────────────────────────────────────────────────────────────────┤
 │  FOOTER HASH FRAME         CBOR object hashes        (optional)    │
@@ -48,13 +47,17 @@ optional but highly encouraged. By default, the encoder places
 them in the header when writing to a buffer, or in the footer when
 streaming.
 
-> **Where the Rust library differs today.** The specification puts
-> the footer frames in the order hash, index, metadata, and asks for
-> exactly one metadata frame. A streamed message from the Rust library
-> has them in the order metadata, hash, index, and has two metadata
-> frames, one in the header and one in the footer. Readers use the
-> footer one, both for a full decode and for `decode_metadata()`. The
-> header one is used only while the footer one has not been written yet.
+A streamed message has two metadata frames: one in the header, written
+before any object is known, and one in the footer, which is complete.
+Readers use the footer one, both for a full decode and for
+`decode_metadata()`. The header one is used only while the footer one
+has not been written yet. A message with both frames has its index in
+the footer: both together with a header index are invalid, and
+`tensogram validate` reports an error.
+
+Writers put the footer frames in the order hash, index, metadata.
+Readers accept any order; streams of version 0.24.0 and earlier have the
+metadata first.
 
 **Frame ordering:** The decoder enforces that frames appear in
 order: header frames, then data object frames, then footer frames.
@@ -99,7 +102,7 @@ populated:
 | 3   | `FOOTER_INDEX`   | A FooterIndex frame is present.                    |
 | 4   | `HEADER_HASHES`  | A HeaderHash aggregate frame is present.           |
 | 5   | `FOOTER_HASHES`  | A FooterHash aggregate frame is present.           |
-| 6   | `PRECEDER_METADATA` | At least one PrecederMetadata frame is present. |
+| 6   | `PRECEDER_METADATA` | Every data object frame has a PrecederMetadata frame before it; when clear, none has one (see [the rule](#preceder-metadata-frame)). |
 | 7   | `HASHES_PRESENT` | Every frame has its `HASH_PRESENT` flag set, so every inline hash slot holds an xxh3-64 digest (new in v3). |
 
 Unused flag bits must be set to zero.
@@ -228,21 +231,36 @@ lossy-reconstruction caveat.
 
 ## Preceder Metadata Frame
 
-A Preceder Metadata Frame (type 8) optionally appears immediately before a Data Object Frame. It carries per-object metadata for the following data object, using the same GlobalMetadata CBOR format but with a single-entry `base` array.
+A Preceder Metadata Frame (type 8) appears immediately before a Data Object Frame. It carries per-object metadata for the following data object, using the same GlobalMetadata CBOR format but with a single-entry `base` array.
 
-**Use case:** Streaming producers that do not know ahead of time when the message will end can emit per-object metadata early via preceders, rather than waiting for the footer.
+**Use case:** A reader of a stream has an object's metadata before its payload and before the footer.
+
+**The rule.** The preamble flag `PRECEDER_METADATA` is an exact statement about the body:
+
+- **Set:** every data object frame has a preceder directly before it (only alignment padding may lie between).
+- **Clear:** no data object frame has one.
+
+With no data objects, either state is valid. Streaming encoders set the flag and write every preceder; `encode()` does neither. A message that breaks the rule is faulty, and `tensogram validate` reports an error.
+
+A preceder written by a streaming encoder holds `_reserved_.tensor` (`ndim`, `shape`, `strides`, `dtype`) and the keys the caller gave for that object with `write_preceder`, if any. Callers must not write `_reserved_`.
+
+**Streams of version 0.24.0 and earlier** set the flag and have preceders only where the caller asked for them. They decode as before. `tensogram validate` reports a `flag_mismatch` error for them; [`tensogram reshuffle`](../cli/reshuffle.md) rewrites them as messages that pass.
 
 **Ordering rules:**
 - Must appear in the data objects phase (after headers, before footers).
 - Must be followed by exactly one Data Object Frame.
 - Two consecutive preceders without an intervening DataObject are invalid.
 - A dangling preceder (not followed by a DataObject) is invalid.
-- Preceders are optional per-object.
 
 **CBOR structure:**
 ```cbor
 {
-     "base": [{"mars": {"param": "2t"}, "units": "K"}]
+     "base": [{
+          "_reserved_": {"tensor": {"ndim": 1, "dtype": "float32",
+                                    "shape": [4], "strides": [1]}},
+          "mars": {"param": "2t"},
+          "units": "K"
+     }]
 }
 ```
 

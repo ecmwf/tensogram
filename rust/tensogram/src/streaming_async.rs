@@ -45,8 +45,8 @@ use crate::error::{Result, TensogramError};
 use crate::framing::{EncodedObject, encode_data_object_frame};
 use crate::metadata::{self, RESERVED_KEY};
 use crate::streaming::{
-    build_frame, build_preamble_and_header_bytes, build_preceder_frame, check_output_complete,
-    padding_for,
+    build_frame, build_preamble_and_header_bytes, build_preceder_frame, check_base_fits_objects,
+    check_output_complete, padding_for,
 };
 use crate::substitute_and_mask;
 use crate::types::{DataObjectDescriptor, GlobalMetadata, HashFrame, IndexFrame};
@@ -354,6 +354,7 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
                     .to_string(),
             ));
         }
+        check_base_fits_objects(&self.global_meta, self.completed_objects.len())?;
 
         let footer_start = self.bytes_written;
 

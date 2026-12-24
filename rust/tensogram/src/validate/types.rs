@@ -62,6 +62,10 @@ pub enum IssueCode {
     /// `PRECEDER_METADATA`, which is exact: an error.
     FlagMismatch,
     NoMetadataFrame,
+    /// Both a header and a footer metadata frame together with a header
+    /// index.  Only a stream has both metadata frames, and its index is in
+    /// the footer.
+    ConflictingMetadataFrames,
 
     // ── Level 2: Metadata ──
     MetadataCborParseFailed,

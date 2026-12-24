@@ -5,6 +5,37 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed — every streamed object has a preceder, and the flag is exact
+
+- The streaming encoders write a `PrecederMetadata` frame before every data
+  object. It holds `_reserved_.tensor` and the keys given with
+  `write_preceder`, and adds about 100 bytes per object. `write_preceder` no
+  longer writes by itself: the frame goes out with its object, so
+  `bytes_written` grows and output errors appear there.
+- The preamble flag `PRECEDER_METADATA` is now exact: either every data object
+  has a preceder, or none has. `tensogram validate` reports an error
+  (`flag_mismatch`) otherwise. This includes streams written by 0.24.0 and
+  earlier that lack preceders. They still decode as before, and
+  `tensogram reshuffle` rewrites them as messages that pass (see the
+  [`reshuffle` page](docs/src/cli/reshuffle.md) for what a rewrite changes).
+- If writing an object fails part-way, or an async write is cut off, the
+  encoder refuses all later calls.
+- `tensogram validate` reports an error (`conflicting_metadata_frames`) for a
+  message with both metadata frames and a header index. The library writes no
+  such message.
+
+### Fixed — streamed messages
+
+- A stream finished with more `base` entries in its message metadata than data
+  objects dropped the surplus without a word. It is now refused, as in buffered
+  encoding, before anything is written; after a refused `finish_and_reset` the
+  encoder still takes the missing objects.
+- The footer frames are written in the specified order: hash, index, metadata.
+- A stream without data objects, with footer hashes on, now writes the empty
+  hash frame its flag announces.
+- The specification gives the canonical order of the mask keys: `nan`, `inf+`,
+  `inf-`.
+
 ### Added — structural introspection of a message in every binding
 
 A message's *structure* can now be read without decoding a payload or a byte
@@ -54,9 +85,10 @@ walk and the caller's buffer. Both entry points describe exactly one message —
 use `scan()` to locate boundaries in a multi-message buffer and slice — and
 frame offsets are relative to that message (**1-based in Fortran**, 0-based
 elsewhere). One documented asymmetry: in *streaming* mode the encoder writes
-the preamble before the first object exists, so its flags only guarantee
-"frame present ⇒ flag set" (`PRECEDER_METADATA` is set advisorily) and
-`total_length` may stay `0`; for a buffered message the flags are exact. The
+the preamble before the first object exists, so in general its flags only
+guarantee "frame present ⇒ flag set" (`PRECEDER_METADATA` is exact, see
+above) and `total_length` may stay `0`; for a buffered message the flags are
+exact. The
 contract is documented in the new *Frame Introspection* guide
 (`docs/src/guide/frame-introspection.md`), with runnable examples for C++,
 Python, TypeScript, and Fortran.

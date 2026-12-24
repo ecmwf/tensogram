@@ -416,6 +416,12 @@ impl<W: Write> StreamingEncoder<W> {
     ///
     /// Writes footer frames (hash + index + payload metadata) and the postamble.
     /// Consumes the encoder and returns the underlying writer.
+    ///
+    /// # Errors
+    ///
+    /// Refused, with nothing written, while a preceder is held without its
+    /// object, or when the message metadata has more `base` entries than
+    /// objects were written.  The same holds for the other ways of finishing.
     pub fn finish(mut self) -> Result<W> {
         self.write_footer_frames_and_postamble()?;
         self.writer.flush()?;
@@ -444,6 +450,7 @@ impl<W: Write> StreamingEncoder<W> {
                     .to_string(),
             ));
         }
+        check_base_fits_objects(&self.global_meta, self.completed_objects.len())?;
 
         let footer_start = self.bytes_written;
 
@@ -636,7 +643,9 @@ impl StreamingEncoder<std::io::Cursor<Vec<u8>>> {
     /// Returns [`TensogramError::Framing`] if a
     /// [`write_preceder`](StreamingEncoder::write_preceder) call has no
     /// corresponding [`write_object`](StreamingEncoder::write_object)
-    /// (dangling preceder).
+    /// (dangling preceder), and [`TensogramError::Metadata`] if the message
+    /// metadata has more `base` entries than objects were written.  Nothing
+    /// is written then, and the encoder takes the missing objects.
     pub fn finish_and_reset(&mut self) -> Result<Vec<u8>> {
         self.write_footer_frames_and_postamble()?;
         self.writer.flush()?;
@@ -660,10 +669,7 @@ impl StreamingEncoder<std::io::Cursor<Vec<u8>>> {
     ///
     /// # Errors
     ///
-    /// Returns [`TensogramError::Framing`] if a
-    /// [`write_preceder`](StreamingEncoder::write_preceder) call has no
-    /// corresponding [`write_object`](StreamingEncoder::write_object)
-    /// (dangling preceder).
+    /// As [`finish_and_reset`](Self::finish_and_reset).
     pub fn finish_and_reset_with_backfill(&mut self) -> Result<Vec<u8>> {
         use std::io::{Seek, SeekFrom};
         self.write_footer_frames_and_postamble()?;
@@ -724,6 +730,21 @@ pub(crate) fn check_output_complete(output_incomplete: bool) -> Result<()> {
              the encoder cannot be used any further"
                 .to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuse to finish a stream whose message metadata has more `base` entries
+/// than objects were written: the footer metadata frame holds one per
+/// object, so the surplus would be dropped.  Buffered encoding refuses the
+/// same.
+pub(crate) fn check_base_fits_objects(meta: &GlobalMetadata, objects: usize) -> Result<()> {
+    if meta.base.len() > objects {
+        return Err(TensogramError::Metadata(format!(
+            "metadata base has {} entries but the stream has {objects} data objects; \
+             extra base entries would be discarded",
+            meta.base.len()
+        )));
     }
     Ok(())
 }

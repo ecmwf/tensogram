@@ -211,10 +211,14 @@ The decoder validates PrecederMetadata frames strictly:
 | Base has 0 or 2+ entries | `Metadata` | "PrecederMetadata base must have exactly 1 entry, got {n}" |
 | Metadata base entries > data objects | `Metadata` | "metadata base has {n} entries but message contains {m} objects" |
 
+A decoder does not read the preamble flag `PRECEDER_METADATA`. A message that breaks [its rule](format/wire-format.md#preceder-metadata-frame) still decodes, and `tensogram validate` reports a `flag_mismatch` error.
+
 On the encoder side:
 - `StreamingEncoder::write_preceder()` errors if called twice without an intervening `write_object()`.
-- `StreamingEncoder::finish()` errors if a preceder was written without a following `write_object()`.
-- `encode()` (buffered mode) errors if `emit_preceders: true` — use `StreamingEncoder::write_preceder()` instead.
+- `StreamingEncoder::finish()` errors if a preceder is held without a following `write_object()`.
+- `write_preceder()` writes nothing, so an output error shows in the object write. An object that is refused writes nothing either, and the keys stay held for the next attempt.
+- `finish()` and `finish_and_reset()` error, before writing anything, if the message metadata has more `base` entries than objects were written. After a refused `finish_and_reset()` the encoder still takes the missing objects. A refused `finish()` consumes the encoder.
+- If an object write fails part-way, or an async write is cut off, the output ends inside the object and every later call errors.
 
 ## File Concatenation
 
@@ -469,7 +473,7 @@ For scalar tensors (`ndim: 0`), `shape` and `strides` are empty arrays `[]`.
 
 **Decoder side:** When the decoder encounters a `_reserved_` key in a preceder's `base[0]`, it **strips** the key rather than rejecting the message. This is permissive — the data may come from a non-standard producer. The encoder-populated `_reserved_.tensor` from the footer metadata is preserved.
 
-**Merge order in `finish()`:** Footer metadata is populated first (`_reserved_.tensor`), then preceder payloads are merged on top. Since the decoder strips `_reserved_` from preceders, there is no risk of preceder `_reserved_` clobbering the encoder's `_reserved_.tensor`.
+**Merge order in `finish()`:** Footer metadata is populated first (`_reserved_.tensor`), then the caller's preceder keys are merged on top. The `_reserved_.tensor` the library writes into a preceder is stripped on decode like any other, and the footer's is used.
 
 ### Backward Compatibility with Old CBOR Keys
 

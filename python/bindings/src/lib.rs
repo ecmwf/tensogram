@@ -2571,17 +2571,19 @@ impl PyFrameIter {
 ///     has_footer_index (bool): A ``FooterIndex`` frame is present.
 ///     has_header_hashes (bool): A ``HeaderHash`` frame is present.
 ///     has_footer_hashes (bool): A ``FooterHash`` frame is present.
-///     has_preceder_metadata (bool): At least one ``PrecederMetadata``
-///         frame appears in the body.
+///     has_preceder_metadata (bool): Every data-object frame has a
+///         ``PrecederMetadata`` frame directly before it; when ``False``,
+///         none has one.
 ///     has_hashes_present (bool): Advisory — every frame has its per-frame
 ///         ``HASH_PRESENT`` bit set.  The per-frame :attr:`Frame.has_hash`
 ///         stays authoritative for any single frame.
 ///
 /// In a buffered (``encode``) message the flags describe the frames
 /// exactly.  A streaming message writes its preamble before any object, so
-/// its flags are advisory: a frame that *is* present is always advertised,
-/// but ``has_preceder_metadata`` may be set optimistically with no
-/// ``PrecederMetadata`` frame in the body.
+/// in general only "frame present means flag set" holds there.
+/// ``has_preceder_metadata`` is exact in every message the validator
+/// accepts; streams of version 0.24.0 and earlier set it without having
+/// the frames, and :func:`validate` reports them.
 #[pyclass(name = "MessageHeader")]
 struct PyMessageHeader {
     #[pyo3(get)]
@@ -2929,14 +2931,16 @@ impl PyStreamingEncoder {
         Ok(Self { inner: Some(inner) })
     }
 
-    /// Write a ``PrecederMetadata`` frame for the next data object.
+    /// Add metadata to the preceder of the next data object.
     ///
-    /// The *metadata* dict becomes ``base[0]`` of a metadata frame written
-    /// immediately *ahead* of the following object, so a progressive reader
-    /// learns that object's shape/dtype/annotations before its payload
-    /// bytes arrive.  Must be followed by exactly one :meth:`write_object`
-    /// or :meth:`write_object_pre_encoded` call before the next
-    /// :meth:`write_preceder` or :meth:`finish`.
+    /// The encoder writes a ``PrecederMetadata`` frame immediately *ahead*
+    /// of every object, so a progressive reader learns its shape and dtype
+    /// before its payload bytes arrive.  The keys of *metadata* go into that
+    /// frame's ``base`` entry.  They are only held here: the frame goes out
+    /// with the object, and :meth:`bytes_written` grows then.  An object
+    /// that is refused leaves them held.  Must be followed by exactly one
+    /// :meth:`write_object` or :meth:`write_object_pre_encoded` call before
+    /// the next :meth:`write_preceder` or :meth:`finish`.
     ///
     /// Mirrors the Rust ``StreamingEncoder::write_preceder``.
     ///
@@ -3065,7 +3069,9 @@ impl PyStreamingEncoder {
     /// but without the re-allocation of the encoder object.
     ///
     /// Raises ``RuntimeError`` if the encoder has already been exhausted
-    /// by :meth:`finish` or :meth:`finish_backfilled`.
+    /// by :meth:`finish` or :meth:`finish_backfilled`, and ``ValueError``,
+    /// with nothing written, if the metadata has more ``base`` entries than
+    /// objects were written: the encoder then takes the missing objects.
     fn finish_and_reset<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let inner = self
             .inner
@@ -4037,10 +4043,11 @@ impl PyAsyncStreamingEncoder {
         })
     }
 
-    /// Write a ``PrecederMetadata`` frame for the next object (async).
+    /// Add metadata to the preceder of the next object (async).
     ///
-    /// Mirrors :meth:`StreamingEncoder.write_preceder`.  Must be followed
-    /// by exactly one ``write_object`` / ``write_object_pre_encoded``.
+    /// Mirrors :meth:`StreamingEncoder.write_preceder`: the keys are held,
+    /// and the frame goes out with its object.  Must be followed by exactly
+    /// one ``write_object`` / ``write_object_pre_encoded``.
     fn write_preceder<'py>(
         &self,
         py: Python<'py>,

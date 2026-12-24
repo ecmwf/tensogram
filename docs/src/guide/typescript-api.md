@@ -194,10 +194,11 @@ cheapest way to tell a random-access message (metadata / index / hashes
 in the *header*) from a streaming one (in the *footer*).
 
 The predicates are exact for a message produced by `encode()`. For one
-produced by `StreamingEncoder` they are advisory — only
-`frame present ⇒ flag set` holds, and `totalLength` may stay `0` — see
-[Frame Introspection](frame-introspection.md) for the full contract and
-`examples/typescript/21_frame_walker.ts` for a runnable tour.
+produced by `StreamingEncoder` only `frame present ⇒ flag set` holds in
+general (`hasPrecederMetadata` is exact), and `totalLength` may stay
+`0` — see [Frame Introspection](frame-introspection.md) for the full
+contract and `examples/typescript/21_frame_walker.ts` for a runnable
+tour.
 
 ### Large integers
 

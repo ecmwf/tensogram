@@ -478,8 +478,10 @@ module tensogram
 
    ! ---- Owned streaming encoder (RAII over tgm_streaming_encoder_t*) -------
    !  Writes a single multi-object message to a file progressively: the
-   !  preamble + header metadata on create, one data-object frame per write,
-   !  and the footer + postamble on finish. The handle is freed via `free`
+   !  preamble + header metadata on create, a preceder and a data-object
+   !  frame per write, and the footer + postamble on finish. If the output
+   !  fails part-way through an object (TGM_ERROR_IO), every later write and
+   !  finish returns TGM_ERROR_FRAMING. The handle is freed via `free`
    !  (which ABANDONS an unfinished stream — call finish first for a valid
    !  file); the finalizer only releases the handle, it does not finish.
    type :: tensogram_streaming_encoder
@@ -4280,10 +4282,9 @@ contains
       b = self%fhashes
    end function hdr_has_footer_hashes
 
-   !> At least one PrecederMetadata frame appears in the body. ADVISORY in
-   !> streaming mode: the encoder sets the flag before it knows whether any
-   !> preceder will be written, so .true. does not guarantee a frame (only
-   !> "frame present => flag set" holds); in buffered mode it is exact.
+   !> Every data-object frame has a PrecederMetadata frame directly before
+   !> it; when .false., none has one. Says nothing of a message without data
+   !> objects. tensogram_validate reports a message that breaks this.
    function hdr_has_preceder_metadata(self) result(b)
       class(tensogram_message_header), intent(in) :: self
       logical :: b

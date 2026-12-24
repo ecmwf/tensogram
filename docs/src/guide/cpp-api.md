@@ -140,7 +140,7 @@ for (const auto& f : tensogram::frames(msg.data(), msg.size())) {
 }
 ```
 
-`frame::payload()` / `payload_data()` view the caller's buffer — nothing to free, and the views stay valid after the range is destroyed, for as long as the buffer lives. A clean end simply terminates the loop; a truncated or inconsistent frame chain throws `tensogram::framing_error` from the increment that discovers it, after the intact frames have been yielded. The full cross-language contract — offsets, payload boundaries, and why a streaming message's header flags are advisory — is in [Frame Introspection](frame-introspection.md).
+`frame::payload()` / `payload_data()` view the caller's buffer — nothing to free, and the views stay valid after the range is destroyed, for as long as the buffer lives. A clean end simply terminates the loop; a truncated or inconsistent frame chain throws `tensogram::framing_error` from the increment that discovers it, after the intact frames have been yielded. The full cross-language contract — offsets, payload boundaries, and what a streaming message's header flags say — is in [Frame Introspection](frame-introspection.md).
 
 ## Synchronous remote reads
 

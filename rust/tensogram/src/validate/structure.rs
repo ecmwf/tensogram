@@ -666,6 +666,20 @@ pub(crate) fn validate_structure<'a>(
         ));
     }
 
+    // Only a stream has both metadata frames, and its index is in the footer.
+    if observed_flags.has(MessageFlags::HEADER_METADATA)
+        && observed_flags.has(MessageFlags::FOOTER_METADATA)
+        && observed_flags.has(MessageFlags::HEADER_INDEX)
+    {
+        issues.push(err(
+            IssueCode::ConflictingMetadataFrames,
+            ValidationLevel::Structure,
+            None,
+            None,
+            "both a header and a footer metadata frame together with a header index".to_string(),
+        ));
+    }
+
     // Must have at least one metadata frame
     if !observed_flags.has(MessageFlags::HEADER_METADATA)
         && !observed_flags.has(MessageFlags::FOOTER_METADATA)

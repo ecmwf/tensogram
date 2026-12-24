@@ -19,9 +19,10 @@ use tensogram::wire::{
 };
 use tensogram::{
     AggregateHashPolicy, ByteOrder, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions,
-    FrameType, GlobalMetadata, StreamingEncoder, TensogramError, TensogramFile, ValidateOptions,
-    decode, decode_descriptors, decode_metadata, decode_object, decode_range, decode_with_masks,
-    encode, message_header, objects, objects_metadata, validate_message,
+    FrameType, GlobalMetadata, IssueCode, IssueSeverity, StreamingEncoder, TensogramError,
+    TensogramFile, ValidateOptions, decode, decode_descriptors, decode_metadata, decode_object,
+    decode_range, decode_with_masks, encode, message_header, objects, objects_metadata,
+    validate_message,
 };
 
 mod common;
@@ -171,6 +172,32 @@ fn streaming_footers_are_emitted_in_wire_spec_order() {
         assert_metadata_only_matches_full_decode(&message);
         let report = validate_message(&message, &ValidateOptions::default());
         assert!(report.issues.is_empty(), "{order:?}: {:?}", report.issues);
+    }
+}
+
+#[test]
+fn validate_refuses_both_metadata_frames_with_a_header_index() {
+    let buffered = two_object_message();
+    let (_, footer) = frame_of(&backfilled_stream(), FrameType::FooterMetadata);
+    let mut parts: Vec<Frame> = frames(&buffered).into_iter().map(|(_, p)| p).collect();
+    parts.push((FrameType::FooterMetadata, footer));
+    let both = reassemble(&buffered, parts.clone());
+    // Without its header index the same message is a valid layout.
+    parts.retain(|(kind, _)| *kind != FrameType::HeaderIndex);
+    let without_index = reassemble(&buffered, parts);
+
+    let conflicts = |message: &[u8]| {
+        validate_message(message, &ValidateOptions::default())
+            .issues
+            .into_iter()
+            .filter(|issue| issue.code == IssueCode::ConflictingMetadataFrames)
+            .map(|issue| issue.severity)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(conflicts(&both), [IssueSeverity::Error]);
+    assert_eq!(conflicts(&without_index), []);
+    for written_by_the_library in [buffered, backfilled_stream()] {
+        assert_eq!(conflicts(&written_by_the_library), []);
     }
 }
 

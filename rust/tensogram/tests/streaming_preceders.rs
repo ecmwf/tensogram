@@ -298,6 +298,7 @@ fn an_output_that_fails_half_way_makes_the_encoder_unusable() {
     let sink = Sink::new();
     let mut encoder = open(&sink);
     let start = sink.len();
+    encoder.write_preceder(station("torn")).unwrap();
     encoder
         .write_object(&descriptor(1), &values(1, 1.0))
         .unwrap();
@@ -341,6 +342,101 @@ fn an_output_that_fails_half_way_makes_the_encoder_unusable() {
         assert_refused(encoder.write_object_pre_encoded(&descriptor(1), &values(1, 1.0)));
         assert_refused(encoder.finish());
         assert_eq!(sink.len(), room);
+    }
+}
+
+/// Message metadata with a `base` entry for each of two objects.
+fn two_entries() -> GlobalMetadata {
+    GlobalMetadata {
+        base: ["first", "second"].into_iter().map(station).collect(),
+        ..Default::default()
+    }
+}
+
+#[track_caller]
+fn assert_surplus_base(result: Result<(), TensogramError>, objects: usize) {
+    let expected = format!("2 entries but the stream has {objects} data objects");
+    assert!(
+        matches!(&result, Err(TensogramError::Metadata(m)) if m.contains(&expected)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_stream_with_more_base_entries_than_objects_is_not_finished() {
+    for objects in [0, 1] {
+        for backfill in [false, true] {
+            let mut output = Cursor::new(Vec::new());
+            let mut encoder =
+                StreamingEncoder::new(&mut output, &two_entries(), &EncodeOptions::default())
+                    .unwrap();
+            for _ in 0..objects {
+                encoder
+                    .write_object(&descriptor(1), &values(1, 1.0))
+                    .unwrap();
+            }
+            let written = encoder.bytes_written();
+            let result = if backfill {
+                encoder.finish_with_backfill().map(drop)
+            } else {
+                encoder.finish().map(drop)
+            };
+            assert_surplus_base(result, objects);
+            assert_eq!(output.into_inner().len() as u64, written);
+        }
+    }
+}
+
+#[test]
+fn a_refused_reset_leaves_the_encoder_to_write_the_missing_objects() {
+    for backfill in [false, true] {
+        let mut encoder = StreamingEncoder::new(
+            Cursor::new(Vec::new()),
+            &two_entries(),
+            &EncodeOptions::default(),
+        )
+        .unwrap();
+        for objects in [0, 1] {
+            if objects == 1 {
+                encoder
+                    .write_object(&descriptor(1), &values(1, 1.0))
+                    .unwrap();
+            }
+            let written = encoder.bytes_written();
+            let result = if backfill {
+                encoder.finish_and_reset_with_backfill()
+            } else {
+                encoder.finish_and_reset()
+            };
+            assert_surplus_base(result.map(drop), objects);
+            assert_eq!(encoder.bytes_written(), written);
+            assert_eq!(encoder.object_count(), objects);
+        }
+        encoder
+            .write_object(&descriptor(1), &values(1, 2.0))
+            .unwrap();
+        let message = if backfill {
+            encoder.finish_and_reset_with_backfill()
+        } else {
+            encoder.finish_and_reset()
+        }
+        .unwrap();
+
+        assert_eq!(
+            decode_message(&message)
+                .unwrap()
+                .index
+                .unwrap()
+                .offsets
+                .len(),
+            2
+        );
+        let (meta, data) = decode(&message, &DecodeOptions::default()).unwrap();
+        assert_eq!(meta.base[0]["station"], Value::Text("first".into()));
+        assert_eq!(meta.base[1]["station"], Value::Text("second".into()));
+        assert_eq!(data[1].1, values(1, 2.0));
+        let report = validate_message(&message, &ValidateOptions::default());
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
     }
 }
 

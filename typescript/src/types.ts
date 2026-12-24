@@ -488,7 +488,11 @@ export interface MessageHeader {
   hasHeaderHashes: boolean;
   /** A `FooterHash` frame is present. */
   hasFooterHashes: boolean;
-  /** At least one `PrecederMetadata` frame appears in the body. */
+  /**
+   * Every data-object frame has a `PrecederMetadata` frame directly before
+   * it; when `false`, none has one.  {@link validate} reports a message
+   * that breaks this.
+   */
   hasPrecederMetadata: boolean;
   /**
    * Advisory: every frame in this message has its per-frame

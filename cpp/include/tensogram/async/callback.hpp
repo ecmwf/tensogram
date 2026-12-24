@@ -779,6 +779,14 @@ public:
 
     /// Async write of an encoded data object.  `cb` fires with void
     /// success or an error.
+    ///
+    /// When the output fails (`TGM_ERROR_IO`), or the operation is cancelled
+    /// or times out while the object is going out, the file ends inside the
+    /// object: every later write and finish() on this encoder fails with
+    /// `TGM_ERROR_FRAMING`.  One cancelled or timed out before it started on
+    /// the output has written nothing and leaves the encoder usable; the
+    /// error does not tell the two apart, so after `TGM_ERROR_CANCELLED` or
+    /// `TGM_ERROR_TIMEOUT` discard the encoder and its file.
     void write_object(const std::string& descriptor_json,
                       const std::uint8_t* data, std::size_t len,
                       std::function<void(result<void>)> cb,
@@ -807,7 +815,9 @@ public:
                     });
     }
 
-    /// Async write of a `PrecederMetadata` frame.
+    /// Add metadata to the preceder of the next data object.  The encoder
+    /// writes a preceder before every object; the keys are only held here,
+    /// and the frame goes out with its object.
     void write_preceder(const std::string& metadata_json,
                         std::function<void(result<void>)> cb,
                         cancellation_token* token = nullptr,

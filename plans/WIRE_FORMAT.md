@@ -317,12 +317,13 @@ long as they follow the common frame structure of §2.
 ## 5. Phase ordering
 
 Frames must appear in phase order: **header → body → footer**.
-Within a phase, the order above in §1 and §4 is enforced.  Which
-data-object frames have a `PrecederMetadata` frame before them is
-fixed by the preamble flag (§6.4).  Two consecutive
-`PrecederMetadata` frames without an intervening data-object frame
-are invalid.  A `PrecederMetadata` frame not
-followed by a data-object frame (including at end-of-body) is
+Within a phase, writers must follow the order of §1.  Readers accept
+the footer frames in any order: streams of version 0.24.0 and earlier
+have the metadata first.  Which data-object frames have a
+`PrecederMetadata` frame before them is fixed by the preamble flag
+(§6.4).  Two consecutive `PrecederMetadata` frames without an
+intervening data-object frame are invalid.  A `PrecederMetadata` frame
+not followed by a data-object frame (including at end-of-body) is
 invalid.  In v3, "data-object frame" means exclusively
 `NTensorFrame` (type 9); future data-object types will join that
 set without otherwise changing the ordering rules.
@@ -381,8 +382,8 @@ before any object is known, so the footer frame is the complete one:
 it wins, and the header frame stands in only while the footer frame
 has not been written.  A message with both frames has its index in the
 footer (`FooterIndex`).  Both metadata frames together with a
-`HeaderIndex` are invalid; a remote reader of such a message reads the
-header.
+`HeaderIndex` are invalid and `tensogram validate` reports an error; a
+remote reader of such a message reads the header.
 
 ### 6.2 `HeaderIndex` / `FooterIndex` (types 2, 6)
 

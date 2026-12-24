@@ -1723,6 +1723,142 @@ fn streaming_encoder_preceder_and_pre_encoded() {
     let _ = std::fs::remove_file(&path_buf);
 }
 
+/// The frame types of `wire`, walked through the C ABI.
+fn walk_types(wire: &[u8]) -> Vec<TgmFrameType> {
+    let iter = tgm_frame_iter_create(wire.as_ptr(), wire.len());
+    assert!(!iter.is_null());
+    let mut types = Vec::new();
+    let mut frame = std::mem::MaybeUninit::<TgmFrame>::uninit();
+    while tgm_frame_iter_next(iter, frame.as_mut_ptr()) {
+        // SAFETY: `true` says the frame was filled in.
+        types.push(unsafe { frame.assume_init_ref() }.frame_type);
+    }
+    assert!(tgm_last_error().is_null(), "the walk must end cleanly");
+    tgm_frame_iter_free(iter);
+    types
+}
+
+#[test]
+fn streaming_encoder_writes_a_preceder_before_every_object() {
+    use TgmFrameType::*;
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = cstring(file.path().to_str().unwrap());
+    let meta = cstring("{}");
+    let mut enc: *mut TgmStreamingEncoder = ptr::null_mut();
+    assert!(matches!(
+        tgm_streaming_encoder_create(path.as_ptr(), meta.as_ptr(), c"xxh3".as_ptr(), 0, &mut enc),
+        TgmError::Ok
+    ));
+    let preceder = cstring(r#"{"station":"here"}"#);
+    assert!(matches!(
+        tgm_streaming_encoder_write_preceder(enc, preceder.as_ptr()),
+        TgmError::Ok
+    ));
+    let desc = stream_desc_f32(1);
+    let data = f32_bytes(&[1.0]);
+    for _ in 0..2 {
+        assert!(matches!(
+            tgm_streaming_encoder_write(enc, desc.as_ptr(), data.as_ptr(), data.len()),
+            TgmError::Ok
+        ));
+    }
+    assert!(matches!(tgm_streaming_encoder_finish(enc), TgmError::Ok));
+    tgm_streaming_encoder_free(enc);
+
+    let wire = std::fs::read(file.path()).unwrap();
+    assert!(
+        walk_types(&wire)
+            == [
+                HeaderMetadata,
+                PrecederMetadata,
+                Ntensor,
+                PrecederMetadata,
+                Ntensor,
+                FooterHash,
+                FooterIndex,
+                FooterMetadata,
+            ]
+    );
+
+    let mut report = TgmBytes {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    assert!(matches!(
+        tgm_validate(wire.as_ptr(), wire.len(), ptr::null(), 0, &mut report),
+        TgmError::Ok
+    ));
+    let json = unsafe { std::slice::from_raw_parts(report.data, report.len) };
+    let json = std::str::from_utf8(json).unwrap();
+    assert!(json.contains(r#""issues":[]"#), "{json}");
+    tgm_bytes_free(report);
+
+    let mut decoded: *mut TgmMetadata = ptr::null_mut();
+    assert!(matches!(
+        tgm_decode_metadata(wire.as_ptr(), wire.len(), &mut decoded),
+        TgmError::Ok
+    ));
+    let station = tgm_metadata_get_string_at(decoded, 0, c"station".as_ptr());
+    assert_eq!(unsafe { CStr::from_ptr(station) }.to_bytes(), b"here");
+    assert!(tgm_metadata_get_string_at(decoded, 1, c"station".as_ptr()).is_null());
+    tgm_metadata_free(decoded);
+}
+
+/// A named pipe whose reader goes away takes no more bytes: writing into it
+/// fails with a broken pipe (Rust ignores `SIGPIPE`).
+#[cfg(unix)]
+#[test]
+fn streaming_encoder_refuses_every_call_after_a_failed_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("pipe.tgm");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Each side's open waits for the other's.
+    let reader = std::thread::spawn({
+        let pipe = pipe.clone();
+        move || drop(std::fs::File::open(pipe).unwrap())
+    });
+    let path = cstring(pipe.to_str().unwrap());
+    let meta = cstring("{}");
+    let mut enc: *mut TgmStreamingEncoder = ptr::null_mut();
+    assert!(matches!(
+        tgm_streaming_encoder_create(path.as_ptr(), meta.as_ptr(), ptr::null(), 0, &mut enc),
+        TgmError::Ok
+    ));
+    reader.join().unwrap();
+
+    // Larger than any buffer in front of the pipe.
+    let desc = stream_desc_f32(1 << 16);
+    let data = f32_bytes(&vec![1.0; 1 << 16]);
+    let write = || tgm_streaming_encoder_write(enc, desc.as_ptr(), data.as_ptr(), data.len());
+    assert!(matches!(write(), TgmError::Io));
+    assert_eq!(tgm_streaming_encoder_count(enc), 0);
+
+    let preceder = cstring("{}");
+    assert!(matches!(
+        tgm_streaming_encoder_write_preceder(enc, preceder.as_ptr()),
+        TgmError::Framing
+    ));
+    let message = unsafe { CStr::from_ptr(tgm_last_error()) }.to_string_lossy();
+    assert!(message.contains("cannot be used any further"), "{message}");
+    assert!(matches!(write(), TgmError::Framing));
+    assert!(matches!(
+        tgm_streaming_encoder_write_pre_encoded(enc, desc.as_ptr(), data.as_ptr(), data.len()),
+        TgmError::Framing
+    ));
+    assert!(matches!(
+        tgm_streaming_encoder_finish(enc),
+        TgmError::Framing
+    ));
+    tgm_streaming_encoder_free(enc);
+}
+
 #[test]
 fn streaming_encoder_count_on_null_is_zero() {
     assert_eq!(tgm_streaming_encoder_count(ptr::null()), 0);

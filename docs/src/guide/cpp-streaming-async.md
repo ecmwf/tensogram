@@ -71,9 +71,12 @@ Notes and edge cases:
   parallelise writes to one encoder.
 - **Pre-encoded payloads.** If your bytes are already encoded
   (compressed/packed), use `write_pre_encoded(...)` to skip the
-  encoding pipeline. Use `write_preceder(...)` to emit a metadata
-  preceder frame ahead of an object so a streaming consumer can decode
-  it before the payload arrives.
+  encoding pipeline.
+- **Preceders.** A metadata frame goes out ahead of every object, so a
+  streaming consumer can read its shape before the payload arrives (see
+  [the rule](../format/wire-format.md#preceder-metadata-frame)). Use
+  `write_preceder(...)` to add your own keys to the next one. It only
+  holds them: they go out with the object.
 - **Backend.** In v1 the streaming **encoder** writes to a **local
   file** only. The shared filesystem (Lustre, GPFS, WekaFS, BeeGFS) is
   the supported producer sink. Object-store *write* is out of scope;
@@ -82,6 +85,13 @@ Notes and edge cases:
   mid-stream the partial `.tgm` is left on disk as-is (no truncate or
   delete). Operational systems should treat an unfinished file as
   untrusted until the producer signals completion — see *Coordination*.
+- **A write that does not complete.** When the output fails, or a write
+  is cancelled or times out while the object is going out, the file ends
+  inside the object: every later write and `finish` on that encoder
+  fails with `TGM_ERROR_FRAMING`. A write cancelled before it started on
+  the output leaves the encoder usable, but the error does not tell the
+  two apart. After `TGM_ERROR_CANCELLED` or `TGM_ERROR_TIMEOUT`, discard
+  the encoder and its file.
 
 ## Consumer: reading each message as it lands
 
@@ -120,10 +130,10 @@ Two patterns, depending on how tightly coupled the jobs are:
 2. **Progressive streaming.** The consumer reads a growing byte stream
    and decodes messages as they complete. The synchronous
    `examples/cpp/09_streaming_consumer.cpp` shows the
-   `scan()`-the-rolling-buffer technique; the producer's metadata
-   preceder frames (`write_preceder`) let the consumer decode each
-   object's metadata before its payload arrives. Use this only when
-   the latency saving justifies the added coordination.
+   `scan()`-the-rolling-buffer technique; the metadata preceder frame
+   ahead of each object lets the consumer decode its metadata before the
+   payload arrives. Use this only when the latency saving justifies the
+   added coordination.
 
 > **Edge case — torn reads.** A consumer that opens a `.tgm` the
 > producer has not yet `finish()`-ed may see a truncated file. Decode

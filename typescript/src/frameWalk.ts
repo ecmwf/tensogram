@@ -120,10 +120,10 @@ export function frames(buf: Uint8Array): Frame[] {
  * produced by {@link encode}): the encoder knows the whole message up
  * front, so each flag is a precise statement about the frames present.
  * A {@link StreamingEncoder} writes the preamble before any object, so
- * there the flags are advisory — only `frame present ⇒ flag set` holds
- * (the encoder sets `PRECEDER_METADATA` optimistically, and
+ * there in general only `frame present ⇒ flag set` holds, and
  * {@link MessageHeader.totalLength} may stay `0` when the sink was not
- * seekable at `finish()` time).
+ * seekable at `finish()` time.  `hasPrecederMetadata` is exact: every
+ * data object has a preceder, or none does.
  *
  * @param buf - Wire-format bytes of ONE message, starting at the
  *   `TENSOGRM` preamble magic.  Use {@link scan} on a multi-message
