@@ -9,6 +9,7 @@
  */
 
 import { readFile } from 'node:fs/promises';
+import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encode, IoError, TensogramFile } from '../src/index.js';
 import { defaultMeta, initOnce, makeDescriptor } from './helpers.js';
@@ -505,6 +506,120 @@ describe('the complete download', () => {
     const fetch = eagerServer(405, 100, () => new Response(sampleFile().slice()));
     const file = await TensogramFile.fromUrl(URL_UNDER_TEST, { fetch });
     expect(file.messageCount).toBe(3);
+    file.close();
+  });
+});
+
+/**
+ * A response as `node-fetch` gives it: its body is a Node stream, which has
+ * `destroy` but neither `getReader` nor `cancel`.
+ */
+function nodeResponse(status: number, bytes: Uint8Array) {
+  const body = Readable.from([bytes.slice()]);
+  const response = {
+    status,
+    ok: status >= 200 && status < 300,
+    statusText: '',
+    headers: new Headers(),
+    body,
+    arrayBuffer: async () => {
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of body) chunks.push(chunk as Uint8Array);
+      return new Uint8Array(Buffer.concat(chunks)).buffer;
+    },
+  };
+  return { body, response: response as unknown as Response };
+}
+
+describe('a fetch whose body is a Node stream', () => {
+  initOnce();
+
+  /** Every `GET` answers with a Node stream; `ranged` says whether by ranges. */
+  function nodeFetch(ranged: boolean, errorStatus?: number) {
+    const file = sampleFile();
+    const rangeAnswers: Readable[] = [];
+    const fetch: typeof globalThis.fetch = async (_input, init) => {
+      if (init?.method === 'HEAD') {
+        return new Response(null, {
+          headers: { 'accept-ranges': 'bytes', 'content-length': String(file.byteLength) },
+        });
+      }
+      const range = new Headers(init?.headers).get('range');
+      if (range === null) return nodeResponse(200, file).response;
+      const [, first, last] = /^bytes=(\d+)-(\d+)$/.exec(range) ?? [];
+      const answer =
+        errorStatus !== undefined
+          ? nodeResponse(errorStatus, new Uint8Array(8))
+          : ranged
+            ? nodeResponse(206, file.subarray(Number(first), Number(last) + 1))
+            : nodeResponse(200, file);
+      rangeAnswers.push(answer.body);
+      return answer.response;
+    };
+    return { fetch, rangeAnswers };
+  }
+
+  it('reads by ranges from 206 answers', async () => {
+    const { fetch } = nodeFetch(true);
+    const file = await TensogramFile.fromUrl(URL_UNDER_TEST, { fetch });
+    const decoded = await file.messageObject(2, 0);
+    expect(decoded.objects[0].data()).toEqual(new Float32Array([0, 1, 2, 3, 4]));
+    decoded.close();
+    file.close();
+  });
+
+  it('destroys the unread 200 of the open and downloads the file', async () => {
+    const { fetch, rangeAnswers } = nodeFetch(false);
+    const file = await TensogramFile.fromUrl(URL_UNDER_TEST, { fetch });
+    expect(file.messageCount).toBe(3);
+    expect(rangeAnswers.length).toBeGreaterThan(0);
+    expect(rangeAnswers.filter((body) => !body.destroyed)).toEqual([]);
+    file.close();
+  });
+
+  it('slices a 200 to a payload read', async () => {
+    const { fetch, state } = server(sampleFile());
+    const file = await TensogramFile.fromUrl(URL_UNDER_TEST, { fetch });
+    state.answer = ({ body }) => nodeResponse(200, body).response;
+    const decoded = await file.messageObject(2, 0);
+    expect(decoded.objects[0].data()).toEqual(new Float32Array([0, 1, 2, 3, 4]));
+    decoded.close();
+    file.close();
+  });
+
+  it('passes an error status on, destroying its body', async () => {
+    const { fetch, rangeAnswers } = nodeFetch(true, 500);
+    await expect(TensogramFile.fromUrl(URL_UNDER_TEST, { fetch })).rejects.toThrow('HTTP 500');
+    expect(rangeAnswers.filter((body) => !body.destroyed)).toEqual([]);
+  });
+
+  it('leaves alone an unread body that can be neither cancelled nor destroyed', async () => {
+    const { fetch, state } = server(sampleFile());
+    state.answer = () =>
+      ({ status: 500, statusText: '', headers: new Headers(), body: {} }) as unknown as Response;
+    await expect(TensogramFile.fromUrl(URL_UNDER_TEST, { fetch })).rejects.toThrow('HTTP 500');
+  });
+});
+
+describe('a compressed 200 to a payload read', () => {
+  initOnce();
+
+  // Small or incompressible data can grow when coded.  A browser hides
+  // `Content-Encoding` across origins unless the server exposes it.
+  it.each<[string, Record<string, string>]>([
+    ['whose coding is known', { 'content-encoding': 'gzip' }],
+    ['whose coding is hidden', {}],
+  ])('is judged by its decoded length: one %s', async (_case, coding) => {
+    const { fetch, state } = server(sampleFile());
+    const file = await TensogramFile.fromUrl(URL_UNDER_TEST, { fetch });
+    state.answer = ({ body }) =>
+      new Response(body.slice(), {
+        status: 200,
+        headers: { ...coding, 'content-length': String(body.byteLength + 100) },
+      });
+    const decoded = await file.messageObject(2, 0);
+    expect(decoded.objects[0].data()).toEqual(new Float32Array([0, 1, 2, 3, 4]));
+    decoded.close();
     file.close();
   });
 });

@@ -34,28 +34,39 @@ export function contentCoding(headers: Headers): string | undefined {
   return coding === '' || coding === 'identity' ? undefined : coding;
 }
 
-/** Stop the transfer of a body that will not be read, or not to its end. */
-function discard(body: ReadableStream | ReadableStreamDefaultReader | null | undefined): void {
-  // The cancel of a body that already failed, or was aborted, rejects:
-  // there is then no transfer left to stop.
-  void body?.cancel().catch(() => undefined);
+/** What may stop a body: a web stream or its reader cancels, a Node stream is destroyed. */
+interface Stoppable {
+  cancel?: () => Promise<void>;
+  destroy?: () => void;
 }
 
 /**
- * The body of a response, or `null` when it is longer than `limit` bytes:
- * the rest is then neither read nor transferred.  A broken transfer rejects
- * with the stream's error.
+ * Stop the transfer of a body that will not be read, or not to its end.  A
+ * caller's `fetch` may give a Node stream as the body (`node-fetch` does).
+ */
+function discard(body: unknown): void {
+  const stream = body as Stoppable | null | undefined;
+  if (typeof stream?.cancel === 'function') {
+    // The cancel of a body that already failed, or was aborted, rejects:
+    // there is then no transfer left to stop.
+    void stream.cancel().catch(() => undefined);
+  } else {
+    stream?.destroy?.();
+  }
+}
+
+/**
+ * The body of a response, or `null` when it is longer than `limit` bytes.  A
+ * web stream is then neither read nor transferred any further; a body without
+ * `getReader` is read whole before its length is known.  A broken transfer
+ * rejects with the stream's error.
  */
 export async function readBody(resp: Response, limit: number): Promise<Uint8Array | null> {
-  if (Number(resp.headers.get('content-length')) > limit) {
-    discard(resp.body);
-    return null;
-  }
-  const reader = resp.body?.getReader();
-  if (reader === undefined) {
+  if (typeof resp.body?.getReader !== 'function') {
     const bytes = new Uint8Array(await resp.arrayBuffer());
     return bytes.byteLength > limit ? null : bytes;
   }
+  const reader = resp.body.getReader();
   const chunks: Uint8Array[] = [];
   let received = 0;
   for (;;) {
@@ -99,6 +110,10 @@ function headerFault(headers: Headers, start: number, end: number, total: number
   if (coding !== undefined) {
     return `206 with Content-Encoding "${coding}": a coded file cannot be read by ranges`;
   }
+  // Refused before the body is read.  Only here: the declared length of a
+  // coded `200` may be larger than the file, and its coding may be hidden.
+  const declared = Number(headers.get('content-length') ?? NaN);
+  if (declared > end - start) return `206 with Content-Length ${declared}`;
   const contentRange = headers.get('content-range');
   if (contentRange === null) return null;
   const named = /^\s*bytes (\d+)-(\d+)\/(\d+)\s*$/i.exec(contentRange);
