@@ -27,6 +27,13 @@ against parametric invariants — no committed snapshot files.
 **No production code changes are required.** Instrumentation lives
 entirely on the mock-server side.
 
+The server writes a request's log entry before it sends the first byte of
+the answer, and lists entries in the order the requests arrived. A client
+that waits for one answer before it sends the next request therefore always
+finds its requests logged in that order, and its whole log is there once it
+has had its last answer. Requests that are in flight at the same time can
+arrive in either order.
+
 ## What we assert
 
 The harness deliberately avoids snapshot/golden files: this code is

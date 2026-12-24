@@ -25,7 +25,10 @@ from __future__ import annotations
 
 import json
 import pathlib
+import select
+import socket
 import sys
+import threading
 import urllib.error
 import urllib.request
 
@@ -33,6 +36,7 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
+import mock_server
 from classifier import (
     NON_SCAN_ROUND,
     PREAMBLE_BYTES,
@@ -48,6 +52,61 @@ _THIS_DIR = pathlib.Path(__file__).resolve().parent
 _FIXTURES_DIR = _THIS_DIR / "fixtures"
 _SCHEMA_PATH = _THIS_DIR / "schema.json"
 _HTTP_TIMEOUT = 5.0
+
+
+class _Gate:
+    """Hold the first call of ``owner.name`` until ``release`` is set."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, owner: type, name: str) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        original = getattr(owner, name)
+        first_call = threading.Lock()
+
+        def gated(*args: object) -> object:
+            if first_call.acquire(blocking=False):
+                self.entered.set()
+                self.release.wait(_HTTP_TIMEOUT)
+            return original(*args)
+
+        monkeypatch.setattr(owner, name, gated)
+
+
+def _send_request(
+    server: MockServer,
+    method: str,
+    run_id: str,
+    range_header: str | None,
+    fixture: str = "single-msg.tgm",
+) -> socket.socket:
+    """Send one request on its own connection, without waiting for the answer."""
+    lines = [f"{method} /{run_id}/{fixture} HTTP/1.0"]
+    if range_header is not None:
+        lines.append(f"Range: {range_header}")
+    sock = socket.create_connection(("127.0.0.1", server.port), timeout=_HTTP_TIMEOUT)
+    sock.sendall("\r\n".join([*lines, "", ""]).encode("ascii"))
+    return sock
+
+
+def _answer_waiting(sock: socket.socket) -> bool:
+    """True once any byte of the answer has reached the client.
+
+    Over loopback a sent byte is there at once; the wait only runs out when the
+    server has sent nothing.
+    """
+    readable, _, _ = select.select([sock], [], [], 0.5)
+    return bool(readable)
+
+
+def _read_to_close(sock: socket.socket) -> bytes:
+    """Read until the server closes the connection, which ends its handler.
+
+    A socket that was already read to the end and closed returns ``b""``.
+    """
+    if sock.fileno() == -1:
+        return b""
+    with sock:
+        return b"".join(iter(lambda: sock.recv(65536), b""))
 
 
 class TestClassify:
@@ -161,7 +220,9 @@ class TestRoundBuilderBidirectional:
         layout = self._layout((0, 100), 100)
         builder = RoundBuilder(forward_only=False)
         fwd = classify(Observation("GET", "bytes=0-23", 206, PREAMBLE_BYTES), layout)
-        bwd_pa = classify(Observation("GET", "bytes=176-199", 206, PREAMBLE_BYTES), layout)
+        bwd_pa = classify(
+            Observation("GET", "bytes=176-199", 206, PREAMBLE_BYTES), layout
+        )
         round_a, role_a = builder.assign(fwd)
         round_b, role_b = builder.assign(bwd_pa)
         assert (round_a, role_a) == (0, "fwd_preamble")
@@ -170,7 +231,9 @@ class TestRoundBuilderBidirectional:
     def test_reordered_paired_bwd_then_fwd_share_round(self) -> None:
         layout = self._layout((0, 100), 100)
         builder = RoundBuilder(forward_only=False)
-        bwd_pa = classify(Observation("GET", "bytes=176-199", 206, PREAMBLE_BYTES), layout)
+        bwd_pa = classify(
+            Observation("GET", "bytes=176-199", 206, PREAMBLE_BYTES), layout
+        )
         fwd = classify(Observation("GET", "bytes=0-23", 206, PREAMBLE_BYTES), layout)
         round_b, role_b = builder.assign(bwd_pa)
         round_f, role_f = builder.assign(fwd)
@@ -194,9 +257,15 @@ class TestRoundBuilderBidirectional:
         layout = self._layout((0, 100, 200, 300), 100)
         builder = RoundBuilder(forward_only=False)
         fwd0 = classify(Observation("GET", "bytes=0-23", 206, PREAMBLE_BYTES), layout)
-        bwd0 = classify(Observation("GET", "bytes=376-399", 206, PREAMBLE_BYTES), layout)
-        fwd1 = classify(Observation("GET", "bytes=100-123", 206, PREAMBLE_BYTES), layout)
-        bwd1 = classify(Observation("GET", "bytes=276-299", 206, PREAMBLE_BYTES), layout)
+        bwd0 = classify(
+            Observation("GET", "bytes=376-399", 206, PREAMBLE_BYTES), layout
+        )
+        fwd1 = classify(
+            Observation("GET", "bytes=100-123", 206, PREAMBLE_BYTES), layout
+        )
+        bwd1 = classify(
+            Observation("GET", "bytes=276-299", 206, PREAMBLE_BYTES), layout
+        )
         r0a, role_0a = builder.assign(fwd0)
         r0b, role_0b = builder.assign(bwd0)
         r1a, role_1a = builder.assign(fwd1)
@@ -297,7 +366,9 @@ class TestMockServer:
             log_url = f"{server.base_url}/_log/unit-test-log-a"
             with urllib.request.urlopen(log_url, timeout=_HTTP_TIMEOUT) as log_resp:
                 log_body = log_resp.read().decode("utf-8")
-            entries = [json.loads(line) for line in log_body.splitlines() if line.strip()]
+            entries = [
+                json.loads(line) for line in log_body.splitlines() if line.strip()
+            ]
             assert len(entries) == 1
             assert entries[0]["method"] == "GET"
             assert entries[0]["status"] == 206
@@ -318,6 +389,102 @@ class TestMockServer:
                 log_body = log_resp.read().decode("utf-8")
             entries = [line for line in log_body.splitlines() if line.strip()]
             assert entries == []
+
+    def test_sequential_requests_are_logged_in_order(self, monkeypatch) -> None:
+        # Hold the first handler where it writes its log entry. A sequential
+        # client sends its next request as soon as it has an answer, so if the
+        # first handler has already answered, the second request goes out while
+        # the first is still unlogged.
+        gate = _Gate(monkeypatch, mock_server._ServerState, "append")
+        with MockServer(_FIXTURES_DIR) as server:
+            first = _send_request(server, "GET", "unit-test-order", "bytes=0-23")
+            assert gate.entered.wait(_HTTP_TIMEOUT)
+            if not _answer_waiting(first):
+                gate.release.set()
+                _read_to_close(first)
+            second = _send_request(server, "GET", "unit-test-order", "bytes=24-47")
+            _read_to_close(second)
+            gate.release.set()
+            _read_to_close(first)
+
+            ranges = [r.range_header for r in server.log_for("unit-test-order")]
+            assert ranges == ["bytes=0-23", "bytes=24-47"]
+
+    @pytest.mark.parametrize(
+        ("method", "fixture", "range_header", "status", "response_bytes"),
+        [
+            ("HEAD", "single-msg.tgm", None, 200, 0),
+            ("GET", "single-msg.tgm", None, 200, None),
+            ("GET", "single-msg.tgm", "bytes=0-23", 206, 24),
+            ("GET", "single-msg.tgm", "bytes=999999-9999999", 416, 0),
+            ("GET", "does-not-exist.tgm", None, 404, 0),
+            ("GET", "../../etc/passwd", None, 404, 0),
+        ],
+        ids=["head", "whole-file", "range", "unsatisfiable", "unknown", "traversal"],
+    )
+    def test_entry_is_logged_before_the_answer(
+        self,
+        monkeypatch,
+        method: str,
+        fixture: str,
+        range_header: str | None,
+        status: int,
+        response_bytes: int | None,
+    ) -> None:
+        gate = _Gate(monkeypatch, mock_server._ServerState, "append")
+        with MockServer(_FIXTURES_DIR) as server:
+            sock = _send_request(
+                server, method, "unit-test-before", range_header, fixture
+            )
+            assert gate.entered.wait(_HTTP_TIMEOUT)
+            answered_before_logged = _answer_waiting(sock)
+            gate.release.set()
+            answer = _read_to_close(sock)
+
+            assert not answered_before_logged
+            assert int(answer.split()[1]) == status
+            if response_bytes is None:
+                response_bytes = (_FIXTURES_DIR / fixture).stat().st_size
+            (record,) = server.log_for("unit-test-before")
+            assert (record.method, record.status, record.response_bytes) == (
+                method,
+                status,
+                response_bytes,
+            )
+
+    def test_log_order_is_arrival_order(self, monkeypatch) -> None:
+        # The first request to arrive is the last to be answered.
+        gate = _Gate(monkeypatch, mock_server._Handler, "_fixture_is_safe")
+        with MockServer(_FIXTURES_DIR) as server:
+            first = _send_request(server, "GET", "unit-test-arrival", "bytes=0-23")
+            assert gate.entered.wait(_HTTP_TIMEOUT)
+            second = _send_request(server, "GET", "unit-test-arrival", "bytes=24-47")
+            _read_to_close(second)
+            gate.release.set()
+            _read_to_close(first)
+
+            ranges = [r.range_header for r in server.log_for("unit-test-arrival")]
+            assert ranges == ["bytes=0-23", "bytes=24-47"]
+
+    def test_request_on_a_closed_connection_is_logged(self, monkeypatch) -> None:
+        gate = _Gate(monkeypatch, mock_server._Handler, "_fixture_is_safe")
+        logged = threading.Event()
+        append = mock_server._ServerState.append
+
+        def append_and_signal(*args: object) -> None:
+            append(*args)
+            logged.set()
+
+        monkeypatch.setattr(mock_server._ServerState, "append", append_and_signal)
+        with MockServer(_FIXTURES_DIR) as server:
+            sock = _send_request(server, "GET", "unit-test-closed", "bytes=0-23")
+            assert gate.entered.wait(_HTTP_TIMEOUT)
+            sock.close()
+            gate.release.set()
+            assert logged.wait(_HTTP_TIMEOUT)
+
+            (record,) = server.log_for("unit-test-closed")
+            assert (record.status, record.response_bytes) == (206, 24)
 
 
 class TestDuplicateRunIdGuard:
