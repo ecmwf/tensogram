@@ -40,8 +40,14 @@ fl.order_by("time.step")
 ## Write
 
 ```python
+import tensogram_earthkit  # needed on earthkit-data 1.4 and later
+
 fl.to_target("file", "out.tgm", encoder="tensogram")
 ```
+
+`earthkit-data` 1.4 no longer finds third-party encoders by name on its own.
+The import registers the name; reading with `from_source("tensogram", ...)`
+loads the package too.
 
 Writes every Field in the FieldList as one Tensogram data object in a single
 message, preserving MARS metadata under `base[i]["mars"]`.

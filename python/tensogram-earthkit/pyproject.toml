@@ -23,9 +23,9 @@ dependencies = [
     # This plugin targets the earthkit-data 1.x structured-component Field
     # model (Field.from_components / labels / namespaced keys) — 0.x is not
     # supported.  It also binds earthkit-data *internals* (field.mars.*,
-    # field.handler.*, field.component.*), which are not stable across major
-    # versions — the 0.x -> 1.0 break is proof — so cap at <2 until the next
-    # major is validated.
+    # field.handler.*, field.component.*, the encoder name cache), which can
+    # change in any release — 1.4 changed how plugins are loaded — so test each
+    # new release, and cap at <2 until the next major is validated.
     "earthkit-data>=1.0.2,<2",
     "earthkit-utils",
     "numpy",
@@ -40,11 +40,12 @@ Documentation = "https://sites.ecmwf.int/docs/tensogram/main"
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "ruff>=0.4"]
 
+# Each entry point names the class: earthkit-data 1.4 calls what it loads.
 [project.entry-points."earthkit.data.sources"]
-tensogram = "tensogram_earthkit.source"
+tensogram = "tensogram_earthkit.source:source"
 
 [project.entry-points."earthkit.data.encoders"]
-tensogram = "tensogram_earthkit.encoder"
+tensogram = "tensogram_earthkit.encoder:encoder"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tensogram_earthkit"]

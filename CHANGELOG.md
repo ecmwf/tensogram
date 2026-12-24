@@ -85,6 +85,13 @@ values as its descriptor says is now an error.
   entire payload when the descriptor is invalid; a longer range is requested only
   when the descriptor was cut off.
 
+### Fixed — earthkit-data 1.4
+
+`tensogram-earthkit` works with `earthkit-data` 1.4. `from_source("tensogram", …)`
+no longer raises `TypeError`, and `encoder="tensogram"` is found again. With 1.4,
+a script that has not read a tensogram source must first
+`import tensogram_earthkit`.
+
 ### Fixed — documentation
 
 The guides now name the Python exceptions for failed hash checks
