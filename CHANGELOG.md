@@ -17,6 +17,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   At close zoom, so could two nearby windows.
 - A time series that is no longer wanted now stops decoding its remaining
   steps.
+- Selecting another level of a packed field could keep showing the previous
+  level.
+- A field, slice or file that took long to decode or open could replace what was
+  selected or opened after it, or show its error there.
+- The previous file stays usable while the next one opens, and also when that
+  open fails. Until now it looked open but every selection failed.
+- Playback waits for a step that is still loading before it moves on.
 
 ### Added — structural introspection of a message in every binding
 

@@ -2,10 +2,12 @@
 
 import { create } from 'zustand';
 import { Tensoscope } from '../tensogram';
-import type { FileIndex, DecodedField, CoordinateData } from '../tensogram';
+import type { FileIndex, CoordinateData } from '../tensogram';
 import { getAutoStyle } from '../components/map/autoStyles';
 import type { CustomStop } from '../components/map/colormaps';
 import { getFrameCache, initFrameCache } from '../tensogram/frameCache';
+import type { CachedFrame, FrameRef } from '../tensogram/frameCache';
+import { latest } from './latest';
 
 /**
  * Decide which axis of a field to slice down to 2-D before rendering.
@@ -34,6 +36,51 @@ export function decideSliceDim(shape: readonly number[], coordLength: number): n
   if (total === coordLength) return -1;
   if (total > coordLength && total % coordLength === 0) return 0;
   return -1;
+}
+
+/**
+ * The index along the level dimension that `selectedLevel` asks for, from the
+ * `anemoi.levels` metadata when available; 0 otherwise.  Exported for testing.
+ */
+export function buildLevelSliceIndex(
+  selectedLevel: number | null,
+  anemoiLevels: number[] | undefined,
+): number {
+  if (selectedLevel == null || !anemoiLevels) return 0;
+  const idx = anemoiLevels.indexOf(selectedLevel);
+  return idx >= 0 ? idx : 0;
+}
+
+function findVariable(fileIndex: FileIndex, msgIdx: number, objIdx: number) {
+  return fileIndex.variables.find((v) => v.msgIndex === msgIdx && v.objIndex === objIdx);
+}
+
+/** What to decode to show an object at the selected level. */
+export function levelFrame(
+  fileIndex: FileIndex,
+  msgIdx: number,
+  objIdx: number,
+  selectedLevel: number | null,
+): FrameRef {
+  const anemoi = findVariable(fileIndex, msgIdx, objIdx)?.metadata?.anemoi as
+    Record<string, unknown> | undefined;
+  const levels = anemoi?.levels as number[] | undefined;
+  return { msgIdx, objIdx, dim: null, idx: buildLevelSliceIndex(selectedLevel, levels) };
+}
+
+/** Decode a frame and the coordinates that go with it. */
+export async function decodeFrame(
+  viewer: Tensoscope,
+  fileIndex: FileIndex,
+  ref: FrameRef,
+): Promise<CachedFrame> {
+  const coordinates = await viewer.fetchCoordinates(ref.msgIdx);
+  const shape = findVariable(fileIndex, ref.msgIdx, ref.objIdx)?.shape ?? [];
+  const dim = ref.dim ?? decideSliceDim(shape, coordinates?.lat.length ?? 0);
+  const result = dim >= 0
+    ? await viewer.decodeFieldSlice(ref.msgIdx, ref.objIdx, dim, ref.idx)
+    : await viewer.decodeField(ref.msgIdx, ref.objIdx);
+  return { data: result.data, coordinates, stats: result.stats, shape };
 }
 
 export interface FieldStats {
@@ -72,7 +119,8 @@ interface AppState {
 
   openLocalFile: (file: File) => Promise<void>;
   openUrl: (url: string) => Promise<void>;
-  selectField: (msgIdx: number, objIdx: number) => Promise<void>;
+  /** `slice` picks an index along one dimension instead of the selected level. */
+  selectField: (msgIdx: number, objIdx: number, slice?: { dim: number; idx: number }) => Promise<void>;
   setSelectedLevel: (level: number | null) => void;
   fetchSlice: (dim: number, idx: number) => Promise<void>;
   setColorScale: (config: Partial<ColorScaleConfig>) => void;
@@ -89,35 +137,68 @@ const DEFAULT_COLOR_SCALE: ColorScaleConfig = {
   displayUnit: '',
 };
 
+// Selections (`selectField`, `fetchSlice`) and file opens end in any order.
+// Only the latest of each may publish, and a newly opened file also drops the
+// selections of the previous one.
+const startSelection = latest();
+const startOpening = latest();
+let opening = false;
+/** The selection whose field is on screen. */
+let shownSelection: AppState['selectedObject'] = null;
+
 /**
- * Shared logic after a Tensoscope is created.
+ * Open a file and show its first field.
  *
- * `coordinates` is left null here — `selectField` fetches the coords
- * for the specific message it is decoding and sets them atomically
- * with `fieldData`, so the store's coordinates slot consistently
- * means "coords for the currently-decoded field".  Heterogeneous
- * multi-message files (different grids per message) would otherwise
- * keep msg-0's coords forever.
+ * The previous file stays usable until the new one is ready.  `coordinates` is
+ * left null here — `selectField` fetches the coords for the specific message it
+ * is decoding and sets them atomically with `fieldData`, so the store's
+ * coordinates slot consistently means "coords for the currently-decoded field".
+ * Heterogeneous multi-message files (different grids per message) would
+ * otherwise keep msg-0's coords forever.
  */
-async function initViewer(
-  viewer: Tensoscope,
+async function openFile(
+  create: () => Promise<Tensoscope>,
+  isRemote: boolean,
   set: (partial: Partial<AppState>) => void,
+  get: () => AppState,
 ) {
-  const index = await viewer.buildIndex();
-  set({
-    viewer,
-    fileIndex: index,
-    coordinates: null,
-    selectedObject: null,
-    selectedLevel: null,
-    fieldData: null,
-    fieldShape: [],
-    fieldStats: null,
-    colorScaleLocked: false,
-    colorScaleParam: undefined,
-    frameLoading: false,
-    error: null,
-  });
+  const isCurrent = startOpening();
+  opening = true;
+  set({ loading: true, error: null });
+  try {
+    const viewer = await create();
+    const index = await viewer.buildIndex();
+    if (!isCurrent()) {
+      viewer.close();
+      return;
+    }
+    startSelection();
+    get().viewer?.close();
+    initFrameCache(isRemote);
+    set({
+      viewer,
+      fileIndex: index,
+      coordinates: null,
+      selectedObject: null,
+      selectedLevel: null,
+      fieldData: null,
+      fieldShape: [],
+      fieldStats: null,
+      colorScaleLocked: false,
+      colorScaleParam: undefined,
+      frameLoading: false,
+      error: null,
+    });
+    const first = index.variables[0];
+    if (first) await get().selectField(first.msgIndex, first.objIndex);
+  } catch (err) {
+    if (isCurrent()) set({ error: String(err) });
+  } finally {
+    if (isCurrent()) {
+      opening = false;
+      set({ loading: false });
+    }
+  }
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -136,96 +217,40 @@ export const useAppStore = create<AppState>((set, get) => ({
   frameLoading: false,
   error: null,
 
-  openLocalFile: async (file: File) => {
-    set({ loading: true, error: null });
-    try {
-      const prev = get().viewer;
-      if (prev) prev.close();
-      const viewer = await Tensoscope.fromFile(file);
-      initFrameCache(false);
-      await initViewer(viewer, set);
-      const first = get().fileIndex?.variables[0];
-      if (first) await get().selectField(first.msgIndex, first.objIndex);
-    } catch (err) {
-      set({ error: String(err) });
-    } finally {
-      set({ loading: false });
-    }
-  },
+  openLocalFile: (file: File) => openFile(() => Tensoscope.fromFile(file), false, set, get),
 
-  openUrl: async (url: string) => {
-    set({ loading: true, error: null });
-    try {
-      const prev = get().viewer;
-      if (prev) prev.close();
-      const viewer = await Tensoscope.fromUrl(url);
-      initFrameCache(true);
-      await initViewer(viewer, set);
-      const first = get().fileIndex?.variables[0];
-      if (first) await get().selectField(first.msgIndex, first.objIndex);
-    } catch (err) {
-      set({ error: String(err) });
-    } finally {
-      set({ loading: false });
-    }
-  },
+  openUrl: (url: string) => openFile(() => Tensoscope.fromUrl(url), true, set, get),
 
-  selectField: async (msgIdx: number, objIdx: number) => {
+  selectField: async (msgIdx, objIdx, slice) => {
     const { viewer, fileIndex, selectedLevel } = get();
     if (!viewer || !fileIndex) return;
 
-    set({ error: null, selectedObject: { msgIdx, objIdx } });
+    const isCurrent = startSelection();
+    const selection = { msgIdx, objIdx };
+    // `loading` is also released here for a slice this selection drops.
+    set({ error: null, selectedObject: selection, loading: opening });
 
     try {
-      const varInfo = fileIndex.variables.find(
-        (v) => v.msgIndex === msgIdx && v.objIndex === objIdx,
-      );
+      const varInfo = findVariable(fileIndex, msgIdx, objIdx);
       const mars = varInfo?.metadata?.mars as Record<string, unknown> | undefined;
       const marsParam = (mars?.param as string | number | undefined) ?? varInfo?.name;
       const style = getAutoStyle(marsParam);
 
+      const ref = slice
+        ? { msgIdx, objIdx, ...slice }
+        : levelFrame(fileIndex, msgIdx, objIdx, selectedLevel);
       const frameCache = getFrameCache();
-      const cached = frameCache?.get(msgIdx, objIdx);
+      let frame = frameCache?.get(ref);
 
-      let coords: CoordinateData | null;
-      let result: DecodedField;
-      let originalShape: number[];
-
-      if (cached) {
-        coords = cached.coordinates;
-        originalShape = cached.shape;
-        result = { data: cached.data, shape: cached.shape, stats: cached.stats };
-      } else {
+      if (!frame) {
         set({ frameLoading: true });
         // Yield to prevent WASM from blocking the main thread during decode.
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        if (!isCurrent()) return;
 
-        coords = await viewer.fetchCoordinates(msgIdx);
-        originalShape = varInfo?.shape ?? [];
-        const coordLength = coords?.lat.length ?? 0;
-        const sliceDim = decideSliceDim(originalShape, coordLength);
-
-        if (sliceDim >= 0) {
-          let sliceIdx = 0;
-          if (selectedLevel != null) {
-            const anemoi = varInfo?.metadata?.anemoi as Record<string, unknown> | undefined;
-            const levels = anemoi?.levels as number[] | undefined;
-            if (levels) {
-              const idx = levels.indexOf(selectedLevel);
-              if (idx >= 0) sliceIdx = idx;
-            }
-          }
-          result = await viewer.decodeFieldSlice(msgIdx, objIdx, sliceDim, sliceIdx);
-        } else {
-          result = await viewer.decodeField(msgIdx, objIdx);
-        }
-
-        frameCache?.put(msgIdx, objIdx, {
-          data: result.data,
-          coordinates: coords,
-          stats: result.stats,
-          shape: originalShape,
-        });
+        frame = await decodeFrame(viewer, fileIndex, ref);
+        frameCache?.put(ref, frame);
+        if (!isCurrent()) return;
       }
 
       // Re-read lock state after the async decode — user may have changed it.
@@ -239,7 +264,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         // New param: apply auto-style and clear any user lock.
         newColorScale = style
           ? { ...DEFAULT_COLOR_SCALE, palette: style.palette, min: style.min, max: style.max, logScale: false, nativeUnits: style.units, displayUnit: style.units }
-          : { ...get().colorScale, min: result.stats.min, max: result.stats.max, nativeUnits: '', displayUnit: '' };
+          : { ...get().colorScale, min: frame.stats.min, max: frame.stats.max, nativeUnits: '', displayUnit: '' };
         nextLocked = false;
       } else if (colorScaleLocked) {
         // Same param, user has customised: preserve their settings.
@@ -249,24 +274,25 @@ export const useAppStore = create<AppState>((set, get) => ({
         // Same param, auto mode: keep fixed auto-style range or auto-scale data range.
         newColorScale = style
           ? get().colorScale
-          : { ...get().colorScale, min: result.stats.min, max: result.stats.max };
+          : { ...get().colorScale, min: frame.stats.min, max: frame.stats.max };
         nextLocked = false;
       }
 
       // Commit data and coords together so consumers never see a field
       // decoded against one message paired with coords from another.
+      shownSelection = selection;
       set({
         frameLoading: false,
-        fieldData: result.data,
-        fieldShape: originalShape,
-        fieldStats: result.stats,
-        coordinates: coords,
+        fieldData: frame.data,
+        fieldShape: frame.shape,
+        fieldStats: frame.stats,
+        coordinates: frame.coordinates,
         colorScale: newColorScale,
         colorScaleLocked: nextLocked,
         colorScaleParam: marsParam,
       });
     } catch (err) {
-      set({ frameLoading: false, error: String(err) });
+      if (isCurrent()) set({ frameLoading: false, error: String(err) });
     }
   },
 
@@ -277,8 +303,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   fetchSlice: async (dim: number, idx: number) => {
     const { viewer, selectedObject } = get();
     if (!viewer || !selectedObject) return;
+    // The selected object is not on screen yet, so its grid and colours are not
+    // either: load all of it, with this slice.
+    if (selectedObject !== shownSelection) {
+      return get().selectField(selectedObject.msgIdx, selectedObject.objIdx, { dim, idx });
+    }
+    const isCurrent = startSelection();
     set({ loading: true, error: null });
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    if (!isCurrent()) return;
     try {
       const result = await viewer.decodeFieldSlice(
         selectedObject.msgIdx,
@@ -286,14 +319,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         dim,
         idx,
       );
+      if (!isCurrent()) return;
       set({
         fieldData: result.data,
         // Keep original fieldShape so DimensionBrowser stays visible
         fieldStats: result.stats,
-        loading: false,
+        loading: opening,
       });
     } catch (err) {
-      set({ loading: false, error: String(err) });
+      if (isCurrent()) set({ loading: opening, error: String(err) });
     }
   },
 

@@ -11,14 +11,20 @@ export interface AnimationPlayerState {
   setFrame: (index: number) => void;
 }
 
+const neverLoading = () => false;
+
 /**
  * Manages play/pause/stop state and a setInterval-based timer.
  * Calls onFrameChange on each tick so the parent can trigger data fetching.
  * Loops back to frame 0 when the end is reached.
+ *
+ * While `isLoading` says that the current frame is still on its way, playback
+ * stays on it: a frame that the next tick replaces is never shown.
  */
 export function useAnimationPlayer(
   totalFrames: number,
   onFrameChange: (index: number) => void,
+  isLoading: () => boolean = neverLoading,
 ): AnimationPlayerState {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentFrameIndex, setCurrentFrameIndex] = useState(0);
@@ -47,6 +53,7 @@ export function useAnimationPlayer(
     }
 
     intervalRef.current = setInterval(() => {
+      if (isLoading()) return;
       setCurrentFrameIndex((prev) => {
         const next = totalFrames > 0 ? (prev + 1) % totalFrames : 0;
         onFrameChangeRef.current(next);
@@ -55,7 +62,7 @@ export function useAnimationPlayer(
     }, 1000 / speed);
 
     return clearTimer;
-  }, [isPlaying, speed, totalFrames]);
+  }, [isPlaying, speed, totalFrames, isLoading]);
 
   const play = useCallback(() => {
     if (totalFrames > 0) setIsPlaying(true);

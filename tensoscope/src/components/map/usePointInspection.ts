@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import type { CoordinateData, DecodedField, FileIndex, Tensoscope } from '../../tensogram';
 import type { AnimationFrame } from '../animation/useAnimationSequence';
-import { decideSliceDim } from '../../store/useAppStore';
+import { buildLevelSliceIndex, decideSliceDim } from '../../store/useAppStore';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -27,6 +27,8 @@ export interface ClickPoint {
   screenX: number;
   screenY: number;
 }
+
+export { buildLevelSliceIndex };
 
 // ── Nearest point ────────────────────────────────────────────────────────────
 
@@ -55,22 +57,6 @@ export function findNearestPointIndex(
     }
   }
   return best;
-}
-
-// ── Level slice index ────────────────────────────────────────────────────────
-
-/**
- * Resolves which slice index along the level dimension corresponds to
- * `selectedLevel`, using `anemoi.levels` metadata when available.
- * Exported for testing.
- */
-export function buildLevelSliceIndex(
-  selectedLevel: number | null,
-  anemoiLevels: number[] | undefined,
-): number {
-  if (selectedLevel == null || !anemoiLevels) return 0;
-  const idx = anemoiLevels.indexOf(selectedLevel);
-  return idx >= 0 ? idx : 0;
 }
 
 // ── Time series fetch ────────────────────────────────────────────────────────
