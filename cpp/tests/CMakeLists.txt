@@ -23,6 +23,7 @@ set(TENSOGRAM_TEST_SOURCES
     test_validate_buffer.cpp
     test_allow_nan_inf.cpp
     test_decode_verify_hash.cpp
+    test_decode_options.cpp
     test_decode_with_masks.cpp
     test_compute_common.cpp
     test_canonical_cbor.cpp
@@ -112,5 +113,12 @@ if(TENSOGRAM_ASYNC AND TENSOGRAM_ASYNC_CORO_TESTS)
         -Wall -Wextra -Wpedantic -Wno-unused-parameter)
     target_link_libraries(tensogram_async_boundary_tests PRIVATE
         tensogram GTest::gtest GTest::gtest_main)
+    # Count the releases of FFI buffers, where the linker can redirect them.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(tensogram_async_boundary_tests PRIVATE
+            TENSOGRAM_COUNT_RELEASES)
+        target_link_options(tensogram_async_boundary_tests PRIVATE
+            "LINKER:--wrap=tgm_bytes_free,--wrap=tgm_multi_bytes_free")
+    endif()
     gtest_discover_tests(tensogram_async_boundary_tests)
 endif()

@@ -267,26 +267,13 @@ class TensogramBackendArray(BackendArray):
                 total_elements = math.prod(self.shape)
 
                 if total_elements > 0 and total_requested / total_elements <= self.range_threshold:
-                    # Per the decode-time verification contract
-                    # (PLAN_DECODE_HASH_VERIFICATION §6, Q6): the
-                    # range-decode fast path does *not* verify
-                    # hashes — verifying a whole-frame hash would
-                    # require reading every byte the optimisation
-                    # is designed to avoid.  When `verify_hash` is
-                    # True, callers who care about integrity should
-                    # set ``range_threshold=0`` to force every read
-                    # through the full-decode path below.  We
-                    # *do* allow this fast path even under
-                    # ``verify_hash=True`` so the user keeps the
-                    # remote-fetch cost characteristics they
-                    # opted in to via ``range_threshold``; the
-                    # verification simply does not apply.
                     arr = f.file_decode_range(
                         self.msg_index,
                         obj_index=self.obj_index,
                         ranges=flat_ranges,
                         join=True,
                         native_byte_order=True,
+                        verify_hash=self.verify_hash,
                     )
                     return np.asarray(arr).reshape(out_shape)
             except (ValueError, RuntimeError, OSError) as exc:

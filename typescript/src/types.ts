@@ -611,7 +611,9 @@ export interface EncodeOptions {
    * Uncompressed byte-count threshold below which mask blobs are
    * written with method `"none"` regardless of the requested method.
    * Default `128`.  Set to `0` to disable the auto-fallback.  A
-   * non-negative safe integer.
+   * non-negative safe integer.  A value above `0xffffffff` acts as
+   * `0xffffffff`, with the same meaning: no mask in WASM can be that
+   * large, so every mask stays uncompressed.
    */
   smallMaskThresholdBytes?: number;
   /**
@@ -675,11 +677,9 @@ export interface DecodeOptions {
    * Both errors carry the offending `objectIndex` and subclass
    * {@link IntegrityError} for unified catch.
    *
-   * **Not respected by `decodeRange` / `TensogramFile.decodeRange`:**
-   * range decode reads only a slice of the encoded payload, so
-   * verifying the whole-frame hash would defeat the optimisation.
-   * When integrity matters on a partial-load workflow, use
-   * `decodeObject` with `verifyHash=true`.
+   * **`decodeRange` and `TensogramFile.messageObjectRange` do not take
+   * this option.**  When integrity matters on a partial-load workflow,
+   * use `decodeObject` with `verifyHash=true`.
    */
   verifyHash?: boolean;
 }

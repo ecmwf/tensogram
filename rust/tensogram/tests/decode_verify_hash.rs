@@ -6,8 +6,9 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-//! 6-cell matrix tests for `DecodeOptions::verify_hash` on
-//! `decode` and `decode_object`.
+//! Tests for `DecodeOptions::verify_hash`: a 6-cell matrix on `decode`
+//! and `decode_object`, and every other decode entry point that reads a
+//! whole message or frame.
 //!
 //! The matrix (per the plan,
 //! `PLAN_DECODE_HASH_VERIFICATION.md` §5.2):
@@ -21,20 +22,20 @@
 //! | E    | `hash_xxh3.tgm` + flipped payload byte     | `verify_hash=True`  | `HashMismatch { object_index: Some(0) }`  |
 //! | F    | `multi_object_xxh3.tgm` + tampered obj 1   | `verify_hash=True`  | `HashMismatch { object_index: Some(1) }`  |
 //!
-//! Plus negative tests asserting `decode_range` ignores the flag
-//! (the `verify_hash` field's docstring is the contract; here we
-//! pin the runtime behaviour).
+//! `decode_with_masks`, `objects`, `decode_range` and
+//! `decode_range_from_frame` check the same hashes and give the same
+//! errors.  Only `decode_range_from_payload` cannot: it has no frame.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use tensogram::decode::{
     DecodeOptions, decode, decode_object, decode_object_from_frame, decode_range,
-    decode_range_from_frame,
+    decode_range_from_frame, decode_range_from_payload, decode_with_masks,
 };
 use tensogram::encode::{EncodeOptions, encode};
 use tensogram::types::{ByteOrder, DataObjectDescriptor, GlobalMetadata};
-use tensogram::{Dtype, TensogramError, framing, wire};
+use tensogram::{Dtype, TensogramError, TensogramFile, framing, objects, wire};
 
 fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
@@ -340,43 +341,125 @@ fn cell_f_clearing_per_frame_flag_yields_missing_hash_with_correct_index() {
     }
 }
 
-// ── Negative tests: decode_range ignores verify_hash ─────────────────
+// ── Every other entry point that reads a whole message ────────────────
+
+/// What an entry point says about `message`, object `index`, when asked to
+/// verify.  `None` is success.
+type Verdict = fn(&[u8], usize) -> Option<TensogramError>;
+
+/// The entry points that decode every object of a message.
+const WHOLE_MESSAGE: [(&str, Verdict); 2] = [
+    ("decode_with_masks", |buf, _| {
+        decode_with_masks(buf, &opts_verify()).err()
+    }),
+    ("objects", |buf, _| objects(buf, opts_verify()).err()),
+];
+
+/// The entry points that read ranges of one object.
+const ONE_OBJECT: [(&str, Verdict); 2] = [
+    ("decode_range", |buf, index| {
+        decode_range(buf, index, &[(0, 1)], &opts_verify()).err()
+    }),
+    ("TensogramFile::decode_range", |buf, index| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), buf).unwrap();
+        TensogramFile::open(file.path())
+            .unwrap()
+            .decode_range(0, index, &[(0, 1)], &opts_verify())
+            .err()
+    }),
+];
 
 #[test]
-fn decode_range_ignores_verify_hash_on_unhashed_message() {
-    // `simple_f32.tgm` has no per-frame hashes.  Calling
-    // decode_range with `verify_hash=true` does NOT error
-    // (verify_hash is silently ignored — see the doc-comment on
-    // `DecodeOptions::verify_hash`).
-    let data = read_golden("simple_f32.tgm");
-    let (_, parts) = decode_range(&data, 0, &[(0, 4)], &opts_verify()).unwrap();
-    assert_eq!(parts.len(), 1);
+fn every_entry_point_succeeds_on_hashed_messages() {
+    for name in ["hash_xxh3.tgm", "multi_object_xxh3.tgm"] {
+        let data = read_golden(name);
+        for (entry_point, verdict) in WHOLE_MESSAGE.iter().chain(&ONE_OBJECT) {
+            let err = verdict(&data, 0);
+            assert!(err.is_none(), "{entry_point} on {name}: {err:?}");
+        }
+    }
 }
 
 #[test]
-fn decode_range_ignores_verify_hash_on_tampered_payload() {
-    // Even with HASH_PRESENT set + corrupted payload, decode_range
-    // does not verify and returns successfully.  This is the
-    // documented contract: integrity-conscious callers must use
-    // `decode_object` with `verify_hash=true`.
-    let mut data = read_golden("hash_xxh3.tgm");
-    let payload_start = locate_payload_start(&data, 0);
+fn every_entry_point_reports_a_missing_hash() {
+    let data = build_unhashed_single_object_message();
+    for (entry_point, verdict) in WHOLE_MESSAGE.iter().chain(&ONE_OBJECT) {
+        let err = verdict(&data, 0);
+        assert!(
+            matches!(err, Some(TensogramError::MissingHash { object_index: 0 })),
+            "{entry_point}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn every_entry_point_reports_a_hash_mismatch_with_the_object_index() {
+    let mut data = read_golden("multi_object_xxh3.tgm");
+    let payload_start = locate_payload_start(&data, 1);
     data[payload_start] ^= 0xFF;
 
-    let result = decode_range(&data, 0, &[(0, 1)], &opts_verify());
-    // Either succeeds with corrupted bytes, or fails for a
-    // non-hash reason (e.g. compression-codec error).  In every
-    // case, the failure is NOT a HashMismatch / MissingHash —
-    // those are the verifications we explicitly opted out of.
-    match result {
-        Ok(_) => (),
-        Err(TensogramError::HashMismatch { .. }) | Err(TensogramError::MissingHash { .. }) => {
-            panic!(
-                "decode_range must not surface verify_hash errors — verify_hash is documented as ignored"
-            );
-        }
-        Err(_) => (),
+    for (entry_point, verdict) in WHOLE_MESSAGE.iter().chain(&ONE_OBJECT) {
+        let err = verdict(&data, 1);
+        assert!(
+            matches!(
+                err,
+                Some(TensogramError::HashMismatch {
+                    object_index: Some(1),
+                    ..
+                })
+            ),
+            "{entry_point}: {err:?}"
+        );
     }
+    // A range of an intact object does not read the damaged one.
+    for (entry_point, verdict) in ONE_OBJECT {
+        let err = verdict(&data, 0);
+        assert!(err.is_none(), "{entry_point}, object 0: {err:?}");
+    }
+}
+
+#[test]
+fn decode_range_from_frame_verifies_the_frame() {
+    let data = read_golden("hash_xxh3.tgm");
+    let frame = extract_raw_object_frame(&data, 0);
+    decode_range_from_frame(&frame, &[(0, 1)], &opts_verify()).unwrap();
+
+    let mut tampered = frame.clone();
+    tampered[wire::FRAME_HEADER_SIZE] ^= 0xFF;
+    let err = decode_range_from_frame(&tampered, &[(0, 1)], &opts_verify()).unwrap_err();
+    assert!(
+        matches!(err, TensogramError::HashMismatch { .. }),
+        "{err:?}"
+    );
+
+    let unhashed = extract_raw_object_frame(&build_unhashed_single_object_message(), 0);
+    let err = decode_range_from_frame(&unhashed, &[(0, 1)], &opts_verify()).unwrap_err();
+    assert!(
+        matches!(err, TensogramError::MissingHash { object_index: 0 }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn without_verify_hash_nothing_is_verified() {
+    let data = build_unhashed_single_object_message();
+    decode_with_masks(&data, &opts_no_verify()).unwrap();
+    objects(&data, opts_no_verify()).unwrap();
+    decode_range(&data, 0, &[(0, 4)], &opts_no_verify()).unwrap();
+    let frame = extract_raw_object_frame(&data, 0);
+    decode_range_from_frame(&frame, &[(0, 4)], &opts_no_verify()).unwrap();
+}
+
+#[test]
+fn decode_range_from_payload_has_no_hash_to_verify() {
+    // The payload alone carries no hash slot, so the option of the shared
+    // structure has nothing to act on.
+    let data = build_unhashed_single_object_message();
+    let frame = extract_raw_object_frame(&data, 0);
+    let (desc, payload, _, _) = framing::decode_data_object_frame(&frame).unwrap();
+    let parts = decode_range_from_payload(&desc, payload, &[(0, 4)], &opts_verify()).unwrap();
+    assert_eq!(parts[0].len(), 16);
 }
 
 // ── Verify-first ordering regression (Pass 5+) ────────────────────────

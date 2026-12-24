@@ -11,16 +11,9 @@
 The xarray backend re-exposes the upstream
 ``DecodeOptions::verify_hash`` flag via the ``open_dataset(...,
 verify_hash=True)`` keyword.  When the lazy backing arrays
-materialise data via ``file_decode_object`` /
-``decode_object``, the kwarg propagates and integrity errors
-(``MissingHashError`` / ``HashMismatchError``) bubble up to
-the caller's first read.
-
-Per Q6 in ``PLAN_DECODE_HASH_VERIFICATION.md``: the partial-
-range fast path silently does *not* verify (range decode
-does not accept ``verify_hash``).  Set ``range_threshold=0``
-to force every read through the full-decode path if you
-need uniform coverage.
+materialise data, through a whole object or a range of it, the
+kwarg propagates and integrity errors (``MissingHashError`` /
+``HashMismatchError``) bubble up to the caller's first read.
 """
 
 from __future__ import annotations
@@ -96,7 +89,7 @@ class TestOpenDatasetVerifyHash:
             _build_hashed_message(tmp_path),
             engine="tensogram",
             verify_hash=True,
-            # Force the full-decode path so the verification fires.
+            # The full-decode path; see TestPartialReadVerifyHash for ranges.
             range_threshold=0.0,
         )
         arr = np.asarray(ds[next(iter(ds.data_vars))].values)
@@ -112,7 +105,7 @@ class TestOpenDatasetVerifyHash:
             _build_unhashed_message(tmp_path),
             engine="tensogram",
             verify_hash=True,
-            # Force the full-decode path so the verification fires.
+            # The full-decode path; see TestPartialReadVerifyHash for ranges.
             range_threshold=0.0,
         )
         try:
@@ -121,3 +114,21 @@ class TestOpenDatasetVerifyHash:
             assert excinfo.value.object_index == 0
         finally:
             ds.close()
+
+
+class TestPartialReadVerifyHash:
+    """A small slice takes the range-read path, which verifies too."""
+
+    def _first_value(self, path: str, **kwargs) -> float:
+        with xr.open_dataset(path, engine="tensogram", **kwargs) as ds:
+            return float(ds[next(iter(ds.data_vars))][:1].values[0])
+
+    def test_partial_read_succeeds_on_hashed_dataset(self, tmp_path):
+        path = _build_hashed_message(tmp_path)
+        assert self._first_value(path, verify_hash=True) == 1.0
+
+    def test_partial_read_raises_missing_hash_on_unhashed(self, tmp_path):
+        path = _build_unhashed_message(tmp_path)
+        assert self._first_value(path) == 1.0
+        with pytest.raises(tensogram.MissingHashError):
+            self._first_value(path, verify_hash=True)

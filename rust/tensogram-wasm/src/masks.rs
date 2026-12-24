@@ -49,6 +49,8 @@ use wasm_bindgen::prelude::*;
 ///                      regardless of the wire byte order declared in
 ///                      the descriptor.  Set to false to receive bytes
 ///                      in the message's declared wire byte order.
+/// @param verify_hash - Per-frame hash verification (default false).
+///                      See `decode` for the full contract.
 /// @returns A `DecodedMaskedMessage` handle.  Use `.object_data_u8(i)`
 ///          for the substituted payload and `.object_mask_nan(i)` /
 ///          `.object_mask_pos_inf(i)` / `.object_mask_neg_inf(i)` for
@@ -57,12 +59,14 @@ use wasm_bindgen::prelude::*;
 pub fn decode_with_masks(
     buf: &[u8],
     native_byte_order: Option<bool>,
+    verify_hash: Option<bool>,
 ) -> Result<DecodedMaskedMessage, JsValue> {
     let options = DecodeOptions {
         native_byte_order: native_byte_order.unwrap_or(true),
         // Stated explicitly for parity with the Rust API contract —
         // `decode_with_masks` forces this off regardless.
         restore_non_finite: false,
+        verify_hash: verify_hash.unwrap_or(false),
         ..Default::default()
     };
     let (metadata, objects) = core::decode_with_masks(buf, &options).map_err(js_err)?;

@@ -403,14 +403,7 @@ become scalar `xr.Variable` objects in the dataset.
 
 ### Hash Verification with Partial Reads
 
-When `verify_hash=True` is set, hash verification only runs on full
-object reads (via `decode_object()`).  Partial reads via
-`decode_range()` skip verification because only a subset of the payload
-is decoded.  This means:
-
-- Large slices (above `range_threshold`) trigger full decode with
-  hash verification.
-- Small slices use `decode_range()` without hash verification.
-
-This is by design.  If you need guaranteed hash verification on every
-access, set `range_threshold=0.0` to force full decodes.
+When `verify_hash=True` is set, every read is verified: full object
+reads and partial reads alike.  The hash covers the whole payload, so a
+verified partial read reads all of it, and only decodes the part asked
+for.

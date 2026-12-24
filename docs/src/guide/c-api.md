@@ -217,6 +217,18 @@ int main(void) {
 }
 ```
 
+## Decode options
+
+Every decode call takes `native_byte_order`; a `verify_hash` argument, where
+there is one, checks the hash of each object read. To keep the stored zeros
+instead of restoring NaN / Inf, pass a `TgmDecodeMaskOptions` with
+`restore_non_finite = false` to the `_with_options` form:
+`tgm_decode_with_options`, `tgm_decode_object_with_options`,
+`tgm_decode_range_with_options` (which also takes `verify_hash`),
+`tgm_file_decode_message_with_options` or
+`tgm_object_iter_create_with_options` (which also takes a thread budget).
+`NULL` options mean the defaults.
+
 ## Synchronous remote access (opt-in `remote` feature)
 
 A remote `.tgm` (S3, GCS, Azure, HTTP) can be read through the ordinary

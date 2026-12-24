@@ -2329,9 +2329,8 @@ contains
    !> tensogram_decode, with one deliberate difference: restoration is NOT
    !> applied, so each payload holds the canonical 0.0 at every position that was
    !> non-finite at encode time. The original positions are recoverable through
-   !> tensogram_object_has_masks / tensogram_object_mask. `native_byte_order`
-   !> (default .true.) mirrors tensogram_decode. `verify_hash` has no effect:
-   !> this path does not verify hashes.
+   !> tensogram_object_has_masks / tensogram_object_mask. `verify_hash` (default
+   !> .false.) and `native_byte_order` (default .true.) mirror tensogram_decode.
    subroutine tensogram_decode_with_masks(wire, msg, err, verify_hash, native_byte_order)
       integer(c_int8_t), target, contiguous, intent(in)  :: wire(:)
       type(tensogram_message),               intent(out) :: msg

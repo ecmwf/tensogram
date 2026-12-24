@@ -17,6 +17,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  EncodingError,
+  decode,
   encode,
   frames,
   HashMismatchError,
@@ -52,6 +54,18 @@ function corruptedMessage(): Uint8Array {
   const msg = bigEndianMessage();
   const frame = frames(msg).filter((f) => f.frameType === 'NTensorFrame')[1];
   msg[frame.offset + 16] ^= 0xff;
+  return msg;
+}
+
+/** A message whose only payload cannot be decompressed. */
+function undecodableMessage(): Uint8Array {
+  const data = new Uint32Array(1000);
+  const msg = encode(defaultMeta(), [
+    { descriptor: { ...makeDescriptor([1000], 'uint32'), compression: 'lz4' }, data },
+  ]);
+  const [frame] = frames(msg).filter((f) => f.frameType === 'NTensorFrame');
+  // Behind the 4-byte LZ4 size prefix.
+  msg.fill(0xff, frame.offset + 20, frame.offset + 24);
   return msg;
 }
 
@@ -143,6 +157,16 @@ describe.each(BACKENDS)('%s file', (_name, open) => {
     expect(values(await file.messageObject(0, 1))).toEqual(VALUES[1]);
     const [native] = await file.messageObjectBatch([0], 1, { nativeByteOrder: true });
     expect(values(native)).toEqual(VALUES[1]);
+    file.close();
+  });
+
+  it('describes a message without decoding its payloads', async () => {
+    const msg = undecodableMessage();
+    expect(() => decode(msg)).toThrow(EncodingError);
+    const file = await open(msg);
+    const { descriptors, metadata } = await file.messageDescriptors(0);
+    expect(descriptors.map((d) => d.shape)).toEqual([[1000]]);
+    expect(metadata.base).toHaveLength(1);
     file.close();
   });
 

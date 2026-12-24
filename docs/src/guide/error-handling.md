@@ -443,8 +443,18 @@ decode without an error. There are two ways to detect it.
 The decoder then checks every data object that it decodes. It fails with
 a hash mismatch error if the stored hash differs, and with a missing hash
 error if the object has no hash. It does not check header or footer
-frames. Range decode (`decode_range`) and `decode_with_masks` do not
-verify hashes.
+frames.
+
+This holds for every decode function that has the whole message or the
+whole frame, `decode_with_masks` and the object iterators included. A
+range decode (`decode_range`) also checks the whole object first, so with
+verification on it reads all of the payload. Two cases cannot check:
+
+- Rust `decode_range_from_payload` is given the payload alone, which holds
+  no hash. It ignores `verify_hash`.
+- The range functions of TypeScript and Fortran (and the C++ and C async
+  range reads) have no option to ask for it. To verify there, decode the
+  whole object, or use the validator below.
 
 **2. Validate the message.** Run it through `tensogram validate
 --checksum` (CLI), `validate_message` (Rust), `tgm_validate` (C), or the

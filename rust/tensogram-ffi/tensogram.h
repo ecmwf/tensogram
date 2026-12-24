@@ -953,6 +953,22 @@ tgm_error tgm_decode_object(const uint8_t *buf,
                             tgm_message_t **out);
 
 /**
+ * Decode a single object by index, with decode mask options.
+ *
+ * Like [`tgm_decode_object`] but takes a [`TgmDecodeMaskOptions`]
+ * pointer, as [`tgm_decode_with_options`] does.  `NULL` restores NaN /
+ * Inf, the default.
+ */
+tgm_error tgm_decode_object_with_options(const uint8_t *buf,
+                                         size_t buf_len,
+                                         size_t index,
+                                         int32_t native_byte_order,
+                                         uint32_t threads,
+                                         int32_t verify_hash,
+                                         const TgmDecodeMaskOptions *mask_options,
+                                         tgm_message_t **out);
+
+/**
  * Decode partial ranges from a data object.
  *
  * `ranges_offsets` / `ranges_counts`: parallel arrays of (element_offset, element_count).
@@ -977,6 +993,28 @@ tgm_error tgm_decode_range(const uint8_t *buf,
                            int32_t join,
                            tgm_bytes_t *out,
                            size_t *out_count);
+
+/**
+ * Decode partial ranges, with hash verification and decode mask options.
+ *
+ * Like [`tgm_decode_range`].  A non-zero `verify_hash` checks the hash of
+ * the whole frame of the object first, with the errors of
+ * [`tgm_decode_object`].  `mask_options` is as in
+ * [`tgm_decode_with_options`]; `NULL` restores NaN / Inf, the default.
+ */
+tgm_error tgm_decode_range_with_options(const uint8_t *buf,
+                                        size_t buf_len,
+                                        size_t object_index,
+                                        const uint64_t *ranges_offsets,
+                                        const uint64_t *ranges_counts,
+                                        size_t num_ranges,
+                                        int32_t native_byte_order,
+                                        uint32_t threads,
+                                        int32_t verify_hash,
+                                        const TgmDecodeMaskOptions *mask_options,
+                                        int32_t join,
+                                        tgm_bytes_t *out,
+                                        size_t *out_count);
 
 /**
  * Scan a buffer for message boundaries.
@@ -1595,6 +1633,21 @@ tgm_error tgm_file_decode_message(tgm_file_t *file,
                                   tgm_message_t **out);
 
 /**
+ * Decode message at `index` from the file, with decode mask options.
+ *
+ * Like [`tgm_file_decode_message`] but takes a [`TgmDecodeMaskOptions`]
+ * pointer, as [`tgm_decode_with_options`] does.  `NULL` restores NaN /
+ * Inf, the default.
+ */
+tgm_error tgm_file_decode_message_with_options(tgm_file_t *file,
+                                               size_t index,
+                                               int32_t native_byte_order,
+                                               uint32_t threads,
+                                               int32_t verify_hash,
+                                               const TgmDecodeMaskOptions *mask_options,
+                                               tgm_message_t **out);
+
+/**
  * Read raw message bytes at `index`.
  * On success fills `out` with a `TgmBytes` buffer.
  */
@@ -1794,6 +1847,21 @@ tgm_error tgm_object_iter_create(const uint8_t *buf,
                                  int32_t native_byte_order,
                                  int32_t verify_hash,
                                  tgm_object_iter_t **out);
+
+/**
+ * Create an object iterator with a thread budget and decode mask options.
+ *
+ * Like [`tgm_object_iter_create`].  `threads` is the budget for decoding
+ * each object, as in [`tgm_decode_object`].  `mask_options` is as in
+ * [`tgm_decode_with_options`]; `NULL` restores NaN / Inf, the default.
+ */
+tgm_error tgm_object_iter_create_with_options(const uint8_t *buf,
+                                              size_t buf_len,
+                                              int32_t native_byte_order,
+                                              uint32_t threads,
+                                              int32_t verify_hash,
+                                              const TgmDecodeMaskOptions *mask_options,
+                                              tgm_object_iter_t **out);
 
 /**
  * Advance the object iterator. On success, fills `out` with a `TgmMessage`

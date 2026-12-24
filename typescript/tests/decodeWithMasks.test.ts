@@ -9,7 +9,14 @@
 // python/tests/test_allow_nan_inf.py.
 
 import { describe, expect, it } from 'vitest';
-import { decodeWithMasks, encode, init } from '../src/index.js';
+import {
+  decodeWithMasks,
+  encode,
+  frames,
+  HashMismatchError,
+  init,
+  MissingHashError,
+} from '../src/index.js';
 import { defaultMeta, makeDescriptor } from './helpers.js';
 
 describe('decodeWithMasks', () => {
@@ -166,6 +173,30 @@ describe('decodeWithMasks', () => {
     const obj = decoded.objects[0];
     decoded.close();
     expect(() => obj.data()).toThrow(/closed/);
+  });
+
+  it('verifies hashes with verifyHash, naming the object', async () => {
+    await init();
+    const objects = [
+      { descriptor: makeDescriptor([2], 'float64'), data: new Float64Array([1, 2]) },
+      { descriptor: makeDescriptor([2], 'float64'), data: new Float64Array([3, 4]) },
+    ];
+    const hashed = encode(defaultMeta(), objects);
+    decodeWithMasks(hashed, { verifyHash: true }).close();
+
+    const second = frames(hashed).filter((f) => f.frameType === 'NTensorFrame')[1];
+    const tampered = hashed.slice();
+    tampered[second.offset + 16] ^= 0xff;
+    decodeWithMasks(tampered).close();
+    const mismatch = () => decodeWithMasks(tampered, { verifyHash: true });
+    expect(mismatch).toThrow(HashMismatchError);
+    expect(mismatch).toThrow(expect.objectContaining({ objectIndex: 1 }));
+
+    const unhashed = encode(defaultMeta(), objects, { hash: false });
+    decodeWithMasks(unhashed).close();
+    const missing = () => decodeWithMasks(unhashed, { verifyHash: true });
+    expect(missing).toThrow(MissingHashError);
+    expect(missing).toThrow(expect.objectContaining({ objectIndex: 0 }));
   });
 
   it('works across multiple objects with mixed masks', async () => {

@@ -646,12 +646,9 @@ struct decode_options {
     /// `false` — opt in when the consumer wants end-to-end
     /// integrity beyond what the transport layer provides.
     ///
-    /// **Not respected by `decode_range` / `file::decode_range`:**
-    /// the inline hash covers the whole post-encoding payload of
-    /// the source frame, so verifying it would require reading
-    /// every byte that range decode is designed to avoid.  Use
-    /// `decode_object` with `verify_hash=true` when integrity
-    /// matters on a partial-load workflow.
+    /// decode_range() and decode_range_joined() hash the whole frame
+    /// of the object, so a verified range costs more than an
+    /// unverified one.
     bool verify_hash = false;
 };
 
@@ -689,6 +686,14 @@ inline mask_opts_holder build_mask_opts(const encode_options& opts) {
         opts.neg_inf_mask_method.empty() ? nullptr : opts.neg_inf_mask_method.c_str();
     h.value.small_mask_threshold_bytes = opts.small_mask_threshold_bytes;
     return h;
+}
+
+/// The C decode mask options that carry @p opts.
+[[nodiscard]] inline TgmDecodeMaskOptions to_c_decode_mask_options(
+    const decode_options& opts) noexcept {
+    TgmDecodeMaskOptions mask_opts{};
+    mask_opts.restore_non_finite = opts.restore_non_finite;
+    return mask_opts;
 }
 
 /// True when encode_options carries something only the full
@@ -924,10 +929,9 @@ public:
     /// @warning Unlike the borrowing data() accessors this returns an
     ///          owned copy, so it may safely outlive the parent message.
     [[nodiscard]] std::vector<std::uint8_t> mask(mask_kind kind) const {
-        tgm_bytes_t bytes = tgm_object_mask(msg_, index_, detail::mask_kind_to_c(kind));
-        std::vector<std::uint8_t> result(bytes.data, bytes.data + bytes.len);
-        tgm_bytes_free(bytes);
-        return result;
+        detail::owned_bytes bytes;
+        bytes.raw = tgm_object_mask(msg_, index_, detail::mask_kind_to_c(kind));
+        return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
     }
 
 private:
@@ -1431,11 +1435,9 @@ public:
     /// @return JSON string with the `{common, remaining}` split.
     /// @throws tensogram::encoding_error If JSON serialization fails.
     [[nodiscard]] std::string compute_common() const {
-        tgm_bytes_t bytes{};
-        detail::check(tgm_compute_common(handle_.get(), &bytes));
-        std::string result(reinterpret_cast<const char*>(bytes.data), bytes.len);
-        tgm_bytes_free(bytes);
-        return result;
+        detail::owned_bytes bytes;
+        detail::check(tgm_compute_common(handle_.get(), &bytes.raw));
+        return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
     }
 
     // -- precise cursor API (message-level) -------------------
@@ -1734,21 +1736,20 @@ public:
     [[nodiscard]] message decode_message(std::size_t index,
                            const decode_options& opts = {}) {
         tgm_message_t* raw = nullptr;
-        detail::check(tgm_file_decode_message(
+        const auto mask_opts = detail::to_c_decode_mask_options(opts);
+        detail::check(tgm_file_decode_message_with_options(
             handle_.get(), index,
             opts.native_byte_order ? 1 : 0, opts.threads,
             opts.verify_hash ? 1 : 0,
-            &raw));
+            &mask_opts, &raw));
         return message(raw);
     }
 
     /// Read raw (undecoded) message bytes at @p index.
     [[nodiscard]] std::vector<std::uint8_t> read_message(std::size_t index) {
-        tgm_bytes_t bytes{};
-        detail::check(tgm_file_read_message(handle_.get(), index, &bytes));
-        std::vector<std::uint8_t> result(bytes.data, bytes.data + bytes.len);
-        tgm_bytes_free(bytes);
-        return result;
+        detail::owned_bytes bytes;
+        detail::check(tgm_file_read_message(handle_.get(), index, &bytes.raw));
+        return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
     }
 
     /// Append pre-encoded raw message bytes to the file.
@@ -1890,12 +1891,11 @@ public:
     /// @param[out] out  Receives the raw message bytes.
     /// @return true if a message was returned, false when exhausted.
     bool next(std::vector<std::uint8_t>& out) {
-        tgm_bytes_t bytes{};
-        const tgm_error err = tgm_file_iter_next(handle_.get(), &bytes);
+        detail::owned_bytes bytes;
+        const tgm_error err = tgm_file_iter_next(handle_.get(), &bytes.raw);
         if (err == TGM_ERROR_END_OF_ITER) return false;
         detail::check(err);
-        out.assign(bytes.data, bytes.data + bytes.len);
-        tgm_bytes_free(bytes);
+        out.assign(bytes.raw.data, bytes.raw.data + bytes.raw.len);
         return true;
     }
 
@@ -1920,11 +1920,13 @@ public:
     object_iterator(const std::uint8_t* buf, std::size_t len,
                     const decode_options& opts = {}) {
         tgm_object_iter_t* raw = nullptr;
-        detail::check(tgm_object_iter_create(
+        const auto mask_opts = detail::to_c_decode_mask_options(opts);
+        detail::check(tgm_object_iter_create_with_options(
             buf, len,
             opts.native_byte_order ? 1 : 0,
+            opts.threads,
             opts.verify_hash ? 1 : 0,
-            &raw));
+            &mask_opts, &raw));
         handle_.reset(raw);
     }
 
@@ -2467,7 +2469,7 @@ private:
 {
     detail::scatter_gather sg(objects);
     const char* hash = opts.hash_algo.empty() ? nullptr : opts.hash_algo.c_str();
-    tgm_bytes_t bytes{};
+    detail::owned_bytes bytes;
     auto mask_holder = detail::build_mask_opts(opts);
     const TgmEncodeMaskOptions* mask_ptr = mask_holder.active ? &mask_holder.value : nullptr;
     if (detail::needs_encode_options(opts)) {
@@ -2478,22 +2480,20 @@ private:
         detail::check(tgm_encode_with_encode_options(metadata_json.c_str(),
                                                      sg.ptrs.data(), sg.lens.data(),
                                                      objects.size(), opts.threads,
-                                                     &c_opts, &bytes));
+                                                     &c_opts, &bytes.raw));
     } else if (mask_ptr != nullptr) {
         detail::check(tgm_encode_with_options(metadata_json.c_str(),
                                               sg.ptrs.data(), sg.lens.data(), objects.size(),
                                               hash, opts.threads,
                                               mask_ptr,
-                                              &bytes));
+                                              &bytes.raw));
     } else {
         detail::check(tgm_encode(metadata_json.c_str(),
                                  sg.ptrs.data(), sg.lens.data(), objects.size(),
                                  hash, opts.threads,
-                                 &bytes));
+                                 &bytes.raw));
     }
-    std::vector<std::uint8_t> result(bytes.data, bytes.data + bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
 }
 
 /// Encode a Tensogram message from JSON metadata and pre-encoded payload bytes.
@@ -2525,30 +2525,27 @@ private:
 /// @param objects        Vector of (pointer, length) pairs pointing at
 ///                       already-encoded payload bytes — one per descriptor
 ///                       entry.
-/// @param opts           Encoding options (hash algorithm, threads).  The
-///                       mask fields do not apply to opaque pre-encoded
-///                       bytes and are ignored.
+/// @param opts           Encoding options (hash algorithm, threads).
 /// @return The encoded message as a byte vector.
-/// @throws tensogram::invalid_arg_error If `opts.aggregate_hash` or
-///         `opts.codec_backend` is set to a non-default value: the C ABI
-///         has no pre-encoded entry point that carries them, so honouring
-///         them here is impossible and ignoring them would emit a message
-///         that contradicts the request.  Use encode() for those.
+/// @throws tensogram::invalid_arg_error If any other field of @p opts is set
+///         to a non-default value.  The mask fields act on the values being
+///         encoded, which pre-encoded bytes no longer are, and the C ABI has
+///         no pre-encoded entry point that carries `aggregate_hash` or
+///         `codec_backend`.  Use encode() for those.
 [[nodiscard]] inline std::vector<std::uint8_t> encode_pre_encoded(
     const std::string& metadata_json,
     const std::vector<std::pair<const std::uint8_t*, std::size_t>>& objects,
     const encode_options& opts = {})
 {
-    // The mask fields are raw-input-only — pre-encoded bytes are opaque to
-    // the library and cannot be meaningfully scanned for NaN / Inf — and
-    // `tgm_encode_pre_encoded` accordingly takes no mask options, so they
-    // are inapplicable here.
-    //
-    // The aggregate-hash placement and the codec backend are different:
-    // they describe the *message* the encoder writes, not the payload
-    // bytes, yet the C ABI has no pre-encoded entry point that carries
-    // them.  Accepting them would emit a message that contradicts what the
-    // caller asked for, so the mismatch is reported instead of dropped.
+    if (detail::build_mask_opts(opts).active) {
+        throw invalid_arg_error(
+            TGM_ERROR_INVALID_ARG,
+            "encode_pre_encoded: the mask fields of encode_options (allow_nan, "
+            "allow_inf, the mask methods and small_mask_threshold_bytes) do not "
+            "apply to pre-encoded bytes; leave them at their defaults");
+    }
+    // The aggregate-hash placement and the codec backend describe the
+    // message the encoder writes, but the C ABI cannot carry them here.
     if (detail::needs_encode_options(opts)) {
         throw invalid_arg_error(
             TGM_ERROR_INVALID_ARG,
@@ -2559,14 +2556,12 @@ private:
     }
     detail::scatter_gather sg(objects);
     const char* hash = opts.hash_algo.empty() ? nullptr : opts.hash_algo.c_str();
-    tgm_bytes_t bytes{};
+    detail::owned_bytes bytes;
     detail::check(tgm_encode_pre_encoded(metadata_json.c_str(),
                                           sg.ptrs.data(), sg.lens.data(),
                                           objects.size(), hash,
-                                          opts.threads, &bytes));
-    std::vector<std::uint8_t> result(bytes.data, bytes.data + bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+                                          opts.threads, &bytes.raw));
+    return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
 }
 
 /// Decode a complete message (global metadata + all object payloads).
@@ -2623,8 +2618,7 @@ private:
 ///
 /// @note `decode_options::restore_non_finite` is ignored here — this
 ///       entry point always retains masks without restoring in place.
-///       `native_byte_order` and `threads` are honoured.  `verify_hash`
-///       has no effect: this path does not verify hashes.
+///       `native_byte_order`, `threads`, and `verify_hash` are honoured.
 [[nodiscard]] inline message decode_with_masks(const std::uint8_t* buf, std::size_t len,
                              const decode_options& opts)
 {
@@ -2642,11 +2636,12 @@ private:
                              std::size_t index, const decode_options& opts)
 {
     tgm_message_t* raw = nullptr;
-    detail::check(tgm_decode_object(buf, len, index,
-                                     opts.native_byte_order ? 1 : 0,
-                                     opts.threads,
-                                     opts.verify_hash ? 1 : 0,
-                                     &raw));
+    const auto mask_opts = detail::to_c_decode_mask_options(opts);
+    detail::check(tgm_decode_object_with_options(buf, len, index,
+                                                  opts.native_byte_order ? 1 : 0,
+                                                  opts.threads,
+                                                  opts.verify_hash ? 1 : 0,
+                                                  &mask_opts, &raw));
     return message(raw);
 }
 
@@ -2668,11 +2663,11 @@ private:
     // range to write into it.
     detail::owned_byte_slots bufs(ranges.empty() ? 1 : ranges.size());
     std::size_t out_count = 0;
-    detail::check(tgm_decode_range(buf, len, object_index,
-                                    offsets.data(), counts.data(), ranges.size(),
-                                    opts.native_byte_order ? 1 : 0,
-                                    opts.threads, 0,
-                                    bufs.slots.data(), &out_count));
+    const auto mask_opts = detail::to_c_decode_mask_options(opts);
+    detail::check(tgm_decode_range_with_options(
+        buf, len, object_index, offsets.data(), counts.data(), ranges.size(),
+        opts.native_byte_order ? 1 : 0, opts.threads, opts.verify_hash ? 1 : 0,
+        &mask_opts, 0, bufs.slots.data(), &out_count));
     if (out_count > ranges.size()) {
         throw std::runtime_error("tgm_decode_range returned out_count > ranges.size()");
     }
@@ -2701,11 +2696,11 @@ private:
     }
     detail::owned_bytes bytes;
     std::size_t out_count = 0;
-    detail::check(tgm_decode_range(buf, len, object_index,
-                                    offsets.data(), counts.data(), ranges.size(),
-                                    opts.native_byte_order ? 1 : 0,
-                                    opts.threads, 1,
-                                    &bytes.raw, &out_count));
+    const auto mask_opts = detail::to_c_decode_mask_options(opts);
+    detail::check(tgm_decode_range_with_options(
+        buf, len, object_index, offsets.data(), counts.data(), ranges.size(),
+        opts.native_byte_order ? 1 : 0, opts.threads, opts.verify_hash ? 1 : 0,
+        &mask_opts, 1, &bytes.raw, &out_count));
     if (out_count != 1) {
         throw std::runtime_error("tgm_decode_range returned unexpected out_count in joined mode");
     }
@@ -2718,6 +2713,8 @@ namespace detail {
 /// handle.  Shared by the scan_file / *_with_options scanners so each
 /// entry point only has to build its options and pick the C call.
 [[nodiscard]] inline std::vector<scan_entry> collect_scan_result(tgm_scan_result_t* raw) {
+    const std::unique_ptr<tgm_scan_result_t, void (*)(tgm_scan_result_t*)> owned(
+        raw, &tgm_scan_free);
     const std::size_t n = tgm_scan_count(raw);
     std::vector<scan_entry> result;
     result.reserve(n);
@@ -2725,7 +2722,6 @@ namespace detail {
         auto e = tgm_scan_entry(raw, i);
         result.push_back({e.offset, e.length});
     }
-    tgm_scan_free(raw);
     return result;
 }
 
@@ -2874,22 +2870,18 @@ parse_inline_hashes_json(std::string_view json) {
 [[nodiscard]] inline std::vector<std::optional<std::string>> data_object_inline_hashes(
     const std::uint8_t* buf, std::size_t len)
 {
-    tgm_bytes_t bytes{};
-    detail::check(tgm_data_object_inline_hashes(buf, len, &bytes));
-    const std::string_view json(reinterpret_cast<const char*>(bytes.data), bytes.len);
-    auto result = detail::parse_inline_hashes_json(json);
-    tgm_bytes_free(bytes);
-    return result;
+    detail::owned_bytes bytes;
+    detail::check(tgm_data_object_inline_hashes(buf, len, &bytes.raw));
+    const std::string_view json(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
+    return detail::parse_inline_hashes_json(json);
 }
 
 /// Compute a hash of the given data. Returns hex-encoded string.
 [[nodiscard]] inline std::string compute_hash(const std::uint8_t* data, std::size_t len,
                                 const std::string& algo = "xxh3") {
-    tgm_bytes_t bytes{};
-    detail::check(tgm_compute_hash(data, len, algo.c_str(), &bytes));
-    std::string result(reinterpret_cast<const char*>(bytes.data), bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    detail::owned_bytes bytes;
+    detail::check(tgm_compute_hash(data, len, algo.c_str(), &bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
 }
 
 /// Compute simple_packing (lossy quantisation) parameters for a set of
@@ -2960,11 +2952,9 @@ parse_inline_hashes_json(std::string_view json) {
 [[nodiscard]] inline std::string validate(const std::uint8_t* buf, std::size_t len,
                                           const char* level = "default",
                                           bool check_canonical = false) {
-    tgm_bytes_t bytes{};
-    detail::check(tgm_validate(buf, len, level, check_canonical ? 1 : 0, &bytes));
-    std::string result(reinterpret_cast<const char*>(bytes.data), bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    detail::owned_bytes bytes;
+    detail::check(tgm_validate(buf, len, level, check_canonical ? 1 : 0, &bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
 }
 
 /// Validate all messages in a `.tgm` file.
@@ -2984,11 +2974,9 @@ parse_inline_hashes_json(std::string_view json) {
 [[nodiscard]] inline std::string validate_file(const char* path,
                                                const char* level = "default",
                                                bool check_canonical = false) {
-    tgm_bytes_t bytes{};
-    detail::check(tgm_validate_file(path, level, check_canonical ? 1 : 0, &bytes));
-    std::string result(reinterpret_cast<const char*>(bytes.data), bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    detail::owned_bytes bytes;
+    detail::check(tgm_validate_file(path, level, check_canonical ? 1 : 0, &bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
 }
 
 /// Validate every message in a multi-message wire buffer.
@@ -3019,12 +3007,10 @@ parse_inline_hashes_json(std::string_view json) {
                                                  std::string_view level = "default",
                                                  bool check_canonical = false) {
     const std::string level_str(level);
-    tgm_bytes_t bytes{};
+    detail::owned_bytes bytes;
     detail::check(tgm_validate_buffer(buf, len, level_str.c_str(),
-                                      check_canonical ? 1 : 0, &bytes));
-    std::string result(reinterpret_cast<const char*>(bytes.data), bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+                                      check_canonical ? 1 : 0, &bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
 }
 
 /// Verify that a CBOR byte string is in RFC 8949 §4.2.1 canonical form.
@@ -3062,11 +3048,9 @@ parse_inline_hashes_json(std::string_view json) {
 ///         `nlohmann::json::parse` or any JSON reader.
 /// @throws tensogram::encoding_error If serialising the report fails.
 [[nodiscard]] inline std::string doctor() {
-    tgm_bytes_t bytes{};
-    detail::check(tgm_doctor_to_json(&bytes));
-    std::string result(reinterpret_cast<const char*>(bytes.data), bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    detail::owned_bytes bytes;
+    detail::check(tgm_doctor_to_json(&bytes.raw));
+    return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
 }
 
 } // namespace tensogram

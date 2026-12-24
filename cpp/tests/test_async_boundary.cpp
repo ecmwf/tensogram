@@ -11,8 +11,18 @@
 //
 // What happens when something throws at the boundary between the FFI and
 // the C++ async frontends: a failed allocation while a result is converted,
-// and an exception that escapes a user's completion callback.  The failed
-// conversion of the synchronous range decode is here too.
+// and an exception that escapes a user's completion callback.  Failed
+// conversions of synchronous calls are here too.
+//
+// A failed conversion must also release what the FFI handed over.  On
+// Linux the test counts those releases: CMake links it with `--wrap`, which
+// sends the wrapper's calls to the functions below.  Elsewhere the counts
+// are not checked; to check by hand, run the binary under a leak checker,
+// e.g.
+//   valgrind --soname-synonyms=somalloc=nouserintercepts --leak-check=full
+//       tensogram_async_boundary_tests
+// as one command (the first option leaves this file's operator new in
+// charge).
 //
 // This is its own executable (and C++20, to reach the coroutine frontend)
 // because it replaces the global operator new to make one chosen
@@ -80,7 +90,46 @@ public:
     [[nodiscard]] bool fired() const { return g_fail_size.load() == 0; }
 };
 
+/// Calls of the two functions that release FFI byte buffers.
+std::atomic<int> g_bytes_released{0};
+std::atomic<int> g_byte_arrays_released{0};
+
+/// Expects one call of the release function behind `counter` between the
+/// construction of this guard and released_once().
+class release_count {
+public:
+    explicit release_count(const std::atomic<int>& counter)
+        : counter_(counter), before_(counter.load()) {}
+
+    void released_once() const {
+#ifdef TENSOGRAM_COUNT_RELEASES
+        EXPECT_EQ(counter_.load() - before_, 1) << "the FFI buffer was not released";
+#endif
+    }
+
+private:
+    const std::atomic<int>& counter_;
+    int before_;
+};
+
 }  // namespace
+
+#ifdef TENSOGRAM_COUNT_RELEASES
+extern "C" {
+void __real_tgm_bytes_free(tgm_bytes_t buf);
+void __real_tgm_multi_bytes_free(tgm_bytes_t* bufs, size_t count);
+
+void __wrap_tgm_bytes_free(tgm_bytes_t buf) {
+    ++g_bytes_released;
+    __real_tgm_bytes_free(buf);
+}
+
+void __wrap_tgm_multi_bytes_free(tgm_bytes_t* bufs, size_t count) {
+    ++g_byte_arrays_released;
+    __real_tgm_multi_bytes_free(bufs, count);
+}
+}
+#endif
 
 // Every unaligned form is replaced, so that a sanitizer sees each block
 // allocated and released by the same family.
@@ -161,8 +210,10 @@ TEST_F(AsyncBoundary, PullJoinReportsFailedRangeConversion) {
     auto task = file.decode_range_task(0, 0, kWholeObject);
     wait_until_ready(task);
 
+    const release_count released(g_byte_arrays_released);
     failing_allocation fail(kElements);
     auto r = task.join();
+    released.released_once();
     EXPECT_TRUE(fail.fired());
     EXPECT_FALSE(r.ok());
     EXPECT_EQ(r.code(), TGM_ERROR_IO);
@@ -172,9 +223,11 @@ TEST_F(AsyncBoundary, PullJoinReportsFailedRangeConversion) {
 TEST_F(AsyncBoundary, CallbackReportsFailedRangeConversion) {
     auto file = open_file(path_);
 
+    const release_count released(g_byte_arrays_released);
     failing_allocation fail(kElements);
     auto r = as_future<std::vector<std::vector<std::uint8_t>>>(
         [&](auto cb) { file.decode_range(0, 0, kWholeObject, std::move(cb)); }).get();
+    released.released_once();
     EXPECT_TRUE(fail.fired());
     EXPECT_FALSE(r.ok());
     EXPECT_EQ(r.code(), TGM_ERROR_IO);
@@ -185,9 +238,11 @@ TEST_F(AsyncBoundary, CallbackReportsFailedByteBufferConversion) {
     const std::size_t length =
         tensogram::file::open(path_.string()).read_message(0).size();
 
+    const release_count released(g_bytes_released);
     failing_allocation fail(length);
     auto r = as_future<std::vector<std::uint8_t>>(
         [&](auto cb) { file.read_message(0, std::move(cb)); }).get();
+    released.released_once();
     EXPECT_TRUE(fail.fired());
     EXPECT_FALSE(r.ok());
     EXPECT_EQ(r.code(), TGM_ERROR_IO);
@@ -248,27 +303,41 @@ TEST_F(AsyncBoundary, CoroutineReportsFailedHandleWrapping) {
     EXPECT_TRUE(fail.fired());
 }
 
-// ── failed allocation in the synchronous range conversion ────────────
+// ── failed allocation in a synchronous conversion ────────────────────
 //
-// The exception reaches the caller.  The buffers the FFI handed over are
-// released on the way out, which a leak checker (valgrind, LeakSanitizer)
-// verifies on these two tests.
+// The exception reaches the caller, and the buffer the FFI handed over is
+// released on the way out.
 
 TEST_F(AsyncBoundary, SyncRangeDecodeThrowsOnFailedConversion) {
     const auto msg = tensogram::file::open(path_.string()).read_message(0);
 
+    const release_count released(g_bytes_released);
     failing_allocation fail(kElements);
     EXPECT_THROW((void)tensogram::decode_range(msg.data(), msg.size(), 0, kWholeObject),
                  std::bad_alloc);
+    released.released_once();
     EXPECT_TRUE(fail.fired());
 }
 
 TEST_F(AsyncBoundary, SyncJoinedRangeDecodeThrowsOnFailedConversion) {
     const auto msg = tensogram::file::open(path_.string()).read_message(0);
 
+    const release_count released(g_bytes_released);
     failing_allocation fail(kElements);
     EXPECT_THROW((void)tensogram::decode_range_joined(msg.data(), msg.size(), 0, kWholeObject),
                  std::bad_alloc);
+    released.released_once();
+    EXPECT_TRUE(fail.fired());
+}
+
+TEST_F(AsyncBoundary, SyncReadMessageReleasesTheBufferOnFailedConversion) {
+    auto file = tensogram::file::open(path_.string());
+    const std::size_t length = file.read_message(0).size();
+
+    const release_count released(g_bytes_released);
+    failing_allocation fail(length);
+    EXPECT_THROW((void)file.read_message(0), std::bad_alloc);
+    released.released_once();
     EXPECT_TRUE(fail.fired());
 }
 

@@ -399,3 +399,29 @@ fn single_tiny_object_threads_ignored() {
         );
     }
 }
+
+/// The object iterator spends the thread budget inside one object at a
+/// time; what it yields does not depend on it.
+#[test]
+fn object_iterator_threads_byte_identical() {
+    let desc = make_descriptor(vec![100_000], Dtype::Float64);
+    let data = large_float_bytes(100_000);
+    let msg = encode(
+        &GlobalMetadata::default(),
+        &[(&desc, &data)],
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    for &threads in THREAD_COUNTS {
+        let options = DecodeOptions {
+            threads,
+            parallel_threshold_bytes: Some(0),
+            ..Default::default()
+        };
+        let yielded: Vec<Vec<u8>> = tensogram::objects(&msg, options)
+            .unwrap()
+            .map(|object| object.unwrap().1)
+            .collect();
+        assert_eq!(yielded, std::slice::from_ref(&data), "threads={threads}");
+    }
+}

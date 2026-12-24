@@ -59,6 +59,10 @@ C error codes are mapped to a typed exception hierarchy:
 tensogram::decode_options opts;
 opts.verify_hash = true;   // off by default
 
+// Every function that takes decode_options honours each of its fields:
+// decode, decode_object, decode_range(_joined), file::decode_message and
+// object_iterator.  decode_with_masks never restores NaN / Inf.
+
 try {
     auto msg = tensogram::decode(buf, len, opts);
 } catch (const tensogram::framing_error& e) {

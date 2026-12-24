@@ -35,9 +35,8 @@ import type {
 /**
  * Decode one or more sub-ranges from a single data object.
  *
- * Range decode does not verify hashes: it reads only a slice of the
- * encoded payload, and the inline hash covers all of it.  When integrity
- * matters, use {@link decodeObject} with `verifyHash: true`, or check the
+ * This function does not verify hashes: it takes no `verifyHash` option.
+ * When integrity matters, use {@link decodeObject} with `verifyHash: true`, or check the
  * whole message with {@link validate}.
  *
  * @param buf         - Wire-format message bytes.

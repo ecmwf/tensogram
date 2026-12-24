@@ -238,6 +238,10 @@ One closing `c_null_char` is allowed, so `path // c_null_char` works as
 - `native_byte_order` (default `.true.`) — convert decoded bytes to the
   host byte order. Leave it true unless you want raw wire-order bytes.
 
+`tensogram_decode_object`, `tensogram_decode_with_masks` and
+`tensogram_file_decode_message` take the same two. `tensogram_decode_range`
+has no `verify_hash`.
+
 ## What is available now
 
 | Procedure | Purpose |

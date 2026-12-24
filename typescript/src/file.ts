@@ -552,7 +552,7 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
    * frame for frames up to `DESCRIPTOR_PREFIX_THRESHOLD` (64 KB) and
    * header (16 B) + footer (20 B) + CBOR region for larger frames.
    * For local / in-memory / eager-HTTP backends, falls through to the
-   * core `decodeDescriptors` helper on the full message bytes.
+   * core `decode_descriptors` parse of the full message bytes.
    */
   async messageDescriptors(
     index: number,
@@ -574,14 +574,16 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
     // Eager fallback: in-memory / local-file / eager-HTTP backend.
     // `parse_footer_chunk` is *not* called here — it expects a footer-
     // region slice and would error on stray "FR" sequences inside
-    // arbitrary payload bytes.  The full-message decode below is the
-    // source of truth and is cheap when bytes are already in memory.
+    // arbitrary payload bytes.  The parse of the whole message below is
+    // the source of truth; it decodes no payload.
     const slice = await this.rawMessage(index);
-    const metadata = decodeMetadata(slice);
-    const decoded = decode(slice);
-    const descriptors = decoded.objects.map((o) => o.descriptor);
-    decoded.close();
-    return { metadata, descriptors };
+    return rethrowTyped(
+      () =>
+        getWbg().decode_descriptors(slice) as {
+          metadata: GlobalMetadata;
+          descriptors: DataObjectDescriptor[];
+        },
+    );
   }
 
   /**

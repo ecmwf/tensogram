@@ -210,11 +210,12 @@ The matrix, the classes [O], [B], [L] and [A], and the way to add a function to
 all bindings are in `plans/DESIGN.md` § *Cross-Language Interface Symmetry*.
 Remove an entry here and update the matrix when a gap is closed.
 
-- [ ] **C ABI: decode functions and options** — descriptors without decoding
+- [ ] **C ABI: decode functions** — descriptors without decoding
   (`decode_descriptors`), range decoding from a bare payload
-  (`decode_range_from_payload`), and `restore_non_finite` for one object, a
-  range, a message of a synchronous file and the object iterator. C++ accepts
-  the field there today and ignores it. Then wrap them in C++ and Fortran.
+  (`decode_range_from_payload`), then wrap them in C++ and Fortran.
+  `restore_non_finite` and `verify_hash` for the async range read.
+- [ ] **C++ async decode options** — the async frontends decode with fixed
+  options.
 - [ ] **C ABI: parallel threshold** — `parallel_threshold_bytes` for encode and
   decode.
 - [ ] **C ABI: object descriptor iterator** — the counterpart of
@@ -231,19 +232,16 @@ Remove an entry here and update the matrix when a gap is closed.
   TypeScript and Fortran.
 - [ ] **Typed validation report** in C, C++ and Fortran, which return JSON text.
 - [ ] **Fortran: bind what the C ABI has** — the thread budget;
-  `restore_non_finite` (`tgm_decode_with_options`); message, file and object
-  iterators; file path and raw append; preceder and pre-encoded writes of the
+  `restore_non_finite` and, for range reads, `verify_hash` (the
+  `_with_options` functions); message, file and object iterators; file path and raw append; preceder and pre-encoded writes of the
   streaming encoder; the object index of a hash error
   (`tgm_last_error_object_index`); computation of simple-packing parameters.
 - [ ] **TypeScript gaps** — an async streaming encoder (`onBytes` is
   synchronous); scanning a file without reading it whole; range decoding from a
-  bare payload; byte-order and restore options of `decodeRange`;
+  bare payload; byte-order, restore and `verifyHash` options of `decodeRange`;
   `verifyCanonicalCbor`; `isRemoteUrl`.
 - [ ] **Python gaps** — `verify_canonical_cbor`;
   `AsyncTensogramFile.message_layouts`.
-- [ ] **`decode_with_masks` and `verify_hash`** — the core never verifies on
-  this path, while the C function takes a `verify_hash` argument and C++ and
-  Fortran have the option. Either verify, or remove the argument.
 - [ ] **Examples for what is already there** — Rust: doctor, `float16`,
   `bfloat16` and complex data, masks, scan options and files, metadata access by
   path, `compute_common`. C++: `float16`, `bfloat16` and complex data,

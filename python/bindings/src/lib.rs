@@ -975,7 +975,7 @@ impl PyTensogramFile {
         Ok(result.into_any().unbind())
     }
 
-    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
+    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None, restore_non_finite=true))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object(
         &self,
@@ -986,12 +986,14 @@ impl PyTensogramFile {
         threads: u32,
         verify_hash: bool,
         parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
             parallel_threshold_bytes,
             verify_hash,
+            restore_non_finite,
             ..Default::default()
         };
         let (meta, desc, data) = py
@@ -1009,7 +1011,7 @@ impl PyTensogramFile {
         Ok(result.into_any().unbind())
     }
 
-    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None))]
+    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None, restore_non_finite=true, verify_hash=false))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range(
         &self,
@@ -1021,11 +1023,15 @@ impl PyTensogramFile {
         native_byte_order: bool,
         threads: u32,
         parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
+        verify_hash: bool,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
             parallel_threshold_bytes,
+            restore_non_finite,
+            verify_hash,
             ..Default::default()
         };
 
@@ -1040,7 +1046,7 @@ impl PyTensogramFile {
     }
 
     /// Batch-decode full objects across multiple messages. Remote only.
-    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
+    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None, restore_non_finite=true))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object_batch(
         &self,
@@ -1051,12 +1057,14 @@ impl PyTensogramFile {
         threads: u32,
         verify_hash: bool,
         parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
             parallel_threshold_bytes,
             verify_hash,
+            restore_non_finite,
             ..Default::default()
         };
 
@@ -1087,7 +1095,7 @@ impl PyTensogramFile {
 
     /// Batch-decode a sub-array range from the same object across multiple
     /// messages via batched HTTP. Remote only.
-    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None))]
+    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None, restore_non_finite=true, verify_hash=false))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range_batch(
         &self,
@@ -1099,11 +1107,15 @@ impl PyTensogramFile {
         native_byte_order: bool,
         threads: u32,
         parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
+        verify_hash: bool,
     ) -> PyResult<PyObject> {
         let options = DecodeOptions {
             native_byte_order,
             threads,
             parallel_threshold_bytes,
+            restore_non_finite,
+            verify_hash,
             ..Default::default()
         };
 
@@ -1488,6 +1500,9 @@ fn py_decode(
 /// mapped to a boolean numpy array of length ``n_elements``.  An
 /// empty dict means the frame carried no mask companion.
 ///
+/// With ``verify_hash=True`` every object is checked against its hash,
+/// as by :func:`decode`.
+///
 /// See :doc:`nan-inf-handling` and ``plans/WIRE_FORMAT.md`` §6.5.
 #[pyfunction]
 #[pyo3(
@@ -1497,6 +1512,7 @@ fn py_decode(
         native_byte_order=true,
         threads=0,
         parallel_threshold_bytes=None,
+        verify_hash=false,
     )
 )]
 fn py_decode_with_masks(
@@ -1505,6 +1521,7 @@ fn py_decode_with_masks(
     native_byte_order: bool,
     threads: u32,
     parallel_threshold_bytes: Option<usize>,
+    verify_hash: bool,
 ) -> PyResult<PyObject> {
     let options = DecodeOptions {
         native_byte_order,
@@ -1514,6 +1531,7 @@ fn py_decode_with_masks(
         // regardless of what we pass; stated explicitly for
         // symmetry with the Rust API contract.
         restore_non_finite: false,
+        verify_hash,
         ..Default::default()
     };
     let (global_meta, objects) =
@@ -1609,6 +1627,8 @@ fn py_decode_object(
 ///     join: when ``True``, return a single concatenated 1-d ndarray
 ///         (like the pre-0.6 behaviour).  When ``False`` (default),
 ///         return a ``list`` of 1-d ndarrays, one per range.
+///     verify_hash: Check the hash of the object's frame first, which
+///         reads the whole payload (``False``, default).
 ///
 /// Returns:
 ///     ``list[ndarray]`` (default) or ``ndarray`` (when ``join=True``).
@@ -1624,6 +1644,7 @@ fn py_decode_object(
         threads=0,
         restore_non_finite=true,
         parallel_threshold_bytes=None,
+        verify_hash=false,
     )
 )]
 // The argument list is the public Python ABI — each one is a documented
@@ -1641,12 +1662,14 @@ fn py_decode_range(
     threads: u32,
     restore_non_finite: bool,
     parallel_threshold_bytes: Option<usize>,
+    verify_hash: bool,
 ) -> PyResult<PyObject> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
         parallel_threshold_bytes,
         restore_non_finite,
+        verify_hash,
         ..Default::default()
     };
     let (desc, parts) =
@@ -2117,6 +2140,8 @@ impl PyBufferIter {
 ///         is used (``None`` = 64 KiB, ``0`` = always).
 ///     restore_non_finite: Re-materialise canonical NaN / ±Inf bit
 ///         patterns from the frame's mask companion (``True``, default).
+///     verify_hash: Check every object against its hash before the first
+///         one is yielded (``False``, default).
 ///
 /// Yields:
 ///     ``(DataObjectDescriptor, ndarray)`` tuples, one per object.
@@ -2134,6 +2159,7 @@ impl PyBufferIter {
         threads=0,
         restore_non_finite=true,
         parallel_threshold_bytes=None,
+        verify_hash=false,
     )
 )]
 fn py_objects(
@@ -2142,12 +2168,14 @@ fn py_objects(
     threads: u32,
     restore_non_finite: bool,
     parallel_threshold_bytes: Option<usize>,
+    verify_hash: bool,
 ) -> PyResult<PyObjectIter> {
     let options = DecodeOptions {
         native_byte_order,
         threads,
         parallel_threshold_bytes,
         restore_non_finite,
+        verify_hash,
         ..Default::default()
     };
     let inner = core_objects(&buf, options).map_err(to_py_err)?;
@@ -3465,7 +3493,7 @@ impl PyAsyncTensogramFile {
     /// Decode a single data object asynchronously.
     ///
     /// Returns ``dict(metadata=Metadata, descriptor=DataObjectDescriptor, data=ndarray)``.
-    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
+    #[pyo3(signature = (msg_index, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None, restore_non_finite=true))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object<'py>(
         &self,
@@ -3476,6 +3504,7 @@ impl PyAsyncTensogramFile {
         threads: u32,
         verify_hash: bool,
         parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
@@ -3483,6 +3512,7 @@ impl PyAsyncTensogramFile {
             threads,
             parallel_threshold_bytes,
             verify_hash,
+            restore_non_finite,
             ..Default::default()
         };
 
@@ -3560,7 +3590,7 @@ impl PyAsyncTensogramFile {
 
     // ── file_decode_range (native async for remote, spawn_blocking for local) ─
 
-    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None))]
+    #[pyo3(signature = (msg_index, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None, restore_non_finite=true, verify_hash=false))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range<'py>(
         &self,
@@ -3572,12 +3602,16 @@ impl PyAsyncTensogramFile {
         native_byte_order: bool,
         threads: u32,
         parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
+        verify_hash: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
             parallel_threshold_bytes,
+            restore_non_finite,
+            verify_hash,
             ..Default::default()
         };
         let ranges_for_result = ranges.clone();
@@ -3593,7 +3627,7 @@ impl PyAsyncTensogramFile {
     }
 
     /// Batch-decode full objects across multiple messages. Remote only.
-    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None))]
+    #[pyo3(signature = (msg_indices, obj_index, native_byte_order=true, threads=0, verify_hash=false, parallel_threshold_bytes=None, restore_non_finite=true))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_object_batch<'py>(
         &self,
@@ -3604,6 +3638,7 @@ impl PyAsyncTensogramFile {
         threads: u32,
         verify_hash: bool,
         parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
@@ -3611,6 +3646,7 @@ impl PyAsyncTensogramFile {
             threads,
             parallel_threshold_bytes,
             verify_hash,
+            restore_non_finite,
             ..Default::default()
         };
 
@@ -3643,7 +3679,7 @@ impl PyAsyncTensogramFile {
     }
 
     /// Batch-decode sub-array ranges across multiple messages via batched HTTP. Remote only. Call ``prefetch_layouts`` first to avoid per-message discovery overhead.
-    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None))]
+    #[pyo3(signature = (msg_indices, obj_index, ranges, join=false, native_byte_order=true, threads=0, parallel_threshold_bytes=None, restore_non_finite=true, verify_hash=false))]
     #[allow(clippy::too_many_arguments)]
     fn file_decode_range_batch<'py>(
         &self,
@@ -3655,12 +3691,16 @@ impl PyAsyncTensogramFile {
         native_byte_order: bool,
         threads: u32,
         parallel_threshold_bytes: Option<usize>,
+        restore_non_finite: bool,
+        verify_hash: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions {
             native_byte_order,
             threads,
             parallel_threshold_bytes,
+            restore_non_finite,
+            verify_hash,
             ..Default::default()
         };
         let ranges_for_result = ranges.clone();

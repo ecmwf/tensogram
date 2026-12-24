@@ -411,8 +411,8 @@ const file = TensogramFile.fromBytes(uint8ArrayFromSomewhere);
 The `DecodeOptions` of [`decode`](#decodebuf-opts) work the same on
 every kind of file, including the lazy HTTP one, where a single object is
 checked and converted from its own frame. `messageObjectRange` takes only
-`join`: it returns host byte order and does not verify hashes, because it
-reads a slice of the payload. Iterating a file (`for await`) decodes with
+`join`: it returns host byte order and has no option to verify hashes.
+Iterating a file (`for await`) decodes with
 the default options.
 
 All three factories produce an identical object:

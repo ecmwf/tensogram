@@ -83,8 +83,11 @@ export function assertValidScanOptions(opts: ScanOptions | undefined): void {
 
 /**
  * Validate `smallMaskThresholdBytes` and give it the width of the WASM
- * `usize`, 32 bits, which would otherwise keep only the low bits.  No
- * mask reaches that size, so capping changes no result.
+ * `usize`, 32 bits, which would otherwise keep only the low bits.
+ *
+ * A value above `0xffffffff` is passed as `0xffffffff`.  This is not a
+ * loss: no mask in WASM memory can be that large, so both values mean
+ * "keep every mask uncompressed".
  */
 export function smallMaskThresholdForWasm(bytes: number | undefined): number | undefined {
   assertByteCount(bytes, 'smallMaskThresholdBytes');

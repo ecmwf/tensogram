@@ -2030,6 +2030,35 @@ pub extern "C" fn tgm_decode_object(
     verify_hash: i32,
     out: *mut *mut TgmMessage,
 ) -> TgmError {
+    tgm_decode_object_with_options(
+        buf,
+        buf_len,
+        index,
+        native_byte_order,
+        threads,
+        verify_hash,
+        ptr::null(),
+        out,
+    )
+}
+
+/// Decode a single object by index, with decode mask options.
+///
+/// Like [`tgm_decode_object`] but takes a [`TgmDecodeMaskOptions`]
+/// pointer, as [`tgm_decode_with_options`] does.  `NULL` restores NaN /
+/// Inf, the default.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tgm_decode_object_with_options(
+    buf: *const u8,
+    buf_len: usize,
+    index: usize,
+    native_byte_order: i32,
+    threads: u32,
+    verify_hash: i32,
+    mask_options: *const TgmDecodeMaskOptions,
+    out: *mut *mut TgmMessage,
+) -> TgmError {
     if buf.is_null() || out.is_null() {
         set_last_error("null argument");
         return TgmError::InvalidArg;
@@ -2039,12 +2068,13 @@ pub extern "C" fn tgm_decode_object(
         Ok(s) => s,
         Err(code) => return code,
     };
-    let options = DecodeOptions {
+    let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
         verify_hash: verify_hash != 0,
         ..Default::default()
     };
+    unsafe { apply_decode_mask_options(&mut options, mask_options) };
 
     match decode_object(data, index, &options) {
         Ok((global_metadata, descriptor, obj_bytes)) => {
@@ -2103,6 +2133,46 @@ pub extern "C" fn tgm_decode_range(
     out: *mut TgmBytes,
     out_count: *mut usize,
 ) -> TgmError {
+    tgm_decode_range_with_options(
+        buf,
+        buf_len,
+        object_index,
+        ranges_offsets,
+        ranges_counts,
+        num_ranges,
+        native_byte_order,
+        threads,
+        0,
+        ptr::null(),
+        join,
+        out,
+        out_count,
+    )
+}
+
+/// Decode partial ranges, with hash verification and decode mask options.
+///
+/// Like [`tgm_decode_range`].  A non-zero `verify_hash` checks the hash of
+/// the whole frame of the object first, with the errors of
+/// [`tgm_decode_object`].  `mask_options` is as in
+/// [`tgm_decode_with_options`]; `NULL` restores NaN / Inf, the default.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tgm_decode_range_with_options(
+    buf: *const u8,
+    buf_len: usize,
+    object_index: usize,
+    ranges_offsets: *const u64,
+    ranges_counts: *const u64,
+    num_ranges: usize,
+    native_byte_order: i32,
+    threads: u32,
+    verify_hash: i32,
+    mask_options: *const TgmDecodeMaskOptions,
+    join: i32,
+    out: *mut TgmBytes,
+    out_count: *mut usize,
+) -> TgmError {
     if buf.is_null() || out.is_null() || out_count.is_null() {
         set_last_error("null argument");
         return TgmError::InvalidArg;
@@ -2116,11 +2186,13 @@ pub extern "C" fn tgm_decode_range(
         Ok(s) => s,
         Err(code) => return code,
     };
-    let options = DecodeOptions {
+    let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
+        verify_hash: verify_hash != 0,
         ..Default::default()
     };
+    unsafe { apply_decode_mask_options(&mut options, mask_options) };
 
     let offsets = match unsafe { c_arg_slice(ranges_offsets, num_ranges, "ranges_offsets") } {
         Ok(s) => s,
@@ -3841,18 +3913,45 @@ pub extern "C" fn tgm_file_decode_message(
     verify_hash: i32,
     out: *mut *mut TgmMessage,
 ) -> TgmError {
+    tgm_file_decode_message_with_options(
+        file,
+        index,
+        native_byte_order,
+        threads,
+        verify_hash,
+        ptr::null(),
+        out,
+    )
+}
+
+/// Decode message at `index` from the file, with decode mask options.
+///
+/// Like [`tgm_file_decode_message`] but takes a [`TgmDecodeMaskOptions`]
+/// pointer, as [`tgm_decode_with_options`] does.  `NULL` restores NaN /
+/// Inf, the default.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_file_decode_message_with_options(
+    file: *mut TgmFile,
+    index: usize,
+    native_byte_order: i32,
+    threads: u32,
+    verify_hash: i32,
+    mask_options: *const TgmDecodeMaskOptions,
+    out: *mut *mut TgmMessage,
+) -> TgmError {
     if file.is_null() || out.is_null() {
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
 
     let f = unsafe { &(*file).file };
-    let options = DecodeOptions {
+    let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
         verify_hash: verify_hash != 0,
         ..Default::default()
     };
+    unsafe { apply_decode_mask_options(&mut options, mask_options) };
 
     match f.decode_message(index, &options) {
         Ok((global_metadata, objects)) => {
@@ -4752,6 +4851,32 @@ pub extern "C" fn tgm_object_iter_create(
     verify_hash: i32,
     out: *mut *mut TgmObjectIter,
 ) -> TgmError {
+    tgm_object_iter_create_with_options(
+        buf,
+        buf_len,
+        native_byte_order,
+        0,
+        verify_hash,
+        ptr::null(),
+        out,
+    )
+}
+
+/// Create an object iterator with a thread budget and decode mask options.
+///
+/// Like [`tgm_object_iter_create`].  `threads` is the budget for decoding
+/// each object, as in [`tgm_decode_object`].  `mask_options` is as in
+/// [`tgm_decode_with_options`]; `NULL` restores NaN / Inf, the default.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_object_iter_create_with_options(
+    buf: *const u8,
+    buf_len: usize,
+    native_byte_order: i32,
+    threads: u32,
+    verify_hash: i32,
+    mask_options: *const TgmDecodeMaskOptions,
+    out: *mut *mut TgmObjectIter,
+) -> TgmError {
     if buf.is_null() || out.is_null() {
         set_last_error("null argument");
         return TgmError::InvalidArg;
@@ -4760,11 +4885,13 @@ pub extern "C" fn tgm_object_iter_create(
         Ok(s) => s,
         Err(code) => return code,
     };
-    let options = DecodeOptions {
+    let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
+        threads,
         verify_hash: verify_hash != 0,
         ..Default::default()
     };
+    unsafe { apply_decode_mask_options(&mut options, mask_options) };
 
     // Parse global metadata from the message header so we can attach it to
     // each yielded TgmMessage instead of fabricating a default.

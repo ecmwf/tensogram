@@ -1146,21 +1146,14 @@ class TestEdgeCases:
         _decoded_desc, arr = objects[0]
         np.testing.assert_array_equal(arr, data)
 
-    def test_decode_range_verify_hash_kwarg_removed(self):
-        """``decode_range`` no longer accepts ``verify_hash`` (Wave 2.3 —
-        per-frame integrity verification lives in the validation layer)."""
+    def test_decode_range_takes_verify_hash(self):
+        """A verified range read gives the same values."""
         data = np.arange(100, dtype=np.float32)
         msg = encode_simple(data, hash_algo="xxh3")
 
-        with pytest.raises(TypeError, match="verify_hash"):
-            _ = tensogram.decode_range(msg, 0, [(10, 5)], verify_hash=True)
-        with pytest.raises(TypeError, match="verify_hash"):
-            _ = tensogram.decode_range(msg, 0, [(10, 5)], join=True, verify_hash=True)
-
-        # Without the obsolete kwarg, decode_range works as before.
-        result = tensogram.decode_range(msg, 0, [(10, 5)])
+        result = tensogram.decode_range(msg, 0, [(10, 5)], verify_hash=True)
         np.testing.assert_array_equal(result[0], data[10:15])
-        joined = tensogram.decode_range(msg, 0, [(10, 5)], join=True)
+        joined = tensogram.decode_range(msg, 0, [(10, 5)], join=True, verify_hash=True)
         np.testing.assert_array_equal(joined, data[10:15])
 
     def test_decode_metadata_multi_object(self):

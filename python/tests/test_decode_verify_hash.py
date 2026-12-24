@@ -227,23 +227,20 @@ class TestCellF:
         assert excinfo.value.object_index == 1
 
 
-# ── decode_range deliberately ignores verify_hash ────────────────────
+# ── range reads verify the whole frame ───────────────────────────────
 
 
-class TestDecodeRangeUnverified:
-    def test_decode_range_does_not_accept_verify_hash_kwarg(self):
-        """Negative test: ``decode_range`` is *unverified by
-        construction* (PLAN §6) and does not accept the kwarg in any
-        binding.  This is what makes the asymmetry from
-        `decode_object` visible at the API surface."""
+class TestRangeReadsVerify:
+    def test_decode_range_verify_hash_raises_on_unhashed(self):
         msg = _build_unhashed_message()
-        with pytest.raises(TypeError, match="verify_hash"):
-            _ = tensogram.decode_range(msg, 0, [(0, 4)], verify_hash=True)
+        tensogram.decode_range(msg, 0, [(0, 4)])
+        with pytest.raises(tensogram.MissingHashError) as excinfo:
+            tensogram.decode_range(msg, 0, [(0, 4)], verify_hash=True)
+        assert excinfo.value.object_index == 0
 
-    def test_file_decode_range_does_not_accept_verify_hash_kwarg(self, tmp_path):
-        """Same negative test for the file-handle variant."""
+    def test_file_decode_range_verify_hash_raises_on_unhashed(self, tmp_path):
         path = tmp_path / "x.tgm"
         path.write_bytes(_build_unhashed_message())
         f = tensogram.TensogramFile.open(str(path))
-        with pytest.raises(TypeError, match="verify_hash"):
-            _ = f.file_decode_range(0, obj_index=0, ranges=[(0, 4)], verify_hash=True)
+        with pytest.raises(tensogram.MissingHashError):
+            f.file_decode_range(0, obj_index=0, ranges=[(0, 4)], verify_hash=True)

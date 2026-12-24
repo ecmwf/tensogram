@@ -158,7 +158,8 @@ wrapping it.
 | [L] | TypeScript | no thread budget or parallel threshold | The WASM build has one thread. |
 | [L] | TypeScript | `compressionBackend` is accepted and has no effect | The WASM build contains only the pure-Rust codecs. |
 | [L] | TypeScript | no memory-mapped open | JavaScript has no memory mapping. |
-| [L] | TypeScript | remote files over HTTP(S) only, not `s3://`, `gs://` or `az://` | The `fetch` of browsers and Node speaks only HTTP(S). AWS requests can be signed with `createAwsSigV4Fetch`. |
+| [L] | TypeScript, in a browser | remote files over HTTP(S) only, not `s3://`, `gs://` or `az://` | The `fetch` of a browser speaks only HTTP(S). AWS requests can be signed with `createAwsSigV4Fetch`. |
+| [A] | TypeScript, in Node | remote files over HTTP(S) only, as in a browser | The package is one WASM build for the browser and Node, which reads remote data through `fetch` and has no native object-store client. |
 | [A] | C, C++, TypeScript, Fortran | no GRIB or NetCDF conversion; it is in the command line and Python only | See below. |
 | [A] | Python | data types and byte order are text, not enums | Strings are the Python (and NumPy) idiom. |
 
@@ -202,7 +203,7 @@ features; a feature-gated function counts as present.
 | 16 | Hash (compute, read inline hashes) | ● | ● | ● | ● | ● | ● |
 | 17 | Validate (message, file, buffer, typed report) | ● | ◐ B | ◐ B | ● | ● | ◐ B |
 | 18 | Doctor (diagnostics) | ● | ● | ● | ● | ● | ● |
-| 19 | Remote access | ● | ● | ● | ● | ◐ L O | ◐ L |
+| 19 | Remote access | ● | ● | ● | ● | ◐ L A O | ◐ L |
 | 20 | Convert GRIB and NetCDF | — | ○ A | ○ A | ● | ○ A | ○ A |
 | 21 | Masks (encode, `decode_with_masks`) | ● | ● | ● | ● | ● | ● |
 | 22 | Version (wire and package) | ● | ● | ● | ● | ● | ● |
@@ -223,15 +224,15 @@ The numbers are matrix rows.
   function lets the caller choose the aggregate hash frame.
 - **3, Fortran [O]:** no thread budget, no computation of simple-packing
   parameters.
-- **4, Fortran [O]:** `tensogram_decode` has no thread budget and cannot turn
-  off the restoring of NaN and Inf.
-- **4 and 5, C ABI [B]:** NaN and Inf restoring cannot be turned off for one
-  object, a range, a message read from a synchronous file, or the object
-  iterator. C++ accepts `restore_non_finite = false` there and ignores it.
+- **4, Fortran [O]:** no decode function has a thread budget or can turn off
+  the restoring of NaN and Inf.
 - **5, C ABI [B]:** no descriptors without decoding, no range decoding from a
-  bare payload.
+  bare payload. The async range read takes no `restore_non_finite` or
+  `verify_hash`.
+- **5, C++ [O]:** the async frontends take no decode options.
 - **5, TypeScript [O]:** no range decoding from a bare payload; `decodeRange`
-  has no byte-order or restore option.
+  has no byte-order, restore or `verify_hash` option.
+- **5, Fortran [O]:** `tensogram_decode_range` has no `verify_hash`.
 - **9, Fortran [O]:** the array generics cover 32-bit and 64-bit reals and
   integers, not `int8`, `int16` or complex.
 - **10, C ABI [B]:** the synchronous file cannot decode the metadata,
@@ -258,10 +259,6 @@ The numbers are matrix rows.
 - **Small helpers [O]:** Python and TypeScript have no
   `verify_canonical_cbor` (`validate` with the canonical check covers whole
   messages).
-
-One limit is the same in every language: `decode_with_masks` does not verify
-hashes, although the C, C++ and Fortran calls accept a `verify_hash` argument.
-It also has a `plans/TODO.md` entry.
 
 ### How to compare the bindings
 
@@ -380,7 +377,7 @@ Each data object specifies an independent pipeline: **encode → filter → comp
   * `verify_hash=true` and `HASH_PRESENT` is set on object *i* but the slot disagrees with the recomputed digest → `TensogramError::HashMismatch { object_index: Some(i), expected, actual }`.
   * `verify_hash=false` (default) → no verification, decode is pure deserialisation; the per-frame flag and the slot value are both ignored.
 
-  **`decode_range` is unverified by construction.**  The inline hash covers the whole post-encoding payload of the source frame; verifying it would require reading every byte that the range-decode optimisation is designed to avoid.  No binding's `decode_range` accepts a `verify_hash` flag.  When integrity matters, use `decode_object(buf, idx, { verify_hash: true })` — that path materialises the full body anyway, so the verification is free.
+  **Every entry point that has the frame verifies it.**  This includes `decode_with_masks`, the object iterator and the range reads.  The inline hash covers the whole post-encoding payload of the source frame, so a verified range read hashes all of it: the caller who asks for integrity gives up the saving of a partial read.  The one exception is `decode_range_from_payload`, which is given the payload alone and has no hash to compare with; the option reaches it only inside `DecodeOptions`, so it is documented there rather than refused.
 - **Threading invariant:** hashing runs in the calling thread *after* any intra-codec parallelism (axis B) has joined, and each object's hasher is owned by one thread (axis A).  Transparent codecs produce byte-identical hashes across thread counts; opaque codecs (blosc2, zstd with workers) hash their worker-completion-ordered output and round-trip losslessly.  This matches the determinism contract of the multi-threaded pipeline itself.
 
 ### Multi-Threaded Pipeline

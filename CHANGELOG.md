@@ -147,7 +147,7 @@ emits its header before any data object exists.
   has `objects` and `objectsMetadata`.
 - **Decoding with masks**: `decode_with_masks` is now in the C ABI (with
   `tgm_object_has_masks` and `tgm_object_mask`), C++, TypeScript
-  (`decodeWithMasks`) and Fortran. It does not verify hashes.
+  (`decodeWithMasks`) and Fortran.
 - **Async streaming in Python**: `AsyncStreamingEncoder` writes a message with
   `await`.
 - **Python** also gets `compute_common`, `decode_range_from_payload`,
@@ -162,6 +162,39 @@ emits its header before any data object exists.
   `compute_common` and `verify_canonical_cbor`.
 - **TypeScript** also gets `TensogramFile.create` and the `nativeByteOrder`
   decode option.
+
+### Changed — `verify_hash` is honoured by every read of a whole frame
+
+`decode_with_masks`, the object iterator (`objects`) and the range reads
+(`decode_range`, `decode_range_from_frame`, `TensogramFile::decode_range` and
+the batches, local and remote) ignored `verify_hash`, so damaged data was
+returned without an error. They now check the hashes, with the errors of
+`decode`. A verified range read hashes the whole object, so it reads all of
+its payload. Only `decode_range_from_payload`, which has no frame, cannot
+check.
+
+- Python takes `verify_hash` in `decode_with_masks`, `decode_range`,
+  `objects`, `file_decode_range` and `file_decode_range_batch`, and
+  TypeScript's `decodeWithMasks` passes `verifyHash` on.
+- The xarray backend with `verify_hash=True` verifies partial reads too.
+
+### Fixed — options that were ignored without an error
+
+- Range reads of a remote file returned `0.0` where a local file returns NaN
+  or Inf: they did not apply `restore_non_finite`.
+- C++ `decode_object`, `decode_range`, `decode_range_joined`,
+  `file::decode_message` and `object_iterator` now honour
+  `restore_non_finite = false`, and the iterator honours `threads`, as the
+  Rust object iterator now does. The C ABI gains
+  `tgm_decode_object_with_options`, `tgm_decode_range_with_options`,
+  `tgm_file_decode_message_with_options` and
+  `tgm_object_iter_create_with_options`.
+- C++ `encode_pre_encoded` throws `invalid_arg_error` when a mask field of
+  `encode_options` is set, instead of ignoring it.
+- Python `file_decode_object`, `file_decode_range` and the two batch methods
+  take `restore_non_finite`, on both file classes.
+- TypeScript `messageDescriptors` decoded every payload of an in-memory, local
+  or downloaded file. It now reads the descriptors only.
 
 ### Added — more options in Python and TypeScript
 
@@ -281,7 +314,9 @@ The format pages and the encoding and decoding guides now match the code (postam
   `InvalidArgumentError` (`open` gave an `IoError`).
 - `scanWithOptions` takes only a non-negative safe integer as
   `maxMessageSize`, and `encode` and `StreamingEncoder` take only one as
-  `smallMaskThresholdBytes`.
+  `smallMaskThresholdBytes`. A threshold above `0xffffffff` acts as
+  `0xffffffff`, which means the same: no mask in WASM can be that large, so
+  every mask stays uncompressed.
 - `TensogramFile.append` passed only `hash` to the encoder, so it refused NaN
   and Inf values even with `allowNan` or `allowInf`. It now passes every
   option.
@@ -300,7 +335,8 @@ The format pages and the encoding and decoding guides now match the code (postam
 - **C++**: an empty list of ranges is accepted by `decode_range`. Negative
   `bits_per_value` and negative timeouts are refused. A completion callback
   that throws no longer ends the process: the exception is written to `stderr`
-  and discarded. C buffers are released when a result cannot be converted.
+  and discarded. C buffers and scan results are released when a result cannot
+  be converted, in the synchronous and the asynchronous calls.
 - **Fortran**: the lengths of the objects are checked against the data before
   any address is taken, and a string with a NUL inside is refused instead of
   being cut there.

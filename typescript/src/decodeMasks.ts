@@ -66,10 +66,10 @@ const finalizationRegistry = new FinalizationRegistry<WbgDecodedMaskedMessage>((
  * representation).  Objects with no mask companion simply have a
  * {@link DecodedMaskSet} of three `null`s.
  *
- * Only {@link DecodeOptions.nativeByteOrder} is honoured here.
- * `restoreNonFinite` is meaningless (this API always returns the
- * substituted payload by design) and `verifyHash` is not applied —
- * decode is a pure deserialisation in v3.
+ * {@link DecodeOptions.nativeByteOrder} and
+ * {@link DecodeOptions.verifyHash} are honoured here.
+ * `restoreNonFinite` is meaningless: this API always returns the
+ * substituted payload by design.
  *
  * The returned {@link DecodedMaskedMessage} owns WASM memory; call
  * `.close()` when done.  A `FinalizationRegistry` frees it best-effort
@@ -79,6 +79,8 @@ const finalizationRegistry = new FinalizationRegistry<WbgDecodedMaskedMessage>((
  * @throws {MetadataError}   if CBOR metadata is malformed
  * @throws {CompressionError} on decompression failure
  * @throws {InvalidArgumentError} if `buf` is not a `Uint8Array`
+ * @throws {MissingHashError} on `verifyHash=true` + an object without a hash
+ * @throws {HashMismatchError} on `verifyHash=true` + slot disagrees
  */
 export function decodeWithMasks(buf: Uint8Array, opts?: DecodeOptions): DecodedMaskedMessage {
   if (!(buf instanceof Uint8Array)) {
@@ -90,6 +92,7 @@ export function decodeWithMasks(buf: Uint8Array, opts?: DecodeOptions): DecodedM
       wbg.decode_with_masks(
         buf,
         opts?.nativeByteOrder ?? true,
+        opts?.verifyHash ?? false,
       ) as unknown as WbgDecodedMaskedMessage,
   );
   return freeOnThrow(handle, () => wrapMaskedMessage(handle));

@@ -357,6 +357,19 @@ TEST(EncodeOptionsTest, PreEncodedRejectsOptionsItCannotHonour) {
     EXPECT_THROW((void)tensogram::encode_pre_encoded(json, sample_objects(), backend),
                  tensogram::invalid_arg_error);
 
+    // Nor can the mask fields apply: the bytes are not scanned for NaN / Inf.
+    std::vector<tensogram::encode_options> masks(6);
+    masks[0].allow_nan = true;
+    masks[1].allow_inf = true;
+    masks[2].nan_mask_method = "rle";
+    masks[3].pos_inf_mask_method = "rle";
+    masks[4].neg_inf_mask_method = "rle";
+    masks[5].small_mask_threshold_bytes = 0;
+    for (const auto& options : masks) {
+        EXPECT_THROW((void)tensogram::encode_pre_encoded(json, sample_objects(), options),
+                     tensogram::invalid_arg_error);
+    }
+
     // The default options still encode pre-encoded bytes as before.
     auto msg = tensogram::encode_pre_encoded(json, sample_objects());
     auto decoded = tensogram::decode(msg.data(), msg.size());
