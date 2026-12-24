@@ -7,6 +7,7 @@ by `cargo cinstall -p tensogram-ffi` or the release tarballs).
 | Example | Shows |
 |---------|-------|
 | `encode_decode.f90` | Encode a `real(:,:)` field, decode it back, and assert the round-trip is bit-identical |
+| `simple_packing.f90` | Compute the packing parameters of a `float32` field, pack it with `simple_packing`, and decode it back as `float32` |
 | `file_api.f90` | Append several fields to a multi-message `.tgm`, then reopen, count, and decode each by index |
 | `streaming.f90` | Stream a multi-object message progressively (one object at a time), then reopen and decode every object |
 | `validate.f90` | Scan a multi-message buffer for boundaries, read each message's wire version, and validate the buffer + a `.tgm` file (JSON reports) |

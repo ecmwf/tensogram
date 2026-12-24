@@ -330,7 +330,8 @@ pub use remote_scan::{
 
 pub use extras::{
     compute_hash, data_object_inline_hashes, decode_descriptors, decode_range, encode_pre_encoded,
-    scan_with_options, simple_packing_compute_params, validate_buffer, verify_object_hashes,
+    scan_with_options, simple_packing_compute_params, simple_packing_compute_params_f32,
+    validate_buffer, verify_object_hashes,
 };
 
 // ── Mask exports (decode_with_masks + mask sets) ────────────────────────────

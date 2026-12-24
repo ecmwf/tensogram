@@ -8,11 +8,12 @@
 
 """Example 03 — Simple packing (Python)
 
-simple_packing quantises float64 values into N-bit integers (GRIB-style),
-delivering 4-8x payload size reduction with precision loss typically well
-below instrument noise.
+simple_packing quantises float32 or float64 values into N-bit integers
+(GRIB-style).  At 16 bits the payload is 2x smaller than float32 and 4x
+smaller than float64, with precision loss typically well below instrument
+noise.  An object decodes to the type it was encoded from.
 
-This example covers both paths:
+This example covers both paths, then float32:
 
   1. The ergonomic **auto-compute** form — user supplies only
      ``sp_bits_per_value``; the encoder derives the reference value and
@@ -120,3 +121,21 @@ msg_c = bytes(tensogram.encode({}, [(desc_c, constant)]))
 _, decoded_c = tensogram.decode(msg_c).objects[0]
 np.testing.assert_allclose(decoded_c, 273.15, atol=1e-9)
 print("\nConstant field: OK")
+
+# ── 6. float32 data ──────────────────────────────────────────────────────────
+#
+# A float32 field is packed like the same values in float64, and decodes to
+# float32.  Its parameters are the same too.
+temps32 = temps.astype(np.float32)
+params32 = tensogram.compute_packing_params(temps32, bits_per_value=16, decimal_scale_factor=0)
+assert params32 == tensogram.compute_packing_params(
+    temps32.astype(np.float64), bits_per_value=16, decimal_scale_factor=0
+)
+
+descriptor32 = {**descriptor, "dtype": "float32"}
+message32 = bytes(tensogram.encode({}, [(descriptor32, temps32)]))
+_, decoded32 = tensogram.decode(message32).objects[0]
+assert decoded32.dtype == np.float32
+max_err32 = np.abs(temps32 - decoded32).max()
+print(f"\nfloat32: {temps32.nbytes} bytes raw, max error {max_err32:.6f} K")
+assert max_err32 < 0.01

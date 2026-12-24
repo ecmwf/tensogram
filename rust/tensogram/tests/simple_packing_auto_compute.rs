@@ -328,15 +328,15 @@ fn s6_decimal_scale_factor_defaults_to_zero() {
 }
 
 // ---------------------------------------------------------------------------
-// S7 — non-float64 dtype + simple_packing is rejected with a clear
-//      error at auto-compute time (same message as the explicit path).
+// S7 — a dtype that is not floating-point is rejected with a clear error at
+//      auto-compute time (same message as the explicit path).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn s7_non_f64_dtype_rejected_at_auto_compute() {
+fn s7_non_float_dtype_rejected_at_auto_compute() {
     let mut desc = make_auto_desc(vec![4], 16);
-    desc.dtype = Dtype::Float32;
-    let values: Vec<f32> = vec![270.0, 275.0, 280.0, 285.0];
+    desc.dtype = Dtype::Int32;
+    let values: Vec<i32> = vec![270, 275, 280, 285];
     let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
 
     let err = encode(
@@ -347,7 +347,7 @@ fn s7_non_f64_dtype_rejected_at_auto_compute() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("simple_packing only supports float64"),
+        err.contains("simple_packing supports only float32 and float64"),
         "error must name the dtype constraint: {err}"
     );
 }
@@ -378,7 +378,7 @@ fn s8_eight_byte_non_float_dtypes_rejected() {
         .unwrap_err()
         .to_string();
         assert!(
-            auto_err.contains("simple_packing only supports float64"),
+            auto_err.contains("simple_packing supports only float32 and float64"),
             "auto-compute path must reject {dtype:?}: {auto_err}"
         );
 
@@ -405,7 +405,7 @@ fn s8_eight_byte_non_float_dtypes_rejected() {
         .unwrap_err()
         .to_string();
         assert!(
-            explicit_err.contains("simple_packing only supports float64"),
+            explicit_err.contains("simple_packing supports only float32 and float64"),
             "explicit path must reject {dtype:?}: {explicit_err}"
         );
     }

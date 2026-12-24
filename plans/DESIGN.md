@@ -222,8 +222,7 @@ The numbers are matrix rows.
   backend options.
 - **3, pre-encoded [B for C++ and Fortran, O for Python and TypeScript]:** no
   function lets the caller choose the aggregate hash frame.
-- **3, Fortran [O]:** no thread budget, no computation of simple-packing
-  parameters.
+- **3, Fortran [O]:** no thread budget.
 - **4, Fortran [O]:** no decode function has a thread budget or can turn off
   the restoring of NaN and Inf.
 - **5, C ABI [B]:** no descriptors without decoding, no range decoding from a
@@ -342,7 +341,7 @@ Each data object specifies an independent pipeline: **encode → filter → comp
 
 **Encoding:**
 - `none` — raw bytes in the logical dtype
-- `simple_packing` — GRIB-style lossy quantization: `value = reference_value + 2^E * 10^(-D) * packed_integer`. Supports 0-64 bits per value. NaN / Inf inputs rejected with EncodingError. Descriptor params use the `sp_*` prefix (`sp_bits_per_value`, `sp_reference_value`, `sp_binary_scale_factor`, `sp_decimal_scale_factor`); supplying only `sp_bits_per_value` makes the encoder auto-compute the reference value and scale factors and stamp the full set, so the encoded message stays self-describing.
+- `simple_packing` — GRIB-style lossy quantization: `value = reference_value + 2^E * 10^(-D) * packed_integer`. Supports 0-64 bits per value. Takes `float32` and `float64` objects: a `float32` value is widened to `float64` (exact) before packing and rounded to the nearest `float32` after decoding, so the packed integers and `sp_*` parameters are those of the same values as `float64`, the object decodes to `float32`, and every size rule counts 4 bytes per element. Parameters that no reader accepts are refused on encode. NaN / Inf inputs rejected with EncodingError. Descriptor params use the `sp_*` prefix (`sp_bits_per_value`, `sp_reference_value`, `sp_binary_scale_factor`, `sp_decimal_scale_factor`); supplying only `sp_bits_per_value` makes the encoder auto-compute the reference value and scale factors and stamp the full set, so the encoded message stays self-describing.
 
 **Filters:**
 - `none` — no pre-processing

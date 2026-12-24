@@ -993,6 +993,7 @@ jobs:
           npx tsx 19_file_create_masks.ts
           npx tsx 20_masks_and_iterators.ts
           npx tsx 21_frame_walker.ts
+          npx tsx 22_simple_packing.ts
 
       - name: sccache stats
         if: always() && env.RUSTC_WRAPPER != ''

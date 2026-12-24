@@ -110,27 +110,34 @@ $ TENSOGRAM_ALLOW_NAN=1 tensogram convert-grib data.grib2 -o data.tgm
 The two importers treat NaN differently:
 
 - **NetCDF**: the importer always turns `allow_nan` on (CLI, Python and
-  Rust). `simple_packing` still rejects NaN. ±Inf is rejected unless
-  `allow_inf` is set.
+  Rust). A variable with NaN is not packed by `simple_packing`. ±Inf is
+  rejected unless `allow_inf` is set.
 - **GRIB**: the importer does not turn it on. NaN and ±Inf are rejected
   unless the matching option is set. The importer does not turn missing
   GRIB points into NaN: they keep the ecCodes `missingValue` number.
 
 The Python functions `convert_grib`, `convert_grib_buffer` and
-`convert_netcdf` have **no** `allow_nan` or `allow_inf` arguments. This
-is what works today:
+`convert_netcdf` take `allow_nan` and `allow_inf`, which act like the command
+line's `--allow-nan` and `--allow-inf`:
 
-| Input | What to do from Python |
+| Input | From Python |
 |---|---|
-| NetCDF with NaN | Call `tensogram.convert_netcdf(path)`. NaN is restored on decode. |
-| NetCDF with ±Inf | The call raises `ValueError`. Use the CLI: `tensogram --allow-inf convert-netcdf data.nc -o data.tgm` |
-| GRIB with NaN values | The call raises `ValueError`. Use the CLI: `tensogram --allow-nan convert-grib data.grib2 -o data.tgm` |
-| GRIB with ±Inf values | The call raises `ValueError`. Use the CLI with `--allow-inf`. |
+| NetCDF with NaN | `tensogram.convert_netcdf(path)`. NaN is restored on decode; `allow_nan` changes nothing. |
+| NetCDF with ±Inf | `tensogram.convert_netcdf(path, allow_inf=True)` |
+| GRIB with NaN values | `tensogram.convert_grib(path, allow_nan=True)` |
+| GRIB with ±Inf values | `tensogram.convert_grib(path, allow_inf=True)` |
 
-The CLI must be built with `grib` / `netcdf` support. In all cases,
-`encoding="simple_packing"` rejects NaN and ±Inf, and no option changes
-that. Use `encoding="none"` for such data. In Rust, set `allow_nan` /
-`allow_inf` in `ConvertOptions::encode_options`.
+`convert_grib_buffer` takes the same arguments as `convert_grib`. In Rust, set
+`allow_nan` / `allow_inf` in `ConvertOptions::encode_options`.
+
+`simple_packing` has no value for NaN or ±Inf, and no option of the importers
+changes that:
+
+- the GRIB importer then fails with an error; use `encoding="none"` for such
+  data;
+- the NetCDF importer stores the variable without `simple_packing`, with a
+  warning, and goes on (see
+  [Variables that cannot be packed](convert-netcdf.md#variables-that-cannot-be-packed)).
 
 ## Decode-side reconstruction
 

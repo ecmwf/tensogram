@@ -8,7 +8,7 @@
 
 /**
  * `simplePackingComputeParams` — GRIB-style simple-packing parameter
- * computation for a float64 array.
+ * computation for a float32 or float64 array.
  *
  * Mirrors Rust `tensogram_encodings::simple_packing::compute_params` /
  * Python `tensogram.compute_packing_params` / FFI
@@ -37,10 +37,13 @@ const I32_MAX = 0x7fff_ffff;
 const I32_MIN = -0x8000_0000;
 
 /**
- * Compute simple-packing parameters for a set of f64 values.
+ * Compute simple-packing parameters for a set of float32 or float64 values.
+ * The parameters of float32 values are those of the same values given as
+ * float64.
  *
- * @param values                - `Float64Array` or plain array of `number`
- *                                (will be converted to `Float64Array`).
+ * @param values                - `Float32Array`, `Float64Array` or plain
+ *                                array of `number` (converted to
+ *                                `Float64Array`).
  *                                Every entry must be finite — NaN and
  *                                ±Infinity are rejected because they
  *                                produce meaningless scale factors.
@@ -58,7 +61,7 @@ const I32_MIN = -0x8000_0000;
  *                                  bit width.
  */
 export function simplePackingComputeParams(
-  values: Float64Array | readonly number[],
+  values: Float32Array | Float64Array | readonly number[],
   bitsPerValue: number,
   decimalScaleFactor = 0,
 ): SimplePackingParams {
@@ -76,20 +79,28 @@ export function simplePackingComputeParams(
       `decimalScaleFactor must be a signed 32-bit integer, got ${String(decimalScaleFactor)}`,
     );
   }
-  const f64 =
-    values instanceof Float64Array ? values : Float64Array.from(values as readonly number[]);
-  // Reject ±Infinity here — the Rust core only guards against NaN,
-  // and ±Inf would produce a nonsensical `binary_scale_factor`.
-  for (let i = 0; i < f64.length; i++) {
-    if (!Number.isFinite(f64[i])) {
+  const samples =
+    values instanceof Float32Array || values instanceof Float64Array
+      ? values
+      : Float64Array.from(values);
+  // The Rust core refuses NaN and ±Infinity too. Checking here makes it an
+  // argument error that names the value.
+  for (let i = 0; i < samples.length; i++) {
+    if (!Number.isFinite(samples[i])) {
       throw new InvalidArgumentError(
-        `values[${i}] must be finite, got ${f64[i]}`,
+        `values[${i}] must be finite, got ${samples[i]}`,
       );
     }
   }
   const wbg = getWbg();
   return rethrowTyped(
     () =>
-      wbg.simple_packing_compute_params(f64, bitsPerValue, decimalScaleFactor) as SimplePackingParams,
+      (samples instanceof Float32Array
+        ? wbg.simple_packing_compute_params_f32(samples, bitsPerValue, decimalScaleFactor)
+        : wbg.simple_packing_compute_params(
+            samples,
+            bitsPerValue,
+            decimalScaleFactor,
+          )) as SimplePackingParams,
   );
 }

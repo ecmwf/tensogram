@@ -76,7 +76,7 @@ raw bytes → encoding → filter → compression → wire payload
 | Value | What it does | Use case |
 |-------|-------------|----------|
 | `"none"` | Pass-through (default) | Exact values, integer data |
-| `"simple_packing"` | Quantize floats to packed integers | Bounded-range scalar fields (GRIB-compatible) |
+| `"simple_packing"` | Quantize floats to packed integers | Bounded-range `float32` or `float64` fields (GRIB-compatible) |
 
 **Filter** rearranges bytes to improve compressibility:
 
@@ -121,10 +121,15 @@ desc = {"type": "ntensor", "shape": shape, "dtype": "float32",
 
 # Quantise a bounded-range float field to 16-bit packed ints, then compress
 # (the same pipeline GRIB 2 uses for simple_packing + CCSDS).
-# compute_packing_params expects a flat float64 array
-values = data.astype(np.float64).ravel()
-params = tensogram.compute_packing_params(values, bits_per_value=16, decimal_scale_factor=0)
-desc = {"type": "ntensor", "shape": shape, "dtype": "float64",
+# data is float32 here, and decodes to float32. The encoder computes the
+# other parameters from the data.
+desc = {"type": "ntensor", "shape": shape, "dtype": "float32",
+        "encoding": "simple_packing", "compression": "zstd",
+        "sp_bits_per_value": 16}
+
+# To compute them yourself (a flat float32 or float64 array):
+params = tensogram.compute_packing_params(data.ravel(), bits_per_value=16, decimal_scale_factor=0)
+desc = {"type": "ntensor", "shape": shape, "dtype": "float32",
         "encoding": "simple_packing", "compression": "zstd", **params}
 
 # Lossy float compression with error bound (zfp operates on float64)
@@ -657,6 +662,8 @@ msgs = tensogram.convert_grib(
     compression_level=None,    # applies to zstd / blosc2 (None = codec default)
     threads=0,                 # 0 = sequential; honours TENSOGRAM_THREADS env var
     hash="xxh3",               # "xxh3" | None
+    allow_nan=False,           # accept NaN, stored in a mask
+    allow_inf=False,           # accept ±Inf, stored in a mask
 )
 with open("forecast.tgm", "wb") as fh:
     for msg in msgs:
@@ -675,14 +682,19 @@ with open("forecast.tgm", "wb") as fh:
   corresponding function to raise `RuntimeError` at call time with
   rebuild instructions.
 
-**NaN and Inf.** The converters have no `allow_nan` or `allow_inf`
-arguments. Without `encoding="simple_packing"`, `convert_netcdf` accepts
-NaN and restores it on decode; with it, NaN raises `ValueError`. ±Inf
-raises `ValueError`. `convert_grib` and
-`convert_grib_buffer` raise `ValueError` on NaN or ±Inf values. To
-convert such files, use the `tensogram` CLI with `--allow-nan` /
-`--allow-inf`; see
-[NaN / Inf Handling](nan-inf-handling.md#grib-and-netcdf-conversion).
+**NaN and Inf.** `convert_grib`, `convert_grib_buffer` and `convert_netcdf`
+take `allow_nan` and `allow_inf` (both `False` by default), like the command
+line's `--allow-nan` and `--allow-inf`: the positions are stored in a mask that
+`decode` restores.
+
+- `convert_grib` / `convert_grib_buffer`: NaN raises `ValueError` unless
+  `allow_nan=True`, ±Inf unless `allow_inf=True`. With
+  `encoding="simple_packing"` a field with NaN or ±Inf raises `ValueError`
+  whatever the flags say.
+- `convert_netcdf`: NaN is always accepted, so `allow_nan` changes nothing.
+  ±Inf raises `ValueError` unless `allow_inf=True`.
+
+See [NaN / Inf Handling](nan-inf-handling.md#grib-and-netcdf-conversion).
 
 Requires `libeccodes` at the OS level **and** the wheel built with
 `--features grib` (`maturin develop --features grib`). Official PyPI
@@ -738,19 +750,17 @@ msgs = tensogram.convert_netcdf(
     compression_level=3,
     threads=0,
     hash="xxh3",
+    allow_nan=False,           # no effect here: NaN is always accepted
+    allow_inf=False,
 )
 ```
 
-> **Note on NaN and `encoding="simple_packing"`.** Since 0.17 the
-> importer hard-fails (`ValueError`) on NaN or Inf in a variable
-> targeted for `simple_packing` (previous behaviour: stderr warning +
-> fallback to `encoding="none"`). It also fails if any variable,
-> including a coordinate, is not `float64` after unpacking. If your
-> NetCDF has `_FillValue` / `missing_value` fields unpacked to NaN,
-> either stick with the default `encoding="none"` or pre-process the
-> values. See the
-> [NetCDF Importer error-handling reference](error-handling.md#netcdf-importer--simple_packing-on-mixed-dtype-files)
-> for the full contract.
+**`simple_packing`.** `float32` and `float64` data variables are packed, and a
+`float32` variable decodes to `float32`. Coordinate variables are never packed.
+A data variable that cannot be packed (an integer variable, or one with missing
+values, NaN or an accepted ±Inf) is stored without `simple_packing`, with one
+warning on standard error per variable, and the conversion goes on. See
+[Which variables are packed](convert-netcdf.md#which-variables-are-packed).
 
 Requires `libnetcdf` + `libhdf5` at the OS level and the wheel built
 with `--features netcdf`.
@@ -761,7 +771,7 @@ with `--features netcdf`.
 |-----------|------|
 | `FileNotFoundError` | `convert_grib(path)` / `convert_netcdf(path)` called with a non-existent path (subclass of `OSError`). |
 | `OSError` | Other file I/O failures (permission denied, disk error, etc.). |
-| `ValueError` | Invalid parameters; unknown dtype; NaN or Inf in simple packing, or in other input without `allow_nan` / `allow_inf`; unknown validation level; invalid `grouping` / `split_by` / `hash`; unknown codec / bit width in the conversion pipeline; empty/non-GRIB input buffer; `split_by="record"` on a NetCDF without an unlimited dimension. |
+| `ValueError` | Invalid parameters; unknown dtype; NaN or Inf in simple packing, or in other input without `allow_nan` / `allow_inf`; `simple_packing` of a dtype other than `float32` / `float64`; unknown validation level; invalid `grouping` / `split_by` / `hash`; unknown codec / bit width in the conversion pipeline; empty/non-GRIB input buffer; `split_by="record"` on a NetCDF without an unlimited dimension. |
 | `tensogram.HashMismatchError` | With `verify_hash=True`: a stored hash differs from the data. Subclass of `tensogram.IntegrityError`, which derives from `Exception`. |
 | `tensogram.MissingHashError` | With `verify_hash=True`: an object has no hash. Subclass of `tensogram.IntegrityError`. |
 | `RuntimeError` | Calling `convert_grib` / `convert_grib_buffer` / `convert_netcdf` on a wheel built without the feature; internal ecCodes / libnetcdf C-library failures that cannot be classified as caller-input errors. |

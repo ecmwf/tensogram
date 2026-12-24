@@ -267,8 +267,13 @@ print(desc.compression)  # "zstd", "lz4", etc.
 ```
 
 Coordinate arrays are always `float64` regardless of the `dtype` setting.
-Field arrays use the configured `dtype` (`"float32"` by default), promoted to
-`float64` automatically when `encoding="simple_packing"`.
+Field arrays use the configured `dtype` (`"float32"` by default), also with
+`encoding="simple_packing"`: packed `float32` fields are stored and decode as
+`float32`.
+
+The plugin also works with `tensogram` 0.24.0, whose `simple_packing` takes
+`float64` only. It asks the installed library once whether it can pack
+`float32`; if it cannot, packed fields are stored and decode as `float64`.
 
 ### Full inspection example
 

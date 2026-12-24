@@ -40,7 +40,7 @@ Each one targets a specific uncovered code path.
 | File | Format | Exercises |
 |------|--------|-----------|
 | `record_multi_dtype.nc` | NETCDF4 | Every dtype arm of `read_native_extents` (i8/u8/i16/u16/i32/u32/i64/u64/f32/f64) via record-split |
-| `attr_type_variants.nc` | NETCDF4 | Every numeric arm of `get_f64_attr` (Float/Int/Short/Longlong scale\_factor); `missing_value` fallback; `_ => None` fallback on a non-numeric (String) `scale_factor` |
+| `attr_type_variants.nc` | NETCDF4 | `scale_factor` / `add_offset` of types float, int, short and int64; a `missing_value`; a non-numeric (string) `scale_factor`, which leaves the variable packed |
 | `empty_unlimited.nc` | NETCDF4 | `record_count == 0` early-return in `encode_by_record` |
 | `complex_types.nc` | NETCDF4 | Enum-typed variable alongside a normal float → Compound/Opaque/Enum/Vlen rejection in `extract_variable` |
 | `complex_types_unlimited.nc` | NETCDF4 | Same, but along the unlimited dim → rejection in `extract_variable_record`; also carries global attrs so the `_global` injection path is exercised |
