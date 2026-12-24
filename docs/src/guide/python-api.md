@@ -46,6 +46,12 @@ msg = tensogram.encode(
 )
 ```
 
+An array is stored in the order of its shape (C order) whatever its memory
+layout, so `a.T`, `np.asfortranarray(a)`, `a[:, ::2]` or `a[::-1]` need no
+`np.ascontiguousarray` first; only an array that is not already C-contiguous
+and aligned is copied. It must be in native byte order. The same holds for
+`append` and the streaming encoders.
+
 ### Descriptor keys
 
 Every object in a message is described by a dict. The three required keys define what the tensor looks like; the optional keys control how it is stored on the wire.
@@ -191,6 +197,9 @@ If you already have compressed/packed payloads (e.g. from another system), use `
 ```python
 msg = tensogram.encode_pre_encoded(meta, [(desc, pre_compressed_bytes)])
 ```
+
+A payload is `bytes`, `bytearray` or a one-dimensional `uint8` array. Other
+NumPy arrays are refused.
 
 See [Pre-Encoded Data API](encode-pre-encoded.md) for details.
 
@@ -512,8 +521,8 @@ You cannot know this from the cancelled call:
 
 - **Whether a cancelled write is in the message.** This holds for
   `write_object`, `write_object_pre_encoded` and `write_preceder`. Do not just
-  write it again: it could end up there twice. A preceder that was written
-  belongs to the next object. `object_count()` can still change while the
+  write it again: it could end up there twice. The keys of a
+  `write_preceder` that did run are held for the next object. `object_count()` can still change while the
   cancelled write has not ended. If the exact content matters, discard the
   encoder and its output and start again; otherwise read the finished message
   to see what it holds.

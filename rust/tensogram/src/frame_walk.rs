@@ -112,7 +112,10 @@ impl MessageHeader {
     pub fn has_footer_hashes(&self) -> bool {
         self.flags.has(MessageFlags::FOOTER_HASHES)
     }
-    /// At least one `PrecederMetadata` frame appears in the body.
+    /// Every data-object frame has a `PrecederMetadata` frame directly before
+    /// it; when `false`, none has one.  Says nothing of a message without
+    /// data objects.  [`validate_message`](crate::validate_message) reports
+    /// a message that breaks this.
     #[must_use]
     pub fn has_preceder_metadata(&self) -> bool {
         self.flags.has(MessageFlags::PRECEDER_METADATA)
@@ -455,13 +458,12 @@ mod tests {
     }
 
     #[test]
-    fn streaming_message_header_flags_are_advisory_but_never_understate() {
+    fn streaming_message_header_flags_never_understate() {
         // In streaming mode the preamble is written before any object, so the
-        // encoder cannot know what will follow: it sets PRECEDER_METADATA
-        // optimistically (see `build_preamble_and_header_bytes`) and may leave
-        // total_length at 0. The invariant that still holds in BOTH directions
-        // for the frames it can predict, and one-directionally for the rest, is:
-        // a frame that IS present must be advertised.
+        // encoder cannot know what will follow and may leave total_length at
+        // 0.  The invariant that holds for every frame is one-directional: a
+        // frame that IS present must be advertised.  PRECEDER_METADATA is
+        // exact: the encoder writes a preceder before every object.
         let msg = streamed_message();
         let h = message_header(&msg).expect("header");
         assert_eq!(h.version, crate::WIRE_VERSION);
@@ -492,10 +494,12 @@ mod tests {
             types.contains(&FrameType::FooterHash),
             h.has_footer_hashes()
         ));
-        assert!(implies(
-            types.contains(&FrameType::PrecederMetadata),
-            h.has_preceder_metadata()
-        ));
+        let count = |t: FrameType| types.iter().filter(|&&found| found == t).count();
+        assert!(h.has_preceder_metadata());
+        assert_eq!(
+            count(FrameType::PrecederMetadata),
+            count(FrameType::NTensorFrame)
+        );
         // The walk must still stop cleanly at the postamble even though
         // total_length was never back-filled.
         assert!(

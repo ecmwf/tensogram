@@ -19,9 +19,10 @@ use tensogram::wire::{
 };
 use tensogram::{
     AggregateHashPolicy, ByteOrder, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions,
-    FrameType, GlobalMetadata, StreamingEncoder, TensogramError, TensogramFile, decode,
-    decode_descriptors, decode_metadata, decode_object, decode_range, decode_with_masks, encode,
-    objects, objects_metadata,
+    FrameType, GlobalMetadata, IssueCode, IssueSeverity, StreamingEncoder, TensogramError,
+    TensogramFile, ValidateOptions, decode, decode_descriptors, decode_metadata, decode_object,
+    decode_range, decode_with_masks, encode, message_header, objects, objects_metadata,
+    validate_message,
 };
 
 mod common;
@@ -86,19 +87,24 @@ fn frame_of(message: &[u8], kind: FrameType) -> (usize, Vec<u8>) {
         .unwrap()
 }
 
-/// Insert a preceder frame before the first data-object frame, as a producer
-/// that does not repeat preceder entries in its other metadata frames would.
-fn insert_preceder(message: &[u8], name: &str) -> Vec<u8> {
+/// Give the first data-object frame a preceder naming `name`, in place of the
+/// one it may have, as a producer that does not repeat preceder entries in its
+/// other metadata frames would.
+fn with_preceder(message: &[u8], name: &str) -> Vec<u8> {
     let payload = global_metadata_to_cbor(&GlobalMetadata {
         base: vec![station(name)],
         ..Default::default()
     })
     .unwrap();
     let mut parts: Vec<Frame> = frames(message).into_iter().map(|(_, part)| part).collect();
-    let first_object = parts
+    let mut first_object = parts
         .iter()
         .position(|(kind, _)| *kind == FrameType::NTensorFrame)
         .unwrap();
+    if parts[first_object - 1].0 == FrameType::PrecederMetadata {
+        first_object -= 1;
+        parts.remove(first_object);
+    }
     parts.insert(first_object, frame(FrameType::PrecederMetadata, &payload));
     let out = reassemble(message, parts);
     assert_index_matches_objects(&out);
@@ -126,6 +132,95 @@ fn streaming_metadata_only_matches_full_decode() {
 
     let metadata_only = decode_metadata(&message).unwrap();
     assert_eq!(metadata_only.base, full.base);
+}
+
+#[test]
+fn streaming_footers_are_emitted_in_wire_spec_order() {
+    use FrameType::{FooterHash, FooterIndex, FooterMetadata};
+
+    let message = stream_one_object(&EncodeOptions {
+        aggregate_hash: AggregateHashPolicy::Footer,
+        ..Default::default()
+    });
+    let footers: Vec<Frame> = frames(&message)
+        .into_iter()
+        .map(|(_, part)| part)
+        .filter(|(kind, _)| matches!(kind, FooterHash | FooterIndex | FooterMetadata))
+        .collect();
+    let written: Vec<FrameType> = footers.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(written, [FooterHash, FooterIndex, FooterMetadata]);
+
+    // Readers take the order of the specification and the one streams had
+    // before, metadata first.
+    let body: Vec<Frame> = frames(&message)
+        .into_iter()
+        .map(|(_, part)| part)
+        .take_while(|(kind, _)| *kind != FooterHash)
+        .collect();
+    for order in [
+        written.as_slice(),
+        &[FooterMetadata, FooterHash, FooterIndex],
+    ] {
+        let mut parts = body.clone();
+        for kind in order {
+            parts.push(footers.iter().find(|(k, _)| k == kind).unwrap().clone());
+        }
+        let message = reassemble(&message, parts);
+        let framed = decode_message(&message).unwrap();
+        assert_eq!(framed.index.unwrap().offsets.len(), 1);
+        assert!(framed.hash_frame.is_some());
+        assert_metadata_only_matches_full_decode(&message);
+        let report = validate_message(&message, &ValidateOptions::default());
+        assert!(report.issues.is_empty(), "{order:?}: {:?}", report.issues);
+    }
+}
+
+#[test]
+fn validate_refuses_both_metadata_frames_with_a_header_index() {
+    let buffered = two_object_message();
+    let (_, footer) = frame_of(&backfilled_stream(), FrameType::FooterMetadata);
+    let mut parts: Vec<Frame> = frames(&buffered).into_iter().map(|(_, p)| p).collect();
+    parts.push((FrameType::FooterMetadata, footer));
+    let both = reassemble(&buffered, parts.clone());
+    // Without its header index the same message is a valid layout.
+    parts.retain(|(kind, _)| *kind != FrameType::HeaderIndex);
+    let without_index = reassemble(&buffered, parts);
+
+    let conflicts = |message: &[u8]| {
+        validate_message(message, &ValidateOptions::default())
+            .issues
+            .into_iter()
+            .filter(|issue| issue.code == IssueCode::ConflictingMetadataFrames)
+            .map(|issue| issue.severity)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(conflicts(&both), [IssueSeverity::Error]);
+    assert_eq!(conflicts(&without_index), []);
+    for written_by_the_library in [buffered, backfilled_stream()] {
+        assert_eq!(conflicts(&written_by_the_library), []);
+    }
+}
+
+#[test]
+fn an_empty_hashed_stream_has_the_footer_hash_frame_its_flag_announces() {
+    for aggregate_hash in [AggregateHashPolicy::Auto, AggregateHashPolicy::Footer] {
+        let message = stream_objects(
+            &[],
+            &EncodeOptions {
+                aggregate_hash,
+                ..Default::default()
+            },
+        )
+        .finish()
+        .unwrap()
+        .into_inner();
+
+        assert!(message_header(&message).unwrap().has_footer_hashes());
+        let framed = decode_message(&message).unwrap();
+        assert!(framed.hash_frame.unwrap().hashes.is_empty());
+        let report = validate_message(&message, &ValidateOptions::default());
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+    }
 }
 
 #[test]
@@ -161,7 +256,7 @@ fn metadata_only_merges_preceders_the_footer_frame_does_not_repeat() {
         .finish()
         .unwrap()
         .into_inner();
-    let message = insert_preceder(&message, "preceder-only");
+    let message = with_preceder(&message, "preceder-only");
 
     let metadata = assert_metadata_only_matches_full_decode(&message);
     assert_eq!(
@@ -178,7 +273,7 @@ fn metadata_only_merges_preceders_of_a_finished_message_without_a_footer_frame()
         &EncodeOptions::default(),
     )
     .unwrap();
-    let message = insert_preceder(&buffered, "preceder-only");
+    let message = with_preceder(&buffered, "preceder-only");
 
     let metadata = assert_metadata_only_matches_full_decode(&message);
     assert_eq!(
@@ -191,7 +286,7 @@ fn metadata_only_merges_preceders_of_a_finished_message_without_a_footer_frame()
 fn metadata_only_sees_the_end_of_a_stream_without_a_footer_frame() {
     let two_objects = with_header_base(&two_object_message(), vec![station("first")]);
     for mut message in [
-        insert_preceder(&two_object_message(), "preceder-only"),
+        with_preceder(&two_object_message(), "preceder-only"),
         without_header_index(&two_objects),
     ] {
         // The length of a stream that was not filled in afterwards.

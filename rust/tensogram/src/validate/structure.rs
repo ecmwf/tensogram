@@ -246,6 +246,9 @@ pub(crate) fn validate_structure<'a>(
     let mut pending_preceder = false;
     let mut obj_idx: usize = 0;
     let mut first_footer_pos: Option<usize> = None;
+    // Index and offset of the first data object with and without a preceder.
+    let mut first_preceded: Option<(usize, usize)> = None;
+    let mut first_unpreceded: Option<(usize, usize)> = None;
 
     while pos < msg_end {
         if pos + 2 > msg_end {
@@ -428,6 +431,12 @@ pub(crate) fn validate_structure<'a>(
                 observed_flags.set(MessageFlags::PRECEDER_METADATA);
             }
             FrameType::NTensorFrame => {
+                let first = if pending_preceder {
+                    &mut first_preceded
+                } else {
+                    &mut first_unpreceded
+                };
+                first.get_or_insert((obj_idx, pos));
                 pending_preceder = false;
             }
         }
@@ -624,7 +633,6 @@ pub(crate) fn validate_structure<'a>(
         (MessageFlags::FOOTER_INDEX, "FOOTER_INDEX"),
         (MessageFlags::HEADER_HASHES, "HEADER_HASHES"),
         (MessageFlags::FOOTER_HASHES, "FOOTER_HASHES"),
-        (MessageFlags::PRECEDER_METADATA, "PRECEDER_METADATA"),
     ];
     for &(flag, name) in flag_checks {
         if declared.has(flag) != observed_flags.has(flag) {
@@ -636,6 +644,40 @@ pub(crate) fn validate_structure<'a>(
                 format!("{name} flag mismatch: declared vs observed"),
             ));
         }
+    }
+
+    // PRECEDER_METADATA is exact: set, every data object has a preceder;
+    // clear, none has one.
+    let (offender, flag, has) = if declared.has(MessageFlags::PRECEDER_METADATA) {
+        (first_unpreceded, "set", "no")
+    } else {
+        (first_preceded, "clear", "a")
+    };
+    if let Some((index, offset)) = offender {
+        issues.push(err(
+            IssueCode::FlagMismatch,
+            ValidationLevel::Structure,
+            Some(index),
+            Some(offset),
+            format!(
+                "PRECEDER_METADATA flag mismatch: the flag is {flag} but data object {index} \
+                 has {has} preceding PrecederMetadata frame"
+            ),
+        ));
+    }
+
+    // Only a stream has both metadata frames, and its index is in the footer.
+    if observed_flags.has(MessageFlags::HEADER_METADATA)
+        && observed_flags.has(MessageFlags::FOOTER_METADATA)
+        && observed_flags.has(MessageFlags::HEADER_INDEX)
+    {
+        issues.push(err(
+            IssueCode::ConflictingMetadataFrames,
+            ValidationLevel::Structure,
+            None,
+            None,
+            "both a header and a footer metadata frame together with a header index".to_string(),
+        ));
     }
 
     // Must have at least one metadata frame

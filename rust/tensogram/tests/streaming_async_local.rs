@@ -12,14 +12,20 @@
 #![cfg(feature = "async")]
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::io::{self, Cursor};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use tensogram::decode::{DecodeOptions, decode};
 use tensogram::encode::EncodeOptions;
+use tensogram::metadata::cbor_to_global_metadata;
 use tensogram::streaming::StreamingEncoder;
 use tensogram::streaming_async::AsyncStreamingEncoder;
 use tensogram::types::{ByteOrder, DataObjectDescriptor, GlobalMetadata};
-use tensogram::{Dtype, MaskMethod};
+use tensogram::{Dtype, FrameType, MaskMethod, frames};
+use tokio::io::AsyncWrite;
 
 fn make_descriptor(shape: Vec<u64>, dtype: Dtype) -> DataObjectDescriptor {
     let ndim = shape.len() as u64;
@@ -173,6 +179,258 @@ async fn async_and_sync_produce_identical_bytes() {
         assert_eq!(a.0.encoding, b.0.encoding);
         assert_eq!(a.0.compression, b.0.compression);
         assert_eq!(a.1, b.1);
+    }
+}
+
+/// `message` without its footer metadata frame, and that frame's metadata,
+/// as JSON, without the parts that differ from one encoding to the next.
+fn split_provenance(message: &[u8]) -> (Vec<u8>, serde_json::Value) {
+    let footer = frames(message)
+        .unwrap()
+        .map(|f| f.unwrap())
+        .find(|f| f.frame_type == FrameType::FooterMetadata)
+        .unwrap();
+    let mut metadata = cbor_to_global_metadata(footer.payload).unwrap();
+    for key in ["uuid", "time"] {
+        assert!(metadata.reserved.remove(key).is_some(), "no {key}");
+    }
+    let mut rest = message.to_vec();
+    rest[footer.offset..footer.offset + footer.length].fill(0);
+    (rest, serde_json::to_value(metadata).unwrap())
+}
+
+#[tokio::test]
+async fn sync_and_async_write_the_same_bytes_for_the_same_calls() {
+    let meta = GlobalMetadata {
+        extra: [("campaign".into(), ciborium::Value::Text("winter".into()))].into(),
+        ..Default::default()
+    };
+    let desc = make_descriptor(vec![4], Dtype::Float32);
+    let data: Vec<u8> = [1.0f32, f32::NAN, 3.0, 4.0]
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect();
+    let finite = finite_values();
+    let station: BTreeMap<String, ciborium::Value> =
+        [("station".into(), ciborium::Value::Text("here".into()))].into();
+    let options = EncodeOptions {
+        allow_nan: true,
+        ..Default::default()
+    };
+
+    for (objects, backfill) in [(true, false), (true, true), (false, false)] {
+        let mut sync = StreamingEncoder::new(Cursor::new(Vec::new()), &meta, &options).unwrap();
+        let mut asynchronous = AsyncStreamingEncoder::new(Cursor::new(Vec::new()), &meta, &options)
+            .await
+            .unwrap();
+        if objects {
+            sync.write_preceder(station.clone()).unwrap();
+            asynchronous.write_preceder(station.clone()).await.unwrap();
+            sync.write_object(&desc, &data).unwrap();
+            asynchronous.write_object(&desc, &data).await.unwrap();
+            sync.write_object_pre_encoded(&desc, &finite).unwrap();
+            asynchronous
+                .write_object_pre_encoded(&desc, &finite)
+                .await
+                .unwrap();
+        }
+        assert_eq!(sync.bytes_written(), asynchronous.bytes_written());
+        let (sync, asynchronous) = if backfill {
+            (
+                sync.finish_with_backfill().unwrap(),
+                asynchronous.finish_with_backfill().await.unwrap(),
+            )
+        } else {
+            (sync.finish().unwrap(), asynchronous.finish().await.unwrap())
+        };
+        assert_eq!(
+            split_provenance(&sync.into_inner()),
+            split_provenance(&asynchronous.into_inner())
+        );
+    }
+}
+
+fn finite_values() -> Vec<u8> {
+    (0..4).flat_map(|i| (i as f32).to_ne_bytes()).collect()
+}
+
+/// An output the test can watch. Once it holds `room` bytes it fails, or,
+/// when it stalls instead, never gets ready.
+#[derive(Clone)]
+struct Sink {
+    written: Arc<Mutex<Vec<u8>>>,
+    room: Arc<AtomicUsize>,
+    stalls: bool,
+}
+
+impl Sink {
+    fn new(stalls: bool) -> Self {
+        Sink {
+            written: Arc::default(),
+            room: Arc::new(AtomicUsize::new(usize::MAX)),
+            stalls,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.written.lock().unwrap().len()
+    }
+
+    fn set_room(&self, room: usize) {
+        self.room.store(room, Ordering::SeqCst);
+    }
+}
+
+impl AsyncWrite for Sink {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut written = self.written.lock().unwrap();
+        let free = self
+            .room
+            .load(Ordering::SeqCst)
+            .saturating_sub(written.len());
+        if free == 0 {
+            return if self.stalls {
+                Poll::Pending
+            } else {
+                Poll::Ready(Err(io::Error::other("the output is full")))
+            };
+        }
+        let taken = free.min(buf.len());
+        written.extend_from_slice(&buf[..taken]);
+        Poll::Ready(Ok(taken))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn open(sink: &Sink) -> AsyncStreamingEncoder<Sink> {
+    AsyncStreamingEncoder::new(
+        sink.clone(),
+        &GlobalMetadata::default(),
+        &EncodeOptions::default(),
+    )
+    .await
+    .unwrap()
+}
+
+fn entry() -> BTreeMap<String, ciborium::Value> {
+    [("station".into(), ciborium::Value::Text("torn".into()))].into()
+}
+
+#[tokio::test]
+async fn async_object_that_fails_validation_writes_nothing_and_keeps_the_preceder() {
+    let desc = make_descriptor(vec![4], Dtype::Float32);
+    let sink = Sink::new(false);
+    let mut enc = open(&sink).await;
+    enc.write_preceder(entry()).await.unwrap();
+    let before = sink.len();
+    assert_eq!(enc.bytes_written(), before as u64);
+
+    assert!(enc.write_object(&desc, &[0; 4]).await.is_err());
+    assert!(enc.write_object_pre_encoded(&desc, &[0; 4]).await.is_err());
+    assert_eq!(sink.len(), before);
+    assert!(enc.write_preceder(entry()).await.is_err(), "still held");
+
+    enc.write_object(&desc, &finite_values()).await.unwrap();
+    enc.finish().await.unwrap();
+    let (meta, _) = decode(&sink.written.lock().unwrap(), &DecodeOptions::default()).unwrap();
+    assert!(meta.base[0].contains_key("station"));
+}
+
+#[track_caller]
+fn assert_refused<T>(result: tensogram::Result<T>) {
+    let error = result.map(drop).unwrap_err().to_string();
+    assert!(error.contains("cannot be used any further"), "{error}");
+}
+
+/// Nothing more may go into an output that ends inside an object.
+async fn assert_unusable(mut enc: AsyncStreamingEncoder<Sink>, sink: &Sink) {
+    let desc = make_descriptor(vec![4], Dtype::Float32);
+    let length = sink.len();
+    sink.set_room(usize::MAX);
+    assert_eq!(enc.object_count(), 0);
+    assert_refused(enc.write_preceder(entry()).await);
+    assert_refused(enc.write_object(&desc, &finite_values()).await);
+    assert_refused(enc.write_object_pre_encoded(&desc, &finite_values()).await);
+    assert_refused(enc.finish().await);
+    assert_eq!(sink.len(), length);
+}
+
+#[tokio::test]
+async fn async_output_that_fails_half_way_makes_the_encoder_unusable() {
+    let desc = make_descriptor(vec![4], Dtype::Float32);
+    // Inside the preceder, and further on inside the object.
+    for extra in [4, 200] {
+        let sink = Sink::new(false);
+        let mut enc = open(&sink).await;
+        enc.write_preceder(entry()).await.unwrap();
+        sink.set_room(sink.len() + extra);
+        let error = enc.write_object(&desc, &finite_values()).await;
+        assert!(
+            matches!(error, Err(tensogram::TensogramError::Io(_))),
+            "{error:?}"
+        );
+        assert_unusable(enc, &sink).await;
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_write_makes_the_encoder_unusable() {
+    let desc = make_descriptor(vec![4], Dtype::Float32);
+    let data = finite_values();
+    // Before the first byte, inside the preceder, and inside the object.
+    for extra in [0, 4, 200] {
+        let sink = Sink::new(true);
+        let mut enc = open(&sink).await;
+        sink.set_room(sink.len() + extra);
+        tokio::select! {
+            biased;
+            result = enc.write_object(&desc, &data) => panic!("{result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_unusable(enc, &sink).await;
+    }
+}
+
+#[tokio::test]
+async fn async_stream_with_more_base_entries_than_objects_is_not_finished() {
+    let meta = GlobalMetadata {
+        base: vec![entry(), entry()],
+        ..Default::default()
+    };
+    let desc = make_descriptor(vec![4], Dtype::Float32);
+    for objects in [0, 1] {
+        for backfill in [false, true] {
+            let mut output = Cursor::new(Vec::new());
+            let mut enc = AsyncStreamingEncoder::new(&mut output, &meta, &EncodeOptions::default())
+                .await
+                .unwrap();
+            for _ in 0..objects {
+                enc.write_object(&desc, &finite_values()).await.unwrap();
+            }
+            let written = enc.bytes_written();
+            let result = if backfill {
+                enc.finish_with_backfill().await.map(drop)
+            } else {
+                enc.finish().await.map(drop)
+            };
+            let expected = format!("2 entries but the stream has {objects} data objects");
+            assert!(
+                matches!(&result, Err(tensogram::TensogramError::Metadata(m)) if m.contains(&expected)),
+                "{result:?}"
+            );
+            assert_eq!(output.into_inner().len() as u64, written);
+        }
     }
 }
 

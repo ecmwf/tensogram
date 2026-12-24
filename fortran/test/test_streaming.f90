@@ -67,9 +67,114 @@ program test_streaming
    open(newunit=ios, file=path, status='old', iostat=err)
    if (err == 0) close(ios, status='delete')
 
+   call a_preceder_before_every_object()
+   call refused_after_a_failed_write()
+
    print '(a)', 'test_streaming: PASS'
 
 contains
+
+   !> A preceder before each object, the flag that says so, no finding by the
+   !> validator, and the caller's per-object keys back.
+   subroutine a_preceder_before_every_object()
+      character(len=*), parameter :: p = 'test_streaming_preceders.tgm'
+      type(tensogram_streaming_encoder) :: stream
+      type(tensogram_file)              :: file
+      type(tensogram_buffer)            :: buf
+      type(tensogram_metadata)          :: meta
+      type(tensogram_value)             :: value
+      type(tensogram_message_header)    :: hdr
+      type(tensogram_frame_iterator)    :: it
+      type(tensogram_frame)             :: fr
+      integer(c_int8_t), allocatable    :: wire(:)
+      character(len=:), allocatable     :: report, text
+      integer(c_int) :: err, types(8)
+      real(c_float)  :: values(2)
+      integer :: n, unit, ios
+      logical :: found, ok
+
+      values = [1.0_c_float, 2.0_c_float]
+      call tensogram_streaming_encoder_create(p, stream, err, &
+                                              metadata_json='{"base":[{"station":"here"}]}')
+      call assert(err == TGM_ERROR_OK, 'preceders: create')
+      call tensogram_streaming_encoder_write(stream, values, err)
+      call assert(err == TGM_ERROR_OK, 'preceders: write 1')
+      call tensogram_streaming_encoder_write(stream, values, err)
+      call assert(err == TGM_ERROR_OK, 'preceders: write 2')
+      call tensogram_streaming_encoder_finish(stream, err)
+      call assert(err == TGM_ERROR_OK, 'preceders: finish')
+      call stream%free()
+      call tensogram_file_open(p, file, err)
+      call assert(err == TGM_ERROR_OK, 'preceders: open')
+      call tensogram_file_read_message(file, 1, buf, err)
+      call assert(err == TGM_ERROR_OK, 'preceders: read')
+      call buf%as_array(wire)
+      call file%close()
+      open(newunit=unit, file=p, status='old', iostat=ios)
+      if (ios == 0) close(unit, status='delete')
+
+      call tensogram_frames(wire, it, err)
+      call assert(err == TGM_ERROR_OK, 'preceders: walk')
+      n = 0
+      do
+         call it%next(fr, found, err)
+         if (.not. found) exit
+         n = n + 1
+         call assert(n <= size(types), 'preceders: too many frames')
+         types(n) = fr%frame_type()
+      end do
+      call assert(err == TGM_ERROR_OK, 'preceders: clean end')
+      call it%free()
+      call assert(n == 8, 'preceders: 8 frames')
+      call assert(all(types == [TGM_FRAME_TYPE_HEADER_METADATA,                        &
+                                TGM_FRAME_TYPE_PRECEDER_METADATA, TGM_FRAME_TYPE_NTENSOR, &
+                                TGM_FRAME_TYPE_PRECEDER_METADATA, TGM_FRAME_TYPE_NTENSOR, &
+                                TGM_FRAME_TYPE_FOOTER_HASH, TGM_FRAME_TYPE_FOOTER_INDEX,  &
+                                TGM_FRAME_TYPE_FOOTER_METADATA]), 'preceders: frame sequence')
+      call tensogram_message_header_read(wire, hdr, err)
+      call assert(hdr%has_preceder_metadata(), 'preceders: flag')
+
+      report = tensogram_validate(wire, err=err)
+      call assert(err == TGM_ERROR_OK, 'preceders: validate')
+      call assert(index(report, '"issues":[]') > 0, 'preceders: no finding')
+
+      call tensogram_decode_metadata(wire, meta, err)
+      call assert(err == TGM_ERROR_OK, 'preceders: metadata')
+      value = tensogram_metadata_get(meta, 'station', obj_index=1)
+      ok = value%as_string(text)
+      call assert(ok .and. text == 'here', 'preceders: key of object 1')
+      value = tensogram_metadata_get(meta, 'station', obj_index=2)
+      call assert(.not. value%is_present(), 'preceders: none on object 2')
+   end subroutine a_preceder_before_every_object
+
+   !> A write that fails half-way leaves the encoder unusable.  /dev/full
+   !> refuses every byte; a system without it offers no way to make a write
+   !> fail from here.
+   subroutine refused_after_a_failed_write()
+      type(tensogram_streaming_encoder) :: full
+      real(c_float), allocatable :: values(:)
+      integer(c_int) :: err
+      logical :: exists
+
+      inquire(file='/dev/full', exist=exists)
+      if (.not. exists) then
+         print '(a)', 'test_streaming: no /dev/full, failed write not provoked'
+         return
+      end if
+      call tensogram_streaming_encoder_create('/dev/full', full, err)
+      call assert(err == TGM_ERROR_OK, 'full: create')
+      allocate(values(65536))   ! larger than any buffer in front of the file
+      values = 1.0_c_float
+      call tensogram_streaming_encoder_write(full, values, err)
+      call assert(err == TGM_ERROR_IO, 'full: the write fails')
+      call tensogram_streaming_encoder_write(full, values, err)
+      call assert(err == TGM_ERROR_FRAMING, 'full: a later write is refused')
+      call assert(index(tensogram_last_error(), 'cannot be used any further') > 0, &
+                  'full: the refusal says why')
+      call tensogram_streaming_encoder_finish(full, err)
+      call assert(err == TGM_ERROR_FRAMING, 'full: finish is refused')
+      call full%free()
+   end subroutine refused_after_a_failed_write
 
    subroutine assert(cond, what)
       logical,          intent(in) :: cond

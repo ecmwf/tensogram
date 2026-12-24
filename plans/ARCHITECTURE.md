@@ -217,9 +217,9 @@ Frame types (9 total in v3):
 `FooterHash(5)`, `FooterIndex(6)`, `FooterMetadata(7)`,
 `PrecederMetadata(8)`, `NTensorFrame(9)`.
 
-The decoder enforces ordering: header frames first, then data objects
-(optionally each preceded by a Preceder Metadata Frame), then footer
-frames.
+The decoder enforces ordering: header frames first, then data objects,
+then footer frames. A stream has a Preceder Metadata Frame before every
+data object (`WIRE_FORMAT.md` §6.4).
 
 ## Encoding Pipeline
 

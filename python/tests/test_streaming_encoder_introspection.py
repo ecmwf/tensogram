@@ -60,6 +60,37 @@ def test_write_preceder_metadata_lands_in_base() -> None:
     assert decoded.metadata.base[0].get("param") == "2t"
 
 
+def test_every_streamed_object_has_a_preceder_and_the_keys_come_back() -> None:
+    enc = tensogram.StreamingEncoder({})
+    enc.write_preceder({"step": 1})
+    enc.write_object(_DESCRIPTOR, _PAYLOAD)
+    enc.write_object(_DESCRIPTOR, _PAYLOAD)
+    msg = enc.finish()
+
+    assert [frame.frame_type for frame in tensogram.frames(msg)] == [
+        "HeaderMetadata",
+        "PrecederMetadata",
+        "NTensorFrame",
+        "PrecederMetadata",
+        "NTensorFrame",
+        "FooterHash",
+        "FooterIndex",
+        "FooterMetadata",
+    ]
+    assert tensogram.message_header(msg).has_preceder_metadata
+    assert tensogram.validate(msg)["issues"] == []
+    first, second = tensogram.decode(msg).metadata.base
+    assert first["step"] == 1
+    assert "step" not in second
+
+
+def test_write_preceder_writes_nothing_by_itself() -> None:
+    enc = tensogram.StreamingEncoder({})
+    written = enc.bytes_written()
+    enc.write_preceder({"step": 1})
+    assert enc.bytes_written() == written
+
+
 def test_write_preceder_twice_raises() -> None:
     enc = tensogram.StreamingEncoder(_GLOBAL_META)
     enc.write_preceder({"step": 1})
