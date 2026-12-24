@@ -30,9 +30,10 @@ container are now sign-extended, as by libaec.
 
 - `simple_packing` at another bit count than 8, 16, 24 or 32; unencoded,
   unshuffled elements of more than 4 bytes, or bitmasks.
-- `szip_flags` containing 16 (`AEC_RESTRICTED`) or 32. A file the pure-Rust
-  writer wrote with 16 is intact: read it with 0.24.0 by the same library and
-  encode it again without the flag.
+- `szip_flags` containing 16 (`AEC_RESTRICTED`) or 32. The pure-Rust writer
+  ignored 16. Such a file can hold the other errors listed here: encode it again
+  from the source. If you no longer have the source, read the file with 0.24.0
+  and the same library, and check the values before you use them.
 - `szip_block_size` above 64 (possible with `AEC_NOT_ENFORCE`): libaec wrote
   past its buffer.
 
@@ -52,8 +53,9 @@ container are now sign-extended, as by libaec.
 - `tensogram-szip`: `AEC_RESTRICTED` is 16, as in libaec, and `AEC_ALLOW_K13`
   is gone; 128 has no effect, as in libaec. A stream of 1 to 4 bit samples
   that the former version wrote with 128 uses the restricted options: read it
-  with 16, or it can give wrong values without an error. `tensogram` never
-  wrote such samples.
+  with 16, or it can give wrong values without an error. `tensogram` wrote such
+  samples only for `simple_packing` with 1 to 4 bits, which it refuses now
+  because those values are damaged anyway.
 
 ### Fixed — constant fields
 
