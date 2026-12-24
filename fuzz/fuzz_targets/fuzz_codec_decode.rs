@@ -10,12 +10,61 @@
 // A malformed payload or an impossible descriptor must return a
 // structured `Err` (or decode), bounded by the fallible-allocation
 // guards.
+//
+// The allocator here refuses any request above 128 MiB, so that a decoder
+// which believes a payload or a descriptor cannot use much memory: a fallible
+// reservation returns its error, any other ends the run as a finding.  It does
+// not see the allocations of the C libraries, some of which are sized from the
+// payload: run with `-rss_limit_mb=512`.
 #![no_main]
+
+use std::alloc::{GlobalAlloc, Layout, System};
 
 use libfuzzer_sys::fuzz_target;
 use tensogram_encodings::pipeline::{
     self, ByteOrder, CompressionType, EncodingType, FilterType, PipelineConfig,
 };
+
+/// The largest request the allocator grants.
+const CAP: usize = 128 << 20;
+
+struct Capped;
+
+// SAFETY: every call is forwarded unchanged to the system allocator, or
+// refused with a null pointer, which leaves any old block as it is.
+unsafe impl GlobalAlloc for Capped {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() > CAP {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller's contract is that of `System`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if layout.size() > CAP {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: as above.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if new_size > CAP {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: as above.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: as above.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Capped = Capped;
 
 fuzz_target!(|data: &[u8]| {
     // First two bytes pick the codec and a (bounded) num_values
@@ -36,7 +85,8 @@ fuzz_target!(|data: &[u8]| {
     let shift = (num_exp as u32) % max_shift;
     let num_values: usize = 1usize << shift; // up to ~512 GiB claim
 
-    let compression = match codec_sel % 8 {
+    let selected = codec_sel % 9;
+    let compression = match selected {
         0 => CompressionType::None,
         1 => CompressionType::Lz4,
         2 => CompressionType::Zstd { level: 3 },
@@ -57,12 +107,18 @@ fuzz_target!(|data: &[u8]| {
         6 => CompressionType::Sz3 {
             error_bound: pipeline::Sz3ErrorBound::Absolute(1e-3),
         },
-        _ => CompressionType::None,
+        7 => CompressionType::Rle,
+        _ => CompressionType::Roaring,
     };
 
     // zfp and sz3 take float64 elements only; any other width is refused
-    // before their decoders run.
-    let width = if matches!(codec_sel % 8, 5 | 6) { 8 } else { 4 };
+    // before their decoders run.  rle and roaring are for bitmasks, whose
+    // width is zero.
+    let width = match selected {
+        5 | 6 => 8,
+        7 | 8 => 0,
+        _ => 4,
+    };
 
     let config = PipelineConfig {
         encoding: EncodingType::None,

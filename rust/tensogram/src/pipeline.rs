@@ -52,7 +52,7 @@ use ciborium::Value as CborValue;
 use tensogram_encodings::simple_packing;
 
 use crate::Dtype;
-use crate::encode::unsupported_codec_input;
+use crate::encode::{name_packing_for_compression, unsupported_codec_input};
 use crate::types::DataObjectDescriptor;
 
 /// Default bit count for `simple_packing` when the caller did not
@@ -119,6 +119,9 @@ pub enum PackingValues<'a> {
 /// `desc.dtype` says.  On any error `desc` is unchanged: nothing is skipped,
 /// downgraded or left half applied.
 ///
+/// With `simple_packing` and szip compression, a bit count from 1 to 32 that
+/// does not fill whole bytes sets the encoding `simple_packing_aligned`.
+///
 /// `var_label` is embedded in error messages for human-readable
 /// diagnostics — typically the variable name (`"temperature"`) or
 /// something like `"GRIB message"`.
@@ -134,8 +137,9 @@ pub enum PackingValues<'a> {
 ///   `None`.
 /// - `simple_packing::compute_params` rejects the input (NaN, Inf,
 ///   `bits_per_value > 64`, or a range of values that no scale factor fits).
-/// - The compression cannot take the object: `szip` works with samples of
-///   8, 16, 24 or 32 bits only.
+/// - The compression cannot take the object: `szip` works with
+///   `simple_packing` of 0 to 32 bits and no filter, or else with samples of
+///   8, 16, 24 or 32 bits.
 ///
 /// Strict-input contract: this helper does not silently downgrade, which
 /// would hide data-quality and configuration mistakes from callers.
@@ -297,6 +301,8 @@ fn apply_stages(
             ));
         }
     }
+
+    name_packing_for_compression(desc);
 
     // Refuse here what encoding would refuse, so that a converter stops
     // before it has written anything.

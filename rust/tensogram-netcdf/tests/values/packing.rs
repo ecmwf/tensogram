@@ -208,7 +208,14 @@ pub(crate) fn assert_identical(packed: &Object, unpacked: &Object, what: &str) {
 }
 
 pub(crate) fn assert_packed(packed: &Object, unpacked: &Object, bits: u32, what: &str) {
-    assert_eq!(packed.desc.encoding, "simple_packing", "{what}: encoding");
+    // szip takes each value from whole bytes, which other bit counts than
+    // these do not fill.
+    let encoding = if packed.desc.compression == "szip" && !bits.is_multiple_of(8) {
+        "simple_packing_aligned"
+    } else {
+        "simple_packing"
+    };
+    assert_eq!(packed.desc.encoding, encoding, "{what}: encoding");
     assert_eq!(packed.desc.dtype, unpacked.desc.dtype, "{what}: dtype");
     assert_eq!(packed.desc.shape, unpacked.desc.shape, "{what}: shape");
     assert_eq!(

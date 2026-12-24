@@ -1753,6 +1753,118 @@ fn packed_f32_from_the_streaming_encoder_and_the_file_is_f32() {
     tgm_file_close(file);
 }
 
+// ── simple_packing with szip at 12 bits ────────────────────────────────
+
+/// 240 values spanning 40 units, so a 12-bit step is at most 2^-6.
+fn szip_field() -> Vec<f64> {
+    (0..240)
+        .map(|i| 273.15 + 20.0 * (f64::from(i) / 7.0).sin())
+        .collect()
+}
+
+/// One (6, 40) object in szip intervals of 64 values.
+fn szip_meta(dtype: &str) -> CString {
+    cstring(&format!(
+        concat!(
+            r#"{{"descriptors":[{{"type":"ntensor","ndim":2,"shape":[6,40],"#,
+            r#""strides":[40,1],"dtype":"{}","encoding":"simple_packing","#,
+            r#""filter":"none","compression":"szip","szip_rsi":4,"#,
+            r#""szip_block_size":16,"szip_flags":8,"sp_bits_per_value":12}}]}}"#
+        ),
+        dtype
+    ))
+}
+
+/// `bytes` are the native-endian values of `dtype` from element `first` on.
+fn assert_szip_values(dtype: &str, bytes: &[u8], first: usize, count: usize) {
+    let got: Vec<f64> = if dtype == "float32" {
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()).into())
+            .collect()
+    } else {
+        bytes
+            .chunks_exact(8)
+            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    assert_eq!(got.len(), count, "{dtype}");
+    for (i, (got, want)) in got.iter().zip(&szip_field()[first..]).enumerate() {
+        let bound = 2f64.powi(-7) + 2f64.powi(-16);
+        assert!(
+            (got - want).abs() <= bound,
+            "{dtype}, element {}: {got} != {want}",
+            first + i
+        );
+    }
+}
+
+#[test]
+fn twelve_bit_szip_round_trips_and_names_the_stored_encoding() {
+    for dtype in ["float32", "float64"] {
+        let data = if dtype == "float32" {
+            f32_bytes(&szip_field().iter().map(|&v| v as f32).collect::<Vec<_>>())
+        } else {
+            szip_field().iter().flat_map(|v| v.to_ne_bytes()).collect()
+        };
+        let wire = encode_one(&szip_meta(dtype), &data);
+
+        let mut msg: *mut TgmMessage = ptr::null_mut();
+        let err = tgm_decode(wire.as_ptr(), wire.len(), 1, 0, 0, &mut msg);
+        assert!(matches!(err, TgmError::Ok), "{err:?}");
+        let text = |value: *const std::ffi::c_char| {
+            unsafe { CStr::from_ptr(value) }
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(text(tgm_payload_encoding(msg, 0)), "simple_packing_aligned");
+        assert_eq!(text(tgm_object_compression(msg, 0)), "szip");
+        assert_eq!(text(tgm_object_dtype(msg, 0)), dtype);
+        let shape = unsafe { std::slice::from_raw_parts(tgm_object_shape(msg, 0), 2) };
+        assert_eq!(shape, [6, 40]);
+        let mut len = 0usize;
+        let values = tgm_object_data(msg, 0, &mut len);
+        assert_szip_values(
+            dtype,
+            unsafe { std::slice::from_raw_parts(values, len) },
+            0,
+            240,
+        );
+        tgm_message_free(msg);
+
+        // Across two intervals, and in the short last one.
+        for (offset, count) in [(60u64, 10u64), (232, 8)] {
+            let mut out = TgmBytes {
+                data: ptr::null_mut(),
+                len: 0,
+            };
+            let mut out_count = 0usize;
+            let err = tgm_decode_range(
+                wire.as_ptr(),
+                wire.len(),
+                0,
+                &offset,
+                &count,
+                1,
+                1,
+                0,
+                1,
+                &mut out,
+                &mut out_count,
+            );
+            assert!(matches!(err, TgmError::Ok), "{err:?}");
+            assert_szip_values(
+                dtype,
+                unsafe { std::slice::from_raw_parts(out.data, out.len) },
+                offset as usize,
+                count as usize,
+            );
+            tgm_bytes_free(out);
+        }
+    }
+}
+
 // ── tgm_compute_hash ───────────────────────────────────────────────────
 
 #[test]

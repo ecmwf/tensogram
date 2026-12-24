@@ -55,14 +55,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         split_by: SplitBy::Variable,
         // Lift CF metadata into a stable allow-list under base[i]["cf"].
         cf: true,
-        // Pack the data with 16-bit simple_packing and compress with szip.
+        // Pack the data with 12-bit simple_packing and compress with szip.
         // Only data variables are packed: here the temperature, unpacked from
         // int16 to float64. The coordinates (lat, lon, time) stay exact. szip
         // takes at most 32 bits per value, so the float64 time coordinate is
-        // shuffled first.
+        // shuffled first. szip reads whole bytes: at bit counts other than 8,
+        // 16, 24 and 32 the packed variable is stored under the encoding
+        // `simple_packing_aligned`, which the last step prints.
         pipeline: DataPipeline {
             encoding: "simple_packing".to_string(),
-            bits: Some(16),
+            bits: Some(12),
             compression: "szip".to_string(),
             ..Default::default()
         },

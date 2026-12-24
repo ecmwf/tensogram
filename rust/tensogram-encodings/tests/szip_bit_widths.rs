@@ -55,7 +55,7 @@ fn check_refused(config: &PipelineConfig, expected: &str) {
 
 #[test]
 fn packing_that_does_not_fill_whole_bytes_is_refused() {
-    for bits in [0, 1, 12, 17, 31, 40, 64] {
+    for bits in [1, 12, 17, 31, 40, 64] {
         check_refused(&config(bits, bits, 8), &format!("values of {bits} bits"));
     }
 }
@@ -253,7 +253,7 @@ fn check_float32_refused(config: &PipelineConfig, expected: &str) {
 
 #[test]
 fn float32_packing_that_does_not_fill_whole_bytes_is_refused() {
-    for bits in [0, 1, 12, 17, 31, 40, 64] {
+    for bits in [1, 12, 17, 31, 40, 64] {
         check_float32_refused(
             &float32_config(bits, bits, 8),
             &format!("values of {bits} bits"),
@@ -296,5 +296,121 @@ fn float32_whole_byte_widths_round_trip_with_both_backends() {
                 assert_eq!(range, decoded[40..120], "{bits} bits");
             }
         }
+    }
+}
+
+// ── simple_packing_aligned ───────────────────────────────────────────────────
+
+const BACKENDS: [CompressionBackend; 2] = [CompressionBackend::Ffi, CompressionBackend::Pure];
+
+/// [`config`] with the packed integers of `bits` bits in whole bytes.
+fn aligned_config(bits: u32, flags: u32) -> PipelineConfig {
+    let mut config = config(bits, bits, flags);
+    let EncodingType::SimplePacking(params) = config.encoding else {
+        unreachable!("config packs float64");
+    };
+    config.encoding = EncodingType::SimplePackingAligned(params);
+    config
+}
+
+/// Each packed integer takes `ceil(bits / 8)` bytes, most significant first,
+/// and stands for the value it stands for without gaps.
+#[test]
+fn aligned_packing_holds_each_value_in_whole_bytes() {
+    let data: Vec<u8> = values().iter().flat_map(|v| v.to_ne_bytes()).collect();
+    for bits in (1..=32).filter(|bits| bits % 8 != 0) {
+        let dense = PipelineConfig {
+            compression: CompressionType::None,
+            ..config(bits, bits, 8)
+        };
+        let expected = decode_pipeline(
+            &encode_pipeline(&data, &dense).unwrap().encoded_bytes,
+            &dense,
+            true,
+        )
+        .unwrap();
+        for writer in BACKENDS {
+            let mut config = aligned_config(bits, 8);
+            config.compression_backend = writer;
+            let written = encode_pipeline(&data, &config).unwrap();
+            let offsets = written.block_offsets.unwrap();
+            for reader in BACKENDS {
+                config.compression_backend = reader;
+                let decoded = decode_pipeline(&written.encoded_bytes, &config, true).unwrap();
+                assert!(decoded == expected, "{bits} bits, {writer:?} to {reader:?}");
+                let range =
+                    decode_range_pipeline(&written.encoded_bytes, &config, &offsets, 100, 28, true)
+                        .unwrap();
+                assert!(range == expected[800..], "{bits} bits");
+            }
+        }
+    }
+}
+
+#[test]
+fn aligned_packing_is_refused_outside_its_use() {
+    for bits in [0, 8, 16, 24, 32, 33, 64] {
+        check_refused(&aligned_config(bits, 8), &format!("not {bits} bits"));
+    }
+    for compression in [CompressionType::None, CompressionType::Rle] {
+        let mut config = aligned_config(12, 8);
+        config.compression = compression;
+        let data: Vec<u8> = values().iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let error = encode_pipeline(&data, &config).err().expect("refused");
+        assert!(error.to_string().contains("only for compression \"szip\""));
+        assert!(decode_pipeline(&[0; 256], &config, true).is_err());
+        assert!(decode_range_pipeline(&[0; 256], &config, &[0], 0, 1, true).is_err());
+    }
+    let mut shuffled = aligned_config(12, 8);
+    shuffled.filter = FilterType::Shuffle { element_size: 2 };
+    let data: Vec<u8> = values().iter().flat_map(|v| v.to_ne_bytes()).collect();
+    for error in [
+        encode_pipeline(&data, &shuffled).err(),
+        decode_pipeline(&[0; 64], &shuffled, true).err(),
+    ] {
+        let error = error.expect("refused").to_string();
+        assert!(error.contains("filter \"none\""), "{error}");
+    }
+    check_refused(&aligned_config(12, 8 | 1), "AEC_DATA_SIGNED (1)");
+    check_refused(&aligned_config(12, 8 | 256), "szip_flags 264");
+}
+
+/// Flags 2, 4 and 128 change nothing: 3-byte storage and the most significant
+/// byte first are always in effect.
+#[test]
+fn aligned_packing_ignores_the_storage_flags() {
+    let data: Vec<u8> = values().iter().flat_map(|v| v.to_ne_bytes()).collect();
+    for bits in [7, 12, 20, 28] {
+        let plain = encode_pipeline(&data, &aligned_config(bits, 8)).unwrap();
+        for flags in [8 | 2, 8 | 4, 8 | 128, 8 | 2 | 4 | 128] {
+            let written = encode_pipeline(&data, &aligned_config(bits, flags)).unwrap();
+            assert!(
+                written.encoded_bytes == plain.encoded_bytes,
+                "{bits} bits, flags {flags}"
+            );
+        }
+    }
+}
+
+/// A constant field at 0 bits has no szip stream.
+#[test]
+fn zero_bit_packing_makes_no_stream() {
+    let params = simple_packing::compute_params(&[273.15], 0, 0).unwrap();
+    let mut config = config(16, 0, 8);
+    config.encoding = EncodingType::SimplePacking(params);
+    let values = vec![273.15_f64; 128];
+    let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let written = encode_pipeline(&data, &config).unwrap();
+    assert!(written.encoded_bytes.is_empty());
+    assert_eq!(written.block_offsets, Some(Vec::new()));
+    assert_eq!(decode_pipeline(&[], &config, true).unwrap(), data);
+    let range = decode_range_pipeline(&[], &config, &[], 100, 28, true).unwrap();
+    assert_eq!(range, data[800..]);
+    for error in [
+        decode_pipeline(&[0; 4], &config, true).err(),
+        decode_range_pipeline(&[0; 4], &config, &[], 0, 1, true).err(),
+    ] {
+        let error = error.expect("refused").to_string();
+        assert!(error.contains("no szip stream"), "{error}");
     }
 }

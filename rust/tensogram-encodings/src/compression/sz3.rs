@@ -74,25 +74,31 @@ impl Compressor for Sz3Compressor {
         match (self.num_values, data.is_empty()) {
             (0, true) => return Ok(Vec::new()),
             (0, false) | (_, true) => {
-                return Err(CompressionError::Sz3(format!(
-                    "a {}-byte sz3 stream cannot hold {} values (truncated or malformed payload)",
-                    data.len(),
-                    self.num_values
-                )));
+                return Err(CompressionError::PayloadSizeMismatch {
+                    codec: "sz3",
+                    reason: format!(
+                        "a {}-byte stream cannot hold {} values (truncated or malformed payload)",
+                        data.len(),
+                        self.num_values
+                    ),
+                });
             }
             _ => {}
         }
-        let (_config, dimensioned) = tensogram_sz3::decompress::<f64, _>(data).map_err(map_err)?;
-        let values = dimensioned.into_data();
-        if values.len() != self.num_values {
-            return Err(CompressionError::Sz3(format!(
-                "the sz3 stream holds {} values, but {} were expected (malformed payload or \
-                 descriptor)",
-                values.len(),
-                self.num_values
-            )));
+        // Before the values are reserved: the count in the stream is only the
+        // payload's claim.  SZ3 itself still sizes the buffer of its inner
+        // zstd step from the stream.
+        let held = tensogram_sz3::decompressed_len(data).map_err(map_err)?;
+        if held != self.num_values {
+            return Err(CompressionError::DecodedSizeMismatch {
+                codec: "sz3",
+                expected: self.num_values.saturating_mul(8),
+                actual: (held as u64).saturating_mul(8),
+            });
         }
-        f64_to_bytes(&values, self.byte_order).map_err(|e| CompressionError::Sz3(e.to_string()))
+        let (_config, dimensioned) = tensogram_sz3::decompress::<f64, _>(data).map_err(map_err)?;
+        f64_to_bytes(dimensioned.data(), self.byte_order)
+            .map_err(|e| CompressionError::Sz3(e.to_string()))
     }
 
     fn decompress_range(

@@ -62,7 +62,7 @@ tensogram convert-netcdf input.nc | tensogram info /dev/stdin
 | `--split-by MODE` | `file` | Grouping mode: `file`, `variable`, or `record`. See [Splitting modes](#splitting-modes). |
 | `--cf` | off | Extract the CF attribute allow-list into `base[i]["cf"]`. See [CF metadata mapping](reference/netcdf-cf-mapping.md). |
 | `--encoding ENC` | `none` | `none` or `simple_packing`. |
-| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64); any other value is an error. With `--compression szip`: 8, 16, 24 or 32 only. |
+| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64); any other value is an error. With `--compression szip`: at most 32. |
 | `--filter FILTER` | `none` | `none` or `shuffle`. |
 | `--compression CODEC` | `none` | `none`, `zstd`, `lz4`, `blosc2`, or `szip`. |
 | `--compression-level N` | codec default | Level for `zstd` (1–22) and `blosc2` (0–9). |
@@ -268,13 +268,30 @@ wire format. They use the same names and semantics as `convert-grib`:
 | Compression | `--compression zstd --compression-level 3` | `zstd_level` defaults to 3. |
 | Compression | `--compression lz4` | No params. |
 | Compression | `--compression blosc2 --compression-level 9` | Uses `blosc2_codec=lz4` by default. |
-| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. With `--encoding simple_packing`, only 8, 16 (the default), 24 or 32 bits: any other bit count is refused and nothing is written. See [`szip` and 8-byte variables](#szip-and-8-byte-variables). |
+| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. With `--encoding simple_packing`, up to 32 bits: see [`szip` and bit counts](#szip-and-bit-counts) and [`szip` and 8-byte variables](#szip-and-8-byte-variables). |
 
 The filter and the compression apply to every variable.
 
 With `simple_packing`, the settings are checked before the variables. A number
 of bits outside 1 to 64, or settings that the encoder refuses (such as `szip`
-with 12 bits), are an error even if no variable would be packed.
+with 40 bits), are an error even if no variable would be packed.
+
+### `szip` and bit counts
+
+`--compression szip` works with `--encoding simple_packing` at every bit count
+up to 32:
+
+```bash
+tensogram convert-netcdf --encoding simple_packing --bits 12 \
+  --compression szip forecast.nc -o forecast.tgm
+```
+
+At 8, 16, 24 and 32 bits the packed variables keep the encoding
+`simple_packing`. At other bit counts they are stored as
+`simple_packing_aligned`, which **releases up to 0.24.0 cannot read**. See
+[With szip](../encodings/simple-packing.md#with-szip) for sizes and details.
+With `--filter shuffle`, only 8, 16, 24 or 32 bits are accepted: any other bit
+count is refused and nothing is written.
 
 ### Which variables are packed
 

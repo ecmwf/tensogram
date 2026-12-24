@@ -460,6 +460,25 @@ mod tests {
     }
 
     #[test]
+    fn convert_szip_takes_a_bit_count_that_does_not_fill_whole_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.tgm");
+        run(
+            &[testdata("simple_2d.nc")],
+            Some(out.to_str().unwrap()),
+            "file",
+            false,
+            &pipeline_with("simple_packing", Some(12), "none", "szip"),
+            0,
+            &super::super::MaskCliOptions::default(),
+        )
+        .unwrap();
+        let (encoding, _, compression) = first_descriptor_fields(&out);
+        assert_eq!(encoding, "simple_packing_aligned");
+        assert_eq!(compression, "szip");
+    }
+
+    #[test]
     fn convert_szip_with_an_unsupported_bit_count_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.tgm");
@@ -469,14 +488,13 @@ mod tests {
                 Some(out.to_str().unwrap()),
                 split_by,
                 false,
-                &pipeline_with("simple_packing", Some(12), "none", "szip"),
+                &pipeline_with("simple_packing", Some(40), "none", "szip"),
                 0,
                 &super::super::MaskCliOptions::default(),
             )
             .unwrap_err()
             .to_string();
-            assert!(error.contains("values of 12 bits"), "{error}");
-            assert!(error.contains("8, 16, 24 or 32 bits"), "{error}");
+            assert!(error.contains("values of 40 bits"), "{error}");
             assert!(!out.exists(), "{split_by}: an output file was written");
         }
     }

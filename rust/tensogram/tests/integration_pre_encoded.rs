@@ -991,8 +991,8 @@ fn test_encode_pre_encoded_szip_single_offset() {
 #[cfg(feature = "szip")]
 #[test]
 fn test_encode_pre_encoded_szip_offset_at_exact_bit_boundary() {
-    // Offset at exactly bytes_len * 8 should be accepted (boundary case).
-    // NOTE: we do NOT decode because the dummy payload is not valid szip data.
+    // No reference sample interval starts at bytes_len * 8: the payload holds
+    // nothing from there on.
     let p = simple_packing::SimplePackingParams {
         reference_value: 0.0,
         binary_scale_factor: 0,
@@ -1000,7 +1000,8 @@ fn test_encode_pre_encoded_szip_offset_at_exact_bit_boundary() {
         bits_per_value: 16,
     };
     let dummy = vec![0u8; 32]; // 32 bytes = 256 bits
-    let mut desc = make_szip_simple_packing_desc(16, &p);
+    // Three intervals of 2048 samples.
+    let mut desc = make_szip_simple_packing_desc(4100, &p);
     desc.params.insert(
         "szip_block_offsets".to_string(),
         ciborium::Value::Array(vec![
@@ -1010,9 +1011,10 @@ fn test_encode_pre_encoded_szip_offset_at_exact_bit_boundary() {
         ]),
     );
     let meta = GlobalMetadata::default();
-    let _msg = encode_pre_encoded(&meta, &[(&desc, &dummy)], &EncodeOptions::default())
-        .expect("offset at exact bit boundary must succeed");
-    // Encode succeeded — structural validation passed.
+    let err = encode_pre_encoded(&meta, &[(&desc, &dummy)], &EncodeOptions::default())
+        .expect_err("an offset at the end of the payload must be rejected")
+        .to_string();
+    assert!(err.contains("exceeds bit bound"), "{err}");
 }
 
 #[test]

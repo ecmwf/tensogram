@@ -5,6 +5,45 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — `simple_packing` with szip at every bit count from 0 to 32
+
+- `compression: "szip"` with `simple_packing` works at any `sp_bits_per_value`
+  from 0 to 32, also in `convert-grib` and `convert-netcdf`
+  (`--bits 12 --compression szip`). 8, 16, 24 and 32 bits are stored as before,
+  byte for byte.
+- The other bit counts from 1 to 31 are stored under a new encoding name,
+  `simple_packing_aligned`, with each packed integer in 1 to 4 whole bytes. The
+  encoders write the name themselves (WIRE_FORMAT §6.5.6). At 0 bits there is
+  nothing to compress, and the name stays `simple_packing`.
+- **Releases up to 0.24.0 cannot read these objects**: they refuse the unknown
+  encoding, so they cannot read them as wrong values. Files that 0.24.0 damaged
+  are still refused.
+- `szip_block_offsets`, where present, are now checked by every read, by
+  `validate` and by `encode_pre_encoded`: one for each reference sample
+  interval, the first 0, strictly increasing, all inside the payload. Before, a
+  range read trusted them and could return the values of another part of the
+  array. An object with nothing to compress (no elements, or 0 bits) must have an
+  empty payload and empty or no offsets.
+- `szip_rsi`, `szip_block_size` and `szip_flags` outside the limits of
+  WIRE_FORMAT §6.5.7 are refused by every writer, every reader and `validate`,
+  also at 0 bits. Before, `encode_pre_encoded` stored them.
+- `encode_pre_encoded` accepts the empty `szip_block_offsets` that `encode`
+  writes for an empty array.
+- Fixed: on 32-bit targets (WebAssembly), `encode_pre_encoded` refused the
+  offsets of szip payloads of 512 MiB and more.
+- Fixed: `decode_range` could panic (in debug builds) on several ranges whose
+  sizes add up to more than the address space.
+- tensogram-anemoi: `compression="szip"` failed for want of the szip parameters;
+  it now passes them. With tensogram 0.24.0, which would store wrong values, it
+  refuses packing with szip at bit counts that are not divisible by 8.
+- Rust (`tensogram-encodings`): `EncodingType::SimplePackingAligned` and
+  `SimplePackingAlignedFloat32`, `EncodingType::packing_params`,
+  `pipeline::{SIMPLE_PACKING_ALIGNED, refused_aligned_packing,
+  refused_aligned_szip_flags, refused_szip_rsi, SZIP_MAX_RSI, szip_intervals}`,
+  `PipelineError::PackingLayout`, `PackingError::BitsAboveWidth`.
+  `pipeline::refused_szip_block_size` now takes the flags too. TypeScript:
+  `Encoding` names the new encoding.
+
 ### Fixed — Python stored some NumPy arrays with their values in the wrong places
 
 **Affected: every release, 0.1.0 to 0.24.0.** An array whose memory is
@@ -211,6 +250,19 @@ it writes along the unlimited dimension has two or more dimensions.
 - A server that advertises ranges and ignores them no longer has the file
   transferred twice: the unused answer is cancelled. An open that was aborted
   during `HEAD` no longer goes on to the complete download.
+
+### Fixed — size of decoded data
+
+- The result of decoding an object never holds more than its descriptor says,
+  and a payload found to hold another number of bytes is an error. Before,
+  zstd, lz4, blosc2 and shuffled payloads could be returned at another size, and
+  a damaged LZ4 size prefix ended the WebAssembly module.
+- An szip payload that goes on after the values of its descriptor is refused.
+  Before, its first values were returned.
+- Not covered: szip and ZFP streams record no number of values, so some
+  differences cannot be seen; and the SZ3, c-blosc2 and pure-Rust zstd libraries
+  still reserve memory from numbers in the payload. See the edge cases in the
+  documentation.
 
 ### Fixed — building with Rust 1.100 and later
 
@@ -545,7 +597,7 @@ without libaec, or `TENSOGRAM_COMPRESSION_BACKEND=pure`).
 **Damaged files: encode them again from the source.**
 
 - `simple_packing` with `szip` stored wrong values, without an error, for most
-  bit counts. Only 8, 16, 24 and 32 bits round-trip. The values of other files
+  bit counts. Only 8, 16, 24 and 32 bits round-tripped. The values of other files
   cannot be recovered.
 - The pure-Rust writer stored wrong values for 32-bit samples that do not
   compress (packed, `int32`, `uint32` or `float32`). The file does not show it:
@@ -559,8 +611,11 @@ container are now sign-extended, as by libaec.
 
 **Now refused**, when writing, reading and validating:
 
-- `simple_packing` at another bit count than 8, 16, 24 or 32; unencoded,
-  unshuffled elements of more than 4 bytes, or bitmasks.
+- `simple_packing` of more than 32 bits, or after the `shuffle` filter at a bit
+  count other than 0, 8, 16, 24 or 32; reading a `simple_packing` object of another
+  bit count that 0.24.0 wrote (new ones are stored as
+  `simple_packing_aligned`, see above); unencoded, unshuffled elements of more
+  than 4 bytes, or bitmasks.
 - `szip_flags` containing 16 (`AEC_RESTRICTED`) or 32. The pure-Rust writer
   ignored 16. Such a file can hold the other errors listed here: encode it again
   from the source. If you no longer have the source, read the file with 0.24.0
@@ -585,7 +640,7 @@ container are now sign-extended, as by libaec.
   is gone; 128 has no effect, as in libaec. A stream of 1 to 4 bit samples
   that the former version wrote with 128 uses the restricted options: read it
   with 16, or it can give wrong values without an error. `tensogram` wrote such
-  samples only for `simple_packing` with 1 to 4 bits, which it refuses now
+  samples only for `simple_packing` with 1 to 4 bits, which it refuses to read
   because those values are damaged anyway.
 
 ### Fixed — constant fields

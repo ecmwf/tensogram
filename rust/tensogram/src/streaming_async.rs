@@ -37,9 +37,9 @@ use std::collections::BTreeMap;
 use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 use crate::encode::{
-    EncodeOptions, MaskMethod, build_pipeline_config, populate_base_entries,
-    populate_reserved_provenance, validate_no_szip_offsets_for_non_szip, validate_object,
-    validate_szip_block_offsets,
+    EncodeOptions, MaskMethod, build_pipeline_config, check_szip_stream, encoded_values_len,
+    populate_base_entries, populate_reserved_provenance, validate_no_szip_offsets_for_non_szip,
+    validate_object,
 };
 use crate::error::{Result, TensogramError};
 use crate::framing::{EncodedObject, encode_data_object_frame};
@@ -272,12 +272,10 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
         check_output_complete(self.output_incomplete)?;
         validate_object(descriptor, pre_encoded_bytes.len())?;
         let num_elements = descriptor.num_elements()?;
-        build_pipeline_config(descriptor, num_elements, descriptor.dtype)?;
+        let config = build_pipeline_config(descriptor, num_elements, descriptor.dtype)?;
         validate_no_szip_offsets_for_non_szip(descriptor)?;
-        if descriptor.compression == "szip" && descriptor.params.contains_key("szip_block_offsets")
-        {
-            validate_szip_block_offsets(&descriptor.params, pre_encoded_bytes.len())?;
-        }
+        let encoded_len = encoded_values_len(descriptor, pre_encoded_bytes.len());
+        check_szip_stream(descriptor, &config, encoded_len)?;
         self.write_object_inner(descriptor.clone(), pre_encoded_bytes)
             .await
     }

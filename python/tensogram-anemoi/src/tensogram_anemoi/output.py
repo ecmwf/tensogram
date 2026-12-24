@@ -27,11 +27,14 @@ _COORD_NAME_MAP = {
 
 
 @cache
-def _packs_float32() -> bool:
-    """Whether the installed ``tensogram`` stores float32 with ``simple_packing``.
+def _has_new_packing() -> bool:
+    """Whether the installed ``tensogram`` has the packing that came after 0.24.0:
+    float32 with ``simple_packing``, and szip at every bit count up to 32.
 
-    Releases up to 0.24.0 take float64 only and raise ``ValueError``, so this
-    asks the library itself, once per process, rather than reading its version.
+    Releases up to 0.24.0 take float64 only and raise ``ValueError`` for float32,
+    and they store wrong values with szip at bit counts that are not divisible
+    by 8.  This asks the library itself, once per process, rather than reading
+    its version.
     """
     import tensogram
 
@@ -106,6 +109,16 @@ class TensogramOutput(Output):
         )
         if encoding == "simple_packing" and bits is None:
             raise ValueError("bits must be set when encoding='simple_packing'")
+        if (
+            encoding == "simple_packing"
+            and compression == "szip"
+            and bits % 8 != 0
+            and not _has_new_packing()
+        ):
+            raise ValueError(
+                f"compression='szip' with bits={bits}: the installed tensogram would store "
+                "wrong values; update tensogram, or set bits to 8, 16, 24 or 32"
+            )
         self.path = path
         self.encoding = encoding
         self.bits = bits
@@ -295,7 +308,7 @@ class TensogramOutput(Output):
     def _prepare_array(self, values: np.ndarray) -> np.ndarray:
         arr = np.ascontiguousarray(values, dtype=self._numpy_dtype)
         if self.encoding == "simple_packing" and not (
-            arr.dtype == np.float32 and _packs_float32()
+            arr.dtype == np.float32 and _has_new_packing()
         ):
             # ``simple_packing`` takes float64, and float32 where the
             # installed tensogram can.
@@ -317,6 +330,9 @@ class TensogramOutput(Output):
             # many fields can drop in to `tensogram.compute_packing_params`
             # and spread the returned dict into the descriptor instead.
             descriptor["sp_bits_per_value"] = self.bits
+        if self.compression == "szip":
+            # The library has no defaults for szip: these are the converters'.
+            descriptor.update(szip_rsi=128, szip_block_size=16, szip_flags=8)
         return descriptor
 
     def _build_field_object(
