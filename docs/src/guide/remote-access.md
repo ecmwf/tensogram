@@ -117,7 +117,7 @@ The optimisation fires only on **footer-indexed messages discovered backward**:
 - Footer-indexed messages discovered forward keep the existing forward-only optimisation (one suffix-chunk fetch per message).
 - Header-indexed messages with footer hash frames have a non-empty footer region; the dispatcher fetches the bytes speculatively but discards them after the preamble flags reveal `HEADER_INDEX`. Cost: a few hundred bytes per such message; benefit: zero extra GETs.
 
-The footer fetch is **best-effort**: a transport failure or footer parse error never poisons preamble validation. The layout still commits via the validated preamble alone, and the lazy `ensure_layout` path picks up footer discovery on first metadata access. Behaviour is symmetric across the Rust sync, Rust async, and TypeScript dispatchers.
+The footer **parse** is best-effort: a footer that does not parse never poisons preamble validation. The layout still commits via the validated preamble alone, and the lazy `ensure_layout` path picks up footer discovery on first metadata access. A footer **request** that fails differs: the Rust sync and async dispatchers ignore it in the same way, while TypeScript treats it like any other request of the open (an `IoError`, or the complete download when the server ignores `Range`).
 
 ## Python Usage
 

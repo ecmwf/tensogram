@@ -500,16 +500,18 @@ takes the same arguments.
 
 ### `TensogramFile.fromUrl(url, opts?)` (any fetch-capable runtime)
 
-Downloads the file over HTTPS using the ambient `globalThis.fetch`.
+Opens a file over HTTP(S) using the ambient `globalThis.fetch`.  It reads
+by Range requests where it can, else it downloads the complete file: see
+[Range-based lazy access](#range-based-lazy-access).
 
 | Option | Type | Description |
 |---|---|---|
-| `fetch` | `typeof fetch` | Override the fetch implementation (useful for tests and for browsers with a polyfill, and for AWS-authenticated S3 via [`createAwsSigV4Fetch`](#aws-signed-s3-compatible-access)). |
+| `fetch` | `typeof fetch` | Override the fetch implementation (useful for tests and for browsers with a polyfill, and for AWS-authenticated S3 via [`createAwsSigV4Fetch`](#aws-signed-s3-compatible-access)).  It is called as `fetch(url, init)`, without a `this`: bind a method that needs its object. |
 | `headers` | `HeadersInit` | Extra request headers (auth, etc.). |
 | `signal` | `AbortSignal` | Cancels the download. |
 | `concurrency` | `number` | Per-host concurrency cap for fan-out operations (`messageObjectBatch`, `prefetchLayouts`, descriptor prefix fetches).  Defaults to `6`, matching typical browser per-host connection limits. |
 | `bidirectional` | `boolean` | Bidirectional remote-scan walker on open.  See [Bidirectional scan](#bidirectional-scan) below.  Default `true`. |
-| `debug` | `boolean` | Emit `console.debug` events on every walker state transition.  Default `false`. |
+| `debug` | `boolean` | Emit `console.debug` events on every walker state transition, and when the complete file is downloaded.  Default `false`. |
 
 ### `TensogramFile.fromBytes(bytes, opts?)`
 
@@ -550,14 +552,65 @@ backend**:
   configurable via `FromUrlOptions.concurrency` or per-call
   `opts.concurrency`).
 
-When the server omits `Accept-Ranges`, returns non-`200` on HEAD, or
-the file uses streaming-mode messages (`total_length=0` — the writer
-did not know the final length up front), the open falls back to a
-single eager GET.  Behaviour is indistinguishable to callers except in
-memory use and timing.
+#### When the complete file is downloaded
 
-Browser callers using `fromUrl` directly need CORS to expose the
-`Accept-Ranges`, `Content-Range`, and `Content-Length` headers.
+The open falls back to a single eager GET in these cases only.  The API
+is the same, but memory use and timing are not.  With `debug: true`, a
+`tensogram:scan:eager-download` event gives the reason:
+
+| Reason | Cause |
+|---|---|
+| `head-request-failed` | The `HEAD` request failed (some servers and proxies refuse HEAD). |
+| `head-status-<code>` | `HEAD` answered with a non-`2xx` status. |
+| `no-accept-ranges` | No `Accept-Ranges: bytes` header, or CORS does not expose it. |
+| `unusable-content-length` | No `Content-Length` between 1 and `Number.MAX_SAFE_INTEGER`, or a `Content-Encoding` other than `identity`, whose length is not the file's. |
+| `range-ignored` | A Range request of the open was answered with `200`: the server ignores `Range`. |
+| `streaming-fwd` | The file has a streaming-mode message (`total_length=0` — the writer did not know the final length up front). |
+| `terminate-<why>`, `preamble-parse-error-fwd`, `length-beyond-file`, `no-messages` | The file cannot be walked from its start, for example a damaged first message. |
+
+Any other failure of a Range request during the open — a network error, a
+status such as `403` or `500`, a wrong answer, an abort — rejects the
+`fromUrl` promise with `IoError`; an underlying error is its `cause`.  The
+file is not downloaded instead.  A signal that is already aborted after
+`HEAD` also rejects, before any download.  The body of a `200` that
+answers a Range request of the open is cancelled, so that the file is not
+transferred twice.
+
+#### What a server must answer
+
+Every Range request, during the open and after it, checks the answer.  A
+wrong one is an `IoError` that names the URL (without credentials or
+query), the range asked for and what was returned:
+
+- a `206` must hold exactly the bytes asked for;
+- its `Content-Range`, when it can be read, must name the requested start
+  and end and the file length that `HEAD` gave (so a file that was
+  replaced by one of another length is noticed);
+- it must not be `multipart/byteranges`, nor carry a `Content-Encoding`
+  other than `identity`;
+- a `200` to a payload read after a lazy open is sliced on the client
+  side, if it has the file's length.
+
+A body that runs past the expected length is not read to its end: the
+read stops there and the transfer is cancelled.
+
+The complete download expects the `Content-Length` that the `GET` itself
+declares, so a file that has grown since `HEAD` still opens.  Only a `GET`
+that declares none, and is not coded, is bounded by the length that `HEAD`
+gave: a body that runs past it is an `IoError`.
+
+#### CORS
+
+A browser caller whose file is on another origin needs the server to
+expose two headers:
+
+```
+Access-Control-Expose-Headers: Accept-Ranges, Content-Range
+```
+
+Without `Accept-Ranges` the complete file is downloaded.  Without
+`Content-Range` the file is still read by ranges, but only the length of
+each answer can be checked, not which bytes it holds.
 
 ### Bidirectional scan
 
@@ -625,14 +678,16 @@ layout inline, so a subsequent `messageMetadata(idx)` /
 `messageDescriptors(idx)` short-circuits without issuing a separate
 footer-region GET.
 
-The fetch is best-effort: if the footer Range request fails or the
-chunk fails to parse, the layout still commits via the validated
-preamble alone, and the lazy populate path picks up footer discovery
-on first metadata access.  The footer fetch fires only after the
-just-validated preamble's flags carry both `FOOTER_METADATA` and
-`FOOTER_INDEX`, so header-indexed messages (whose footer region
-typically holds only a hash frame) skip the fetch entirely instead
-of paying a discarded round trip.
+The parse is best-effort: if the chunk fails to parse, the layout still
+commits via the validated preamble alone, and the lazy populate path
+picks up footer discovery on first metadata access.  A footer Range
+request that fails is treated like any other request of the open (see
+[When the complete file is downloaded](#when-the-complete-file-is-downloaded));
+the Rust backend ignores such a failure instead.  The footer fetch fires
+only after the just-validated preamble's flags carry both
+`FOOTER_METADATA` and `FOOTER_INDEX`, so header-indexed messages (whose
+footer region typically holds only a hash frame) skip the fetch entirely
+instead of paying a discarded round trip.
 
 Behaviour is symmetric across the Rust sync / async dispatchers and
 the TypeScript walker — the same wire-format outcome enum
