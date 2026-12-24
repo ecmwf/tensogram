@@ -22,14 +22,29 @@ export interface FetchRangeContext {
   signal?: AbortSignal;
 }
 
+/** The server answered a Range request with the complete body. */
+export class RangeIgnoredError extends IoError {}
+
+/** The body of a response, with a broken transfer reported as `IoError`. */
+async function readBody(resp: Response): Promise<Uint8Array> {
+  try {
+    return new Uint8Array(await resp.arrayBuffer());
+  } catch (err) {
+    throw withCause(new IoError(`Range fetch failed: ${errorMessage(err)}`), err);
+  }
+}
+
 /**
  * Issue a `Range: bytes=start-end-1` request covering `[start, end)`.
  *
- * - `requireRange: true` (used during the lazy scan) throws on any
- *   non-`206` status so the caller can fall back to eager download.
- * - `requireRange: false` (the default, used for payload fetches) also
- *   accepts `200` with the full body: when the server ignores the
- *   Range header we slice the response on the client side.
+ * A request that fails, or a status other than `206` and `200`, throws
+ * `IoError`.  A `200` means that the server ignored the Range header:
+ *
+ * - `requireRange: true` (used during the lazy scan) throws
+ *   {@link RangeIgnoredError}, so the caller can download the file once
+ *   instead.
+ * - `requireRange: false` (the default, used for payload fetches)
+ *   slices the complete body on the client side.
  *
  * `overrideSignal`, when supplied, takes precedence over
  * `ctx.signal` for the underlying `fetch`.  Used by the bidirectional
@@ -58,23 +73,19 @@ export async function fetchRange(
     throw withCause(new IoError(`Range fetch failed: ${errorMessage(err)}`), err);
   }
 
-  if (resp.status === 206) {
-    const buf = await resp.arrayBuffer();
-    return new Uint8Array(buf);
-  }
-
-  if (requireRange) {
-    throw new IoError(`Range request returned HTTP ${resp.status}; falling back to eager`);
-  }
+  if (resp.status === 206) return await readBody(resp);
 
   if (resp.status === 200) {
-    const buf = await resp.arrayBuffer();
-    if (end > buf.byteLength) {
+    if (requireRange) {
+      throw new RangeIgnoredError('Range request was answered with the complete body');
+    }
+    const bytes = await readBody(resp);
+    if (end > bytes.byteLength) {
       throw new IoError(
-        `Server returned ${buf.byteLength} bytes but client asked for range ending at ${end}`,
+        `Server returned ${bytes.byteLength} bytes but client asked for range ending at ${end}`,
       );
     }
-    return new Uint8Array(buf).subarray(start, end);
+    return bytes.subarray(start, end);
   }
 
   throw new IoError(`Range fetch: HTTP ${resp.status} ${resp.statusText || ''}`.trim());

@@ -720,6 +720,8 @@ export interface FromUrlOptions {
   /**
    * Custom fetch implementation. Defaults to `globalThis.fetch`.
    * Handy for tests and for browsers with a polyfilled fetch.
+   * It is called as `fetch(url, init)`, without a `this`: bind a
+   * method that needs its object.
    */
   fetch?: typeof globalThis.fetch;
   /** Extra request headers (e.g. auth tokens). */
@@ -769,7 +771,9 @@ export interface FromUrlOptions {
    * transition (`tensogram:scan:mode`, `tensogram:scan:fallback`,
    * `tensogram:scan:fwd-terminated`, `tensogram:scan:gap-closed`,
    * `tensogram:scan:hop`).  Mirrors the Rust `tracing` events at
-   * `target = "tensogram::remote_scan"`.  Default `false`.
+   * `target = "tensogram::remote_scan"`.  When the complete file is
+   * downloaded, `tensogram:scan:eager-download` gives the reason.
+   * Default `false`.
    */
   debug?: boolean;
 }

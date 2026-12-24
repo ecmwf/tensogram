@@ -499,16 +499,18 @@ takes the same arguments.
 
 ### `TensogramFile.fromUrl(url, opts?)` (any fetch-capable runtime)
 
-Downloads the file over HTTPS using the ambient `globalThis.fetch`.
+Opens a file over HTTP(S) using the ambient `globalThis.fetch`.  It reads
+by Range requests where it can, else it downloads the complete file: see
+[Range-based lazy access](#range-based-lazy-access).
 
 | Option | Type | Description |
 |---|---|---|
-| `fetch` | `typeof fetch` | Override the fetch implementation (useful for tests and for browsers with a polyfill, and for AWS-authenticated S3 via [`createAwsSigV4Fetch`](#aws-signed-s3-compatible-access)). |
+| `fetch` | `typeof fetch` | Override the fetch implementation (useful for tests and for browsers with a polyfill, and for AWS-authenticated S3 via [`createAwsSigV4Fetch`](#aws-signed-s3-compatible-access)).  It is called as `fetch(url, init)`, without a `this`: bind a method that needs its object. |
 | `headers` | `HeadersInit` | Extra request headers (auth, etc.). |
 | `signal` | `AbortSignal` | Cancels the download. |
 | `concurrency` | `number` | Per-host concurrency cap for fan-out operations (`messageObjectBatch`, `prefetchLayouts`, descriptor prefix fetches).  Defaults to `6`, matching typical browser per-host connection limits. |
 | `bidirectional` | `boolean` | Bidirectional remote-scan walker on open.  See [Bidirectional scan](#bidirectional-scan) below.  Default `true`. |
-| `debug` | `boolean` | Emit `console.debug` events on every walker state transition.  Default `false`. |
+| `debug` | `boolean` | Emit `console.debug` events on every walker state transition, and when the complete file is downloaded.  Default `false`. |
 
 ### `TensogramFile.fromBytes(bytes, opts?)`
 
@@ -549,14 +551,30 @@ backend**:
   configurable via `FromUrlOptions.concurrency` or per-call
   `opts.concurrency`).
 
-When the server omits `Accept-Ranges`, returns non-`200` on HEAD, or
-the file uses streaming-mode messages (`total_length=0` — the writer
-did not know the final length up front), the open falls back to a
-single eager GET.  Behaviour is indistinguishable to callers except in
-memory use and timing.
+#### When the complete file is downloaded
 
-Browser callers using `fromUrl` directly need CORS to expose the
-`Accept-Ranges`, `Content-Range`, and `Content-Length` headers.
+The open falls back to a single eager GET in these cases only.  The API
+is the same, but memory use and timing are not.  With `debug: true`, a
+`tensogram:scan:eager-download` event gives the reason:
+
+| Reason | Cause |
+|---|---|
+| `head-request-failed` | The `HEAD` request failed (some servers and proxies refuse HEAD). |
+| `head-status-<code>` | `HEAD` answered with a non-`2xx` status. |
+| `no-accept-ranges` | No `Accept-Ranges: bytes` header, or CORS does not expose it. |
+| `unusable-content-length` | No `Content-Length` between 1 and `Number.MAX_SAFE_INTEGER`. |
+| `range-ignored` | A Range request of the open was answered with `200`: the server ignores `Range`. |
+| `streaming-fwd` | The file has a streaming-mode message (`total_length=0` — the writer did not know the final length up front). |
+| `terminate-<why>`, `preamble-parse-error-fwd`, `length-beyond-file`, `no-messages` | The file cannot be walked from its start, for example a damaged first message. |
+
+Any other failure of a Range request during the open — a network error, a
+status such as `403` or `500`, an abort — rejects the `fromUrl` promise
+with `IoError`; the original error is its `cause`.  The file is not
+downloaded instead.  This matches the Rust remote backend.
+
+A browser caller whose file is on another origin needs CORS to expose the
+`Accept-Ranges` header (`Access-Control-Expose-Headers: Accept-Ranges`);
+without it the complete file is downloaded.
 
 ### Bidirectional scan
 

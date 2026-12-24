@@ -18,7 +18,8 @@
  *   support: on a server that advertises `Accept-Ranges: bytes` and a
  *   finite `Content-Length`, message payloads are fetched on demand
  *   via `Range` requests (no full download).  Servers that don't
- *   advertise Range transparently fall back to eager download.
+ *   support Range, and files that cannot be walked by Range requests,
+ *   are downloaded whole.
  * - {@link TensogramFile.fromBytes} — wrap an already-loaded buffer.
  *
  * After open, the public API is identical across all three paths; the
@@ -42,7 +43,8 @@ import {
   rethrowTyped,
 } from './errors.js';
 import { getWbg } from './init.js';
-import { fetchRange, type FetchRangeContext } from './internal/httpRange.js';
+import { resolveFetch } from './internal/fetch.js';
+import { fetchRange, RangeIgnoredError, type FetchRangeContext } from './internal/httpRange.js';
 import { errorMessage, withCause } from './internal/io.js';
 import {
   cacheLayout,
@@ -278,25 +280,34 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
   /**
    * Open a `.tgm` file over HTTP(S).
    *
-   * Performs a `HEAD` probe to detect Range support:
+   * Performs a `HEAD` probe to detect Range support.  With
+   * `Accept-Ranges: bytes` and a finite `Content-Length` the backend is
+   * lazy: the open reads the message boundaries, and payloads are
+   * fetched on demand.
    *
-   * - `Accept-Ranges: bytes` + finite `Content-Length` → lazy backend
-   *   (one small Range request per message on first read, payloads
-   *   fetched on demand).
-   * - Otherwise → eager backend (one GET, entire body downloaded).
+   * The complete file is downloaded instead (one GET) when:
    *
-   * Non-`200` HEAD responses also fall back to eager GET — some
-   * servers reject HEAD but support Range on GET.
+   * - `HEAD` fails or answers with a non-`2xx` status (some servers
+   *   reject HEAD);
+   * - the `HEAD` response has no `Accept-Ranges: bytes` (in a browser,
+   *   also when CORS does not expose that header) or no usable
+   *   `Content-Length`;
+   * - a Range request of the open is answered with `200`;
+   * - the file cannot be walked by Range requests (a streaming-mode
+   *   message, or no message at its start).
    *
-   * The behaviour is indistinguishable to callers except in timing
-   * and memory use.
+   * Any other failure of a Range request rejects with `IoError`.
+   *
+   * The API is the same either way.  With `debug: true`, a
+   * `tensogram:scan:eager-download` event gives the reason for a
+   * complete download.
    */
   static async fromUrl(
     url: string | URL,
     options: FromUrlOptions = {},
   ): Promise<TensogramFile> {
-    const fetchFn = options.fetch ?? globalThis.fetch;
-    if (typeof fetchFn !== 'function') {
+    const fetchFn = resolveFetch(options.fetch);
+    if (fetchFn === undefined) {
       throw new InvalidArgumentError(
         'TensogramFile.fromUrl: no fetch implementation is available',
       );
@@ -317,72 +328,75 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
       if (options.signal !== undefined) headInit.signal = options.signal;
       probe = await fetchFn(url, headInit);
     } catch {
-      probe = undefined; // HEAD failed — fall back to eager
+      probe = undefined; // Some servers and proxies refuse HEAD but serve GET.
     }
 
-    if (probe && probe.ok) {
-      const acceptRanges = probe.headers.get('accept-ranges');
-      const contentLengthStr = probe.headers.get('content-length');
-      const contentLength = contentLengthStr === null ? NaN : parseInt(contentLengthStr, 10);
-      // Cap at `MAX_SAFE_INTEGER` — our cursor arithmetic uses JS
-      // numbers, so anything beyond 2^53 - 1 can't be tracked without
-      // loss.  Anything that size belongs on the eager path anyway.
-      if (
-        acceptRanges?.toLowerCase().includes('bytes') &&
-        Number.isFinite(contentLength) &&
-        contentLength > 0 &&
-        contentLength <= Number.MAX_SAFE_INTEGER
-      ) {
-        const ctx: FetchRangeContext = {
-          url,
-          fetchFn,
-          ...(options.headers !== undefined ? { baseHeaders: options.headers } : {}),
-          ...(options.signal !== undefined ? { signal: options.signal } : {}),
-        };
-        const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
-        const limit = createLimiter(concurrency);
-        // Try the lazy path.  If lazy scan fails mid-walk (e.g.
-        // streaming-mode message or unrecognised magic), fall through
-        // to eager.
-        const scanResult = await lazyScanMessages(ctx, contentLength, {
-          bidirectional: effectiveBidirectional,
-          debug: options.debug ?? false,
-          limit,
-        });
-        if (scanResult !== null) {
-          const backend: LazyHttpBackend = {
-            kind: 'remote-lazy',
-            source: 'remote',
-            url,
-            fetchFn,
-            byteLength: contentLength,
-            positions: scanResult.positions,
-            layouts: scanResult.layouts,
-            cache: new Map(),
-            cacheCap: LAZY_CACHE_CAPACITY,
-            limit,
-          };
-          if (options.headers !== undefined) backend.baseHeaders = options.headers;
-          if (options.signal !== undefined) backend.signal = options.signal;
-          return new TensogramFile(backend);
-        }
-      }
+    const eager = (reason: string): Promise<TensogramFile> =>
+      TensogramFile.#eagerFromUrl(url, options, fetchFn, reason);
+
+    if (probe === undefined) return await eager('head-request-failed');
+    if (!probe.ok) return await eager(`head-status-${probe.status}`);
+    if (!probe.headers.get('accept-ranges')?.toLowerCase().includes('bytes')) {
+      return await eager('no-accept-ranges');
+    }
+    const contentLengthStr = probe.headers.get('content-length');
+    const contentLength = contentLengthStr === null ? NaN : parseInt(contentLengthStr, 10);
+    // Cap at `MAX_SAFE_INTEGER` — our cursor arithmetic uses JS
+    // numbers, so anything beyond 2^53 - 1 can't be tracked without
+    // loss.  Anything that size belongs on the eager path anyway.
+    if (!(contentLength > 0 && contentLength <= Number.MAX_SAFE_INTEGER)) {
+      return await eager('unusable-content-length');
     }
 
-    // ── Eager fallback ──
-    return await TensogramFile.#eagerFromUrl(url, options, fetchFn);
+    const ctx: FetchRangeContext = {
+      url,
+      fetchFn,
+      ...(options.headers !== undefined ? { baseHeaders: options.headers } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    };
+    const limit = createLimiter(options.concurrency ?? DEFAULT_CONCURRENCY);
+    let scanResult: LazyScanResult | string;
+    try {
+      scanResult = await lazyScanMessages(ctx, contentLength, {
+        bidirectional: effectiveBidirectional,
+        debug: options.debug ?? false,
+        limit,
+      });
+    } catch (err) {
+      if (!(err instanceof RangeIgnoredError)) throw err;
+      scanResult = 'range-ignored';
+    }
+    if (typeof scanResult === 'string') return await eager(scanResult);
+
+    const backend: LazyHttpBackend = {
+      kind: 'remote-lazy',
+      source: 'remote',
+      url,
+      fetchFn,
+      byteLength: contentLength,
+      positions: scanResult.positions,
+      layouts: scanResult.layouts,
+      cache: new Map(),
+      cacheCap: LAZY_CACHE_CAPACITY,
+      limit,
+    };
+    if (options.headers !== undefined) backend.baseHeaders = options.headers;
+    if (options.signal !== undefined) backend.signal = options.signal;
+    return new TensogramFile(backend);
   }
 
   /**
-   * Eager GET — the Scope-B behaviour, used when Range is unsupported
-   * or the lazy scan bails out.  Kept as a private static so it has
-   * access to the private constructor without an `as any` cast.
+   * Download the complete file, for the `reason` that rules out Range
+   * access.  Kept as a private static so it has access to the private
+   * constructor without an `as any` cast.
    */
   static async #eagerFromUrl(
     url: string | URL,
     options: FromUrlOptions,
     fetchFn: typeof globalThis.fetch,
+    reason: string,
   ): Promise<TensogramFile> {
+    if (options.debug) console.debug('tensogram:scan:eager-download', reason);
     const init: RequestInit = {};
     if (options.headers !== undefined) init.headers = options.headers;
     if (options.signal !== undefined) init.signal = options.signal;
@@ -1345,6 +1359,15 @@ interface ScanState {
 
 type PreambleInfo = MessageLayout['preamble'];
 
+/** Rejects with `IoError` once the caller has aborted. */
+function throwIfAborted({ signal }: FetchRangeContext): void {
+  if (!signal?.aborted) return;
+  throw withCause(
+    new IoError(`Range fetch failed: ${errorMessage(signal.reason)}`),
+    signal.reason,
+  );
+}
+
 /**
  * Drive the lazy open-time scan.
  *
@@ -1356,15 +1379,17 @@ type PreambleInfo = MessageLayout['preamble'];
  * from `state.next` — never bail-to-eager, never restart from offset
  * 0.
  *
- * Returns `null` only on unrecoverable errors (transport failure on
- * a Range fetch, magic mismatch on the forward step's preamble) so
- * the caller can fall back to eager download.
+ * Returns a reason, instead of a result, when the file's content cannot
+ * be walked by Range requests (a streaming-mode message, no message at
+ * its start), so that the caller can download it whole.  A failed Range
+ * request and an abort throw: they say nothing about the file or about
+ * the server's Range support.
  */
 async function lazyScanMessages(
   ctx: FetchRangeContext,
   fileLen: number,
   options: LazyScanOptions,
-): Promise<LazyScanResult | null> {
+): Promise<LazyScanResult | string> {
   if (options.debug) {
     console.debug(
       'tensogram:scan:mode',
@@ -1382,15 +1407,14 @@ async function lazyScanMessages(
   };
 
   if (state.bwdActive && !state.fwdTerminated) {
-    const ok = await runPipelinedBidirectional(ctx, fileLen, state, options);
-    if (!ok) return null;
+    await runPipelinedBidirectional(ctx, fileLen, state, options);
   }
   while (!scanComplete(state)) {
-    const ok = await tryForwardStep(ctx, fileLen, state, options);
-    if (!ok) return null;
+    const unwalkable = await tryForwardStep(ctx, fileLen, state, options);
+    if (unwalkable !== null) return unwalkable;
   }
   if (state.layouts.length === 0 && state.suffixRev.length === 0 && !state.gapClosed) {
-    return null;
+    return 'no-messages';
   }
   return finaliseScan(state);
 }
@@ -1409,22 +1433,21 @@ function scanComplete(s: ScanState): boolean {
  * for full-discovery operations is within constant factor of the Rust
  * remote backend.
  *
- * Bails out (returns `true` after disabling backward) on any anomaly:
+ * Bails out (disabling backward) on any anomaly in the bytes read:
  * gap-below-min, format error, HitBeyondBound, streaming, or backward
  * overlap.  Locally-accumulated forward layouts commit to
  * `state.layouts` so the caller's subsequent forward-only walk
  * continues from the latest discovered position; the backward suffix
  * is discarded by `disableBackward` (mirrors Rust's `disable_backward`)
- * and any unvalidated pending candidate is dropped.  Returns `false`
- * only on a transport-layer rejection that the caller treats as
- * unrecoverable.
+ * and any unvalidated pending candidate is dropped.  A failed Range
+ * request or an abort throws.
  */
 async function runPipelinedBidirectional(
   ctx: FetchRangeContext,
   fileLen: number,
   state: ScanState,
   options: LazyScanOptions,
-): Promise<boolean> {
+): Promise<void> {
   const minSize = MIN_MESSAGE_BYTES;
   const wbg = getWbg();
 
@@ -1437,16 +1460,14 @@ async function runPipelinedBidirectional(
   let pending: Pending | undefined;
   let bailReason: string | undefined;
 
-  // Returns `false` if the caller's top-level signal aborted during
-  // the footer fetch (caller must surface the abort by returning
-  // `false` from the scan).  Returns `true` otherwise — including
-  // the `bailReason`-set fallback paths, which the caller detects
-  // via the shared `bailReason` after the call.
+  // Throws if the caller's top-level signal aborted during the footer
+  // fetch.  The fallback paths set `bailReason`, which the caller
+  // checks after the call.
   const validatePending = async (
     p: Pending,
     valBytes: Uint8Array,
     overrideSignal?: AbortSignal,
-  ): Promise<boolean> => {
+  ): Promise<void> => {
     // Validate the candidate preamble FIRST so the eager footer fetch
     // is gated on a known-good preamble (matches `tryApplyEagerFooter`'s
     // "just-validated preamble's flags" contract).  Issuing the footer
@@ -1461,12 +1482,12 @@ async function runPipelinedBidirectional(
     ) as BackwardCommit;
     if (validation.kind === 'Format') {
       bailReason = validation.reason;
-      return true;
+      return;
     }
     const layout = buildLayoutFromPreamble(valBytes, p.msgStart, p.length);
     if (layout === null) {
       bailReason = 'preamble-parse-error-bwd';
-      return true;
+      return;
     }
 
     if (
@@ -1482,14 +1503,13 @@ async function runPipelinedBidirectional(
           );
           tryApplyEagerFooter(layout, candidateFooterBytes, options);
         } catch {
-          if (ctx.signal?.aborted) return false;
+          throwIfAborted(ctx);
           // Best-effort: layout still commits; lazy populate path
           // handles footer discovery on first metadata access.
         }
       }
     }
     localBwd.push(layout);
-    return true;
   };
 
   while (true) {
@@ -1500,7 +1520,7 @@ async function runPipelinedBidirectional(
       bailReason = 'gap-below-min-message-size';
       break;
     }
-    if (ctx.signal?.aborted) return false;
+    throwIfAborted(ctx);
 
     // Per-iteration child controller: aborts on first sibling failure
     // so a hung Range GET can't stall the round; also forwards the
@@ -1542,12 +1562,18 @@ async function runPipelinedBidirectional(
         valPromise !== undefined
           ? [fwdPromise, bwdPromise, valPromise]
           : [fwdPromise, bwdPromise];
+      // The first rejection is the cause; the later ones are the siblings
+      // that it cancelled.
+      let failure: { error: unknown } | undefined;
       for (const p of promises) {
-        p.then(undefined, () => childAc.abort());
+        p.then(undefined, (error: unknown) => {
+          failure ??= { error };
+          childAc.abort();
+        });
       }
 
       const settled = await Promise.allSettled(promises);
-      if (settled.some((r) => r.status === 'rejected')) return false;
+      if (failure !== undefined) throw failure.error;
 
       const fwdBytes = (settled[0] as PromiseFulfilledResult<Uint8Array>).value;
       const bwdBytes = (settled[1] as PromiseFulfilledResult<Uint8Array>).value;
@@ -1559,8 +1585,7 @@ async function runPipelinedBidirectional(
       if (valBytes !== undefined && pending !== undefined) {
         const p = pending;
         pending = undefined;
-        const ok = await validatePending(p, valBytes, overrideSignal);
-        if (!ok) return false;
+        await validatePending(p, valBytes, overrideSignal);
         if (bailReason !== undefined) break;
       }
 
@@ -1650,16 +1675,10 @@ async function runPipelinedBidirectional(
   if (pending !== undefined && bailReason === undefined) {
     const p = pending;
     pending = undefined;
-    let valBytes: Uint8Array;
-    try {
-      valBytes = await options.limit(() =>
-        fetchRange(ctx, p.msgStart, p.msgStart + PREAMBLE_BYTES, true),
-      );
-    } catch {
-      return false;
-    }
-    const ok = await validatePending(p, valBytes);
-    if (!ok) return false;
+    const valBytes = await options.limit(() =>
+      fetchRange(ctx, p.msgStart, p.msgStart + PREAMBLE_BYTES, true),
+    );
+    await validatePending(p, valBytes);
   }
 
   for (const layout of localFwd) {
@@ -1673,7 +1692,6 @@ async function runPipelinedBidirectional(
   } else if (bailReason !== undefined && state.bwdActive) {
     disableBackward(state, bailReason, options);
   }
-  return true;
 }
 
 
@@ -1695,26 +1713,25 @@ function preambleHasFooterIndex(preambleBytes: Uint8Array): boolean {
   return (flags & FLAG_FOOTER_METADATA) !== 0 && (flags & FLAG_FOOTER_INDEX) !== 0;
 }
 
+/**
+ * One forward hop.  Returns `null` when the walk may go on, else why the
+ * file cannot be walked (see {@link lazyScanMessages}).
+ */
 async function tryForwardStep(
   ctx: FetchRangeContext,
   fileLen: number,
   state: ScanState,
   options: LazyScanOptions,
-): Promise<boolean> {
+): Promise<string | null> {
   if (state.next + MIN_MESSAGE_BYTES > fileLen) {
     terminateForward(state, 'eof', options);
-    return true;
+    return null;
   }
-  if (ctx.signal?.aborted) return false;
+  throwIfAborted(ctx);
 
-  let preambleBytes: Uint8Array;
-  try {
-    preambleBytes = await options.limit(() =>
-      fetchRange(ctx, state.next, state.next + PREAMBLE_BYTES, true),
-    );
-  } catch {
-    return false;
-  }
+  const preambleBytes = await options.limit(() =>
+    fetchRange(ctx, state.next, state.next + PREAMBLE_BYTES, true),
+  );
 
   const wbg = getWbg();
   const outcome = wbg.parse_forward_preamble_outcome(
@@ -1731,21 +1748,21 @@ async function tryForwardStep(
         Number(outcome.offset),
         Number(outcome.length),
       );
-      if (layout === null) return false;
+      if (layout === null) return 'preamble-parse-error-fwd';
       recordForwardHop(state, layout, options);
-      return true;
+      return null;
     }
     case 'Streaming':
-      return false;
+      return 'streaming-fwd';
     case 'Terminate': {
       if (state.layouts.length === 0 && state.suffixRev.length === 0) {
-        return false;
+        return `terminate-${outcome.reason}`;
       }
       terminateForward(state, outcome.reason, options);
-      return true;
+      return null;
     }
     case 'HitBeyondBound':
-      return false;
+      return 'length-beyond-file';
   }
 }
 

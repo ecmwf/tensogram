@@ -5,6 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — TypeScript: remote files were downloaded whole in browsers
+
+- In 0.24.0 and earlier, `TensogramFile.fromUrl()` in a browser downloaded the
+  complete file instead of reading it by Range requests, when it used the
+  default `fetch` or was given `window.fetch`. The browser refused the call
+  (`Illegal invocation`), and the library fell back without saying so. Node was
+  not affected, nor was `createAwsSigV4Fetch`. Workaround for those versions:
+  `TensogramFile.fromUrl(url, { fetch: (...args) => fetch(...args) })`.
+- A Range request that fails while a file is opened (network error, HTTP
+  `403`, `500` and so on, abort) now rejects with `IoError`, as in Rust. It no
+  longer starts a download of the complete file. That download remains for a
+  server without Range support and for a file that cannot be walked by ranges;
+  `debug: true` now logs the reason as `tensogram:scan:eager-download`.
+
 ### Fixed — Tensoscope could show an outdated or wrong field
 
 - A render that finished late could replace the field on screen: an earlier
