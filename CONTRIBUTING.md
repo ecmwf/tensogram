@@ -356,6 +356,8 @@ npx tsx 01_encode_decode.ts
 ```
 
 The top-level `make test` / `make lint` now include `ts-test` and `ts-typecheck`.
+`make lint` also runs `tensoscope-lint` (ESLint on the Tensoscope viewer), which
+CI runs too. It must report no errors and no warnings.
 
 ## Commit Messages
 

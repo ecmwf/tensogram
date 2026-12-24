@@ -23,6 +23,7 @@
         wasm-build wasm-test docs-build doc-examples \
         image-scan image-scan-one scan-exceptions-check scripts-test \
         ts-install ts-build ts-test ts-typecheck \
+        tensoscope-lint \
         remote-parity-rust-build remote-parity-ts-install remote-parity-fixtures \
         remote-parity-build remote-parity remote-parity-clean
 
@@ -323,6 +324,11 @@ ts-test: ts-build ## Run TypeScript wrapper tests (vitest)
 ts-typecheck: ts-build ## Strict typecheck source + tests
 	cd typescript && npx tsc --noEmit -p tsconfig.test.json
 
+# ── Tensoscope ────────────────────────────────────────────────────────────
+
+tensoscope-lint: ## Run ESLint on the Tensoscope viewer
+	cd tensoscope && (npm ci || npm install --no-audit --no-fund) && npm run lint
+
 # ── Docs ──────────────────────────────────────────────────────────────────
 
 docs: docs-build ## Build the documentation site (alias for docs-build)
@@ -491,7 +497,7 @@ build: rust-build python-build ts-build cpp-build wasm-build cargo-c-build ## Bu
 	PKG_CONFIG_PATH="$(CURDIR)/build/ffi-prefix/lib/pkgconfig:$$PKG_CONFIG_PATH" $(MAKE) fortran-build
 
 test: rust-test python-test ts-test scripts-test ## Run all tests
-lint: rust-lint python-lint python-fmt ts-typecheck scan-exceptions-check ## Run all lints
+lint: rust-lint python-lint python-fmt ts-typecheck tensoscope-lint scan-exceptions-check ## Run all lints
 fmt: rust-fmt python-fmt ## Check all formatting
 
 # ── Cleanup ───────────────────────────────────────────────────────────────
