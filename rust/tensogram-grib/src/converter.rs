@@ -13,7 +13,7 @@ use std::path::Path;
 use ciborium::Value as CborValue;
 use eccodes::{CodesFile, FallibleIterator, KeyRead, ProductKind};
 
-use tensogram::pipeline::apply_pipeline;
+use tensogram::pipeline::{PackingValues, apply_pipeline};
 use tensogram::types::{ByteOrder, DataObjectDescriptor, GlobalMetadata};
 use tensogram::{DataPipeline, Dtype, EncodeOptions, encode};
 
@@ -391,9 +391,10 @@ fn build_data_object(
         masks: None,
     };
 
-    // GRIB data is always float64, so pass `Some(values)` — simple_packing
-    // is always applicable if the user requests it.
-    apply_pipeline(&mut desc, Some(values), pipeline, "GRIB message")
+    // GRIB data is always float64: simple_packing is always applicable if the
+    // user requests it.
+    let values_to_pack = Some(PackingValues::Float64(values));
+    apply_pipeline(&mut desc, values_to_pack, pipeline, "GRIB message")
         .map_err(GribError::InvalidData)?;
 
     let data_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();

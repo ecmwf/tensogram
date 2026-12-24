@@ -751,13 +751,14 @@ fn simple_packing_on_multi_dtype_fails_on_nan_variable() {
     // Post-0.17: simple_packing on a NetCDF that contains ANY NaN-bearing
     // f64 variable now hard-fails (previously soft-downgraded with a
     // warning, which hid data-quality problems).  `multi_dtype.nc` has
-    // a `f64_with_nan` variable plus several non-f64 variables (i8,
-    // i16, …, u64), each of which is also a hard-fail trigger for
+    // a `f64_with_nan` variable, integer variables (i8, i16, …, u64),
+    // which cannot be packed, and an `f32` variable, whose values this
+    // converter does not hand over: each is a hard-fail trigger for
     // simple_packing.  The conversion errors on whichever offending
     // variable the underlying netCDF library yields first; that order
     // is netcdf-c-version-dependent (e.g. Linux's libnetcdf-dev and
     // macOS's Homebrew netcdf disagree), so the assertion accepts
-    // either failure mode rather than depending on iteration order.
+    // any of these failure modes rather than depending on iteration order.
     let path = testdata("multi_dtype.nc");
     let opts = ConvertOptions {
         pipeline: DataPipeline {
@@ -775,16 +776,16 @@ fn simple_packing_on_multi_dtype_fails_on_nan_variable() {
     );
     let names_a_trigger = msg.contains("f64_with_nan")
         || msg.contains("NaN")
-        || msg.contains("not float64")
-        || msg.contains("requires float64");
+        || msg.contains("only float32 and float64 can be packed")
+        || msg.contains("no values were given");
     assert!(
         names_a_trigger,
         "error must name a known simple_packing trigger \
-         (f64_with_nan / NaN / non-f64 dtype): {msg}"
+         (f64_with_nan / NaN / a dtype that is not packed): {msg}"
     );
 
-    // The pipeline error template embeds the variable name as
-    // `for {var_label},` or `for {var_label}:` (see
+    // The pipeline error templates embed the variable name as
+    // `for {var_label},`, `for {var_label}:` or `pack {var_label}:` (see
     // rust/tensogram/src/pipeline.rs).  multi_dtype.nc has a closed
     // set of variables, so the assertion checks the message names
     // one of them with the punctuation context — a bare substring
@@ -803,13 +804,19 @@ fn simple_packing_on_multi_dtype_fails_on_nan_variable() {
         "f32",
         "f64",
     ];
-    let names_a_variable = KNOWN_VARS
+    let names_a_variable = KNOWN_VARS.iter().any(|v| {
+        [
+            format!("for {v},"),
+            format!("for {v}:"),
+            format!("pack {v}:"),
+        ]
         .iter()
-        .any(|v| msg.contains(&format!("for {v},")) || msg.contains(&format!("for {v}:")));
+        .any(|named| msg.contains(named))
+    });
     assert!(
         names_a_variable,
         "error must identify which variable triggered the failure \
-         using the `for <var>,` / `for <var>:` template: {msg}"
+         using the `for <var>,` / `for <var>:` / `pack <var>:` templates: {msg}"
     );
 }
 

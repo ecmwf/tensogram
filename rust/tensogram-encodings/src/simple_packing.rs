@@ -21,18 +21,29 @@ pub enum PackingError {
     InfiniteValue(usize),
     #[error("bits_per_value {0} exceeds maximum of 64")]
     BitsPerValueTooLarge(u32),
-    /// Standalone-API safety net: a [`SimplePackingParams`] field is
-    /// outside the range that `encode`/`encode_with_threads` can
-    /// produce meaningful output for.  Fires when a caller hand-crafts
-    /// or mutates params instead of deriving them from
-    /// [`compute_params`].  Always-on, raw-pipeline-only —
-    /// `tensogram::encode` callers also hit this through delegation.
+    /// A [`SimplePackingParams`] field is outside the range that encoding and
+    /// decoding accept: a `reference_value` that is not finite, or a scale
+    /// factor beyond [`MAX_REASONABLE_BINARY_SCALE`] or
+    /// [`MAX_REASONABLE_DECIMAL_SCALE`], or two factors whose step is infinite
+    /// or zero.  [`compute_params`] reports it too, when the data would need
+    /// such a factor.
     ///
-    /// `field` names the offending field; `reason` explains the
-    /// specific rule violated.  See [`MAX_REASONABLE_BINARY_SCALE`] for
-    /// the `binary_scale_factor` threshold.
+    /// `field` names the offending field; `reason` explains the rule broken.
     #[error("invalid {field}: {reason}")]
     InvalidParams { field: &'static str, reason: String },
+    /// No binary scale factor can be computed for data whose range, times
+    /// `10^decimal_scale_factor` and divided over the packed integers, is
+    /// infinite or too small for float64.
+    #[error(
+        "simple_packing cannot compute a binary scale factor for values from {min:e} to {max:e} \
+         with decimal_scale_factor {decimal_scale_factor}: (max - min) * 10^D / (2^bits - 1) is \
+         not a finite non-zero float64"
+    )]
+    UnpackableRange {
+        min: f64,
+        max: f64,
+        decimal_scale_factor: i32,
+    },
     #[error("insufficient data: expected at least {expected} bytes, got {actual}")]
     InsufficientData { expected: usize, actual: usize },
     #[error("output size overflow: {num_values} values × {bytes_per_value} bytes")]
@@ -93,33 +104,55 @@ pub enum PackingError {
          the data or its sp_* parameters are damaged"
     )]
     NotFiniteAsFloat32 { index: usize, value: f64 },
+    /// Packing would write a value that cannot be read back: `value` would
+    /// decode as `read_back`, which is not a finite float64.
+    #[error(
+        "simple_packing cannot store {value:e} with these parameters: it would be read back as \
+         {read_back:e}, outside the float64 range; use more bits per value or other parameters"
+    )]
+    OutsideFloat64Range { value: f64, read_back: f64 },
+    /// A decoded value overflowed float64.  `index` counts from the first
+    /// decoded value.
+    #[error(
+        "simple_packing: decoded value {index} is {value:e}, which is not finite; \
+         the data or its sp_* parameters are damaged"
+    )]
+    NotFinite { index: usize, value: f64 },
 }
 
-/// Upper bound on `|binary_scale_factor|` that [`encode_with_threads`]
-/// will accept.  Real-world scientific data almost never needs more
-/// than a handful of bits of scaling (weather forecasts: `±60`,
-/// astronomy / genomics: similar).  A value of `±256` gives ample
-/// headroom while reliably catching the `i32::MAX`-saturation
-/// fingerprint that results from feeding non-finite values through
-/// `compute_params`'s range arithmetic.
+/// Largest accepted `|binary_scale_factor|`: `2^E` and `2^-E` are both finite,
+/// non-zero float64 numbers up to it.  It is wide enough for float64 data of any
+/// magnitude.
 ///
-/// Exposed as a constant (rather than baked into the check) so
-/// downstream callers can sanity-check their own params if they bypass
-/// the encoder — the same threshold applies.
-pub const MAX_REASONABLE_BINARY_SCALE: i32 = 256;
+/// Exposed as a constant so downstream callers can check their own params.
+pub const MAX_REASONABLE_BINARY_SCALE: i32 = 1023;
 
-/// Standalone-API safety net: validate that `params` are within the
-/// range `encode_with_threads` can produce meaningful output for.
+/// Largest accepted `|decimal_scale_factor|`: `10^D` and `10^-D` are both
+/// finite, non-zero float64 numbers up to it.
+pub const MAX_REASONABLE_DECIMAL_SCALE: i32 = 308;
+
+/// Refuse a scale factor further from zero than `max`.
+fn check_scale_factor(field: &'static str, value: i32, max: i32) -> Result<(), PackingError> {
+    // `unsigned_abs` also holds for `i32::MIN`.
+    if value.unsigned_abs() > max.unsigned_abs() {
+        return Err(PackingError::InvalidParams {
+            field,
+            reason: format!("value {value} is outside the accepted range -{max}..={max}"),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse params that cannot give meaningful numbers.
 ///
-/// Runs unconditionally at the top of every encode call.  Cheap —
-/// two scalar checks, no allocations on the happy path.
+/// Both encoding and decoding run it first, so the arithmetic on the scale
+/// factors that follows cannot overflow, and neither the packing scale
+/// `10^D * 2^-E` nor its inverse is infinite or zero:
 ///
-/// Covered failure modes:
-/// - FM1: non-finite `reference_value` → silent corruption (decode
-///   recovers `Inf` / `NaN` everywhere).
-/// - FM2: `|binary_scale_factor| > MAX_REASONABLE_BINARY_SCALE` →
-///   silent flattening to `reference_value` (i32::MAX-saturation
-///   fingerprint from degenerate input).
+/// - `reference_value` is finite;
+/// - `|binary_scale_factor| <= MAX_REASONABLE_BINARY_SCALE`;
+/// - `|decimal_scale_factor| <= MAX_REASONABLE_DECIMAL_SCALE`;
+/// - both scales are finite and non-zero.
 ///
 /// Not covered here:
 /// - `bits_per_value > 64` — already [`PackingError::BitsPerValueTooLarge`].
@@ -135,23 +168,27 @@ fn validate_params(params: &SimplePackingParams) -> Result<(), PackingError> {
             reason: format!("must be finite, got {}", params.reference_value),
         });
     }
-    // `saturating_abs` handles `i32::MIN` without panicking (debug)
-    // or silently returning a negative value (release).  `i32::MIN`
-    // clamps to `i32::MAX`, comfortably above the threshold.
-    if params.binary_scale_factor.saturating_abs() > MAX_REASONABLE_BINARY_SCALE {
+    check_scale_factor(
+        "binary_scale_factor",
+        params.binary_scale_factor,
+        MAX_REASONABLE_BINARY_SCALE,
+    )?;
+    check_scale_factor(
+        "decimal_scale_factor",
+        params.decimal_scale_factor,
+        MAX_REASONABLE_DECIMAL_SCALE,
+    )?;
+    let usable = |scale: f64| scale.is_finite() && scale > 0.0;
+    if !usable(packing_scale(params)) || !usable(unpacking_scale(params)) {
         return Err(PackingError::InvalidParams {
             field: "binary_scale_factor",
             reason: format!(
-                "value {} is outside the reasonable range ±{}; a value this \
-                 large usually indicates params were hand-crafted or computed \
-                 from degenerate input (e.g. Inf values). Recompute via \
-                 simple_packing::compute_params on finite data.",
-                params.binary_scale_factor, MAX_REASONABLE_BINARY_SCALE,
+                "with value {} and decimal_scale_factor {}, the step 2^E * 10^-D or its \
+                 inverse is not a finite non-zero float64",
+                params.binary_scale_factor, params.decimal_scale_factor,
             ),
         });
     }
-    // `bits_per_value > 64` is caught by `BitsPerValueTooLarge` below;
-    // `bits_per_value == 0` is valid for constant-field encodings.
     Ok(())
 }
 
@@ -298,6 +335,11 @@ fn params_for<T: Copy + Into<f64> + Sync>(
     if bits_per_value > 64 {
         return Err(PackingError::BitsPerValueTooLarge(bits_per_value));
     }
+    check_scale_factor(
+        "decimal_scale_factor",
+        decimal_scale_factor,
+        MAX_REASONABLE_DECIMAL_SCALE,
+    )?;
 
     if values.is_empty() || bits_per_value == 0 {
         let reference_value = values.first().map_or(0.0, |&v| v.into());
@@ -326,18 +368,31 @@ fn params_for<T: Copy + Into<f64> + Sync>(
     };
 
     // binary_scale_factor E: range = 2^E * max_packed, so E = log2(range / max_packed)
-    let binary_scale_factor = if range == 0.0 || max_packed == 0.0 {
+    let quotient = range / max_packed;
+    if !range.is_finite() || (quotient == 0.0 && max_val > min_val) {
+        return Err(PackingError::UnpackableRange {
+            min: min_val,
+            max: max_val,
+            decimal_scale_factor,
+        });
+    }
+    // The cast is exact: the logarithm of a finite non-zero float64 is small.
+    let binary_scale_factor = if quotient == 0.0 {
         0
     } else {
-        (range / max_packed).log2().ceil() as i32
+        quotient.log2().ceil() as i32
     };
 
-    Ok(SimplePackingParams {
+    let params = SimplePackingParams {
         reference_value,
         binary_scale_factor,
         decimal_scale_factor,
         bits_per_value,
-    })
+    };
+    // Data too wide or too narrow for the bit count needs a factor outside the
+    // accepted range: refuse it here rather than return unusable params.
+    validate_params(&params)?;
+    Ok(params)
 }
 
 /// The largest packed integer of `bits_per_value` bits (at most 64).
@@ -373,6 +428,50 @@ fn dequantise(packed_int: u64, refv: f64, inv_scale: f64) -> f64 {
     refv + inv_scale * packed_int as f64
 }
 
+/// The first of the smallest and the largest of `values` that `fits` refuses
+/// once packed and read back, with what it reads back as.
+///
+/// The packed integer grows with the value, and the decoded value with the
+/// packed integer, so those two speak for all of `values`.
+fn misread_extreme(
+    values: &[f64],
+    params: &SimplePackingParams,
+    threads: u32,
+    fits: fn(f64) -> bool,
+) -> Result<Option<(f64, f64)>, PackingError> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let (smallest, largest) = scan_min_max(values, threads)?;
+    let read_back = |value: f64| {
+        if params.bits_per_value == 0 {
+            return params.reference_value;
+        }
+        let packed_int = quantise(
+            value,
+            params.reference_value,
+            packing_scale(params),
+            max_packed_int(params.bits_per_value),
+        );
+        dequantise(packed_int, params.reference_value, unpacking_scale(params))
+    };
+    Ok([smallest, largest]
+        .into_iter()
+        .map(|value| (value, read_back(value)))
+        .find(|&(_, back)| !fits(back)))
+}
+
+/// Whether some packed integer of `params` stands for a value beyond float64.
+/// While none does, no decoded value can overflow and none needs a look.
+fn grid_overflows(params: &SimplePackingParams) -> bool {
+    !dequantise(
+        max_packed_int(params.bits_per_value),
+        params.reference_value,
+        unpacking_scale(params),
+    )
+    .is_finite()
+}
+
 /// Pack values that will be read back as float32 elements.
 ///
 /// The bytes are those of [`encode_with_threads`].  Parameters under which a
@@ -385,29 +484,11 @@ pub(crate) fn encode_for_float32(
     threads: u32,
 ) -> Result<Vec<u8>, PackingError> {
     let packed = encode_with_threads(values, params, threads)?;
-    if values.is_empty() {
-        return Ok(packed);
+    let fits = |back: f64| (back as f32).is_finite();
+    match misread_extreme(values, params, threads, fits)? {
+        Some((value, read_back)) => Err(PackingError::OutsideFloat32Range { value, read_back }),
+        None => Ok(packed),
     }
-    // The packed integer grows with the value, and the decoded value with the
-    // packed integer: the smallest and the largest value speak for them all.
-    let (smallest, largest) = scan_min_max(values, threads)?;
-    for value in [smallest, largest] {
-        let read_back = if params.bits_per_value == 0 {
-            params.reference_value
-        } else {
-            let packed_int = quantise(
-                value,
-                params.reference_value,
-                packing_scale(params),
-                max_packed_int(params.bits_per_value),
-            );
-            dequantise(packed_int, params.reference_value, unpacking_scale(params))
-        };
-        if !(read_back as f32).is_finite() {
-            return Err(PackingError::OutsideFloat32Range { value, read_back });
-        }
-    }
-    Ok(packed)
 }
 
 /// Encode f64 values to packed integer bytes (MSB-first bit packing).
@@ -428,6 +509,21 @@ pub fn encode(values: &[f64], params: &SimplePackingParams) -> Result<Vec<u8>, P
 /// [`compute_params_with_threads`] — when `threads > 0` the reported
 /// NaN index may belong to any of several NaNs in the input.
 pub fn encode_with_threads(
+    values: &[f64],
+    params: &SimplePackingParams,
+    threads: u32,
+) -> Result<Vec<u8>, PackingError> {
+    let packed = pack(values, params, threads)?;
+    if grid_overflows(params)
+        && let Some((value, read_back)) = misread_extreme(values, params, threads, f64::is_finite)?
+    {
+        return Err(PackingError::OutsideFloat64Range { value, read_back });
+    }
+    Ok(packed)
+}
+
+/// Check the params and the values, then pack them.
+fn pack(
     values: &[f64],
     params: &SimplePackingParams,
     #[allow(unused_variables)] threads: u32,
@@ -732,6 +828,28 @@ pub fn decode_with_threads(
     packed: &[u8],
     num_values: usize,
     params: &SimplePackingParams,
+    threads: u32,
+) -> Result<Vec<f64>, PackingError> {
+    validate_params(params)?;
+    let values = unpack(packed, num_values, params, threads)?;
+    check_decoded(values, params)
+}
+
+/// Refuse decoded values that overflowed float64.
+fn check_decoded(values: Vec<f64>, params: &SimplePackingParams) -> Result<Vec<f64>, PackingError> {
+    if grid_overflows(params)
+        && let Some((index, &value)) = values.iter().enumerate().find(|(_, v)| !v.is_finite())
+    {
+        return Err(PackingError::NotFinite { index, value });
+    }
+    Ok(values)
+}
+
+/// The values of `num_values` packed integers, for checked params.
+fn unpack(
+    packed: &[u8],
+    num_values: usize,
+    params: &SimplePackingParams,
     #[allow(unused_variables)] threads: u32,
 ) -> Result<Vec<f64>, PackingError> {
     if params.bits_per_value > 64 {
@@ -960,6 +1078,18 @@ fn decode_generic(
 /// `bit_offset` is the starting bit position within `packed`.
 /// `num_values` is how many values to unpack.
 pub fn decode_range(
+    packed: &[u8],
+    bit_offset: usize,
+    num_values: usize,
+    params: &SimplePackingParams,
+) -> Result<Vec<f64>, PackingError> {
+    validate_params(params)?;
+    let values = unpack_range(packed, bit_offset, num_values, params)?;
+    check_decoded(values, params)
+}
+
+/// [`unpack`], from `bit_offset` onwards.
+fn unpack_range(
     packed: &[u8],
     bit_offset: usize,
     num_values: usize,
@@ -1554,7 +1684,7 @@ mod tests {
     fn test_encode_rejects_binary_scale_factor_above_threshold() {
         // FM2: huge `binary_scale_factor` (the i32::MAX-saturation
         // fingerprint from feeding Inf through compute_params).
-        // The safety net fires for `|bsf| > 256`.
+        // The safety net fires for `|bsf| > 1023`.
         let params = SimplePackingParams {
             reference_value: 0.0,
             binary_scale_factor: 1024,
@@ -1566,7 +1696,7 @@ mod tests {
             PackingError::InvalidParams { field, reason } => {
                 assert_eq!(field, "binary_scale_factor");
                 assert!(reason.contains("1024"), "reason: {reason}");
-                assert!(reason.contains("256"), "reason: {reason}");
+                assert!(reason.contains("1023"), "reason: {reason}");
             }
             other => panic!("expected InvalidParams, got {other:?}"),
         }
@@ -1611,7 +1741,7 @@ mod tests {
     #[test]
     fn test_encode_rejects_i32_min_binary_scale_factor() {
         // Regression: `i32::MIN.abs()` overflows (panics in debug,
-        // returns `i32::MIN` in release).  `saturating_abs` handles it.
+        // returns `i32::MIN` in release).  `unsigned_abs` handles it.
         // Either way: `i32::MIN` is massively out of the reasonable
         // range, so rejection is the right answer.
         let params = SimplePackingParams {
@@ -1631,36 +1761,21 @@ mod tests {
 
     #[test]
     fn test_safety_net_catches_compute_params_extreme_range() {
-        // End-to-end path: even with all-finite input, a caller who
-        // asks to pack `[f64::MIN, f64::MAX]` at 16 bits gets params
-        // with `binary_scale_factor ≈ i32::MAX` (log2(f64::MAX / 2^16)
-        // saturates the cast to i32).  This is the same signature as
-        // the Inf-corruption §3.1 path, only via a different origin.
-        // The safety net treats both the same: hard error with a
-        // "recompute from finite data" hint.  The remedy here is to
-        // use more bits or split the range; the message is accurate
-        // for both.
+        // All values are finite, but `max - min` overflows float64: there is
+        // no binary scale factor to compute.
         let values = [f64::MIN, f64::MAX];
-        let params = compute_params(&values, 16, 0).unwrap();
-        // compute_params succeeds but the params are unusable.
-        assert_eq!(params.binary_scale_factor, i32::MAX);
-        // encode catches it.
-        let err = encode(&values, &params).unwrap_err();
         assert!(matches!(
-            err,
-            PackingError::InvalidParams {
-                field: "binary_scale_factor",
-                ..
-            }
+            compute_params(&values, 16, 0),
+            Err(PackingError::UnpackableRange { .. })
         ));
     }
 
     #[test]
     fn test_encode_accepts_binary_scale_factor_at_threshold() {
-        // Threshold is inclusive: `|bsf| == 256` passes, `|bsf| == 257` fails.
+        // Threshold is inclusive: `|bsf| == 1023` passes, `|bsf| == 1024` fails.
         let params_ok = SimplePackingParams {
             reference_value: 0.0,
-            binary_scale_factor: 256,
+            binary_scale_factor: 1023,
             decimal_scale_factor: 0,
             bits_per_value: 16,
         };
@@ -1668,7 +1783,7 @@ mod tests {
         assert!(encode(&[1.0, 2.0], &params_ok).is_ok());
 
         let params_fail = SimplePackingParams {
-            binary_scale_factor: 257,
+            binary_scale_factor: 1024,
             ..params_ok
         };
         assert!(encode(&[1.0, 2.0], &params_fail).is_err());
@@ -1712,7 +1827,7 @@ mod tests {
         // `MAX_REASONABLE_BINARY_SCALE` is public so downstream callers
         // can align their own validations.  This just pins the value
         // so a future change is a conscious decision.
-        assert_eq!(MAX_REASONABLE_BINARY_SCALE, 256);
+        assert_eq!(MAX_REASONABLE_BINARY_SCALE, 1023);
     }
 
     #[test]

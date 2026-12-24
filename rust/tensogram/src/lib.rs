@@ -54,7 +54,7 @@ pub use iter::{FileMessageIter, MessageIter, ObjectIter, messages, objects, obje
 pub use meta_access::{MetaType, MetaValue};
 pub use metadata::{RESERVED_KEY, compute_common, verify_canonical_cbor};
 pub use parallel::{DEFAULT_PARALLEL_THRESHOLD_BYTES, ENV_THREADS};
-pub use pipeline::{DEFAULT_SIMPLE_PACKING_BITS, DataPipeline, apply_pipeline};
+pub use pipeline::{DEFAULT_SIMPLE_PACKING_BITS, DataPipeline, PackingValues, apply_pipeline};
 pub use remote_scan_parse::{
     BackwardCommit, BackwardOutcome, ForwardOutcome, footer_region_present,
     parse_backward_postamble, parse_forward_preamble, same_message_check,

@@ -13,7 +13,7 @@ use ciborium::Value as CborValue;
 use netcdf::AttributeValue;
 use netcdf::types::{FloatType, IntType, NcVariableType};
 
-use tensogram::pipeline::apply_pipeline;
+use tensogram::pipeline::{PackingValues, apply_pipeline};
 use tensogram::types::{ByteOrder, DataObjectDescriptor, GlobalMetadata};
 use tensogram::{DataPipeline, Dtype, encode};
 
@@ -491,9 +491,9 @@ fn build_descriptor(
         masks: None,
     };
 
-    // Simple_packing is f64-only. Extract typed values from the raw
-    // data_bytes ONLY when the variable is Float64 AND the caller asked
-    // for simple_packing — otherwise skip the round-trip allocation.
+    // This converter packs Float64 variables only. Extract typed values from
+    // the raw data_bytes ONLY when the variable is Float64 AND the caller
+    // asked for simple_packing — otherwise skip the round-trip allocation.
     //
     // `chunks_exact(8)` guarantees 8-byte chunks; the `copy_from_slice`
     // cannot fail but we avoid `.unwrap()` anyway to keep the library
@@ -516,7 +516,8 @@ fn build_descriptor(
 
     // Delegate to the shared helper in tensogram::pipeline; map
     // its human-readable error string into NetcdfError::InvalidData.
-    apply_pipeline(&mut desc, f64_values.as_deref(), pipeline, &ev.name)
+    let values_to_pack = f64_values.as_deref().map(PackingValues::Float64);
+    apply_pipeline(&mut desc, values_to_pack, pipeline, &ev.name)
         .map_err(NetcdfError::InvalidData)?;
 
     Ok(desc)

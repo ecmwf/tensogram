@@ -768,7 +768,7 @@ fn damaged_parameters_are_an_error_and_not_infinity() {
         (16u32, 0.0, 200i64, 0i64, vec![0u8, 1, 0, 2]),
         (16, 0.0, 0, -100, vec![0, 1, 0, 2]),
         (16, 1e39, 0, 0, vec![0, 1, 0, 2]),
-        (16, 0.0, 256, -300, vec![0, 0, 0, 0]),
+        (16, 0.0, 200, -50, vec![0, 0, 0, 1]),
         (0, 1e39, 0, 0, vec![]),
         (0, -1e39, 0, 0, vec![]),
     ];
@@ -808,6 +808,105 @@ fn damaged_parameters_are_an_error_and_not_infinity() {
         }
         let report = validate_message(&message, &ValidateOptions::default());
         assert!(!report.is_ok(), "{case}");
+    }
+}
+
+// ── Scale factors ────────────────────────────────────────────────────────────
+
+const EXTREME_FACTORS: [(i64, i64); 9] = [
+    (0, i32::MIN as i64),
+    (0, i32::MAX as i64),
+    (i32::MIN as i64, 0),
+    (i32::MAX as i64, 0),
+    (i32::MIN as i64, i32::MIN as i64),
+    (i32::MAX as i64, i32::MAX as i64),
+    // Each factor in range, their step infinite or zero.
+    (1000, -308),
+    (-1000, 308),
+    (0, -309),
+];
+
+#[test]
+fn extreme_scale_factors_are_an_error_on_encoding() {
+    let values = [1.0f32, 2.0];
+    let order = ByteOrder::Little;
+    for (dtype, data) in [
+        (Dtype::Float32, f32_bytes(&values, order)),
+        (Dtype::Float64, f64_bytes(&widen(&values), order)),
+    ] {
+        for bits in [0u32, 16] {
+            for (binary, decimal) in EXTREME_FACTORS {
+                let desc = with_params(descriptor(dtype, 2, order, bits), 0.0, binary, decimal);
+                let case = format!("{dtype} bits={bits} E={binary} D={decimal}");
+                for error in [
+                    try_encode(&desc, &data, &EncodeOptions::default()).expect_err(&case),
+                    streamed(&desc, &data).expect_err(&case),
+                ] {
+                    assert!(error.contains("scale_factor"), "{case}: {error}");
+                }
+            }
+            // Computed parameters take only the decimal scale factor.
+            for decimal in [i32::MIN, -309, 309, i32::MAX] {
+                let mut desc = descriptor(dtype, 2, order, bits);
+                desc.params.insert(
+                    "sp_decimal_scale_factor".to_string(),
+                    CborValue::Integer(i64::from(decimal).into()),
+                );
+                let error = try_encode(&desc, &data, &EncodeOptions::default()).unwrap_err();
+                assert!(error.contains("decimal_scale_factor"), "{dtype}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn extreme_scale_factors_are_an_error_on_decoding() {
+    let options = DecodeOptions::default();
+    for dtype in [Dtype::Float32, Dtype::Float64] {
+        for bits in [0u32, 16] {
+            let payload = vec![1u8; bits as usize / 8 * 2];
+            for (binary, decimal) in EXTREME_FACTORS {
+                let desc = with_params(
+                    descriptor(dtype, 2, ByteOrder::Little, bits),
+                    0.0,
+                    binary,
+                    decimal,
+                );
+                let message = encode_pre_encoded(
+                    &GlobalMetadata::default(),
+                    &[(&desc, &payload)],
+                    &EncodeOptions::default(),
+                )
+                .unwrap();
+                let case = format!("{dtype} bits={bits} E={binary} D={decimal}");
+                for error in [
+                    decode(&message, &options).unwrap_err().to_string(),
+                    decode_range(&message, 0, &[(0, 2)], &options)
+                        .unwrap_err()
+                        .to_string(),
+                ] {
+                    assert!(error.contains("scale_factor"), "{case}: {error}");
+                }
+                let report = validate_message(&message, &ValidateOptions::default());
+                assert!(!report.is_ok(), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_decimal_scale_factor_of_zero_or_within_range_round_trips() {
+    let values = [270.0f32, 273.5, 300.0];
+    for decimal in [-2i64, 0, 2] {
+        let mut desc = descriptor(Dtype::Float32, 3, ByteOrder::Big, 24);
+        desc.params.insert(
+            "sp_decimal_scale_factor".to_string(),
+            CborValue::Integer(decimal.into()),
+        );
+        let message = encode_ok(&desc, &f32_bytes(&values, ByteOrder::Big));
+        for (&value, &out) in values.iter().zip(&native_f32(&decode_one(&message).1)) {
+            assert!((value - out).abs() < 0.001, "D={decimal}: {value} -> {out}");
+        }
     }
 }
 

@@ -730,11 +730,35 @@ same values given as `float64`.
 | Key | Symbol | Value |
 |---|---|---|
 | `sp_reference_value` | `R` | finite float |
-| `sp_binary_scale_factor` | `E` | integer |
-| `sp_decimal_scale_factor` | `D` | integer |
+| `sp_binary_scale_factor` | `E` | integer, -1023 to 1023 |
+| `sp_decimal_scale_factor` | `D` | integer, -308 to 308 |
 | `sp_bits_per_value` | `B` | 0 to 64 |
 
 All arithmetic is IEEE 754 `float64`.
+
+**Accepted scale factors.**  Within those ranges `2^E`, `2^-E`,
+`10^D` and `10^-D` are all finite, non-zero `float64` numbers, for
+data of any magnitude.  In addition `10^D * 2^-E` and `2^E * 10^-D`
+must both be finite and non-zero.  Encoders and decoders report an
+error for any other parameters, also when `B = 0`.
+
+**Default parameters.**  A writer may give `R` and `E`.  Otherwise the
+encoder computes them from the data, for the `D` given (`0` by
+default):
+
+```text
+R = the smallest value
+s = (largest - smallest) * 10^D / (2^B - 1)
+E = ceil(log2(s)),  or 0 when largest = smallest
+```
+
+`2^B - 1` is taken as a `float64`.  When `B = 0` or there are no
+values, `R` is the first value (`0.0` without one) and `E = 0`; every
+element then reads back as `R`.  The encoder reports an error, and
+does not adjust `E` or `D`, when `(largest - smallest) * 10^D` is not
+finite, when `s` is zero although the values differ, or when `E` or
+the steps above fall outside the accepted range: the values span too
+wide or too narrow a range for `B` bits.
 
 **Packing.**  A `float32` value is first widened to `float64`
 (exact).  Then, for each value `v`:
@@ -756,17 +780,18 @@ of the elements given to the encoder.
 y = R + (2^E * 10^-D) * q        (y = R when B = 0)
 ```
 
-- `float64`: the value is `y`.
+- `float64`: the value is `y`.  If `y` is not finite, the decoder
+  reports an error.
 - `float32`: the value is `y` rounded to the nearest `float32`, ties
   to even.  If that is not a finite `float32`, the decoder reports an
   error; it never returns an infinity for it.
 
-**The `float32` range.**  Rounding to the packing grid can lift a
-value near the largest `float32` above it (`[0, 3.4028235e38]` with
-`B = 1` gives `2^128`).  An encoder refuses parameters, computed or
-given, under which a value it packs would not be read back as a
-finite `float32`.  It cannot check a payload that the caller has
-already encoded.
+**Values at the end of the range.**  Rounding to the packing grid can
+lift a value near the largest number of its dtype above it
+(`[0, 3.4028235e38]` as `float32` with `B = 1` gives `2^128`).  An
+encoder refuses parameters, computed or given, under which a value it
+packs would not be read back as a finite number of that dtype.  It
+cannot check a payload that the caller has already encoded.
 
 **NaN and infinity** cannot be packed.  They are refused unless
 masked (§6.5.1), and a masked position is packed as the value `0.0`.
