@@ -979,7 +979,7 @@ fn lz4_size_prefix_above_the_descriptor_returns_error() {
     // prefix can hold would end the module, not return.
     msg[at..at + 4].copy_from_slice(&(32_u32 << 20).to_le_bytes());
 
-    let reason = refusal(tensogram_wasm::decode(&msg, None, None));
+    let reason = refusal(tensogram_wasm::decode(&msg, None, None, None));
     assert!(reason.contains("decoded size mismatch"), "{reason}");
 }
 
@@ -1003,7 +1003,7 @@ fn payload_of_another_size_returns_error() {
             .expect("a shape entry");
         for shape in [512u16, 2048] {
             msg[at + entry.len() - 2..at + entry.len()].copy_from_slice(&shape.to_be_bytes());
-            let reason = refusal(tensogram_wasm::decode(&msg, None, None));
+            let reason = refusal(tensogram_wasm::decode(&msg, None, None, None));
             assert!(
                 reason.contains("decoded size mismatch"),
                 "{compression}, {shape}: {reason}"
