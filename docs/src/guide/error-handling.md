@@ -510,8 +510,8 @@ Every descriptor-derived allocation on the decode path is fallible:
   drives `set_len`. The FFI backend additionally runs the same
   `AecParams` validation as the pure-Rust backend (rejects
   `bits_per_sample ∉ [1..=32]`, `block_size == 0`, invalid block sizes
-  without `AEC_NOT_ENFORCE`, `rsi ∉ [1..=4096]`, and `AEC_RESTRICTED`
-  with `bits_per_sample > 4`).
+  without `AEC_NOT_ENFORCE`, `block_size > 64`, `rsi ∉ [1..=4096]`, and
+  `AEC_RESTRICTED` with `bits_per_sample > 4`).
 - **simple_packing** decode: `try_reserve_exact` on the output
   `Vec<f64>` in both aligned and generic paths (sequential and
   rayon-parallel); `checked_mul` on `num_values × bits_per_value`

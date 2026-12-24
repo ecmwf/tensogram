@@ -1103,7 +1103,10 @@ fn unsupported_szip_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<S
             .ok()
             .and_then(|value| u32::try_from(value).ok())
     };
-    if let Some(reason) = param("szip_flags").and_then(pipeline::refused_szip_flags) {
+    if let Some(reason) = param("szip_flags")
+        .and_then(pipeline::refused_szip_flags)
+        .or_else(|| param("szip_block_size").and_then(pipeline::refused_szip_block_size))
+    {
         return Some(reason);
     }
     match (desc.encoding.as_str(), desc.filter.as_str()) {

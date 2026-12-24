@@ -70,6 +70,31 @@ fn padded_reference_intervals_are_refused() {
     check_refused(&config(16, 16, 8 | 32), "AEC_PAD_RSI (32)");
 }
 
+#[test]
+fn restricted_coding_options_are_refused() {
+    check_refused(&config(16, 16, 8 | 16), "AEC_RESTRICTED (16)");
+}
+
+/// libaec defines no flag 128 and ignores it.
+#[test]
+fn flag_128_has_no_effect() {
+    let data: Vec<u8> = values().iter().flat_map(|v| v.to_ne_bytes()).collect();
+    for bits in [8, 16, 24, 32] {
+        let without = config(bits, bits, 8);
+        let with = config(bits, bits, 8 | 128);
+        let encoded = encode_pipeline(&data, &with).unwrap().encoded_bytes;
+        assert!(
+            encoded == encode_pipeline(&data, &without).unwrap().encoded_bytes,
+            "{bits} bits"
+        );
+        assert!(
+            decode_pipeline(&encoded, &with, true).unwrap()
+                == decode_pipeline(&encoded, &without, true).unwrap(),
+            "{bits} bits"
+        );
+    }
+}
+
 /// The parallel path of a 0-bit packing has no loop over the values, so the
 /// finite check has to run on its own.
 #[test]
@@ -85,6 +110,109 @@ fn zero_bit_packing_checks_every_value_at_any_thread_count() {
                 Err(PackingError::InfiniteValue(12_345)) if !expected_nan => {}
                 other => panic!("{threads} threads, {bad}: {other:?}"),
             }
+        }
+    }
+}
+
+/// Unencoded elements of `width` bytes, optionally shuffled, as `len` bytes.
+fn plain(width: usize, len: usize, shuffle: bool, bits_per_sample: u32) -> PipelineConfig {
+    PipelineConfig {
+        encoding: EncodingType::None,
+        filter: if shuffle {
+            FilterType::Shuffle {
+                element_size: width,
+            }
+        } else {
+            FilterType::None
+        },
+        num_values: len / width,
+        dtype_byte_width: width,
+        swap_unit_size: width,
+        ..config(16, bits_per_sample, 8)
+    }
+}
+
+/// szip reads `bits_per_sample` bits of each sample and drops the rest: the
+/// width it is told must be the width of what it is given.
+#[test]
+fn sample_width_other_than_the_input_width_is_refused() {
+    let data: Vec<u8> = (0..=255).cycle().take(960).collect();
+    for (width, shuffle, expected) in [
+        (1, false, 8),
+        (2, false, 16),
+        (4, false, 32),
+        (2, true, 8),
+        (4, true, 8),
+        (8, true, 8),
+    ] {
+        for bits in [4, 8, 12, 16, 20, 24, 32] {
+            let config = plain(width, data.len(), shuffle, bits);
+            let context = format!("width {width}, shuffle {shuffle}, {bits} bits");
+            if bits == expected {
+                let encoded = encode_pipeline(&data, &config).unwrap().encoded_bytes;
+                let decoded = decode_pipeline(&encoded, &config, false).unwrap();
+                assert!(decoded == data, "{context}");
+                continue;
+            }
+            let mut errors = vec![
+                encode_pipeline(&data, &config).err(),
+                decode_pipeline(&[0; 64], &config, false).err(),
+            ];
+            // A shuffled object has no partial decoding at all.
+            if !shuffle {
+                errors.push(decode_range_pipeline(&[0; 64], &config, &[0], 0, 1, false).err());
+            }
+            for error in errors {
+                let error = error
+                    .unwrap_or_else(|| panic!("{context}: accepted"))
+                    .to_string();
+                assert!(
+                    error.contains(&format!("bits_per_sample {bits}")),
+                    "{context}: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn block_size_above_64_is_refused() {
+    let mut config = config(16, 16, 8 | 64);
+    config.compression = CompressionType::Szip {
+        rsi: 128,
+        block_size: 128,
+        flags: 8 | 64,
+        bits_per_sample: 16,
+    };
+    check_refused(&config, "block_size 128");
+}
+
+/// A range past the last value has no values to return, although the last
+/// byte, or szip's last block, may hold padding there.
+#[test]
+fn range_past_the_end_of_the_array_is_refused() {
+    // 125 values: 3 short of a whole block, and at 4 bits half a byte short.
+    let values = &values()[..125];
+    let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let uncompressed = PipelineConfig {
+        compression: CompressionType::None,
+        ..config(4, 4, 8)
+    };
+    for mut config in [config(16, 16, 8), uncompressed] {
+        config.num_values = values.len();
+        let encoded = encode_pipeline(&data, &config).unwrap();
+        let offsets = encoded.block_offsets.unwrap_or_default();
+        let n = config.num_values as u64;
+        for (offset, count) in [(n, 1), (n - 1, 2), (0, n + 1), (u64::MAX, 2)] {
+            let result = decode_range_pipeline(
+                &encoded.encoded_bytes,
+                &config,
+                &offsets,
+                offset,
+                count,
+                true,
+            );
+            assert!(result.is_err(), "({offset}, {count}) of {n} returned bytes");
         }
     }
 }

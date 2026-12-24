@@ -64,8 +64,12 @@ szip reads every sample from a whole number of bytes, at most four:
 | Unencoded, unfiltered `float64`, `int64`, `uint64`, complex, `bitmask` | No |
 | Any dtype after the `shuffle` filter | Yes (szip sees single bytes) |
 
-`szip_flags` must not contain `AEC_PAD_RSI` (32): the values would come back
-wrong.
+Some parameters are refused too:
+
+- `szip_flags` must not contain `AEC_PAD_RSI` (32), because the values would
+  come back wrong, nor `AEC_RESTRICTED` (16), which is for samples of up to 4
+  bits. A flag libaec does not define, such as 128, has no effect.
+- `szip_block_size` is at most 64.
 
 Everything else is refused, with an error that says what to use instead:
 another bit count, or `zstd`, `lz4` or `blosc2`.
@@ -86,7 +90,8 @@ another bit count, or `zstd`, `lz4` or `blosc2`.
 > values for some 32-bit data, both packed and unencoded, which cannot be
 > detected from the file. Check such files against their source. Their reader
 > could also return wrong values for some single-byte samples written by
-> libaec; those files are intact and read correctly now.
+> libaec, and for signed 32-bit samples; those files are intact and read
+> correctly now.
 
 ### Zstd (Zstandard)
 

@@ -161,29 +161,27 @@ fn whole_byte_bit_counts_round_trip() {
     }
 }
 
-#[cfg(feature = "szip")]
 #[test]
 fn whole_byte_bit_counts_decode_ranges() {
-    let options = DecodeOptions {
-        compression_backend: CompressionBackend::Ffi,
-        ..Default::default()
-    };
-    for bits in WHOLE_BYTE_BITS {
+    for (bits, backend) in WHOLE_BYTE_BITS
+        .into_iter()
+        .flat_map(|bits| BACKENDS.map(|backend| (bits, backend)))
+    {
+        let options = DecodeOptions {
+            compression_backend: backend,
+            ..Default::default()
+        };
         for n in LENGTHS {
             let values = noise(n);
-            let message = write_with(
-                &packed(&values, bits, "szip"),
-                &bytes(&values),
-                CompressionBackend::Ffi,
-            );
-            let full = read_with(&message, CompressionBackend::Ffi);
+            let message = write_with(&packed(&values, bits, "szip"), &bytes(&values), backend);
+            let full = read_with(&message, backend);
             let n = n as u64;
             for (offset, count) in [(0, n), (0, 1), (n - 1, 1), (n / 2, n - n / 2), (n / 3, 1)] {
                 let (_, parts) = decode_range(&message, 0, &[(offset, count)], &options).unwrap();
                 let start = offset as usize * 8;
                 assert!(
                     parts.concat() == full[start..start + count as usize * 8],
-                    "{bits} bits, {n} values: range ({offset}, {count})"
+                    "{backend:?}, {bits} bits, {n} values: range ({offset}, {count})"
                 );
             }
         }
@@ -318,14 +316,158 @@ fn samples_szip_cannot_hold_are_refused() {
     }
 }
 
+/// `szip_flags` that do not round-trip, and what the refusal calls them.
+const REFUSED_FLAGS: [(u64, &str); 2] = [(16, "AEC_RESTRICTED (16)"), (32, "AEC_PAD_RSI (32)")];
+
 #[test]
-fn padded_reference_intervals_are_refused() {
+fn unsupported_flags_are_refused_on_writing() {
     let values = noise(128);
     let data = bytes(&values);
+    for (flag, name) in REFUSED_FLAGS {
+        let mut desc = packed(&values, 16, "szip");
+        desc.params.insert("szip_flags".to_string(), int(8 | flag));
+        for message in refusals(&desc, &data) {
+            assert!(message.contains(name), "{message}");
+        }
+    }
+}
+
+#[test]
+fn unsupported_flags_are_refused_on_reading() {
+    let values = noise(128);
+    // 72 is written as two bytes of CBOR, as every value set below is: it can
+    // be changed in place.
     let mut desc = packed(&values, 16, "szip");
-    desc.params.insert("szip_flags".to_string(), int(8 | 32));
-    for message in refusals(&desc, &data) {
-        assert!(message.contains("AEC_PAD_RSI (32)"), "{message}");
+    desc.params.insert("szip_flags".to_string(), int(64 | 8));
+    let written = write_with(&desc, &bytes(&values), CompressionBackend::Ffi);
+    let key = b"szip_flags";
+    let at = written
+        .windows(key.len() + 2)
+        .position(|w| w[..key.len()] == *key && w[key.len()..] == [0x18, 72])
+        .expect("the flags follow their key")
+        + key.len()
+        + 1;
+    for (flag, name) in REFUSED_FLAGS {
+        let mut message = written.clone();
+        message[at] = 8 | flag as u8;
+        let options = DecodeOptions::default();
+        for error in [
+            decode(&message, &options).err(),
+            decode_range(&message, 0, &[(0, 1)], &options).err(),
+        ] {
+            let error = error.expect("refused").to_string();
+            assert!(error.contains(name), "{error}");
+        }
+        let report = validate_message(&message, &ValidateOptions::default());
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == IssueCode::UnsupportedCodecInput
+                    && i.description.contains(name)),
+            "{flag}: {:?}",
+            report.issues
+        );
+    }
+}
+
+/// Signed samples at the limits of their range, with `AEC_DATA_SIGNED` set.
+#[test]
+fn signed_limits_round_trip() {
+    let limits = [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX];
+    let data: Vec<u8> = limits
+        .iter()
+        .flat_map(|&a| limits.iter().flat_map(move |&b| [a, b, a]))
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let mut desc = descriptor(data.len() / 4, Dtype::Int32, "szip");
+    desc.params.insert("szip_flags".to_string(), int(1 | 8));
+    assert_same_as_uncompressed(&desc, &data, "signed int32");
+}
+
+/// Refused before anything is written, also when the bytes arrive encoded.
+#[test]
+fn block_size_above_64_is_refused_on_writing() {
+    let values = noise(128);
+    let mut desc = packed(&values, 16, "szip");
+    desc.params.insert("szip_flags".to_string(), int(8 | 64));
+    desc.params.insert("szip_block_size".to_string(), int(128));
+    for message in refusals(&desc, &bytes(&values)) {
+        assert!(message.contains("block_size 128"), "{message}");
+        assert!(!message.contains("damaged"), "{message}");
+    }
+}
+
+/// A filtered object has no partial decoding, but a damaged one says so
+/// first.
+#[test]
+fn range_of_a_damaged_shuffled_object_reports_the_damage() {
+    let values = noise(128);
+    let desc = shuffled(packed(&values, 16, "szip"), 2);
+    let message = with_12_bits(write_with(&desc, &bytes(&values), CompressionBackend::Ffi));
+    let error = decode_range(&message, 0, &[(0, 1)], &DecodeOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("damaged when it was written"), "{error}");
+}
+
+/// The encoded payload of the one object of `message`.
+fn payload(message: &[u8]) -> Vec<u8> {
+    let decoded = tensogram::framing::decode_message(message).unwrap();
+    decoded.objects[0].1.to_vec()
+}
+
+/// libaec defines no flag 128 and ignores it, so it changes neither what is
+/// written nor what is read, and files written with it stay readable.
+#[test]
+fn flag_128_has_no_effect() {
+    let values: Vec<f64> = smooth(3000).into_iter().chain(noise(1099)).collect();
+    let n = values.len();
+    let data = bytes(&values);
+    let mut cases: Vec<(String, DataObjectDescriptor, Vec<u8>)> = Vec::new();
+    for bits in WHOLE_BYTE_BITS {
+        let desc = packed(&values, bits, "szip");
+        cases.push((format!("packed {bits}"), desc.clone(), data.clone()));
+        cases.push((
+            format!("packed {bits}, shuffled"),
+            shuffled(desc, bits as usize / 8),
+            data.clone(),
+        ));
+    }
+    for dtype in [Dtype::Uint8, Dtype::Uint16, Dtype::Uint32] {
+        let len = n * dtype.byte_width();
+        let raw = data.iter().copied().cycle().take(len).collect::<Vec<_>>();
+        let desc = descriptor(n, dtype, "szip");
+        cases.push((dtype.to_string(), desc.clone(), raw.clone()));
+        cases.push((
+            format!("{dtype}, shuffled"),
+            shuffled(desc, dtype.byte_width()),
+            raw,
+        ));
+    }
+    for (context, without, data) in cases {
+        let mut with = without.clone();
+        with.params.insert("szip_flags".to_string(), int(8 | 128));
+        for writer in BACKENDS {
+            assert!(
+                payload(&write_with(&with, &data, writer))
+                    == payload(&write_with(&without, &data, writer)),
+                "{context}: written by {writer:?}"
+            );
+        }
+        // Every writer and reader, against the uncompressed object.
+        assert_same_as_uncompressed(&with, &data, &context);
+
+        let message = write_with(&with, &data, CompressionBackend::Ffi);
+        let report = validate_message(&message, &ValidateOptions::default());
+        assert!(report.issues.is_empty(), "{context}: {:?}", report.issues);
+        if with.filter == "none" {
+            let (_, parts) =
+                decode_range(&message, 0, &[(17, 100)], &DecodeOptions::default()).unwrap();
+            let width = with.dtype.byte_width();
+            let full = read_with(&message, CompressionBackend::Ffi);
+            assert!(parts[0] == full[17 * width..117 * width], "{context}");
+        }
     }
 }
 
@@ -333,11 +475,14 @@ fn padded_reference_intervals_are_refused() {
 /// one byte of the descriptor of a 16-bit object is changed.
 fn damaged_message() -> Vec<u8> {
     let values = noise(128);
-    let mut message = write_with(
+    with_12_bits(write_with(
         &packed(&values, 16, "szip"),
         &bytes(&values),
         CompressionBackend::Ffi,
-    );
+    ))
+}
+
+fn with_12_bits(mut message: Vec<u8>) -> Vec<u8> {
     let key = b"sp_bits_per_value";
     let at = message
         .windows(key.len() + 1)

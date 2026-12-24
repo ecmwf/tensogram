@@ -3296,3 +3296,58 @@ fn footer_chunk_rejects_frames_shorter_than_header_and_footer() {
     }
     parse(28).expect("a minimal frame is passed over");
 }
+
+// -- offsets and positions beyond 32 bits ------------------------------------
+
+/// A damaged szip block offset of 2^35 bits is byte 0 once cut to 32 bits.
+#[wasm_bindgen_test]
+fn szip_block_offset_beyond_32_bits_is_an_error() {
+    let params = [
+        ("szip_rsi", 128),
+        ("szip_block_size", 16),
+        ("szip_flags", AEC_DATA_PREPROCESS as i64),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), ciborium::Value::Integer(v.into())))
+    .collect();
+    let desc = DataObjectDescriptor {
+        compression: "szip".to_string(),
+        params,
+        ..make_descriptor(vec![256], Dtype::Uint8)
+    };
+    let data: Vec<u8> = (0..=255).collect();
+    let message = encode_native(&default_metadata(), &[(&desc, &data)]);
+    let decoded = tensogram::framing::decode_message(&message).unwrap();
+    let (mut desc, payload) = (decoded.objects[0].0.clone(), decoded.objects[0].1);
+    desc.params.insert(
+        "szip_block_offsets".to_string(),
+        ciborium::Value::Array(vec![ciborium::Value::Integer((1u64 << 35).into())]),
+    );
+    let result = tensogram::decode::decode_range_from_payload(
+        &desc,
+        payload,
+        &[(0, 4)],
+        &tensogram::DecodeOptions::default(),
+    );
+    assert!(result.is_err(), "returned {result:?}");
+}
+
+/// Packed data of more than 512 MiB has bit positions beyond 32 bits.
+#[wasm_bindgen_test]
+fn simple_packing_reads_past_bit_position_2_to_the_32() {
+    use tensogram_encodings::simple_packing::{SimplePackingParams, decode_range};
+
+    // Two 32-bit values, the second starting at bit 2^32.
+    let second = 1usize << 29;
+    let mut packed = vec![0u8; second + 4];
+    packed[..4].copy_from_slice(&99u32.to_be_bytes());
+    packed[second..].copy_from_slice(&7u32.to_be_bytes());
+    let params = SimplePackingParams {
+        reference_value: 0.0,
+        binary_scale_factor: 0,
+        decimal_scale_factor: 0,
+        bits_per_value: 32,
+    };
+    let values = decode_range(&packed, u32::MAX as usize - 31, 2, &params).unwrap();
+    assert_eq!(values, [0.0, 7.0]);
+}

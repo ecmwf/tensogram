@@ -59,88 +59,22 @@ pub(crate) fn decode(
     p: &AecParams,
 ) -> Result<Vec<u8>, AecError> {
     let flags = params::effective_flags(p);
-    let bps = p.bits_per_sample;
-    let block_size = p.block_size as usize;
-    let rsi_blocks = p.rsi as usize;
-    let byte_width = params::sample_byte_width(bps, flags);
-    let id_len = params::id_len(bps, flags);
-    let pp = flags & params::AEC_DATA_PREPROCESS != 0;
-    let signed = flags & params::AEC_DATA_SIGNED != 0;
-    // Guard `rsi_blocks * block_size` with `checked_mul`: under
-    // `AEC_NOT_ENFORCE` these are caller-supplied parameters and their
-    // product can overflow on 32-bit targets (or with an exceptionally
-    // malformed header on 64-bit) before the later `try_reserve_exact`
-    // gets a chance to reject the value.
-    let samples_per_rsi = rsi_blocks.checked_mul(block_size).ok_or_else(|| {
-        AecError::Data(format!(
-            "rsi ({rsi_blocks}) x block_size ({block_size}) overflows usize"
-        ))
-    })?;
-    let total_samples = expected_size / byte_width;
-
-    let xmax = if signed {
-        (1u64 << (bps - 1)) as u32 - 1
-    } else if bps == 32 {
-        u32::MAX
-    } else {
-        (1u32 << bps) - 1
-    };
+    let byte_width = params::sample_byte_width(p.bits_per_sample, flags);
 
     if data.is_empty() {
         return Ok(Vec::new());
     }
 
-    let se_table = SeTable::new();
     let mut reader = BitReader::new(data);
-    // Fallible reservation: `total_samples` is derived from the untrusted
-    // `expected_size` (which itself comes from the tensor descriptor in
-    // the wire format).  A hostile value is rejected here as a
-    // `CompressionError` rather than aborting the process via the
-    // infallible `Vec::with_capacity` path.  Mirrors the blosc2 fix in
-    // PR #69.
-    let mut all_samples: Vec<u32> = Vec::new();
-    all_samples.try_reserve_exact(total_samples).map_err(|e| {
-        AecError::Data(format!(
-            "failed to reserve {total_samples} u32 samples for szip decode: {e}"
-        ))
-    })?;
-
-    while all_samples.len() < total_samples {
-        let remaining = total_samples - all_samples.len();
-        let rsi_sample_count = remaining.min(samples_per_rsi);
-
-        let rsi_buffer = decode_rsi(
-            &mut reader,
-            bps,
-            block_size,
-            rsi_blocks,
-            id_len,
-            pp,
-            rsi_sample_count,
-            &se_table,
-        )?;
-
-        // Post-process if preprocessing was used
-        let final_samples = if pp && !rsi_buffer.is_empty() {
-            let reference = rsi_buffer[0];
-            let mapped = &rsi_buffer[1..];
-            if signed {
-                preprocessor::postprocess_signed(reference, mapped, bps, xmax)?
-            } else {
-                preprocessor::postprocess_unsigned(reference, mapped, xmax)?
-            }
-        } else {
-            rsi_buffer
-        };
-
-        let take = rsi_sample_count.min(final_samples.len());
-        all_samples.extend_from_slice(&final_samples[..take]);
-    }
-
-    write_samples(&all_samples[..total_samples], byte_width, flags)
+    let samples = decode_samples(&mut reader, expected_size / byte_width, p)?;
+    write_samples(&samples, byte_width, flags)
 }
 
 /// Decode a partial range using RSI block offsets.
+///
+/// Decoding starts at the reference sample interval holding `byte_pos` and
+/// reads on, into the following intervals if needed, up to the end of the
+/// range.
 pub(crate) fn decode_range(
     data: &[u8],
     block_offsets: &[u64],
@@ -159,13 +93,12 @@ pub(crate) fn decode_range(
 
     let flags = params::effective_flags(p);
     let byte_width = params::sample_byte_width(p.bits_per_sample, flags);
-    let bps = p.bits_per_sample;
     let block_size = p.block_size as usize;
     let rsi_blocks = p.rsi as usize;
     // Promote every descriptor-driven multiplication to `checked_mul`
     // before ANY use: both `rsi_size = samples_per_rsi * byte_width`
-    // and the subsequent `rsi_n * rsi_size` can overflow on 32-bit /
-    // `AEC_NOT_ENFORCE` inputs with large parameters.
+    // and the subsequent `rsi_n * rsi_size` can overflow on 32-bit
+    // inputs with large parameters.
     let samples_per_rsi = rsi_blocks.checked_mul(block_size).ok_or_else(|| {
         AecError::Data(format!(
             "rsi ({rsi_blocks}) x block_size ({block_size}) overflows usize"
@@ -201,14 +134,49 @@ pub(crate) fn decode_range(
             "byte_pos {byte_pos} is before rsi_byte_offset {rsi_byte_offset}"
         ))
     })?;
+    let end = local_byte_pos.checked_add(byte_size).ok_or_else(|| {
+        AecError::Data(format!(
+            "range end overflow: local_byte_pos {local_byte_pos} + byte_size {byte_size}"
+        ))
+    })?;
 
-    let bit_offset = block_offsets[rsi_n];
-    let mut reader = BitReader::from_bit_offset(data, bit_offset);
+    let offset = block_offsets[rsi_n];
+    let mut reader = BitReader::from_bit_offset(data, offset).ok_or_else(|| {
+        AecError::Data(format!(
+            "RSI block offset {offset} is past the end of the {} byte stream",
+            data.len()
+        ))
+    })?;
+    let samples = decode_samples(&mut reader, end.div_ceil(byte_width), p)?;
+    let mut out = write_samples(&samples, byte_width, flags)?;
+    out.truncate(end);
+    out.drain(..local_byte_pos);
+    Ok(out)
+}
 
+/// Decode `total_samples` samples from the start of a reference sample
+/// interval, which `reader` points at.
+fn decode_samples(
+    reader: &mut BitReader<'_>,
+    total_samples: usize,
+    p: &AecParams,
+) -> Result<Vec<u32>, AecError> {
+    let flags = params::effective_flags(p);
+    let bps = p.bits_per_sample;
+    let block_size = p.block_size as usize;
+    let rsi_blocks = p.rsi as usize;
     let id_len = params::id_len(bps, flags);
     let pp = flags & params::AEC_DATA_PREPROCESS != 0;
     let signed = flags & params::AEC_DATA_SIGNED != 0;
-    let se_table = SeTable::new();
+    // Guard `rsi_blocks * block_size` with `checked_mul`: these are
+    // caller-supplied parameters and their product can overflow on 32-bit
+    // targets before the later `try_reserve_exact` gets a chance to reject
+    // the value.
+    let samples_per_rsi = rsi_blocks.checked_mul(block_size).ok_or_else(|| {
+        AecError::Data(format!(
+            "rsi ({rsi_blocks}) x block_size ({block_size}) overflows usize"
+        ))
+    })?;
 
     let xmax = if signed {
         (1u64 << (bps - 1)) as u32 - 1
@@ -218,56 +186,52 @@ pub(crate) fn decode_range(
         (1u32 << bps) - 1
     };
 
-    let rsi_buffer = decode_rsi(
-        &mut reader,
-        bps,
-        block_size,
-        rsi_blocks,
-        id_len,
-        pp,
-        samples_per_rsi,
-        &se_table,
-    )?;
-
-    let final_samples = if pp && !rsi_buffer.is_empty() {
-        let reference = rsi_buffer[0];
-        let mapped = &rsi_buffer[1..];
-        if signed {
-            preprocessor::postprocess_signed(reference, mapped, bps, xmax)?
-        } else {
-            preprocessor::postprocess_unsigned(reference, mapped, xmax)?
-        }
-    } else {
-        rsi_buffer
-    };
-
-    let output = write_samples(&final_samples, byte_width, flags)?;
-
-    let end = local_byte_pos.checked_add(byte_size).ok_or_else(|| {
+    let se_table = SeTable::new();
+    // Fallible reservation: `total_samples` is derived from an untrusted
+    // size (which itself comes from the tensor descriptor in the wire
+    // format).  A hostile value is rejected here as a `CompressionError`
+    // rather than aborting the process via the infallible
+    // `Vec::with_capacity` path.
+    let mut all_samples: Vec<u32> = Vec::new();
+    all_samples.try_reserve_exact(total_samples).map_err(|e| {
         AecError::Data(format!(
-            "range end overflow: local_byte_pos {local_byte_pos} + byte_size {byte_size}"
+            "failed to reserve {total_samples} u32 samples for szip decode: {e}"
         ))
     })?;
-    if end > output.len() {
-        return Err(AecError::Data(format!(
-            "range [{byte_pos}, {}) exceeds decoded RSI #{rsi_n} output ({} bytes, {} samples x {byte_width} byte_width, expected {})",
-            byte_pos.saturating_add(byte_size),
-            output.len(),
-            final_samples.len(),
-            samples_per_rsi.saturating_mul(byte_width),
-        )));
+
+    while all_samples.len() < total_samples {
+        let remaining = total_samples - all_samples.len();
+        let rsi_sample_count = remaining.min(samples_per_rsi);
+
+        let rsi_buffer = decode_rsi(
+            reader,
+            bps,
+            block_size,
+            rsi_blocks,
+            id_len,
+            pp,
+            rsi_sample_count,
+            &se_table,
+        )?;
+
+        // Post-process if preprocessing was used
+        let final_samples = if pp && !rsi_buffer.is_empty() {
+            let reference = rsi_buffer[0];
+            let mapped = &rsi_buffer[1..];
+            if signed {
+                preprocessor::postprocess_signed(reference, mapped, bps, xmax)?
+            } else {
+                preprocessor::postprocess_unsigned(reference, mapped, xmax)?
+            }
+        } else {
+            rsi_buffer
+        };
+
+        let take = rsi_sample_count.min(final_samples.len());
+        all_samples.extend_from_slice(&final_samples[..take]);
     }
 
-    let slice = &output[local_byte_pos..end];
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(slice.len()).map_err(|e| {
-        AecError::Data(format!(
-            "failed to reserve {} bytes for szip range output: {e}",
-            slice.len()
-        ))
-    })?;
-    out.extend_from_slice(slice);
-    Ok(out)
+    Ok(all_samples)
 }
 
 // ── RSI-level decoder ────────────────────────────────────────────────────────

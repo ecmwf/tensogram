@@ -6,7 +6,7 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-use crate::encode::build_decode_pipeline_config;
+use crate::encode::{build_decode_pipeline_config, unreadable_codec_input};
 use crate::error::{Result, TensogramError};
 use crate::framing;
 
@@ -743,6 +743,11 @@ pub fn decode_range_from_payload(
     ranges: &[(u64, u64)],
     options: &DecodeOptions,
 ) -> Result<Vec<Vec<u8>>> {
+    // First, so that an object whose values cannot be read at all says so,
+    // whatever else stands in the way of a partial read.
+    if let Some(reason) = unreadable_codec_input(desc, desc.dtype) {
+        return Err(TensogramError::Encoding(reason));
+    }
     if desc.filter != "none" {
         return Err(TensogramError::Encoding(
             "decode_range is not supported when a filter (e.g. shuffle) is applied".to_string(),

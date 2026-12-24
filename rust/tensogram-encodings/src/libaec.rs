@@ -12,6 +12,7 @@
 //! range decode support.
 
 use crate::compression::CompressionError;
+use crate::pipeline::SZIP_MAX_BLOCK_SIZE;
 
 /// Parameters for AEC encoding/decoding.
 #[derive(Debug, Clone)]
@@ -27,20 +28,21 @@ pub fn aec_compress(
     data: &[u8],
     params: &AecParams,
 ) -> Result<(Vec<u8>, Vec<u64>), CompressionError> {
-    aec_compress_impl(data, params, true)
+    aec_compress_impl(data, params, true, output_capacity(data.len()))
 }
 
 pub fn aec_compress_no_offsets(
     data: &[u8],
     params: &AecParams,
 ) -> Result<Vec<u8>, CompressionError> {
-    let (bytes, _) = aec_compress_impl(data, params, false)?;
+    let (bytes, _) = aec_compress_impl(data, params, false, output_capacity(data.len()))?;
     Ok(bytes)
 }
 
-/// Reject AEC parameter combinations that libaec would fail on, or that
-/// would drive the decoder into divide-by-zero / infinite-loop territory
-/// (`block_size == 0`, `rsi == 0`).  Mirrors the pure-Rust backend's
+/// Reject AEC parameter combinations that libaec would fail on, that would
+/// drive the decoder into divide-by-zero / infinite-loop territory
+/// (`block_size == 0`, `rsi == 0`), or that do not fit its buffers
+/// (`block_size` above [`SZIP_MAX_BLOCK_SIZE`]).  Mirrors the pure-Rust backend's
 /// `params::validate` so both szip implementations reject the same
 /// malformed input up front, before any FFI boundary is crossed.
 fn validate_params(params: &AecParams) -> Result<(), CompressionError> {
@@ -56,6 +58,12 @@ fn validate_params(params: &AecParams) -> Result<(), CompressionError> {
         return Err(CompressionError::Szip(
             "block_size must be non-zero".to_string(),
         ));
+    }
+    if params.block_size > SZIP_MAX_BLOCK_SIZE {
+        return Err(CompressionError::Szip(format!(
+            "block_size must be at most {SZIP_MAX_BLOCK_SIZE}, got {}",
+            params.block_size
+        )));
     }
     if params.flags & AEC_NOT_ENFORCE != 0 {
         if params.block_size & 1 != 0 {
@@ -85,10 +93,17 @@ fn validate_params(params: &AecParams) -> Result<(), CompressionError> {
     Ok(())
 }
 
+/// Room for the compressed stream of `input_len` bytes, more than the
+/// largest expansion of incompressible input.
+fn output_capacity(input_len: usize) -> usize {
+    input_len + input_len / 4 + 256
+}
+
 fn aec_compress_impl(
     data: &[u8],
     params: &AecParams,
     track_offsets: bool,
+    out_capacity: usize,
 ) -> Result<(Vec<u8>, Vec<u64>), CompressionError> {
     use libaec_sys::*;
 
@@ -109,11 +124,13 @@ fn aec_compress_impl(
     }
 
     let num_samples = data.len() / sample_bytes;
-    let out_capacity = data.len() + data.len() / 4 + 256;
 
     let mut out = vec![0u8; out_capacity];
 
-    unsafe {
+    // SAFETY: the stream reads `data` and writes at most `out.len()` bytes
+    // into `out`, both of which outlive it.  Once initialised it is ended
+    // exactly once, on success and on failure.
+    let (compressed_len, offsets) = unsafe {
         let mut strm: aec_stream = std::mem::zeroed();
         strm.next_in = data.as_ptr();
         strm.avail_in = data.len();
@@ -125,61 +142,62 @@ fn aec_compress_impl(
         strm.flags = flags;
 
         check_aec(aec_encode_init(&mut strm), "aec_encode_init")?;
-
-        if track_offsets {
-            check_aec(
-                aec_encode_enable_offsets(&mut strm),
-                "aec_encode_enable_offsets",
-            )?;
-        }
-
-        let rc = aec_encode(&mut strm, AEC_FLUSH as _);
-        if rc != AEC_OK as _ {
-            aec_encode_end(&mut strm);
-            return Err(CompressionError::Szip(format!(
-                "aec_encode failed with code {rc}"
-            )));
-        }
-
+        let offsets = encode_stream(&mut strm, track_offsets);
         let compressed_len = out.len() - strm.avail_out;
+        // Only the end of the stream tells whether all of it was written.
+        let ended = aec_encode_end(&mut strm);
+        let offsets = offsets?;
+        check_aec(ended, "aec_encode_end")?;
+        (compressed_len, offsets)
+    };
 
-        let bit_offsets = if track_offsets {
-            let mut offset_count: usize = 0;
-            check_aec_cleanup(
-                aec_encode_count_offsets(&mut strm, &mut offset_count),
-                "aec_encode_count_offsets",
-                || {
-                    aec_encode_end(&mut strm);
-                },
+    let samples_per_rsi = params.rsi as usize * params.block_size as usize;
+    let num_rsi_blocks = num_samples.div_ceil(samples_per_rsi);
+    let bit_offsets = offsets
+        .iter()
+        .take(num_rsi_blocks)
+        .map(|&o| o as u64)
+        .collect();
+
+    out.truncate(compressed_len);
+    Ok((out, bit_offsets))
+}
+
+/// Compress the whole input of an initialised stream, and return the bit
+/// offsets of its reference sample intervals if asked for.
+///
+/// # Safety
+///
+/// `strm` must be initialised by `aec_encode_init`, with input and output
+/// pointers valid for their declared lengths.
+unsafe fn encode_stream(
+    strm: &mut libaec_sys::aec_stream,
+    track_offsets: bool,
+) -> Result<Vec<usize>, CompressionError> {
+    use libaec_sys::*;
+
+    // SAFETY: upheld by the caller.
+    unsafe {
+        if track_offsets {
+            check_aec(aec_encode_enable_offsets(strm), "aec_encode_enable_offsets")?;
+        }
+        check_aec(aec_encode(strm, AEC_FLUSH as _), "aec_encode")?;
+        if !track_offsets {
+            return Ok(Vec::new());
+        }
+        let mut offset_count: usize = 0;
+        check_aec(
+            aec_encode_count_offsets(strm, &mut offset_count),
+            "aec_encode_count_offsets",
+        )?;
+        let mut offsets = vec![0usize; offset_count];
+        if offset_count > 0 {
+            check_aec(
+                aec_encode_get_offsets(strm, offsets.as_mut_ptr(), offset_count),
+                "aec_encode_get_offsets",
             )?;
-
-            let mut offsets = vec![0usize; offset_count];
-            if offset_count > 0 {
-                check_aec_cleanup(
-                    aec_encode_get_offsets(&mut strm, offsets.as_mut_ptr(), offset_count),
-                    "aec_encode_get_offsets",
-                    || {
-                        aec_encode_end(&mut strm);
-                    },
-                )?;
-            }
-
-            let bit_offsets: Vec<u64> = offsets.iter().map(|&o| o as u64).collect();
-            let samples_per_rsi = params.rsi as usize * params.block_size as usize;
-            let num_rsi_blocks = num_samples.div_ceil(samples_per_rsi);
-            if bit_offsets.len() > num_rsi_blocks {
-                bit_offsets[..num_rsi_blocks].to_vec()
-            } else {
-                bit_offsets
-            }
-        } else {
-            Vec::new()
-        };
-
-        aec_encode_end(&mut strm);
-
-        out.truncate(compressed_len);
-        Ok((out, bit_offsets))
+        }
+        Ok(offsets)
     }
 }
 
@@ -308,7 +326,7 @@ pub fn aec_decompress(
                 "aec_decode wrote {decoded_len} bytes, expected {expected_size} (truncated or malformed stream)"
             )));
         }
-        aec_decode_end(&mut strm);
+        check_aec(aec_decode_end(&mut strm), "aec_decode_end")?;
 
         out.set_len(decoded_len);
         Ok(out)
@@ -349,96 +367,80 @@ pub fn aec_decompress_range(
     }
 
     let flags = effective_flags(params);
+    let sample_bytes = sample_byte_width(params.bits_per_sample, flags);
+    // At most 4096 x 64 samples of 4 bytes, by `validate_params`.
+    let interval = params.rsi as usize * params.block_size as usize * sample_bytes;
+    let rsi_n = byte_pos / interval;
+    let skip = byte_pos % interval;
+
+    // libaec's own `aec_decode_range` returns bytes it never decoded when
+    // the stream ends early, so the range is decoded here: from the start of
+    // its first interval into a buffer of whole samples.
+    let wanted = skip
+        .checked_add(byte_size)
+        .and_then(|n| n.checked_next_multiple_of(sample_bytes))
+        .ok_or_else(|| {
+            CompressionError::Szip(format!(
+                "failed to reserve {byte_size} bytes for szip range decode: size overflow"
+            ))
+        })?;
 
     // Fallible reservation — mirrors `aec_decompress` above; see its
     // trust-model doc comment for the full rationale.
     let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(byte_size).map_err(|e| {
+    out.try_reserve_exact(wanted).map_err(|e| {
         CompressionError::Szip(format!(
             "failed to reserve {byte_size} bytes for szip range decode: {e}"
         ))
     })?;
-    // Build the usize offsets fallibly: `block_offsets.len()` is
-    // small and attacker-bounded by the number of RSI blocks, but
-    // `u64 -> usize` can truncate on 32-bit targets, so use
-    // `usize::try_from` to surface the overflow as a typed error.
-    let mut offsets_usize: Vec<usize> = Vec::new();
-    offsets_usize
-        .try_reserve_exact(block_offsets.len())
-        .map_err(|e| {
-            CompressionError::Szip(format!(
-                "failed to reserve {} offsets for szip range decode: {e}",
-                block_offsets.len(),
-            ))
-        })?;
-    for &o in block_offsets {
-        offsets_usize.push(usize::try_from(o).map_err(|_| {
-            CompressionError::Szip(format!("RSI block offset {o} exceeds usize on this target"))
-        })?);
-    }
+
+    let offset = *block_offsets.get(rsi_n).ok_or_else(|| {
+        CompressionError::Szip(format!(
+            "RSI index {rsi_n} out of range (have {} offsets)",
+            block_offsets.len()
+        ))
+    })?;
+    let offset = usize::try_from(offset).map_err(|_| {
+        CompressionError::Szip(format!(
+            "RSI block offset {offset} exceeds usize on this target"
+        ))
+    })?;
 
     // SAFETY: identical reasoning to `aec_decompress`; `out.len() == 0`
-    // throughout the FFI call, `capacity >= byte_size`, libaec only
-    // writes forward into `next_out`, and `set_len(decoded_len)` runs
-    // only on success with `decoded_len = byte_size - strm.avail_out`
-    // bytes all initialised by libaec.
+    // throughout the FFI calls, `capacity >= wanted`, libaec only writes
+    // forward into `next_out`, and `set_len(wanted)` runs only once it has
+    // written all `wanted` bytes.
     unsafe {
         let mut strm: aec_stream = std::mem::zeroed();
         strm.next_in = data.as_ptr();
         strm.avail_in = data.len();
         strm.next_out = out.as_mut_ptr();
-        strm.avail_out = byte_size;
+        strm.avail_out = wanted;
         strm.bits_per_sample = params.bits_per_sample;
         strm.block_size = params.block_size;
         strm.rsi = params.rsi;
         strm.flags = flags;
 
         check_aec(aec_decode_init(&mut strm), "aec_decode_init")?;
+        let decoded = check_aec(aec_buffer_seek(&mut strm, offset), "aec_buffer_seek")
+            .and_then(|()| check_aec(aec_decode(&mut strm, AEC_FLUSH as _), "aec_decode"));
+        let ended = aec_decode_end(&mut strm);
+        decoded?;
+        check_aec(ended, "aec_decode_end")?;
 
-        let rc = aec_decode_range(
-            &mut strm,
-            offsets_usize.as_ptr(),
-            offsets_usize.len(),
-            byte_pos,
-            byte_size,
-        );
-        if rc != AEC_OK as _ {
-            aec_decode_end(&mut strm);
+        if strm.avail_out != 0 {
             return Err(CompressionError::Szip(format!(
-                "aec_decode_range failed with code {rc}"
+                "szip range decode stopped {} bytes short of byte {} (truncated or malformed range)",
+                strm.avail_out,
+                byte_pos.saturating_add(byte_size),
             )));
         }
-
-        // `checked_sub` guards against a misbehaving libaec (see the
-        // matching note in `aec_decompress`).  Call `aec_decode_end`
-        // unconditionally on this error path so the stream state is
-        // never leaked.
-        let decoded_len = match byte_size.checked_sub(strm.avail_out) {
-            Some(n) => n,
-            None => {
-                let avail = strm.avail_out;
-                aec_decode_end(&mut strm);
-                return Err(CompressionError::Szip(format!(
-                    "aec_decode_range reported avail_out={avail} > byte_size={byte_size}"
-                )));
-            }
-        };
-        // Strict equality: the caller asked for exactly `byte_size`
-        // bytes starting at `byte_pos`; a short write (even with
-        // `AEC_OK`) means the range request could not be fully
-        // satisfied, which for a range API is indistinguishable from
-        // a truncated / malformed input at the caller's level.
-        if decoded_len != byte_size {
-            aec_decode_end(&mut strm);
-            return Err(CompressionError::Szip(format!(
-                "aec_decode_range wrote {decoded_len} bytes, expected {byte_size} (truncated or malformed range)"
-            )));
-        }
-        aec_decode_end(&mut strm);
-
-        out.set_len(decoded_len);
-        Ok(out)
+        out.set_len(wanted);
     }
+
+    out.truncate(skip + byte_size);
+    out.drain(..skip);
+    Ok(out)
 }
 
 /// Ensure AEC_DATA_3BYTE is set for 17-24 bit samples so libaec reads
@@ -462,21 +464,6 @@ fn sample_byte_width(bits_per_sample: u32, flags: u32) -> usize {
 
 fn check_aec(rc: i32, context: &str) -> Result<(), CompressionError> {
     if rc != libaec_sys::AEC_OK as i32 {
-        Err(CompressionError::Szip(format!(
-            "{context} failed with code {rc}"
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-fn check_aec_cleanup(
-    rc: i32,
-    context: &str,
-    cleanup: impl FnOnce(),
-) -> Result<(), CompressionError> {
-    if rc != libaec_sys::AEC_OK as i32 {
-        cleanup();
         Err(CompressionError::Szip(format!(
             "{context} failed with code {rc}"
         )))
@@ -787,6 +774,93 @@ mod tests {
         let err = aec_decompress(&tiny_compressed_blob(), 32, &params)
             .expect_err("AEC_RESTRICTED with bits_per_sample>4 must be rejected");
         assert!(format!("{err}").contains("RESTRICTED"));
+    }
+
+    // ── Parameters and streams that must not be taken ────────────────────
+
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_u32;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// libaec holds one coded block in a buffer for 64 samples of 32 bits;
+    /// a larger block is written past its end.
+    #[test]
+    fn validate_rejects_block_size_above_64() {
+        for block_size in [66, 128, 4096, u32::MAX - 1] {
+            let params = AecParams {
+                bits_per_sample: 32,
+                block_size,
+                rsi: 1,
+                flags: libaec_sys::AEC_DATA_PREPROCESS | libaec_sys::AEC_NOT_ENFORCE,
+            };
+            for result in [
+                aec_compress(&[0; 64], &params).map(|_| ()),
+                aec_decompress(&[0; 64], 64, &params).map(|_| ()),
+                aec_decompress_range(&[0; 64], &[0], 0, 4, &params).map(|_| ()),
+            ] {
+                let error = result.expect_err("rejected").to_string();
+                assert!(error.contains("block_size"), "{block_size}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn stream_that_does_not_fit_the_output_is_an_error() {
+        let data = noise(4096);
+        let params = default_params(8);
+        for capacity in [1, 100, 2048, 4096] {
+            let error = aec_compress_impl(&data, &params, true, capacity)
+                .expect_err("an incomplete stream was taken")
+                .to_string();
+            assert!(error.contains("aec_encode_end"), "{capacity}: {error}");
+        }
+    }
+
+    #[test]
+    fn range_decode_of_truncated_stream_errors() {
+        let data = noise(4096);
+        let params = default_params(8);
+        let (compressed, offsets) = aec_compress(&data, &params).unwrap();
+        let truncated = &compressed[..compressed.len() / 4];
+        let result = aec_decompress_range(truncated, &offsets, 2000, 100, &params);
+        assert!(result.is_err(), "bytes that were not decoded were returned");
+    }
+
+    #[test]
+    fn range_decode_returns_the_slice_of_the_full_decode() {
+        let data = noise(5000);
+        for bits in [8, 16, 24, 32] {
+            let width = bits as usize / 8;
+            let data = &data[..data.len() / width * width];
+            let params = AecParams {
+                rsi: 4,
+                ..default_params(bits)
+            };
+            let (compressed, offsets) = aec_compress(data, &params).unwrap();
+            let interval = 4 * 16 * width;
+            let len = data.len();
+            for (pos, size) in [
+                (0, len),
+                (1, 1),
+                (interval - width, 2 * width),
+                (interval + 1, 3 * interval),
+                (len - width, width),
+            ] {
+                let part = aec_decompress_range(&compressed, &offsets, pos, size, &params).unwrap();
+                assert!(
+                    part == data[pos..pos + size],
+                    "{bits} bits, ({pos}, {size})"
+                );
+            }
+        }
     }
 
     // ── Coverage: aec_compress_no_offsets ────────────────────────────────
