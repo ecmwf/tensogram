@@ -5,6 +5,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — partial reads of szip data returned wrong values
+
+- **What was wrong:** `decode_range`, and lazy slicing in xarray and dask, could
+  return wrong values of `szip` objects, without an error. A complete decode was
+  always right.
+- **Which versions:** files written by releases 0.1.0 to 0.24.0 that compress
+  with libaec (every binding but TypeScript/WASM, unless
+  `TENSOGRAM_COMPRESSION_BACKEND=pure`). libaec records some
+  `szip_block_offsets` too early.
+- **Which data:** fields with constant areas (zero precipitation, a fixed value
+  over sea). Smooth, noisy fields are usually not affected.
+- **Existing files** are now read right. Parts of them are read more slowly,
+  because the positions are found again in the compressed stream (100 MB field:
+  up to about 130 ms for a part, against 6 ms; 840 ms for a complete decode).
+- **To find affected files:** `tensogram validate` reports
+  `szip_block_offsets_wrong`. **To repair them:**
+  `tensogram reshuffle OLD.tgm -o NEW.tgm`.
+- **New files** have right positions, written as fast as before, and say so with
+  the new descriptor parameter `szip_block_offsets_exact` (WIRE_FORMAT §6.5.7).
+  0.24.0 reads them, parts included.
+- **`encode_pre_encoded`** and the streaming forms of it: your
+  `szip_block_offsets` are trusted only with `"szip_block_offsets_exact": true`.
+  Without it, partial reads are right but slower.
+- Writing with libaec now refuses samples wider than `bits_per_sample` in some
+  cases where it used to write a stream that nothing can read.
+- Rust: `IssueCode::SzipBlockOffsetsWrong`,
+  `tensogram_encodings::pipeline::{szip_stream_offsets,
+  szip_intervals_to_reach}`, `tensogram_szip::{aec_interval_offsets,
+  aec_next_interval}`.
+
 ### Fixed — size of decoded data
 
 - The result of decoding an object never holds more than its descriptor says,

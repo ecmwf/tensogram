@@ -32,6 +32,7 @@ const IMMUTABLE_KEYS: &[&str] = &[
     "szip_block_size",
     "szip_flags",
     "szip_block_offsets",
+    "szip_block_offsets_exact",
     "sp_reference_value",
     "sp_binary_scale_factor",
     "sp_decimal_scale_factor",

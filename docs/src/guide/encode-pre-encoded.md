@@ -108,7 +108,18 @@ size. Wrap such payloads in at least `simple_packing` or another encoding.
 reference sample interval of `szip_rsi * szip_block_size` values. It is needed
 for `decode_range` only. When you give it, it must have one offset for each
 interval, start at 0, increase, and stay inside your bytes; otherwise the object
-is refused. With `simple_packing` at a bit count other than 8, 16, 24 or 32,
+is refused.
+
+**Say that they are exact.** A position that is not exactly where its interval
+starts makes a partial read return wrong values. So the library does not trust
+your positions unless you say they are exact, with
+`"szip_block_offsets_exact": true` next to them. The library writes a digest of
+the positions in its place. Without it, `decode_range` still returns right
+values: it finds the positions in the stream, which is slower. Give `true` only
+for positions that are exact. The positions that libaec's encoder returns
+(`aec_encode_get_offsets`) are **not** always exact; those its decoder records
+(`aec_decode_enable_offsets`) and those of `tensogram-szip` are. For
+`simple_packing_aligned` the positions must always be exact, and need no mark. With `simple_packing` at a bit count other than 8, 16, 24 or 32,
 pack each value into `ceil(bits / 8)` bytes before szip and give the encoding
 `simple_packing_aligned` (see [With szip](../encodings/simple-packing.md#with-szip)).
 

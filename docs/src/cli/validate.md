@@ -16,7 +16,7 @@ The command runs up to four validation levels:
 |-------|------|---------------|
 | 1 | **Structure** | Magic bytes, frame headers, ENDF markers, total_length, postamble, frame ordering, preceder legality, preamble flags vs observed frames |
 | 2 | **Metadata** | CBOR parses correctly, required keys present (`_reserved_.tensor`, dtype, shape, strides), encoding/filter/compression types recognized, object count consistency, shape/strides/ndim consistency |
-| 3 | **Integrity** | xxh3 hash in descriptor/hash-frame matches recomputed hash, compressed payloads decompress without error |
+| 3 | **Integrity** | xxh3 hash in descriptor/hash-frame matches recomputed hash, compressed payloads decompress without error, `szip_block_offsets` are where the stream says |
 | 4 | **Fidelity** | Full decode succeeds, decoded size matches shape/dtype, NaN/Inf in float arrays are errors |
 
 ## Modes
@@ -91,6 +91,20 @@ On failure, issues within `message_reports[i].issues` contain (note: `object_ind
 ```
 
 Issue codes are stable snake_case strings (e.g. `hash_mismatch`, `invalid_magic`, `buffer_too_short`) suitable for machine parsing.
+
+## szip block offsets
+
+At the integrity level `validate` compares `szip_block_offsets` with where the
+reference sample intervals of the stream really start, and reports
+`szip_block_offsets_wrong`:
+
+- a **warning** for an object without the mark `szip_block_offsets_exact`, as
+  releases up to 0.24.0 wrote them: partial reads by those releases return wrong
+  values, this release reads them right but more slowly;
+- an **error** for an object that says its offsets are exact.
+
+`tensogram reshuffle` puts the offsets right. See
+[Partial reads of older szip files](../edge-cases.md#partial-reads-of-older-szip-files).
 
 ## Exit Code
 

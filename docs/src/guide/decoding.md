@@ -158,6 +158,8 @@ print(arr.shape)          # (75,)
 
 > **Pre-encoded messages:** `szip` objects produced via `encode_pre_encoded` only support `decode_range` if the caller provided the necessary bit-precise `szip_block_offsets` (see [Pre-encoded Payloads](./encode-pre-encoded.md)).
 
+> **Older `szip` files:** a partial read of an object without `szip_block_offsets_exact` (written up to 0.24.0, or with offsets given to `encode_pre_encoded` without the mark) reads the codes of the stream from its beginning up to the range. A range in the first reference sample interval is as fast as ever; one at the end of a field takes much longer than with the mark, though still a fraction of a complete decode. Ask for all ranges of one object in one call: the stream is then read once. See [Partial reads of older szip files](../edge-cases.md#partial-reads-of-older-szip-files).
+
 > **Edge case:** `decode_range` works with all encoding+compression combinations that support random access: uncompressed data, `simple_packing` (bit extraction), `szip` (RSI block seeking), `blosc2` (chunk access), and `zfp` (which today decompresses the whole object and then slices it). It returns an error for the `bitmask` dtype, for the `shuffle` filter (byte rearrangement breaks contiguous sample ranges) and for stream compressors (`zstd`, `lz4`, `sz3`) that don't support partial decode.
 
 ## DecodeOptions

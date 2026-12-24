@@ -270,17 +270,7 @@ impl<W: Write> StreamingEncoder<W> {
             })
             .map_err(|e| TensogramError::Encoding(e.to_string()))?;
 
-        if let Some(offsets) = &result.block_offsets {
-            final_desc.params.insert(
-                "szip_block_offsets".to_string(),
-                ciborium::Value::Array(
-                    offsets
-                        .iter()
-                        .map(|&o| ciborium::Value::Integer(o.into()))
-                        .collect(),
-                ),
-            );
-        }
+        crate::szip_offsets::record(&mut final_desc, result.block_offsets.as_deref());
 
         // Compose the payload region: [encoded_payload][masks...] — see
         // `plans/WIRE_FORMAT.md` §6.5.  When no masks were produced
@@ -333,8 +323,10 @@ impl<W: Write> StreamingEncoder<W> {
         validate_no_szip_offsets_for_non_szip(descriptor)?;
         let encoded_len = encoded_values_len(descriptor, pre_encoded_bytes.len());
         check_szip_stream(descriptor, &config, encoded_len)?;
+        let mut final_desc = descriptor.clone();
+        crate::szip_offsets::take_given_mark(&mut final_desc)?;
 
-        self.write_object_inner(descriptor.clone(), pre_encoded_bytes)
+        self.write_object_inner(final_desc, pre_encoded_bytes)
     }
 
     /// Shared inner implementation for both [`write_object`](Self::write_object) and

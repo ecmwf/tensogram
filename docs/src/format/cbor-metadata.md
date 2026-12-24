@@ -245,6 +245,7 @@ The `params` field in `DataObjectDescriptor` is for encoding parameters only (e.
 | `szip_block_size` | uint | Samples per block: 8, 16, 32 or 64 (any even number up to 64 with flag 64) |
 | `szip_flags` | uint | AEC encoding flags |
 | `szip_block_offsets` | array of uint | Bit offsets of RSI block boundaries (computed by the library or provided via `encode_pre_encoded`, see [Pre-encoded Payloads](../guide/encode-pre-encoded.md)); needed for partial reads only |
+| `szip_block_offsets_exact` | string | Says that the offsets are exact: the xxh3-64 of the offsets, each as 8 bytes big-endian, in 16 hexadecimal digits. Optional. Without it (and for an encoding other than `simple_packing_aligned`) a partial read finds the positions in the stream itself |
 
 **zstd:**
 

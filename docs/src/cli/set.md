@@ -65,6 +65,7 @@ The following keys **cannot** be modified because they describe the physical str
 | `szip_block_size` | Szip compression block parameter |
 | `szip_flags` | Szip compression flags |
 | `szip_block_offsets` | Szip block seek table |
+| `szip_block_offsets_exact` | Says that the seek table is exact |
 | `sp_reference_value` | Simple packing quantization parameter |
 | `sp_binary_scale_factor` | Simple packing quantization parameter |
 | `sp_decimal_scale_factor` | Simple packing quantization parameter |

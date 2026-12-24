@@ -869,7 +869,9 @@ tgm_error tgm_file_append_with_encode_options(tgm_file_t *file,
  * - For `szip` compression, callers SHOULD include `szip_block_offsets`
  *   (a list of bit offsets into the compressed payload) inside the
  *   matching descriptor's params so that `tgm_decode_range` can locate
- *   szip block boundaries without rescanning the compressed stream.
+ *   szip block boundaries, with `"szip_block_offsets_exact": true` when
+ *   they are exact: without it they are found again in the compressed
+ *   stream.
  * - Other pipeline params (e.g. `simple_packing` reference value, scale
  *   factors) must also be present in the descriptor — they are not
  *   inferred from the bytes.
@@ -2081,7 +2083,8 @@ tgm_error tgm_streaming_encoder_write(tgm_streaming_encoder_t *enc,
  *
  * For `szip` compression, callers SHOULD include `szip_block_offsets`
  * (bit offsets, not byte offsets) in the descriptor's params so that
- * `tgm_decode_range` can locate compressed block boundaries later.
+ * `tgm_decode_range` can locate compressed block boundaries later, with
+ * `"szip_block_offsets_exact": true` when they are exact.
  * Other pipeline params (e.g. `simple_packing` reference value, scale
  * factors) must also be present in the descriptor.
  *

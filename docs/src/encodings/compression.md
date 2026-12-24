@@ -42,7 +42,9 @@ Szip implements CCSDS 121.0-B-3, a lossless compressor designed for scientific d
 
 **Random access**: Szip records RSI (Reference Sample Interval) block boundaries during encoding. These offsets are stored in metadata as `szip_block_offsets`, enabling seek-to-block partial decode via `decompress_range`. When using `encode_pre_encoded`, the caller must provide these bit-precise block offsets themselves to enable random access (see [Pre-encoded Payloads](../guide/encode-pre-encoded.md)).
 
-The offsets are needed for partial reads only. Where the array is present, every read, `validate` and `encode_pre_encoded` check that it has one offset for each reference sample interval, that it starts at 0 and increases, and that it stays inside the compressed bytes; otherwise the object is an error. They do not check that each offset is exactly where its interval starts: only decompressing everything could tell. An object with nothing to compress (no elements, or `simple_packing` of 0 bits) has an empty payload, and empty or no offsets.
+**Exact offsets**: A decode can seek only to an offset that is known to be right. The encoders say so with `szip_block_offsets_exact`. Without that mark, as in files written up to 0.24.0, `decode_range` first finds the start of the interval by reading the codes of the stream from its beginning. The values are the same, the read is slower. See [Partial reads of older szip files](../edge-cases.md#partial-reads-of-older-szip-files).
+
+The offsets are needed for partial reads only. Where the array is present, every read, `validate` and `encode_pre_encoded` check that it has one offset for each reference sample interval, that it starts at 0 and increases, and that it stays inside the compressed bytes; otherwise the object is an error. Only `validate`, at the integrity level, also checks that each offset is exactly where its interval starts. An object with nothing to compress (no elements, or `simple_packing` of 0 bits) has an empty payload, and empty or no offsets.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -50,6 +52,7 @@ The offsets are needed for partial reads only. Where the array is present, every
 | `szip_block_size` | uint | Samples per block: 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in `szip_flags`, any even number from 2 to 64 |
 | `szip_flags` | uint | AEC encoding flags (e.g., `AEC_DATA_PREPROCESS`) |
 | `szip_block_offsets` | array of uint | Bit offsets of RSI block boundaries (computed during encoding) |
+| `szip_block_offsets_exact` | string | Written by the encoders: a digest of the offsets that says they are exact (WIRE_FORMAT §6.5.7) |
 
 > **Important**: libaec encodes integers only. For floating-point data, use either:
 > - `simple_packing` → `szip` (lossy quantization to integers, then compress)

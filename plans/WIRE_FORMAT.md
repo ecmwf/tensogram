@@ -600,6 +600,7 @@ digest only when `HASH_PRESENT` is set in the frame header
   "sp_decimal_scale_factor":  ...,
   "sp_bits_per_value":        ...,
   "szip_block_offsets":    [...],
+  "szip_block_offsets_exact": "…",  ; optional, see §6.5.7
   ...
 
   ; Mask metadata (optional — absent when no non-finite masks)
@@ -864,8 +865,9 @@ offsets" below).
   32 and any other bit are refused.
 
 **Partial reads.**  The elements `a` up to `b` are the bytes `a * w` up
-to `b * w` of the decompressed stream, and decoding them starts at
-`szip_block_offsets[floor(a / (szip_rsi * szip_block_size))]`.  The
+to `b * w` of the decompressed stream, and decoding them starts where
+reference sample interval `floor(a / (szip_rsi * szip_block_size))`
+starts.  The offsets of these objects are exact (§6.5.7).  The
 same holds for `simple_packing` at 8, 16, 24 and 32 bits, with
 `w = B / 8`.
 
@@ -893,6 +895,7 @@ These hold for every object with `compression = "szip"`.
 | `szip_block_size` | samples in a block: 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in `szip_flags`, any even number from 2 to 64 |
 | `szip_flags` | without 16 (`AEC_RESTRICTED`) and 32 (`AEC_PAD_RSI`); §6.5.6 allows less |
 | `szip_block_offsets` | array of unsigned integers, see below |
+| `szip_block_offsets_exact` | optional text: vouches for the offsets, see below |
 
 **Samples.**  Of a `simple_packing` object, filtered or not, szip is
 given the packed values (§6.5.6).  Of an unencoded object it is given
@@ -916,7 +919,37 @@ already encoded bytes check, without decompressing anything, that
   (masks follow those bytes and do not count).
 
 A reader need not check that an offset is exactly where its interval
-starts: only decompressing the whole stream could tell.
+starts: that takes reading the stream from its beginning.
+
+**Exact offsets.**  A partial read that starts from a wrong offset
+returns wrong values, and nothing in the stream at that place tells.
+The offsets of an object are **exact**
+
+- when its encoding is `simple_packing_aligned`: a writer of this
+  encoding must give exact offsets; and
+- for any other encoding, when `szip_block_offsets_exact` is the
+  xxh3-64 of the offsets, each as 8 bytes big-endian, written as 16
+  lower-case hexadecimal digits.
+
+A writer sets `szip_block_offsets_exact` only for offsets that it knows
+to be where the intervals start.  Where the offsets are not exact, a
+reader must not take from them the start of any interval but the first,
+which is at bit 0: it finds the others by reading the codes of the
+stream from its beginning, and the values are then the same as those of
+a complete read.
+
+The mark is a digest of the list, not a flag, because releases up to
+0.24.0 keep a parameter they do not know when they write an object
+again, with offsets of their own.  A digest of an earlier list does not
+match the new one.
+
+**Releases up to 0.24.0** write no mark.  Those that compress with
+libaec give some offsets too early: where, in the interval before, the
+last block is not zero after preprocessing and the block before it is.
+Their partial reads of such an object return wrong values;
+the values themselves are whole.  `validate` reports such offsets at the
+integrity level.  These releases ignore the mark, and their partial
+reads of objects with exact offsets are right.
 
 **Nothing to compress.**  An object without elements, and a
 `simple_packing` object of 0 bits, has no szip stream: its encoded

@@ -298,7 +298,9 @@ fn params_to_js(
 /// encoded by the caller (according to its descriptor's pipeline) and
 /// are written verbatim.  The library validates descriptor structure and
 /// any `szip_block_offsets` it finds but never runs the encoding
-/// pipeline.  The hash is always recomputed from the caller's bytes.
+/// pipeline.  Partial reads trust those offsets only with
+/// `szip_block_offsets_exact: true` next to them.  The hash is always
+/// recomputed from the caller's bytes.
 ///
 /// @param metadata_js - GlobalMetadata (JS object, `version: 3` required).
 /// @param objects_js - Array of `{descriptor, data}`; each `data` must

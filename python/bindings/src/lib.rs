@@ -1418,6 +1418,10 @@ fn py_encode<'py>(
 /// codec-specific ``params`` (e.g. ``szip_block_offsets``).  The library still
 /// computes and stamps the payload hash.
 ///
+/// ``szip_block_offsets`` are trusted by partial reads only with
+/// ``"szip_block_offsets_exact": True`` next to them; give it only for
+/// positions that are exactly where the intervals start.
+///
 /// Args:
 ///     global_meta_dict: ``{"base": [...], ...}`` with any extra keys.
 ///     descriptors_and_data: list of ``(descriptor_dict, bytes)`` pairs.  The
@@ -3001,8 +3005,9 @@ impl PyStreamingEncoder {
     ///
     /// ``data`` must already contain the encoded payload matching the
     /// descriptor's ``encoding`` / ``filter`` / ``compression`` / ``params``
-    /// (e.g. ``szip_block_offsets`` as a ``list[int]``).  The library still
-    /// computes and stamps the payload hash.
+    /// (e.g. ``szip_block_offsets`` as a ``list[int]``, with
+    /// ``"szip_block_offsets_exact": True`` if they are exact).  The library
+    /// still computes and stamps the payload hash.
     fn write_object_pre_encoded(
         &mut self,
         descriptor: &Bound<'_, PyDict>,

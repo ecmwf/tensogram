@@ -13,7 +13,7 @@ use crate::framing;
 use crate::types::{DataObjectDescriptor, DecodedObject, GlobalMetadata};
 use tensogram_encodings::pipeline;
 
-fn extract_block_offsets(
+pub(crate) fn extract_block_offsets(
     params: &std::collections::BTreeMap<String, ciborium::Value>,
 ) -> Result<Vec<u64>> {
     match params.get("szip_block_offsets") {
@@ -809,7 +809,18 @@ pub fn decode_range_from_payload(
     // A stream without samples has no offsets to give.
     let has_intervals = pipeline::szip_intervals(&config) != Some(0);
     let block_offsets = if desc.compression == "szip" && has_intervals {
-        extract_block_offsets(&desc.params)?
+        let mut offsets = extract_block_offsets(&desc.params)?;
+        if !crate::szip_offsets::are_exact(desc, &offsets) {
+            // Read from the stream those that the ranges need, once for all
+            // of them.
+            let count = pipeline::szip_intervals_to_reach(&config, ranges).min(offsets.len());
+            let read = pipeline::szip_stream_offsets(payload_bytes, &config, count)
+                .map_err(|e| TensogramError::Encoding(format!("szip block offsets: {e}")))?;
+            for (offset, read) in offsets.iter_mut().zip(read) {
+                *offset = read;
+            }
+        }
+        offsets
     } else {
         Vec::new()
     };

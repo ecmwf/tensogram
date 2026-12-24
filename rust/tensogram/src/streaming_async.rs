@@ -231,17 +231,7 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
             })
             .map_err(|e| TensogramError::Encoding(e.to_string()))?;
 
-        if let Some(offsets) = &result.block_offsets {
-            final_desc.params.insert(
-                "szip_block_offsets".to_string(),
-                ciborium::Value::Array(
-                    offsets
-                        .iter()
-                        .map(|&o| ciborium::Value::Integer(o.into()))
-                        .collect(),
-                ),
-            );
-        }
+        crate::szip_offsets::record(&mut final_desc, result.block_offsets.as_deref());
 
         let (payload_region, masks_metadata) = crate::encode::compose_payload_region(
             result.encoded_bytes,
@@ -273,8 +263,9 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
         validate_no_szip_offsets_for_non_szip(descriptor)?;
         let encoded_len = encoded_values_len(descriptor, pre_encoded_bytes.len());
         check_szip_stream(descriptor, &config, encoded_len)?;
-        self.write_object_inner(descriptor.clone(), pre_encoded_bytes)
-            .await
+        let mut final_desc = descriptor.clone();
+        crate::szip_offsets::take_given_mark(&mut final_desc)?;
+        self.write_object_inner(final_desc, pre_encoded_bytes).await
     }
 
     async fn write_object_inner(

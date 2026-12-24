@@ -561,8 +561,10 @@ fn whole_byte_bit_counts_are_stored_as_before() {
             let mut desc = request(values.len(), dtype, bits, (128, 16));
             desc.byte_order = ByteOrder::Little;
             let mut frames = backends().iter().map(|&backend| {
-                let (written, payload) = stored(&write(&desc, &data, backend));
+                let (mut written, payload) = stored(&write(&desc, &data, backend));
                 assert_eq!(written.encoding, "simple_packing");
+                // The mark of the block offsets is all that has been added.
+                assert!(written.params.remove("szip_block_offsets_exact").is_some());
                 framing::encode_data_object_frame(&written, &payload, false, true).unwrap()
             });
             let first = frames.next().unwrap();

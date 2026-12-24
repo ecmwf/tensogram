@@ -18,7 +18,8 @@ all-features = true
 
 [features]
 default = ["szip", "zstd", "lz4", "blosc2", "zfp", "sz3", "threads"]
-szip = ["dep:libaec-sys"]
+# `tensogram-szip` reads the codes of a stream to find where its intervals start.
+szip = ["dep:libaec-sys", "dep:tensogram-szip"]
 szip-pure = ["dep:tensogram-szip"]
 zstd = ["dep:zstd"]
 zstd-pure = ["dep:ruzstd"]

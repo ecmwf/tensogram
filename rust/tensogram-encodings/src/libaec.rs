@@ -93,10 +93,15 @@ fn validate_params(params: &AecParams) -> Result<(), CompressionError> {
     Ok(())
 }
 
-/// Room for the compressed stream of `input_len` bytes, more than the
-/// largest expansion of incompressible input.
+/// The buffer libaec holds one coded block in (`CDSLEN` in its `encode.h`).
+/// While less room than this is left in the output, it writes blocks through
+/// the buffer and records no block offset.
+const CODED_BLOCK_BYTES: usize = 258;
+
+/// Room for the compressed stream of `input_len` bytes: more than the largest
+/// expansion of incompressible input, and [`CODED_BLOCK_BYTES`] after it.
 fn output_capacity(input_len: usize) -> usize {
-    input_len + input_len / 4 + 256
+    input_len + input_len / 4 + 256 + CODED_BLOCK_BYTES
 }
 
 fn aec_compress_impl(
@@ -153,14 +158,95 @@ fn aec_compress_impl(
 
     let samples_per_rsi = params.rsi as usize * params.block_size as usize;
     let num_rsi_blocks = num_samples.div_ceil(samples_per_rsi);
-    let bit_offsets = offsets
+    let mut bit_offsets: Vec<u64> = offsets
         .iter()
         .take(num_rsi_blocks)
         .map(|&o| o as u64)
         .collect();
 
     out.truncate(compressed_len);
+    if track_offsets {
+        if bit_offsets.len() != num_rsi_blocks {
+            return Err(CompressionError::Szip(format!(
+                "libaec recorded {} of {num_rsi_blocks} block offsets",
+                bit_offsets.len()
+            )));
+        }
+        correct_offsets(data, &out, &mut bit_offsets, params)?;
+    }
     Ok((out, bit_offsets))
+}
+
+/// Put right the block offsets that libaec recorded while it wrote `stream`
+/// from `data`.
+///
+/// libaec records where an interval starts when it writes the first code after
+/// the last block of the one before was taken.  When that block is not zero and
+/// follows zero blocks, the first code is the run of zero blocks, and the code
+/// of the last block is still to come: the offset is short by its length
+/// (`m_flush_block` in `encode.c`, up to 1.1.8 at least).  So it is wrong only
+/// where the block before the last is zero and the last is not.  There the
+/// codes of the interval are read again, which gives the offset whatever libaec
+/// recorded.
+fn correct_offsets(
+    data: &[u8],
+    stream: &[u8],
+    offsets: &mut [u64],
+    params: &AecParams,
+) -> Result<(), CompressionError> {
+    use libaec_sys::{AEC_DATA_PREPROCESS, AEC_PAD_RSI};
+
+    // An interval of one block has none before the last.
+    if params.rsi < 2 {
+        return Ok(());
+    }
+    let flags = effective_flags(params);
+    let sample_bytes = sample_byte_width(params.bits_per_sample, flags);
+    // At most 4096 x 64 samples of 4 bytes, by `validate_params`.
+    let block = params.block_size as usize * sample_bytes;
+    let interval = params.rsi as usize * block;
+    let written = tensogram_szip::AecParams {
+        bits_per_sample: params.bits_per_sample,
+        block_size: params.block_size,
+        rsi: params.rsi,
+        // libaec pads no interval, whatever the flags ask for.
+        flags: flags & !AEC_PAD_RSI,
+    };
+
+    // Whether the preprocessed values of a block of the interval, other than
+    // its first block, are all zero.  Without preprocessing these are the
+    // samples; with it a zero block repeats the sample before it.
+    let zero_block = |start: usize| {
+        let end = start + block;
+        if flags & AEC_DATA_PREPROCESS != 0 {
+            data[start..end] == data[start - sample_bytes..end - sample_bytes]
+        } else {
+            data[start..end].iter().all(|&byte| byte == 0)
+        }
+    };
+
+    for next in 1..offsets.len() {
+        let last = next * interval - block;
+        let before_last = last - block;
+        // The first block of an interval holds the reference sample, which
+        // repeats nothing and counts as zero after preprocessing.
+        let before_last_is_zero = if params.rsi == 2 && flags & AEC_DATA_PREPROCESS != 0 {
+            data[before_last + sample_bytes..last] == data[before_last..last - sample_bytes]
+        } else {
+            zero_block(before_last)
+        };
+        if before_last_is_zero && !zero_block(last) {
+            offsets[next] = tensogram_szip::aec_next_interval(stream, offsets[next - 1], &written)
+                .map_err(|e| {
+                    CompressionError::Szip(format!(
+                        "libaec wrote a stream that cannot be read back ({e}): do all samples \
+                         fit in bits_per_sample = {} bits?",
+                        params.bits_per_sample
+                    ))
+                })?;
+        }
+    }
+    Ok(())
 }
 
 /// Compress the whole input of an initialised stream, and return the bit
@@ -393,8 +479,8 @@ unsafe fn decode_offsets(strm: &mut libaec_sys::aec_stream) -> Result<Vec<u64>, 
 /// next 64 blocks or at the end of the reference sample interval).
 ///
 /// `block_offsets` are those the decoder recorded, which give the start of the
-/// interval holding the last sample: only that interval is read again.  Those a
-/// writer returns cannot be used, as libaec records some of them too early.
+/// interval holding the last sample: only that interval is read again.  Those
+/// of a descriptor may be wrong.
 fn check_stream_end(
     data: &[u8],
     block_offsets: &[u64],
@@ -1045,6 +1131,226 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── Block offsets ────────────────────────────────────────────────────
+
+    /// Where the decoder finds the reference sample intervals of `stream`.
+    fn decoder_offsets(stream: &[u8], size: usize, params: &AecParams) -> Vec<u64> {
+        use libaec_sys::*;
+
+        let mut out = vec![0u8; size];
+        // SAFETY: the stream reads `stream` and writes at most `size` bytes
+        // into `out`, both of which outlive it.
+        let mut offsets = unsafe {
+            let mut strm: aec_stream = std::mem::zeroed();
+            strm.next_in = stream.as_ptr();
+            strm.avail_in = stream.len();
+            strm.next_out = out.as_mut_ptr();
+            strm.avail_out = size;
+            strm.bits_per_sample = params.bits_per_sample;
+            strm.block_size = params.block_size;
+            strm.rsi = params.rsi;
+            strm.flags = effective_flags(params);
+            assert_eq!(aec_decode_init(&mut strm), AEC_OK as i32);
+            assert_eq!(aec_decode_enable_offsets(&mut strm), AEC_OK as i32);
+            assert_eq!(aec_decode(&mut strm, AEC_FLUSH as _), AEC_OK as i32);
+            let offsets = decode_offsets(&mut strm).unwrap();
+            aec_decode_end(&mut strm);
+            offsets
+        };
+        let sample_bytes = sample_byte_width(params.bits_per_sample, effective_flags(params));
+        let interval = params.rsi as usize * params.block_size as usize * sample_bytes;
+        offsets.truncate(size.div_ceil(interval));
+        offsets
+    }
+
+    /// Compress `values`, and require the offsets the decoder finds.
+    fn check_offsets(values: &[u32], params: &AecParams) {
+        let bytes = sample_byte_width(params.bits_per_sample, effective_flags(params));
+        let msb = params.flags & libaec_sys::AEC_DATA_MSB != 0;
+        let data: Vec<u8> = values
+            .iter()
+            .flat_map(|v| {
+                let mut sample = v.to_le_bytes()[..bytes].to_vec();
+                if msb {
+                    sample.reverse();
+                }
+                sample
+            })
+            .collect();
+        let (stream, offsets) = aec_compress(&data, params)
+            .unwrap_or_else(|e| panic!("{params:?}, {} values: {e}", values.len()));
+        assert!(
+            aec_decompress(&stream, data.len(), params).unwrap() == data,
+            "{params:?}"
+        );
+        assert_eq!(
+            offsets,
+            decoder_offsets(&stream, data.len(), params),
+            "{params:?}, {} values",
+            values.len()
+        );
+    }
+
+    fn szip_params(bits: u32, block_size: u32, rsi: u32, preprocess: bool) -> AecParams {
+        AecParams {
+            bits_per_sample: bits,
+            block_size,
+            rsi,
+            flags: if preprocess {
+                libaec_sys::AEC_DATA_PREPROCESS
+            } else {
+                0
+            },
+        }
+    }
+
+    /// The interval before the second ends in zero blocks and one block of
+    /// noise: libaec records the start of the second too early.
+    #[test]
+    fn offset_after_zero_blocks_and_one_more_is_right() {
+        let mut values = vec![7u32; 9];
+        values.extend([200, 3, 90, 17, 255, 0, 128]);
+        values.extend((0..15).map(|i| i * 37 % 256));
+        let params = szip_params(8, 8, 2, true);
+        let data: Vec<u8> = values.iter().map(|&v| v as u8).collect();
+        let (_, offsets) = aec_compress(&data, &params).unwrap();
+        assert_eq!(offsets, [0, 80]);
+        check_offsets(&values, &params);
+    }
+
+    /// A constant area at every place of an interval, of several lengths.
+    #[test]
+    fn offsets_are_right_wherever_values_are_constant() {
+        for bits in [8, 16, 24, 32] {
+            for (block_size, rsi) in [(8, 1), (8, 2), (8, 4), (16, 2)] {
+                for preprocess in [false, true] {
+                    let params = szip_params(bits, block_size, rsi, preprocess);
+                    let block = block_size as usize;
+                    let interval = block * rsi as usize;
+                    // Without preprocessing only zeros make zero blocks.
+                    let constant = if preprocess { 5 } else { 0 };
+                    for start in 0..interval {
+                        for length in [block, block + 1, 2 * block, interval] {
+                            let mut values: Vec<u32> = (0..5 * interval as u32 + 3)
+                                .map(|i| (i * 89 + 1) % 251)
+                                .collect();
+                            values[interval + start..][..length].fill(constant);
+                            check_offsets(&values, &params);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Intervals of more than 64 blocks, where a run of zero blocks ends at
+    /// every 64th block.
+    #[test]
+    fn offsets_are_right_in_long_intervals() {
+        for rsi in [64, 65, 66, 128, 130] {
+            let params = szip_params(8, 8, rsi, true);
+            let interval = 8 * rsi as usize;
+            for noise_blocks in [1, 2] {
+                for start_block in [0, rsi as usize / 2, rsi as usize - 8] {
+                    let mut values = vec![3u32; 3 * interval];
+                    for i in 1..3 {
+                        let end = i * interval;
+                        for (j, v) in values[end - noise_blocks * 8..end].iter_mut().enumerate() {
+                            *v = (j as u32 * 77 + 9) % 256;
+                        }
+                        for (j, v) in values[end - interval..][..start_block * 8]
+                            .iter_mut()
+                            .enumerate()
+                        {
+                            *v = (j as u32 * 41 + 1) % 256;
+                        }
+                    }
+                    check_offsets(&values, &params);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn offsets_are_right_for_random_piecewise_constant_fields() {
+        let mut state = 0x2545_f491_u32;
+        let mut random = move |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % below
+        };
+        for round in 0..3000 {
+            let bits = [1, 7, 8, 12, 16, 24, 32][random(7) as usize];
+            let mut params = szip_params(
+                bits,
+                8 << random(2),
+                [1, 2, 3, 8, 70][random(5) as usize],
+                random(4) != 0,
+            );
+            if round % 7 == 0 && bits > 8 {
+                params.flags |= libaec_sys::AEC_DATA_MSB;
+            }
+            let top = if bits == 32 {
+                u32::MAX
+            } else {
+                (1 << bits) - 1
+            };
+            let length = 1 + random(1500) as usize;
+            let mut values: Vec<u32> = Vec::with_capacity(length);
+            while values.len() < length {
+                let run = 1 + random(4 * params.block_size) as usize;
+                let value = if random(3) == 0 { 0 } else { random(top) };
+                match random(3) {
+                    0 => values.extend((0..run).map(|_| random(top))),
+                    _ => values.extend(std::iter::repeat_n(value, run)),
+                }
+            }
+            values.truncate(length);
+            check_offsets(&values, &params);
+        }
+    }
+
+    /// libaec writes a broken stream for samples wider than `bits_per_sample`.
+    /// Where its codes are read again for the offsets, that shows, and the
+    /// stream is refused: only one that nothing can read.
+    #[test]
+    fn only_a_stream_that_cannot_be_read_is_refused() {
+        let params = szip_params(12, 8, 3, true);
+        let mut refused = 0;
+        for seed in 0..200u32 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
+            let mut random = move |below: u32| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state % below
+            };
+            let mut data = Vec::new();
+            while data.len() < 700 {
+                let run = 1 + random(32) as usize;
+                let value = random(1 << 16) as u16;
+                let constant = random(2) == 0;
+                for _ in 0..run {
+                    let sample = if constant {
+                        value
+                    } else {
+                        random(1 << 16) as u16
+                    };
+                    data.extend(sample.to_le_bytes());
+                }
+            }
+            data.truncate(700);
+            if let Err(e) = aec_compress(&data, &params) {
+                assert!(e.to_string().contains("bits_per_sample"), "{e}");
+                let stream = aec_compress_no_offsets(&data, &params).unwrap();
+                assert!(aec_decompress(&stream, data.len(), &params).is_err());
+                refused += 1;
+            }
+        }
+        assert!(refused > 0);
     }
 
     // ── Coverage: aec_compress_no_offsets ────────────────────────────────

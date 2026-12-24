@@ -1213,54 +1213,15 @@ pub fn decode_pipeline(
     Ok(decoded)
 }
 
-/// Decode a partial sample range from a compressed+encoded pipeline.
-///
-/// Supports compressors with random access (szip, blosc2, zfp fixed-rate).
-/// Shuffle filter is not supported with range decode.
-///
-/// `sample_offset` and `sample_count` are in logical element units.
-/// `block_offsets` are block boundary offsets from encoding (compressor-specific).
-///
-/// When `native_byte_order` is true, the output bytes are in the caller's
-/// native byte order.
-pub fn decode_range_pipeline(
-    encoded: &[u8],
+/// The bytes of the decompressed stream that hold `sample_count` elements from
+/// `sample_offset`: the first one, how many, and the bit of the first element
+/// in it where the values are not in bytes of their own.
+fn range_bytes(
     config: &PipelineConfig,
-    block_offsets: &[u64],
     sample_offset: u64,
     sample_count: u64,
-    native_byte_order: bool,
-) -> Result<Vec<u8>, PipelineError> {
-    if matches!(config.filter, FilterType::Shuffle { .. }) {
-        return Err(PipelineError::Shuffle(
-            "partial range decode is not supported with shuffle filter".to_string(),
-        ));
-    }
-
-    check_packing(config)?;
-
-    // Reject a descriptor whose full-tensor decoded size is
-    // structurally inconsistent with the payload before slicing.
-    // No-op for compressed pipelines (random-access range decode runs
-    // only on compressors with block offsets); meaningful for the
-    // uncompressed `encoding=none` / `simple_packing` paths, where the
-    // full payload is present and `num_values × width` must match.
-    validate_descriptor_size(encoded.len(), config)?;
-
-    // The bytes past the last value are padding, of the last byte or of the
-    // codec's last block, not values.
-    if sample_offset
-        .checked_add(sample_count)
-        .is_none_or(|end| end > config.num_values as u64)
-    {
-        return Err(PipelineError::Range(format!(
-            "range ({sample_offset}, {sample_count}) exceeds payload size of {} values",
-            config.num_values
-        )));
-    }
-
-    // Phase 1: Compute byte range needed from the (possibly compressed) stream
-    let (byte_start, byte_size, bit_offset_in_chunk) = match config.encoding.packing() {
+) -> Result<(usize, usize, Option<usize>), PipelineError> {
+    Ok(match config.encoding.packing() {
         Some((params, Layout::BitPacked)) => {
             // Promote to u128 for the bit-position arithmetic so a hostile
             // `sample_offset` or `sample_count` cannot silently wrap.
@@ -1310,7 +1271,147 @@ pub fn decode_range_pipeline(
                 .ok_or_else(|| PipelineError::Range("byte count overflow".to_string()))?;
             (bs, sz, None)
         }
+    })
+}
+
+/// The number of reference sample intervals whose starts a partial read of
+/// `ranges` needs: all up to the one that the furthest range starts in.  0 when
+/// nothing is read through szip.
+#[cfg(any(feature = "szip", feature = "szip-pure"))]
+pub fn szip_intervals_to_reach(config: &PipelineConfig, ranges: &[(u64, u64)]) -> usize {
+    let CompressionType::Szip {
+        rsi,
+        block_size,
+        bits_per_sample,
+        ..
+    } = config.compression
+    else {
+        return 0;
     };
+    // Each sample takes whole bytes, 3 of them for 17 to 24 bits.
+    let interval =
+        u128::from(rsi) * u128::from(block_size) * u128::from(bits_per_sample.div_ceil(8));
+    if interval == 0 {
+        return 0;
+    }
+    ranges
+        .iter()
+        .filter(|&&(_, count)| count > 0)
+        // A range that cannot be read is refused by the read itself.
+        .filter_map(|&(offset, count)| range_bytes(config, offset, count).ok())
+        .map(|(start, ..)| {
+            usize::try_from(start as u128 / interval).map_or(usize::MAX, |n| n.saturating_add(1))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Where the first `count` reference sample intervals of the szip stream
+/// `encoded` start, as `szip_block_offsets` has to say: found by reading the
+/// codes of the stream from its beginning, without computing any value.
+///
+/// `count` is at most the number of intervals of the stream.
+#[cfg(any(feature = "szip", feature = "szip-pure"))]
+pub fn szip_stream_offsets(
+    encoded: &[u8],
+    config: &PipelineConfig,
+    count: usize,
+) -> Result<Vec<u64>, PipelineError> {
+    let CompressionType::Szip {
+        rsi,
+        block_size,
+        flags,
+        bits_per_sample,
+    } = config.compression
+    else {
+        return Err(CompressionError::Szip("no szip stream".to_string()).into());
+    };
+    // Read the stream as the complete decode of `build_szip_compressor` does:
+    // libaec takes each interval to end on a byte boundary when the flags ask
+    // for it, and the pure-Rust codec never does.
+    let backend = resolve_compression_backend(config.compression_backend)?;
+    let pure = !cfg!(feature = "szip")
+        || (cfg!(feature = "szip-pure") && matches!(backend, CompressionBackend::Pure));
+    let flags = if pure {
+        flags & !tensogram_szip::AEC_PAD_RSI
+    } else {
+        flags
+    };
+    let params = tensogram_szip::AecParams {
+        bits_per_sample,
+        block_size,
+        rsi,
+        flags,
+    };
+    tensogram_szip::aec_interval_offsets(encoded, count, &params)
+        .map_err(|e| CompressionError::Szip(e.to_string()).into())
+}
+
+/// Without szip built in there is no szip stream.
+#[cfg(not(any(feature = "szip", feature = "szip-pure")))]
+pub fn szip_intervals_to_reach(_: &PipelineConfig, _: &[(u64, u64)]) -> usize {
+    0
+}
+
+/// Without szip built in there is no szip stream.
+#[cfg(not(any(feature = "szip", feature = "szip-pure")))]
+pub fn szip_stream_offsets(
+    _: &[u8],
+    _: &PipelineConfig,
+    _: usize,
+) -> Result<Vec<u64>, PipelineError> {
+    Ok(Vec::new())
+}
+
+/// Decode a partial sample range from a compressed+encoded pipeline.
+///
+/// Supports compressors with random access (szip, blosc2, zfp fixed-rate).
+/// Shuffle filter is not supported with range decode.
+///
+/// `sample_offset` and `sample_count` are in logical element units.
+/// `block_offsets` are block boundary offsets from encoding (compressor-specific).
+///
+/// When `native_byte_order` is true, the output bytes are in the caller's
+/// native byte order.
+pub fn decode_range_pipeline(
+    encoded: &[u8],
+    config: &PipelineConfig,
+    block_offsets: &[u64],
+    sample_offset: u64,
+    sample_count: u64,
+    native_byte_order: bool,
+) -> Result<Vec<u8>, PipelineError> {
+    if matches!(config.filter, FilterType::Shuffle { .. }) {
+        return Err(PipelineError::Shuffle(
+            "partial range decode is not supported with shuffle filter".to_string(),
+        ));
+    }
+
+    check_packing(config)?;
+
+    // Reject a descriptor whose full-tensor decoded size is
+    // structurally inconsistent with the payload before slicing.
+    // No-op for compressed pipelines (random-access range decode runs
+    // only on compressors with block offsets); meaningful for the
+    // uncompressed `encoding=none` / `simple_packing` paths, where the
+    // full payload is present and `num_values × width` must match.
+    validate_descriptor_size(encoded.len(), config)?;
+
+    // The bytes past the last value are padding, of the last byte or of the
+    // codec's last block, not values.
+    if sample_offset
+        .checked_add(sample_count)
+        .is_none_or(|end| end > config.num_values as u64)
+    {
+        return Err(PipelineError::Range(format!(
+            "range ({sample_offset}, {sample_count}) exceeds payload size of {} values",
+            config.num_values
+        )));
+    }
+
+    // Phase 1: Compute byte range needed from the (possibly compressed) stream
+    let (byte_start, byte_size, bit_offset_in_chunk) =
+        range_bytes(config, sample_offset, sample_count)?;
 
     // Phase 2: Get decompressed bytes for the range
     let decompressed = match build_compressor(&config.compression, config)? {

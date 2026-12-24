@@ -2416,7 +2416,9 @@ public:
     ///
     /// For `szip` compression, the caller SHOULD include
     /// `szip_block_offsets` (bit offsets) in the descriptor's params so
-    /// that `decode_range()` can locate compressed block boundaries.
+    /// that `decode_range()` can locate compressed block boundaries, and
+    /// `"szip_block_offsets_exact": true` when they are exact: without it
+    /// `decode_range()` finds them again in the stream, which is slower.
     /// Other pipeline params (e.g. `simple_packing` reference value,
     /// scale factors) must also be present in the descriptor.
     void write_object_pre_encoded(const std::string& descriptor_json,
@@ -2511,7 +2513,8 @@ private:
 /// For `szip` compression, callers SHOULD include `szip_block_offsets`
 /// (bit offsets into the compressed payload) inside the matching
 /// descriptor's params so that `decode_range()` can locate szip block
-/// boundaries without rescanning the compressed stream. Other pipeline
+/// boundaries, with `"szip_block_offsets_exact": true` when they are exact:
+/// without it they are found again in the compressed stream. Other pipeline
 /// params (e.g. `simple_packing` reference value, scale factors) must
 /// also be present in the descriptor — they are not inferred from the
 /// bytes.

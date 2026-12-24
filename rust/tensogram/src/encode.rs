@@ -452,17 +452,7 @@ fn encode_one_object(
                 .map_err(|e| TensogramError::Encoding(e.to_string()))?;
 
             // Store szip block offsets if produced
-            if let Some(offsets) = &result.block_offsets {
-                final_desc.params.insert(
-                    "szip_block_offsets".to_string(),
-                    ciborium::Value::Array(
-                        offsets
-                            .iter()
-                            .map(|&o| ciborium::Value::Integer(o.into()))
-                            .collect(),
-                    ),
-                );
-            }
+            crate::szip_offsets::record(&mut final_desc, result.block_offsets.as_deref());
 
             (result.encoded_bytes, result.hash)
         }
@@ -473,6 +463,7 @@ fn encode_one_object(
             // encoding/compression params.
             validate_no_szip_offsets_for_non_szip(desc)?;
             check_szip_stream(desc, &config, encoded_values_len(desc, data.len()))?;
+            crate::szip_offsets::take_given_mark(&mut final_desc)?;
             (data.to_vec(), None)
         }
     };
@@ -1207,8 +1198,9 @@ pub(crate) fn unreadable_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) 
 /// all inside the encoded bytes.  Only partial reads need them.  An object with
 /// nothing to compress has no stream: no bytes, and no offsets.
 ///
-/// That an offset is exactly where its interval starts only decompression
-/// could tell, and is not checked.
+/// That an offset is exactly where its interval starts takes reading the stream
+/// to tell, and is not checked here: `validate` checks it, and partial reads
+/// trust only offsets that are known to be exact (see [`crate::szip_offsets`]).
 pub(crate) fn check_szip_stream(
     desc: &DataObjectDescriptor,
     config: &PipelineConfig,
