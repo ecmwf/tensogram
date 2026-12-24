@@ -518,6 +518,15 @@ documentation preview. The prebuilt macOS C library needs macOS 14 or later.
 Mutation testing is now run by hand (`make mutants-*`). See
 `docs/src/dev/releasing.md`.
 
+### Changed — version bump
+
+`make bump-version` now updates the project's own entries in the committed
+Cargo and npm lock files, and with `RANGES=1` rewrites the dependency ranges on
+tensogram packages to `>=X.Y.0,<X.(Y+1)`. `make version-check` also checks the
+lock entries and fails on a range that does not admit the version, naming file
+and line; `release-preflight` runs the same check. The Jupyter
+`environment.yml`, still at `<0.16`, is corrected.
+
 ### Security — container image scan
 
 The three container images are now scanned for known security problems. A HIGH

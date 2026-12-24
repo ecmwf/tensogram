@@ -18,10 +18,12 @@ A release passes through three gates, in order. All three are required.
    [container image scan](#the-container-image-scan). Run it **after** a green
    `make all`.
 3. **`release-preflight.yml`** (GitHub Actions, `workflow_dispatch`) — the
-   authoritative pre-tag gate. It runs the same checks on a clean checkout and
-   additionally covers GRIB and NetCDF and real dry-run publishes. It runs on
-   Linux only; macOS is tested by `ci.yml`. Local `make release-check` is the
-   fast, locally-runnable subset of this. It must be green before the tag.
+   authoritative pre-tag gate. On a clean checkout, it checks that `VERSION`
+   holds the version you give it and runs `make version-check`. It builds and
+   tests, covers GRIB and NetCDF, and does a real dry-run publish of the two
+   leaf crates, `tensogram-szip` and `tensogram-sz3-sys`. The other crates are
+   only listed (`cargo package --list`). It runs on Linux only; macOS is tested
+   by `ci.yml`. It must be green before the tag.
 
 The image scan is a required step of every release. **A red scan stops the
 release.**
@@ -58,32 +60,68 @@ backward-looking record — there is no separate status file.
 
 ### 2. Bump the version
 
-```bash
-make bump-version VERSION=X.Y.Z
-```
-
-The `VERSION` file at the repo root is the **single source of truth**. This
-command (wrapping `scripts/bump_version.py`) rewrites every manifest that
-carries a version string and then greps the tree for stragglers. Never
-hand-edit individual manifests.
-
 SemVer rules:
 
 - **MAJOR** — never bump without the user explicitly asking.
 - **MINOR** — new features.
 - **MICRO** — bug fixes and documentation.
 
+For a new MAJOR or MINOR version:
+
+```bash
+make bump-version VERSION=X.Y.Z RANGES=1
+```
+
+For a new MICRO version:
+
+```bash
+make bump-version VERSION=X.Y.Z
+```
+
+The `VERSION` file at the repo root is the **single source of truth**. This
+command (wrapping `scripts/bump_version.py`) rewrites:
+
+- `VERSION` and every manifest that carries a version string;
+- the entries of the project's own packages in the committed lock files (three
+  `Cargo.lock` and four `package-lock.json`). It edits them as text: it needs no
+  network and no build, and it changes no other entry;
+- with `RANGES=1` only, every dependency range on a tensogram package, in
+  `python/*/pyproject.toml` and in the `pyproject.toml`, `environment.yml` and
+  `requirements*.txt` files of `examples/*/`, to `>=X.Y.0,<X.(Y+1)`.
+
+In a TOML manifest it changes only the package's own version and the
+requirements on the project's own crates; a version anywhere else stays. It
+needs Python 3.11 or newer.
+
+It works out and checks every new content before it writes the first file, so a
+tree with a missing file or version entry is left as it is. It writes `VERSION`
+last. If a write fails or you interrupt it, it puts the files back, and names
+any that it could not. If the process is killed, run the same command again.
+
+It then lists the other lines that still mention the old version. Check that
+each one is history, such as "files written by versions up to X.Y.Z". Do not
+edit version strings or lock files by hand. A new file that carries the version
+must be added to the script; a test fails if a committed lock file is missing
+from it.
+
+The ranges are only rewritten on request, because the `<` ceiling is a
+compatibility policy. A new MINOR version needs it: with the old ceiling,
+installing a sister package fetches the previous release from PyPI instead of
+using the local build. `RANGES=1` also resets a lower bound that someone raised
+by hand.
+
 Then, **by hand**, move the `[Unreleased]` changelog entries under a new
-`## [X.Y.Z] - YYYY-MM-DD` heading. The bump script deliberately does not touch
-`CHANGELOG.md` or the Python dependency *constraint ranges*
-(`tensogram>=X.Y.Z,<X.Y+1`) — the `<` ceiling is a compatibility policy that is
-surfaced for review rather than rewritten.
+`## [X.Y.Z] - YYYY-MM-DD` heading. This is the only edit left to you.
 
 Verify everything is consistent at any time with:
 
 ```bash
 make version-check
 ```
+
+It fails, and names the file and line, if a manifest or one of the project's
+lock entries differs from `VERSION`, or if a dependency range does not admit
+`VERSION`.
 
 Why it matters: the provenance encoder reads the version via
 `env!("CARGO_PKG_VERSION")`, so a manifest out of sync with `VERSION` stamps the
@@ -108,7 +146,7 @@ This runs, in order:
 
 | Sub-target | Checks |
 | --- | --- |
-| `version-check` | Every manifest matches the `VERSION` file. |
+| `version-check` | Every manifest and own lock entry matches the `VERSION` file, and every dependency range admits it. |
 | `feature-tests` | The optional-feature test surface (`remote`, `remote,async`) that `make all`'s default-feature run skips. |
 | `crates-verify` | `cargo package --list` for every workspace crate + a real `cargo publish --dry-run` of the leaf crates (`tensogram-szip`, `tensogram-sz3-sys`), which compiles the packaged tarball and catches missing `include` files or bad metadata. |
 | `cargo-c-header-check` | Diffs the in-tree `rust/tensogram-ffi/tensogram.h` against the header `cargo-c` generates — a drift guard for C/C++ consumers. |
@@ -126,7 +164,9 @@ clean tagged commit.
 Releases land on `main` through a PR like every other change (see the
 "Review & merge" policy in `AGENTS.md`) — do not push the release commit
 directly. Branch as `chore/release-X.Y.Z`, commit, push, open the PR, get it
-green/reviewed, then merge and delete the branch. Releases default to a
+green/reviewed, then merge and delete the branch. The release commit holds what
+`make bump-version` changed (`VERSION`, the manifests, the lock files and, with
+`RANGES=1`, the ranges) and the CHANGELOG heading. Releases default to a
 **rebase merge** (`gh pr merge --rebase`); `/make-release` takes an optional
 `merge|squash|rebase` argument to override. Sync `main` before tagging. **If
 anything is uncommitted, STOP** — the tag must point at a clean tree on `main`.
@@ -140,9 +180,10 @@ green on the merged `main`.
 gh workflow run release-preflight.yml --ref main -f version=X.Y.Z
 ```
 
-It re-runs the gates on a clean checkout and adds GRIB and NetCDF coverage plus
-real dry-run publishes — things the local gate cannot fully cover. Its job
-`Scan container images` runs `make image-scan`.
+It builds and tests on a clean checkout and adds GRIB and NetCDF coverage and a
+dry-run publish of the two leaf crates (see [The gate model](#the-gate-model)
+for what it leaves out). Its job `Scan container images` runs
+`make image-scan`.
 
 ### 7. Tag and publish
 
@@ -173,12 +214,17 @@ gh workflow run publish-npm.yml --ref X.Y.Z
 
 - `publish-crates.yml` — crates.io, in dependency order. It skips versions that
   are already there, so it is safe to run again.
-- `publish-pypi.yml` — the binding wheels + pure-Python packages. With
-  `use_test_pypi=true` it uploads to Test PyPI instead, and skips files that are
-  already there.
+- `publish-pypi.yml` — the binding wheels (`tensogram`) and the pure-Python
+  packages `tensogram-xarray`, `tensogram-zarr` and `tensogram-anemoi`. It does
+  **not** publish `tensogram-earthkit`, although that package's version and
+  ranges are bumped with the others. With `use_test_pypi=true` it uploads to
+  Test PyPI instead, and skips files that are already there.
 - `publish-npm.yml` — `@ecmwf.int/tensogram` (with the wasm-blob guard). It
   skips a version that is already on npm. With `dry_run=true` it builds, packs
-  and tests the token exchange with npm, but publishes nothing.
+  and tests the token exchange with npm, but publishes nothing. Its publish job
+  runs in the `npm` environment. If that environment has required reviewers
+  (see the repository's Settings → Environments), every run, a dry run too,
+  waits until one of them approves it.
 
 ### Rebuilding the C/C++ tarballs
 
@@ -212,7 +258,7 @@ scan is a required step of every release, and a red scan stops the release.
 | `make image-scan CI_IMAGES=local` | The same, but builds `ci` and `ci-ffi` from the tree and scans those. |
 | `make image-scan-one IMAGE=<ref> FROM=local\|registry` | Scans one image: on your machine, or in the registry. |
 | `make scan-exceptions-check` | Checks `.trivyignore.yaml`. Also part of `make lint`. |
-| `make scripts-test` | Tests the scan scripts. Also part of `make test`. |
+| `make scripts-test` | Tests the scripts in `scripts/`, the scan and the version bump among them. Also part of `make test`. |
 
 The scan also runs in GitHub Actions:
 
