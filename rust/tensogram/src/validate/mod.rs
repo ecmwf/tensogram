@@ -252,7 +252,7 @@ mod tests {
     use crate::Dtype;
     use crate::encode::{EncodeOptions, encode, encode_pre_encoded};
     use crate::types::{DataObjectDescriptor, GlobalMetadata};
-    use crate::wire::{FRAME_HEADER_SIZE, POSTAMBLE_SIZE, PREAMBLE_SIZE};
+    use crate::wire::{FRAME_HEADER_SIZE, FrameType, MessageFlags, POSTAMBLE_SIZE, PREAMBLE_SIZE};
     use std::collections::BTreeMap;
     use tensogram_encodings::ByteOrder;
 
@@ -2716,6 +2716,87 @@ mod tests {
             "expected FlagMismatch, got: {:?}",
             report.issues
         );
+    }
+
+    // ── Structure: the PRECEDER_METADATA flag is exact ──────────────────
+
+    /// A message with one data object per entry of `preceded`, each with a
+    /// preceder frame where the entry says so.
+    fn message_with_preceders(flag: bool, preceded: &[bool]) -> Vec<u8> {
+        let entry = GlobalMetadata {
+            base: vec![BTreeMap::new()],
+            ..GlobalMetadata::default()
+        };
+        let cbor = crate::metadata::global_metadata_to_cbor(&entry).unwrap();
+        let preceder =
+            crate::streaming::build_frame(FrameType::PrecederMetadata, 1, 0, &cbor, false);
+
+        let mut frames = vec![build_metadata_frame()];
+        for &with_preceder in preceded {
+            if with_preceder {
+                frames.push(preceder.clone());
+            }
+            frames.push(build_data_object_frame(&default_desc(), &[0u8; 32]));
+        }
+        let mut flags = MessageFlags::HEADER_METADATA;
+        if flag {
+            flags |= MessageFlags::PRECEDER_METADATA;
+        }
+        build_raw_message(flags, &frames, None, false)
+    }
+
+    #[test]
+    fn preceder_flag_is_exact_in_every_state() {
+        // (flag, preceder per object, first object concerned)
+        let states: &[(bool, &[bool], Option<usize>)] = &[
+            (true, &[true, true], None),
+            (true, &[true, false, false], Some(1)),
+            (true, &[false, true], Some(0)),
+            (true, &[false, false], Some(0)),
+            (true, &[], None),
+            (false, &[true, true], Some(0)),
+            (false, &[false, true, true], Some(1)),
+            (false, &[true, false], Some(0)),
+            (false, &[false, false], None),
+            (false, &[], None),
+        ];
+        for &(flag, preceded, concerned) in states {
+            let msg = message_with_preceders(flag, preceded);
+            for checksum_only in [false, true] {
+                let options = ValidateOptions {
+                    checksum_only,
+                    ..Default::default()
+                };
+                let report = validate_message(&msg, &options);
+                let found: Vec<_> = report
+                    .issues
+                    .iter()
+                    .filter(|i| i.code == IssueCode::FlagMismatch)
+                    .collect();
+                let state = format!("flag {flag}, preceded {preceded:?}: {:?}", report.issues);
+                match concerned {
+                    None => {
+                        assert!(found.is_empty(), "{state}");
+                        // Without inline hashes, checksum mode has its own error.
+                        if !checksum_only {
+                            assert!(report.is_ok(), "{state}");
+                        }
+                    }
+                    Some(index) => {
+                        assert_eq!(found.len(), 1, "{state}");
+                        assert_eq!(found[0].severity, IssueSeverity::Error, "{state}");
+                        assert_eq!(found[0].object_index, Some(index), "{state}");
+                        assert!(
+                            found[0].description.contains("PRECEDER_METADATA")
+                                && found[0].description.contains(&format!("object {index}")),
+                            "{state}"
+                        );
+                        assert!(!report.is_ok(), "{state}");
+                        assert!(!report.hash_verified, "{state}");
+                    }
+                }
+            }
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════

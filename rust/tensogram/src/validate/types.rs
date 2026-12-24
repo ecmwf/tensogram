@@ -58,6 +58,8 @@ pub enum IssueCode {
     CborOffsetInvalid,
     CborBeforeBoundaryUnknown,
     NonZeroPadding,
+    /// A preamble flag disagrees with the frames.  A warning, except for
+    /// `PRECEDER_METADATA`, which is exact: an error.
     FlagMismatch,
     NoMetadataFrame,
 
