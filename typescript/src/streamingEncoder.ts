@@ -82,6 +82,10 @@ const registry = new FinalizationRegistry<WbgStreamingEncoder>((h) => {
  * Writing is synchronous on the JS side because the WASM calls are
  * synchronous.  The callback in streaming mode must therefore also
  * complete synchronously — `Promise` returns are silently discarded.
+ *
+ * If the callback throws while an object is going out, the message ends
+ * inside that object: the write throws `IoError`, and every later write
+ * and {@link finish} throws `FramingError`.
  */
 export class StreamingEncoder {
   readonly #handle: WbgStreamingEncoder;
@@ -134,10 +138,14 @@ export class StreamingEncoder {
   }
 
   /**
-   * Write a PrecederMetadata frame for the next data object.  Must be
-   * followed by exactly one {@link writeObject} or
-   * {@link writeObjectPreEncoded} before another preceder or
-   * {@link finish}.
+   * Add metadata to the preceder of the next data object.
+   *
+   * The encoder writes a PrecederMetadata frame before every data object;
+   * the keys of `entry` go into it.  They are only held here: the frame goes
+   * out with the object, so {@link bytesWritten} grows and an error of the
+   * `onBytes` sink shows in the object write.  Must be followed by exactly
+   * one {@link writeObject} or {@link writeObjectPreEncoded} before another
+   * preceder or {@link finish}.
    */
   writePreceder(entry: BaseEntry): void {
     this.#assertOpen();

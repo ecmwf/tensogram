@@ -529,6 +529,12 @@ fn build_zstd_compressor(
 /// 64 samples of 32 bits, and writes a larger one past its end.
 pub const SZIP_MAX_BLOCK_SIZE: u32 = 64;
 
+/// The most blocks in a szip reference sample interval.
+pub const SZIP_MAX_RSI: u32 = 4096;
+
+/// libaec's `AEC_NOT_ENFORCE`: block sizes other than 8, 16, 32 and 64.
+const SZIP_NOT_ENFORCE: u32 = 64;
+
 /// libaec's `AEC_RESTRICTED`: a smaller set of coding options, for samples of
 /// up to 4 bits.
 const SZIP_RESTRICTED: u32 = 16;
@@ -635,15 +641,34 @@ pub fn refused_szip_flags(flags: u32) -> Option<String> {
     ))
 }
 
-/// Why szip cannot take blocks of `block_size` samples, or `None` when the
-/// size fits its buffers.
-pub fn refused_szip_block_size(block_size: u32) -> Option<String> {
-    if block_size <= SZIP_MAX_BLOCK_SIZE {
+/// Why szip cannot take reference sample intervals of `rsi` blocks, or `None`
+/// when it can.
+pub fn refused_szip_rsi(rsi: u32) -> Option<String> {
+    if (1..=SZIP_MAX_RSI).contains(&rsi) {
         return None;
     }
     Some(format!(
-        "compression \"szip\" cannot take szip_block_size {block_size}: the largest block \
-         is {SZIP_MAX_BLOCK_SIZE} samples"
+        "compression \"szip\" cannot take szip_rsi {rsi}: a reference sample interval has 1 to \
+         {SZIP_MAX_RSI} blocks"
+    ))
+}
+
+/// Why szip cannot take blocks of `block_size` samples with `flags`, or `None`
+/// when it can: 8, 16, 32 or 64 samples, and with `AEC_NOT_ENFORCE` (64) any
+/// even number up to [`SZIP_MAX_BLOCK_SIZE`].
+pub fn refused_szip_block_size(block_size: u32, flags: u32) -> Option<String> {
+    let allowed = if flags & SZIP_NOT_ENFORCE != 0 {
+        block_size.is_multiple_of(2) && (2..=SZIP_MAX_BLOCK_SIZE).contains(&block_size)
+    } else {
+        matches!(block_size, 8 | 16 | 32 | SZIP_MAX_BLOCK_SIZE)
+    };
+    if allowed {
+        return None;
+    }
+    Some(format!(
+        "compression \"szip\" cannot take szip_block_size {block_size} with szip_flags {flags}: \
+         a block has 8, 16, 32 or {SZIP_MAX_BLOCK_SIZE} samples, or with AEC_NOT_ENFORCE (64) \
+         any even number from 2 to {SZIP_MAX_BLOCK_SIZE}"
     ))
 }
 
@@ -656,11 +681,14 @@ pub fn refused_szip_block_size(block_size: u32) -> Option<String> {
 #[cfg(any(feature = "szip", feature = "szip-pure"))]
 fn refused_szip_input(
     config: &PipelineConfig,
-    flags: u32,
+    rsi: u32,
     block_size: u32,
+    flags: u32,
     bits_per_sample: u32,
 ) -> Option<String> {
-    if let Some(reason) = refused_szip_flags(flags).or_else(|| refused_szip_block_size(block_size))
+    if let Some(reason) = refused_szip_flags(flags)
+        .or_else(|| refused_szip_rsi(rsi))
+        .or_else(|| refused_szip_block_size(block_size, flags))
     {
         return Some(reason);
     }
@@ -852,7 +880,8 @@ fn build_compressor(
             flags,
             bits_per_sample,
         } => {
-            if let Some(reason) = refused_szip_input(config, *flags, *block_size, *bits_per_sample)
+            if let Some(reason) =
+                refused_szip_input(config, *rsi, *block_size, *flags, *bits_per_sample)
             {
                 return Err(CompressionError::Szip(reason).into());
             }
@@ -1409,11 +1438,11 @@ pub fn decode_range_pipeline(
         )));
     }
 
-    // Phase 1: Compute byte range needed from the (possibly compressed) stream
+    // The byte range needed from the (possibly compressed) stream
     let (byte_start, byte_size, bit_offset_in_chunk) =
         range_bytes(config, sample_offset, sample_count)?;
 
-    // Phase 2: Get decompressed bytes for the range
+    // The decompressed bytes of that range
     let decompressed = match build_compressor(&config.compression, config)? {
         None => {
             // No compression: slice directly from encoded buffer
@@ -1442,7 +1471,7 @@ pub fn decode_range_pipeline(
         config.byte_order
     };
 
-    // Phase 3: Decode encoding from decompressed bytes
+    // Decode the encoding of those bytes
     let Some((params, layout)) = config.encoding.packing() else {
         let mut result = decompressed;
         if native_byte_order && config.byte_order != ByteOrder::native() {
@@ -2945,7 +2974,7 @@ mod tests {
     fn decode_range_pipeline_none_native_byte_swap() {
         // encoding=none range decode with native_byte_order=true and a
         // cross-endian wire order exercises the byteswap arm of the
-        // range path (Phase 3, EncodingType::None native branch).
+        // range path (native branch of EncodingType::None).
         let values: Vec<u32> = vec![0x0102_0304, 0x0506_0708, 0x090A_0B0C, 0x0D0E_0F10];
         let data: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
         let cfg = PipelineConfig {

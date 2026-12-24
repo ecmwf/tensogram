@@ -40,6 +40,8 @@ struct Codec {
     dtype: Dtype,
     /// Whether `decode_range` can tell the size of the payload.
     ranged: bool,
+    /// `szip_rsi`, of blocks of 16 samples.
+    szip_rsi: u64,
 }
 
 const fn codec(compression: &'static str, dtype: Dtype, ranged: bool) -> Codec {
@@ -49,10 +51,19 @@ const fn codec(compression: &'static str, dtype: Dtype, ranged: bool) -> Codec {
         filter: "none",
         dtype,
         ranged,
+        szip_rsi: 128,
     }
 }
 
-const CODECS: [Codec; 11] = [
+/// Whether a payload of [`N`] values described as holding `n` has another
+/// number of szip reference sample intervals than its block offsets: it is
+/// then refused for that, before anything is decoded.
+fn offsets_do_not_fit(codec: Codec, n: u64) -> bool {
+    let interval = codec.szip_rsi * 16;
+    codec.compression == "szip" && n.div_ceil(interval) != N.div_ceil(interval)
+}
+
+const CODECS: [Codec; 12] = [
     codec("none", Dtype::Float32, true),
     Codec {
         compression: "none",
@@ -60,6 +71,7 @@ const CODECS: [Codec; 11] = [
         filter: "none",
         dtype: Dtype::Float64,
         ranged: true,
+        szip_rsi: 128,
     },
     Codec {
         compression: "none",
@@ -67,11 +79,18 @@ const CODECS: [Codec; 11] = [
         filter: "shuffle",
         dtype: Dtype::Float32,
         ranged: false,
+        szip_rsi: 128,
     },
     codec("zstd", Dtype::Float32, false),
     codec("lz4", Dtype::Float32, false),
     codec("blosc2", Dtype::Float32, true),
     codec("szip", Dtype::Float32, false),
+    // One interval holds every shape tried here, so the number of offsets
+    // stays right and the szip decoder has to find the wrong size itself.
+    Codec {
+        szip_rsi: 4096,
+        ..codec("szip", Dtype::Float32, false)
+    },
     codec("zfp", Dtype::Float64, true),
     codec("sz3", Dtype::Float64, false),
     codec("rle", Dtype::Bitmask, false),
@@ -91,7 +110,7 @@ fn descriptor(codec: Codec, n: u64) -> DataObjectDescriptor {
     }
     match codec.compression {
         "szip" => {
-            set("szip_rsi", Value::Integer(128.into()));
+            set("szip_rsi", Value::Integer(codec.szip_rsi.into()));
             set("szip_block_size", Value::Integer(16.into()));
             set("szip_flags", Value::Integer(8.into()));
         }
@@ -173,10 +192,16 @@ fn with_shape(message: &[u8], n: u64) -> Vec<u8> {
     patched
 }
 
-fn size_refusal<T>(result: Result<T, TensogramError>, context: &str) {
+fn size_refusal<T>(result: Result<T, TensogramError>, offsets_misfit: bool, context: &str) {
     match result {
         Ok(_) => panic!("{context}: decoded"),
-        Err(TensogramError::Encoding(reason)) => {
+        Err(TensogramError::Metadata(reason)) if offsets_misfit => {
+            assert!(
+                reason.contains("reference sample intervals"),
+                "{context}: {reason}"
+            );
+        }
+        Err(TensogramError::Encoding(reason)) if !offsets_misfit => {
             // Uncompressed payloads are refused by their length, before
             // decoding; an szip stream that stops early is an szip error.
             assert!(
@@ -212,12 +237,14 @@ fn every_way_of_decoding_refuses_a_payload_of_another_size() {
                 "{name}"
             );
             let context = format!("{name}, filter {}, {n} of {N} values", codec.filter);
-            size_refusal(decode(&wrong, &options), &context);
-            size_refusal(decode_object(&wrong, 0, &options), &context);
+            let misfit = offsets_do_not_fit(codec, n);
+            size_refusal(decode(&wrong, &options), misfit, &context);
+            size_refusal(decode_object(&wrong, 0, &options), misfit, &context);
             let first = objects(&wrong, options.clone()).unwrap().next().unwrap();
-            size_refusal(first, &context);
+            size_refusal(first, misfit, &context);
             if codec.ranged {
-                size_refusal(decode_range(&wrong, 0, &[(8, 16)], &options), &context);
+                let part = decode_range(&wrong, 0, &[(8, 16)], &options);
+                size_refusal(part, misfit, &context);
             }
         }
     }
@@ -249,6 +276,7 @@ fn the_validator_reports_a_payload_of_another_size() {
                             IssueCode::DecodedSizeMismatch
                                 | IssueCode::DecodePipelineFailed
                                 | IssueCode::DecodeObjectFailed
+                                | IssueCode::PipelineConfigFailed
                         )
                     })
                     .collect();
@@ -270,6 +298,10 @@ fn reported(codec: Codec, n: u64, level: ValidationLevel) -> Option<IssueCode> {
     if plain && codec.encoding == "none" {
         // Only the fidelity level looks at objects stored as they are.
         return (level == ValidationLevel::Fidelity).then_some(IssueCode::DecodedSizeMismatch);
+    }
+    // Refused by its block offsets, before there is a pipeline to run.
+    if offsets_do_not_fit(codec, n) {
+        return Some(IssueCode::PipelineConfigFailed);
     }
     // Refused by its length before decoding, or an szip stream that stops
     // before the last value: a failed decode.

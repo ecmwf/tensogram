@@ -210,12 +210,13 @@ contains
       call streamed(wire)
       call walk(wire, frames, n, err)
       call assert(err == TGM_ERROR_OK, 'streaming walk: clean end')
-      call assert(n == 5, 'streamed message: 5 frames')
-      call assert(frames(1)%frame_type() == TGM_FRAME_TYPE_HEADER_METADATA, 'streamed[1] header metadata')
-      call assert(frames(2)%frame_type() == TGM_FRAME_TYPE_NTENSOR,         'streamed[2] ntensor')
-      call assert(frames(3)%frame_type() == TGM_FRAME_TYPE_FOOTER_METADATA, 'streamed[3] footer metadata')
-      call assert(frames(4)%frame_type() == TGM_FRAME_TYPE_FOOTER_HASH,     'streamed[4] footer hash')
-      call assert(frames(5)%frame_type() == TGM_FRAME_TYPE_FOOTER_INDEX,    'streamed[5] footer index')
+      call assert(n == 6, 'streamed message: 6 frames')
+      call assert(frames(1)%frame_type() == TGM_FRAME_TYPE_HEADER_METADATA,   'streamed[1] header metadata')
+      call assert(frames(2)%frame_type() == TGM_FRAME_TYPE_PRECEDER_METADATA, 'streamed[2] preceder metadata')
+      call assert(frames(3)%frame_type() == TGM_FRAME_TYPE_NTENSOR,           'streamed[3] ntensor')
+      call assert(frames(4)%frame_type() == TGM_FRAME_TYPE_FOOTER_HASH,       'streamed[4] footer hash')
+      call assert(frames(5)%frame_type() == TGM_FRAME_TYPE_FOOTER_INDEX,      'streamed[5] footer index')
+      call assert(frames(6)%frame_type() == TGM_FRAME_TYPE_FOOTER_METADATA,   'streamed[6] footer metadata')
    end subroutine streaming_frame_sequence
 
    ! ---- End vs malformed: both stop the walk, only one sets `err` ----------
@@ -381,8 +382,9 @@ contains
                   'streaming header: header hash frame => flag')
       call assert(implies(seen(frames, n, TGM_FRAME_TYPE_FOOTER_HASH), hdr%has_footer_hashes()), &
                   'streaming header: footer hash frame => flag')
-      call assert(implies(seen(frames, n, TGM_FRAME_TYPE_PRECEDER_METADATA), hdr%has_preceder_metadata()), &
-                  'streaming header: preceder frame => flag')
+      ! PRECEDER_METADATA is exact: a preceder before every object.
+      call assert(hdr%has_preceder_metadata() .and. seen(frames, n, TGM_FRAME_TYPE_PRECEDER_METADATA), &
+                  'streaming header: preceder flag and frame')
       ! Streaming mode: metadata + index land in the footer, and the
       ! non-seeking sink never back-fills the preamble's total_length.
       call assert(hdr%has_footer_metadata(), 'streaming header: footer metadata')

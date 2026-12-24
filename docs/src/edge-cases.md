@@ -255,6 +255,28 @@ Bitmask data is internally packed into `uint8` bytes. Any encoding or compressio
 
 Strides are validated for length: `strides.len()` must match `shape.len()`. Non-contiguous strides (e.g. `shape: [4, 4], strides: [8, 1]`) are accepted — they indicate a view into a larger array and are semantically valid.
 
+## NumPy Arrays in the Python API
+
+- **Memory layout.** `encode`, `append` and the streaming encoders take the
+  values in the order of the array's shape (C order). Fortran-ordered,
+  transposed, strided, reversed, misaligned and read-only arrays give the same
+  message as `np.ascontiguousarray` of them; only an array that is not already
+  C-contiguous and aligned is copied. `compute_packing_params` reads its 1-D
+  array the same way. Releases up to 0.24.0 stored Fortran-ordered arrays in the
+  wrong order, without an error (see the CHANGELOG).
+- **Descriptor `strides`** describe the stored tensor, not the memory of the
+  array you pass, and the data is never read through them. Leave them out: they
+  default to row-major.
+- **Byte order.** An array that is not in native byte order raises
+  `ValueError`. Convert it with `a.astype(a.dtype.newbyteorder("="))`.
+- **`byte_order` in the descriptor** says how the bytes you pass are read, and
+  nothing is swapped. The values of an array are taken in the machine's byte
+  order, so leave `byte_order` out when you pass an array: with the other order
+  declared, the values decode wrong, without an error. It is for `bytes` and
+  `bytearray` that already are in that order.
+- **Pre-encoded payloads** are bytes: of the NumPy arrays, only a
+  one-dimensional `uint8` array is accepted.
+
 ## Version Constraints
 
 - `version: 0`, `version: 1`, and `version: 2` are no longer supported — decoders hard-fail on any preamble whose version is not `3`.
@@ -288,10 +310,14 @@ The decoder validates PrecederMetadata frames strictly:
 | Base has 0 or 2+ entries | `Metadata` | "PrecederMetadata base must have exactly 1 entry, got {n}" |
 | Metadata base entries > data objects | `Metadata` | "metadata base has {n} entries but message contains {m} objects" |
 
+A decoder does not reject a message because its preamble flag `PRECEDER_METADATA` is wrong. A message that breaks [its rule](format/wire-format.md#preceder-metadata-frame) still decodes, and `tensogram validate` reports a `flag_mismatch` error.
+
 On the encoder side:
 - `StreamingEncoder::write_preceder()` errors if called twice without an intervening `write_object()`.
-- `StreamingEncoder::finish()` errors if a preceder was written without a following `write_object()`.
-- `encode()` (buffered mode) errors if `emit_preceders: true` — use `StreamingEncoder::write_preceder()` instead.
+- `StreamingEncoder::finish()` errors if a preceder is held without a following `write_object()`.
+- `write_preceder()` writes nothing, so an output error shows in the object write. An object that is refused writes nothing either, and the keys stay held for the next attempt.
+- `finish()` and `finish_and_reset()` error, before writing anything, if the message metadata has more `base` entries than objects were written. After a refused `finish_and_reset()` the encoder still takes the missing objects. A refused `finish()` consumes the encoder.
+- If an object write fails part-way, or an async write to an output is cut off, the output ends inside the object and every later call errors. Python's async encoder writes to memory, so a cancelled call cuts nothing off.
 
 ## File Concatenation
 
@@ -548,7 +574,7 @@ For scalar tensors (`ndim: 0`), `shape` and `strides` are empty arrays `[]`.
 
 **Decoder side:** When the decoder encounters a `_reserved_` key in a preceder's `base[0]`, it **strips** the key rather than rejecting the message. This is permissive — the data may come from a non-standard producer. The encoder-populated `_reserved_.tensor` from the footer metadata is preserved.
 
-**Merge order in `finish()`:** Footer metadata is populated first (`_reserved_.tensor`), then preceder payloads are merged on top. Since the decoder strips `_reserved_` from preceders, there is no risk of preceder `_reserved_` clobbering the encoder's `_reserved_.tensor`.
+**Merge order in `finish()`:** Footer metadata is populated first (`_reserved_.tensor`), then the caller's preceder keys are merged on top. The `_reserved_.tensor` the library writes into a preceder is stripped on decode like any other, and the footer's is used.
 
 ### Backward Compatibility with Old CBOR Keys
 

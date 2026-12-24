@@ -126,11 +126,28 @@ def test_finish_and_reset_after_finish_raises() -> None:
 
 def test_finish_and_reset_empty_message_is_decodable() -> None:
     """finish_and_reset with no objects must produce a valid empty message."""
-    enc = tensogram.StreamingEncoder(_GLOBAL_META)
+    enc = tensogram.StreamingEncoder({})
     msg = enc.finish_and_reset()
 
     decoded = tensogram.decode(msg)
     assert len(decoded.objects) == 0
+    assert tensogram.validate(msg)["issues"] == []
+
+
+@pytest.mark.parametrize("finish", ["finish_and_reset", "finish_and_reset_backfilled"])
+def test_more_base_entries_than_objects_are_refused_until_written(finish) -> None:
+    enc = tensogram.StreamingEncoder({"base": [{"name": "a"}, {"name": "b"}]})
+    enc.write_object(_DESCRIPTOR, _PAYLOAD)
+    written = enc.bytes_written()
+
+    with pytest.raises(ValueError, match="2 entries but the stream has 1 data objects"):
+        getattr(enc, finish)()
+    assert enc.bytes_written() == written
+
+    enc.write_object(_DESCRIPTOR, _PAYLOAD * 2)
+    decoded = tensogram.decode(getattr(enc, finish)())
+    assert [entry["name"] for entry in decoded.metadata.base] == ["a", "b"]
+    assert len(decoded.objects) == 2
 
 
 def test_finish_and_reset_multi_object_message() -> None:

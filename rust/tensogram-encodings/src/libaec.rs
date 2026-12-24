@@ -497,7 +497,12 @@ fn check_stream_end(
     // the block of that sample.
     let last = samples.saturating_sub(1) / samples_per_rsi;
     let start = last.min(block_offsets.len().saturating_sub(1));
-    let offset = block_offsets.get(start).copied().unwrap_or(0);
+    let mut offset = block_offsets.get(start).copied().unwrap_or(0);
+    // Padded intervals start at a whole byte, and libaec records the position
+    // before the padding.
+    if flags & libaec_sys::AEC_PAD_RSI != 0 {
+        offset = offset.next_multiple_of(8);
+    }
     let first_byte = usize::try_from(offset / 8).unwrap_or(usize::MAX);
     let Some(tail) = data.get(first_byte..) else {
         return Ok(());

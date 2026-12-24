@@ -11,10 +11,10 @@
 ## 1. Overview
 
 A Tensogram message is a self-contained binary blob composed of a
-**HEADER** (fixed preamble + optional frames), a **BODY** (one or
-more data-object frames, each optionally preceded by a per-object
-preceder metadata frame), and a **FOOTER** (optional frames + fixed
-postamble).  Multiple messages may be appended to a file.
+**HEADER** (fixed preamble + optional frames), a **BODY** (the
+data-object frames, in a streamed message each preceded by a
+per-object preceder metadata frame, §6.4), and a **FOOTER** (optional
+frames + fixed postamble).  Multiple messages may be appended to a file.
 
 Every integer field is **big-endian** unless stated otherwise.  All
 frame payloads except the data payload of data-object frames are
@@ -44,7 +44,7 @@ Top-level layout:
 │    HEADER HASH FRAME          type 3                         │
 ├──────────────────────────────────────────────────────────────┤
 │  Body — repeated per data object:                            │
-│    PRECEDER METADATA FRAME    type 8   (optional, pre-object)│
+│    PRECEDER METADATA FRAME    type 8   (before each, §6.4)   │
 │    NTENSORFRAME               type 9   (currently the only   │
 │    …                                    data-object type)    │
 ├──────────────────────────────────────────────────────────────┤
@@ -259,8 +259,9 @@ Bit  Flag                    Meaning
 3    FOOTER_INDEX            A FooterIndex frame is present.
 4    HEADER_HASHES           A HeaderHash frame is present.
 5    FOOTER_HASHES           A FooterHash frame is present.
-6    PRECEDER_METADATA       At least one PrecederMetadata frame
-                             appears in the body.
+6    PRECEDER_METADATA       A PrecederMetadata frame precedes
+                             every data-object frame (set), or
+                             none of them (clear): §6.4.
 7    HASHES_PRESENT          Coarse-grained advisory: every frame
                              in this message has its per-frame
                              HASH_PRESENT bit set (§2.5).  Lets
@@ -316,10 +317,13 @@ long as they follow the common frame structure of §2.
 ## 5. Phase ordering
 
 Frames must appear in phase order: **header → body → footer**.
-Within a phase, the order above in §1 and §4 is enforced.  Two
-consecutive `PrecederMetadata` frames without an intervening
-data-object frame are invalid.  A `PrecederMetadata` frame not
-followed by a data-object frame (including at end-of-body) is
+Within a phase, writers must follow the order of §1.  Readers accept
+the footer frames in any order: streams of version 0.24.0 and earlier
+have the metadata first.  Which data-object frames have a
+`PrecederMetadata` frame before them is fixed by the preamble flag
+(§6.4).  Two consecutive `PrecederMetadata` frames without an
+intervening data-object frame are invalid.  A `PrecederMetadata` frame
+not followed by a data-object frame (including at end-of-body) is
 invalid.  In v3, "data-object frame" means exclusively
 `NTensorFrame` (type 9); future data-object types will join that
 set without otherwise changing the ordering rules.
@@ -362,8 +366,9 @@ preamble** (see §3); it is never duplicated in CBOR.
   from a legacy pre-0.17 producer is tolerated and routed into
   `_extra_` so the data round-trips cleanly.
 - `base[i]` holds ALL structured metadata for object `i`
-  independently.  The encoder auto-populates `_reserved_.tensor`
-  (with `ndim`, `shape`, `strides`, `dtype`) in each entry.
+  independently (in a stream, that of the footer frame: see below).
+  The encoder auto-populates `_reserved_.tensor` (with `ndim`,
+  `shape`, `strides`, `dtype`) in each entry.
 - `_reserved_` is library-managed — client code may read but MUST
   NOT write; the encoder validates this and rejects messages where
   client code has set keys inside `_reserved_`.
@@ -371,10 +376,14 @@ preamble** (see §3); it is never duplicated in CBOR.
   annotations.  Every unrecognised top-level CBOR key is routed
   here on decode, so round-trips preserve unknown input.
 
-Exactly one of `HeaderMetadata` / `FooterMetadata` **must** be
-present.  If both are present, the decoder prefers the header frame
-(the most common case); any divergence between the two is a
-`MetadataError`.
+A message **must** have a `HeaderMetadata` frame, a `FooterMetadata`
+frame, or both.  A stream has both.  Its header frame is written
+before any object is known, so the footer frame is the complete one:
+it wins, and the header frame stands in only while the footer frame
+has not been written.  A message with both frames has its index in the
+footer (`FooterIndex`).  Both metadata frames together with a
+`HeaderIndex` are invalid and `tensogram validate` reports an error; a
+remote reader of such a message reads the header.
 
 ### 6.2 `HeaderIndex` / `FooterIndex` (types 2, 6)
 
@@ -449,7 +458,8 @@ CBOR payload: a map listing the per-object payload hashes.
 - **Buffered encoding** emits a `HeaderHash` frame (all hashes
   known up-front).
 - **Streaming encoding** emits a `FooterHash` frame (hashes only
-  known after every object is written).
+  known after every object is written).  A stream without data objects
+  has one too, with an empty list.
 
 The user controls this via `EncodeOptions.create_header_hashes`
 and `create_footer_hashes`.  In streaming mode,
@@ -463,19 +473,25 @@ signatures) can be added as new keys without breaking readers.
 
 ### 6.4 `PrecederMetadata` (type 8)
 
-A `PrecederMetadata` frame optionally precedes a single
-data-object frame, carrying per-object metadata for the
-immediately following data object.  Primary use: streaming
-producers that want to associate per-object metadata early.
+A `PrecederMetadata` frame precedes a single data-object frame and
+carries the metadata of that object, so that a reader of a stream has
+it before the payload and the footer.
 
 CBOR payload: the same `GlobalMetadata` structure as §6.1, with:
 
 - `base` = a single-entry array containing one metadata map for
   the next data object.
-- `_reserved_` must be empty; the encoder strips any `_reserved_`
-  key from preceder frames to avoid colliding with the encoder's
-  auto-populated `_reserved_.tensor`.
-- `_extra_` must be empty.
+- No top-level `_reserved_` and no `_extra_`.
+
+The entry may hold `_reserved_.tensor` (`ndim`, `shape`, `strides`,
+`dtype`, as in §6.1).  Only the library writes it: callers MUST NOT
+write `_reserved_` in a preceder, and the encoder rejects it.  A
+decoder strips `_reserved_` from preceder entries and takes it from
+the header or footer metadata.
+
+A streaming encoder writes a preceder before every data object, with
+`_reserved_.tensor` and the keys the caller gave for that object, if
+any.  A buffered encoder writes none.
 
 **Ordering rules.**
 
@@ -485,8 +501,6 @@ CBOR payload: the same `GlobalMetadata` structure as §6.1, with:
   without an intervening data-object frame are invalid.
 - A preceder at end-of-body (with no following data-object frame)
   is invalid.
-- Preceders are optional per object.  Some objects may have a
-  preceder; others may not.
 
 **Merge semantics on decode.**  When both a preceder and a
 header/footer metadata frame carry `base[i]` entries for the same
@@ -499,10 +513,19 @@ object index:
 - The decoder presents a unified `GlobalMetadata.base[i]` to the
   consumer; the preceder / footer distinction is transparent.
 
-**Flag.** Preamble bit 6 (`PRECEDER_METADATA`) is set iff at least
-one preceder frame is present.  In streaming mode the flag is
-always set because the encoder emits preceders per-object by
-default.
+**Flag.** Preamble bit 6 (`PRECEDER_METADATA`) is an exact statement
+about the body.  A message is in one of two valid states:
+
+- **Set:** every data-object frame has a `PrecederMetadata` frame
+  directly before it (only alignment padding may lie between).
+- **Clear:** no data-object frame has one.
+
+With no data objects, either state is valid.  Streamed messages set
+the flag; buffered messages do not.  A message that breaks the rule is
+faulty and `tensogram validate` reports an error.  Decoders do not
+reject a message because its flag is wrong, so such a message still
+decodes: streams written by version 0.24.0 and earlier set the flag
+and have preceders only where the caller asked for them.
 
 ### 6.5 `NTensorFrame` (type 9)
 
@@ -660,8 +683,8 @@ Each of the three optional keys (`nan`, `inf+`, `inf-`) inside the
 - `lz4` — no params.
 - `none` — no params (raw packed bytes).
 
-Canonical CBOR sort order for `masks` keys: `inf+` < `inf-` <
-`nan` (byte-lex).
+Canonical CBOR sort order for `masks` keys: `nan` < `inf+` <
+`inf-` (the shorter key first, then byte-lex: §12).
 
 #### 6.5.2 Bit packing layout for masks
 
@@ -887,7 +910,8 @@ be recognised from a file.
 
 #### 6.5.7 szip parameters and block offsets
 
-These hold for every object with `compression = "szip"`.
+These hold for every object with `compression = "szip"`, also one with
+nothing to compress.
 
 | Key | Allowed values |
 |---|---|

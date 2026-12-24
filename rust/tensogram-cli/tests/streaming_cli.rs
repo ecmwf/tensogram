@@ -165,3 +165,40 @@ fn copy_and_set_select_a_streamed_message_by_per_object_metadata() {
         Some("test-station")
     );
 }
+
+/// The way the documentation gives to repair a stream of 0.24.0 whose flag
+/// promises preceders it does not have.
+#[test]
+fn reshuffle_repairs_a_stream_of_0_24_0() {
+    let old =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tensogram/tests/fixtures/stream_0.24.0.tgm");
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("rewritten.tgm");
+    let report = run_cli(&old, &["validate"]);
+    assert!(!report.status.success(), "{report:?}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tensogram"))
+        .arg("reshuffle")
+        .arg(&old)
+        .arg("-o")
+        .arg(&new)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let report = run_cli(&new, &["validate"]);
+    assert!(report.status.success(), "{report:?}");
+    assert!(report.stderr.is_empty(), "{report:?}");
+    let read = |path: &Path| {
+        let message = std::fs::read(path).unwrap();
+        let (meta, objects) = tensogram::decode(&message, &Default::default()).unwrap();
+        let names: Vec<Value> = meta
+            .base
+            .iter()
+            .map(|entry| entry["name"].clone())
+            .collect();
+        let data: Vec<Vec<u8>> = objects.into_iter().map(|(_, data)| data).collect();
+        (names, data)
+    };
+    assert_eq!(read(&new), read(&old));
+}

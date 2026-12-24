@@ -44,7 +44,10 @@ use crate::encode::{
 use crate::error::{Result, TensogramError};
 use crate::framing::{EncodedObject, encode_data_object_frame};
 use crate::metadata::{self, RESERVED_KEY};
-use crate::streaming::{build_frame, build_preamble_and_header_bytes, padding_for};
+use crate::streaming::{
+    build_frame, build_preamble_and_header_bytes, build_preceder_frame, check_base_fits_objects,
+    check_output_complete, padding_for,
+};
 use crate::substitute_and_mask;
 use crate::types::{DataObjectDescriptor, GlobalMetadata, HashFrame, IndexFrame};
 use crate::wire::{FrameType, POSTAMBLE_SIZE, Postamble};
@@ -54,6 +57,10 @@ use tensogram_encodings::pipeline;
 /// to any [`AsyncWrite`] sink.
 ///
 /// See the module docs for the full design rationale.
+///
+/// Every data object frame has a preceder, as with the sync encoder.  An
+/// object write that fails, or whose future is dropped, leaves the message
+/// ending inside the object, and every later call returns an error.
 ///
 /// # Example
 ///
@@ -80,8 +87,11 @@ pub struct AsyncStreamingEncoder<W: AsyncWrite + Unpin> {
     hashing: bool,
     emit_footer_hash_frame: bool,
     global_meta: GlobalMetadata,
-    pending_preceder: bool,
+    held_preceder: Option<BTreeMap<String, ciborium::Value>>,
     preceder_payloads: Vec<Option<BTreeMap<String, ciborium::Value>>>,
+    /// Set while a data object is going out, and left set if that fails or
+    /// the future is dropped.
+    output_incomplete: bool,
     intra_codec_threads: u32,
     parallel_threshold_bytes: Option<usize>,
     compression_backend: pipeline::CompressionBackend,
@@ -130,8 +140,9 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
             hashing: options.hashing,
             emit_footer_hash_frame: emit_footer_hash,
             global_meta: global_meta.clone(),
-            pending_preceder: false,
+            held_preceder: None,
             preceder_payloads: Vec::new(),
+            output_incomplete: false,
             intra_codec_threads,
             parallel_threshold_bytes: options.parallel_threshold_bytes,
             compression_backend: options.compression_backend,
@@ -144,14 +155,16 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
         })
     }
 
-    /// Write a `PrecederMetadata` frame for the next data object.
+    /// Add metadata to the preceder of the next data object.
     ///
-    /// Mirror of [`crate::streaming::StreamingEncoder::write_preceder`].
+    /// Mirror of [`crate::streaming::StreamingEncoder::write_preceder`]:
+    /// nothing is written until the object is.
     pub async fn write_preceder(
         &mut self,
         metadata: BTreeMap<String, ciborium::Value>,
     ) -> Result<()> {
-        if self.pending_preceder {
+        check_output_complete(self.output_incomplete)?;
+        if self.held_preceder.is_some() {
             return Err(TensogramError::Framing(
                 "write_preceder called twice without an intervening write_object/write_object_pre_encoded".to_string(),
             ));
@@ -163,26 +176,14 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
             )));
         }
 
-        let preceder_meta = GlobalMetadata {
-            base: vec![metadata.clone()],
-            ..Default::default()
-        };
-        let cbor = metadata::global_metadata_to_cbor(&preceder_meta)?;
-        let frame_bytes = build_frame(FrameType::PrecederMetadata, 1, 0, &cbor, self.hashing);
-        self.writer.write_all(&frame_bytes).await?;
-        self.bytes_written += frame_bytes.len() as u64;
-
-        write_padding(&mut self.writer, &mut self.bytes_written).await?;
-
-        self.pending_preceder = true;
-        self.preceder_payloads.push(Some(metadata));
+        self.held_preceder = Some(metadata);
         Ok(())
     }
 
     /// Encode and write a single data object frame.
     ///
-    /// Builds the frame in memory using the same helpers as the sync
-    /// encoder, then issues a single async `write_all`.  The produced
+    /// Builds the frames in memory using the same helpers as the sync
+    /// encoder, then writes them with `write_all`.  The produced
     /// bytes are identical to those of
     /// [`crate::streaming::StreamingEncoder::write_object`] for the
     /// same inputs.
@@ -191,6 +192,7 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
     /// scenario where individual frames are bounded; true chunked
     /// AsyncWrite streaming is a follow-up optimisation.
     pub async fn write_object(&mut self, desc: &DataObjectDescriptor, data: &[u8]) -> Result<()> {
+        check_output_complete(self.output_incomplete)?;
         validate_object(desc, data.len())?;
         let num_elements = desc.num_elements()?;
 
@@ -257,6 +259,7 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
         descriptor: &DataObjectDescriptor,
         pre_encoded_bytes: &[u8],
     ) -> Result<()> {
+        check_output_complete(self.output_incomplete)?;
         validate_object(descriptor, pre_encoded_bytes.len())?;
         let num_elements = descriptor.num_elements()?;
         let config = build_pipeline_config(descriptor, num_elements, descriptor.dtype)?;
@@ -273,11 +276,9 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
         final_desc: DataObjectDescriptor,
         encoded_bytes: &[u8],
     ) -> Result<()> {
-        let start_offset = self.bytes_written;
-
         // Build the full data-object frame in memory using the shared
-        // helper, then async-write the buffer in one shot.  Bytes are
-        // identical to the sync encoder's chunk-streamed path.
+        // helper, to async-write it in one shot.  Bytes are identical to
+        // the sync encoder's chunk-streamed path.
         // `cbor_before = false` matches the sync streaming layout
         // (CBOR_AFTER_PAYLOAD).
         let frame_bytes =
@@ -296,8 +297,20 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
             None
         };
 
+        let object = EncodedObject {
+            descriptor: final_desc,
+            encoded_payload: Vec::new(),
+        };
+        let preceder = build_preceder_frame(&object, self.held_preceder.as_ref(), self.hashing)?;
+        let start_offset = self.bytes_written + preceder.len() as u64;
+
+        // Set before the first await: dropping the future leaves it set.
+        self.output_incomplete = true;
+        self.writer.write_all(&preceder).await?;
         self.writer.write_all(&frame_bytes).await?;
-        self.bytes_written += frame_len;
+        self.bytes_written = start_offset + frame_len;
+        write_padding(&mut self.writer, &mut self.bytes_written).await?;
+        self.output_incomplete = false;
 
         let hash_entry = inline_digest.map(|d| {
             (
@@ -309,18 +322,9 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
         self.object_offsets.push(start_offset);
         self.object_lengths.push(frame_len);
         self.hash_entries.push(hash_entry);
-        self.completed_objects.push(EncodedObject {
-            descriptor: final_desc,
-            encoded_payload: Vec::new(),
-        });
+        self.completed_objects.push(object);
+        self.preceder_payloads.push(self.held_preceder.take());
 
-        if self.pending_preceder {
-            self.pending_preceder = false;
-        } else {
-            self.preceder_payloads.push(None);
-        }
-
-        write_padding(&mut self.writer, &mut self.bytes_written).await?;
         Ok(())
     }
 
@@ -332,14 +336,47 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
     }
 
     async fn write_footer_frames_and_postamble(&mut self) -> Result<()> {
-        if self.pending_preceder {
+        check_output_complete(self.output_incomplete)?;
+        if self.held_preceder.is_some() {
             return Err(TensogramError::Framing(
                 "dangling PrecederMetadata: finish called without a following write_object/write_object_pre_encoded"
                     .to_string(),
             ));
         }
+        check_base_fits_objects(&self.global_meta, self.completed_objects.len())?;
 
         let footer_start = self.bytes_written;
+
+        // Footer hash frame (if opted in), empty when there are no objects.
+        if self.emit_footer_hash_frame {
+            let algorithm = if self.hashing {
+                crate::hash::HASH_ALGORITHM_NAME.to_string()
+            } else {
+                String::new()
+            };
+            let hashes: Vec<String> = self
+                .hash_entries
+                .iter()
+                .map(|e| e.as_ref().map(|(_, v)| v.clone()).unwrap_or_default())
+                .collect();
+            let hash_frame = HashFrame { algorithm, hashes };
+            let hash_cbor = metadata::hash_frame_to_cbor(&hash_frame)?;
+            let frame_bytes = build_frame(FrameType::FooterHash, 1, 0, &hash_cbor, self.hashing);
+            self.writer.write_all(&frame_bytes).await?;
+            self.bytes_written += frame_bytes.len() as u64;
+            write_padding(&mut self.writer, &mut self.bytes_written).await?;
+        }
+
+        // Footer index frame.
+        let index = IndexFrame {
+            offsets: std::mem::take(&mut self.object_offsets),
+            lengths: std::mem::take(&mut self.object_lengths),
+        };
+        let index_cbor = metadata::index_to_cbor(&index)?;
+        let frame_bytes = build_frame(FrameType::FooterIndex, 1, 0, &index_cbor, self.hashing);
+        self.writer.write_all(&frame_bytes).await?;
+        self.bytes_written += frame_bytes.len() as u64;
+        write_padding(&mut self.writer, &mut self.bytes_written).await?;
 
         // Footer metadata frame (preceder payloads merged in).
         {
@@ -369,37 +406,6 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
             self.bytes_written += frame_bytes.len() as u64;
             write_padding(&mut self.writer, &mut self.bytes_written).await?;
         }
-
-        // Footer hash frame (if opted in).
-        if self.emit_footer_hash_frame && self.hash_entries.iter().any(|e| e.is_some()) {
-            let algorithm = if self.hashing {
-                crate::hash::HASH_ALGORITHM_NAME.to_string()
-            } else {
-                String::new()
-            };
-            let hashes: Vec<String> = self
-                .hash_entries
-                .iter()
-                .map(|e| e.as_ref().map(|(_, v)| v.clone()).unwrap_or_default())
-                .collect();
-            let hash_frame = HashFrame { algorithm, hashes };
-            let hash_cbor = metadata::hash_frame_to_cbor(&hash_frame)?;
-            let frame_bytes = build_frame(FrameType::FooterHash, 1, 0, &hash_cbor, self.hashing);
-            self.writer.write_all(&frame_bytes).await?;
-            self.bytes_written += frame_bytes.len() as u64;
-            write_padding(&mut self.writer, &mut self.bytes_written).await?;
-        }
-
-        // Footer index frame.
-        let index = IndexFrame {
-            offsets: std::mem::take(&mut self.object_offsets),
-            lengths: std::mem::take(&mut self.object_lengths),
-        };
-        let index_cbor = metadata::index_to_cbor(&index)?;
-        let frame_bytes = build_frame(FrameType::FooterIndex, 1, 0, &index_cbor, self.hashing);
-        self.writer.write_all(&frame_bytes).await?;
-        self.bytes_written += frame_bytes.len() as u64;
-        write_padding(&mut self.writer, &mut self.bytes_written).await?;
 
         // Postamble (streaming mode: total_length = 0).
         let postamble = Postamble {

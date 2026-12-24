@@ -54,9 +54,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   from 0 to 32, also in `convert-grib` and `convert-netcdf`
   (`--bits 12 --compression szip`). 8, 16, 24 and 32 bits are stored as before,
   byte for byte.
-- Other bit counts are stored under a new encoding name,
+- The other bit counts from 1 to 31 are stored under a new encoding name,
   `simple_packing_aligned`, with each packed integer in 1 to 4 whole bytes. The
-  encoders write the name themselves (WIRE_FORMAT §6.5.6).
+  encoders write the name themselves (WIRE_FORMAT §6.5.6). At 0 bits there is
+  nothing to compress, and the name stays `simple_packing`.
 - **Releases up to 0.24.0 cannot read these objects**: they refuse the unknown
   encoding, so they cannot read them as wrong values. Files that 0.24.0 damaged
   are still refused.
@@ -66,17 +67,109 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   range read trusted them and could return the values of another part of the
   array. An object with nothing to compress (no elements, or 0 bits) must have an
   empty payload and empty or no offsets.
+- `szip_rsi`, `szip_block_size` and `szip_flags` outside the limits of
+  WIRE_FORMAT §6.5.7 are refused by every writer, every reader and `validate`,
+  also at 0 bits. Before, `encode_pre_encoded` stored them.
 - `encode_pre_encoded` accepts the empty `szip_block_offsets` that `encode`
   writes for an empty array.
+- Fixed: on 32-bit targets (WebAssembly), `encode_pre_encoded` refused the
+  offsets of szip payloads of 512 MiB and more.
 - Fixed: `decode_range` could panic (in debug builds) on several ranges whose
   sizes add up to more than the address space.
 - tensogram-anemoi: `compression="szip"` failed for want of the szip parameters;
-  it now passes them.
+  it now passes them. With tensogram 0.24.0, which would store wrong values, it
+  refuses packing with szip at bit counts that are not divisible by 8.
 - Rust (`tensogram-encodings`): `EncodingType::SimplePackingAligned` and
   `SimplePackingAlignedFloat32`, `EncodingType::packing_params`,
   `pipeline::{SIMPLE_PACKING_ALIGNED, refused_aligned_packing,
-  refused_aligned_szip_flags, szip_intervals}`, `PipelineError::PackingLayout`,
-  `PackingError::BitsAboveWidth`. TypeScript: `Encoding` names the new encoding.
+  refused_aligned_szip_flags, refused_szip_rsi, SZIP_MAX_RSI, szip_intervals}`,
+  `PipelineError::PackingLayout`, `PackingError::BitsAboveWidth`.
+  `pipeline::refused_szip_block_size` now takes the flags too. TypeScript:
+  `Encoding` names the new encoding.
+
+### Fixed — Python stored some NumPy arrays with their values in the wrong places
+
+**Affected: every release, 0.1.0 to 0.24.0.** An array whose memory is
+in Fortran order and not also in C order was written as it lies in memory, under
+the shape of the array. That is what `a.T`, `np.asfortranarray(a)`, a swap or
+reversal of all the axes, and many results of Fortran libraries and
+`order="F"` reshapes give. `encode`, `TensogramFile.append`,
+`StreamingEncoder.write_object` and `AsyncStreamingEncoder.write_object` were
+affected, and so were the NaN and Inf masks written with them.
+
+**There is no error and the file does not show it:** hashes and `validate`
+pass. Check files against their source. The `tensogram-earthkit` encoder and
+`tensogram-anemoi` hand over C-ordered arrays.
+
+**Repair.** For data that is *known* to come from such an array, with the
+array's own shape in the descriptor, this gives the array back, in 2, 3 or more
+dimensions:
+
+```python
+fixed = x.ravel().reshape(x.shape, order="F")   # x: the decoded array
+```
+
+(With another shape in the descriptor, use the array's shape:
+`x.ravel().reshape(shape_of_the_array, order="F")`.) Do not apply it to data
+that was stored correctly: it scrambles it. Other permutations of the axes, such
+as `np.transpose(a, (1, 0, 2))` of a C-ordered 3-D array, are contiguous in
+neither order and raised an error, so they never reached a file. (Axes of length
+1 change which permutations are contiguous; the formula holds for all that were
+written.)
+
+Now every array is stored in the order of its shape. What else changes:
+
+- Strided, reversed, sliced and misaligned arrays are accepted. They raised
+  "The given array is not contiguous or is misaligned", also in
+  `compute_packing_params`.
+- An array that is not in native byte order raises a `ValueError` that says so.
+  Some were read element by element as byte values.
+- `encode_pre_encoded` and `write_object_pre_encoded` accept, of the NumPy
+  arrays, only one-dimensional `uint8` ones. Other 1-D integer arrays were taken
+  as one byte per element.
+- `tensogram-zarr`: writing an array whose `transpose` codecs together change
+  the order of its values raises a `ValueError`. The store wrote the transposed
+  values under the untransposed shape. To repair such a file, combine the orders
+  of the codecs, first to last, into one:
+
+  ```python
+  order = list(range(x.ndim))
+  for codec_order in orders:  # one for each transpose codec, as in `filters`
+      order = [order[i] for i in codec_order]
+  fixed = x.ravel().reshape([x.shape[i] for i in order]).transpose(np.argsort(order))
+  ```
+
+### Changed — every streamed object has a preceder, and the flag is exact
+
+- The streaming encoders write a `PrecederMetadata` frame before every data
+  object. It holds `_reserved_.tensor` and the keys given with
+  `write_preceder`, and adds about 100 bytes per object. `write_preceder` no
+  longer writes by itself: the frame goes out with its object, so
+  `bytes_written` grows and output errors appear there.
+- The preamble flag `PRECEDER_METADATA` is now exact: either every data object
+  has a preceder, or none has. `tensogram validate` reports an error
+  (`flag_mismatch`) otherwise. This includes streams written by 0.24.0 and
+  earlier that lack preceders. They still decode as before, and
+  `tensogram reshuffle` rewrites them as messages that pass (see the
+  [`reshuffle` page](docs/src/cli/reshuffle.md) for what a rewrite changes).
+- If writing an object fails part-way, or an async write to an output is cut
+  off, the encoder refuses all later calls. Python's async encoder writes to
+  memory, so a cancelled call does not affect it.
+- `tensogram validate` reports an error (`conflicting_metadata_frames`) for a
+  message with both metadata frames and a header index. The library writes no
+  such message.
+
+### Fixed — streamed messages
+
+- A stream finished with more `base` entries in its message metadata than data
+  objects dropped the surplus without a word. It is now refused, as in buffered
+  encoding, before anything is written; after a refused `finish_and_reset` the
+  encoder still takes the missing objects.
+- The footer frames are written in the specified order: hash, index, metadata.
+- A stream without data objects, with footer hashes on, now writes the empty
+  hash frame its flag announces.
+- The specification gives the canonical order of the mask keys: `nan`, `inf+`,
+  `inf-`.
 
 ### Added — `float32` in `simple_packing`
 
@@ -174,6 +267,33 @@ and Inf.
 `to-netcdf` no longer fails with "buffer size mismatch" when the first variable
 it writes along the unlimited dimension has two or more dimensions.
 
+### Fixed — TypeScript: remote files were downloaded whole in browsers
+
+- In 0.24.0 and earlier, `TensogramFile.fromUrl()` in a browser downloaded the
+  complete file instead of reading it by Range requests, when it used the
+  default `fetch` or was given `window.fetch`. The browser refused the call
+  (`Illegal invocation`), and the library fell back without saying so. Node was
+  not affected, nor was `createAwsSigV4Fetch`. Workaround for those versions:
+  `TensogramFile.fromUrl(url, { fetch: (...args) => fetch(...args) })`.
+- A Range request that fails while a file is opened (network error, HTTP
+  `403`, `500` and so on, abort) now rejects with `IoError`, as in Rust. It no
+  longer starts a download of the complete file. That download remains for a
+  server without Range support and for a file that cannot be walked by ranges;
+  `debug: true` now logs the reason as `tensogram:scan:eager-download`.
+- A wrong answer to a Range request is now an `IoError` instead of being used:
+  a `206` of the wrong length, with a `Content-Range` that names other bytes or
+  another file length, multipart or content-coded, or a `200` to a payload read
+  that does not have the file's length. A server on another origin should
+  expose `Content-Range` (`Access-Control-Expose-Headers`), so that browsers
+  can check it too.
+- A response that is longer than expected is no longer read to its end. This
+  holds for a range and for a complete download that declares no
+  `Content-Length`, which the length from `HEAD` then bounds. A file that has
+  grown since `HEAD` still opens when the download declares its length.
+- A server that advertises ranges and ignores them no longer has the file
+  transferred twice: the unused answer is cancelled. An open that was aborted
+  during `HEAD` no longer goes on to the complete download.
+
 ### Fixed — building with Rust 1.100 and later
 
 - The crates build with Rust 1.100 and later again. From crates.io, 0.19.0 to
@@ -191,7 +311,8 @@ it writes along the unlimited dimension has two or more dimensions.
 
 - `TensogramFile::decode_descriptors` on a local file reads only the
   metadata, the index and the descriptors, like the remote backend.
-  Messages without an index or with preceder frames are still read whole.
+  It reads the preceder frames too and merges their keys, as a full decode
+  does. Messages without an index are still read whole.
   Damage in what is not read (payloads, masks, hash frames) is no longer
   reported by this call, as for a remote file.
 
@@ -343,9 +464,10 @@ walk and the caller's buffer. Both entry points describe exactly one message —
 use `scan()` to locate boundaries in a multi-message buffer and slice — and
 frame offsets are relative to that message (**1-based in Fortran**, 0-based
 elsewhere). One documented asymmetry: in *streaming* mode the encoder writes
-the preamble before the first object exists, so its flags only guarantee
-"frame present ⇒ flag set" (`PRECEDER_METADATA` is set advisorily) and
-`total_length` may stay `0`; for a buffered message the flags are exact. The
+the preamble before the first object exists, so in general its flags only
+guarantee "frame present ⇒ flag set" (`PRECEDER_METADATA` is exact, see
+above) and `total_length` may stay `0`; for a buffered message the flags are
+exact. The
 contract is documented in the new *Frame Introspection* guide
 (`docs/src/guide/frame-introspection.md`), with runnable examples for C++,
 Python, TypeScript, and Fortran.
@@ -520,7 +642,7 @@ container are now sign-extended, as by libaec.
 **Now refused**, when writing, reading and validating:
 
 - `simple_packing` of more than 32 bits, or after the `shuffle` filter at a bit
-  count other than 8, 16, 24 or 32; reading a `simple_packing` object of another
+  count other than 0, 8, 16, 24 or 32; reading a `simple_packing` object of another
   bit count that 0.24.0 wrote (new ones are stored as
   `simple_packing_aligned`, see above); unencoded, unshuffled elements of more
   than 4 bytes, or bitmasks.
