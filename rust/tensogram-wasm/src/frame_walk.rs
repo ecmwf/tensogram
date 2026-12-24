@@ -152,8 +152,9 @@ struct MessageHeaderJs {
 ///
 /// The predicates are exact for a buffered (random-access) message —
 /// the encoder knows the whole message up front.  A streaming encoder
-/// writes the preamble before any object, so its flags are advisory:
-/// only `frame present ⇒ flag set` is guaranteed there.
+/// writes the preamble before any object, so in general only
+/// `frame present ⇒ flag set` holds there.  `has_preceder_metadata` is
+/// exact: every data object has a preceder, or none does.
 ///
 /// Throws when `message` does not start with a valid preamble.
 #[wasm_bindgen]

@@ -59,6 +59,26 @@ function makeRangeAwareFetch(body: Uint8Array): typeof globalThis.fetch {
 }
 
 describe('Tensoscope bidirectional smoke test', () => {
+  it('keeps range loading when browser fetch checks its receiver', async () => {
+    await init();
+    const message = encode({}, []);
+    const rangeAwareFetch = makeRangeAwareFetch(message);
+    let fullDownloads = 0;
+    async function browserFetch(this: unknown, input: RequestInfo | URL, options?: RequestInit) {
+      if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+      if (options?.method !== 'HEAD' && !new Headers(options?.headers).has('Range')) fullDownloads++;
+      return rangeAwareFetch(input, options);
+    }
+
+    const file = await TensogramFile.fromUrl('http://localhost:5173/forecast.tgm', { fetch: browserFetch });
+    try {
+      expect(file.messageCount).toBe(1);
+      expect(fullDownloads).toBe(0);
+    } finally {
+      file.close();
+    }
+  });
+
   it('opens a 3-message file via a proxy-shape fetch with bidirectional: true', async () => {
     await init();
     const m0 = encode({}, [

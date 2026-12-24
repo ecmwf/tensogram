@@ -314,6 +314,164 @@ fn async_streaming_encoder_with_preceder() {
     assert!(m.base[0].contains_key("step"));
 }
 
+/// Start an async call and wait for its outcome.
+fn run(start: impl FnOnce(*mut *mut TgmAsyncTask) -> TgmError) -> TgmError {
+    let mut task: *mut TgmAsyncTask = ptr::null_mut();
+    assert!(matches!(start(&mut task), TgmError::Ok));
+    let outcome = tgm_async_task_join_void(task);
+    tgm_async_task_free(task);
+    outcome
+}
+
+fn create(path: &std::path::Path) -> *mut TgmAsyncStreamingEncoder {
+    let path = cstring(path.to_str().unwrap());
+    let meta = cstring("{}");
+    let mut task: *mut TgmAsyncTask = ptr::null_mut();
+    assert!(matches!(
+        tgm_async_streaming_encoder_create(
+            path.as_ptr(),
+            meta.as_ptr(),
+            c"xxh3".as_ptr(),
+            0,
+            ptr::null_mut(),
+            0,
+            &mut task,
+        ),
+        TgmError::Ok
+    ));
+    let mut enc: *mut TgmAsyncStreamingEncoder = ptr::null_mut();
+    assert!(matches!(
+        tgm_async_task_join_async_streaming_encoder(task, &mut enc),
+        TgmError::Ok
+    ));
+    tgm_async_task_free(task);
+    enc
+}
+
+fn float_descriptor(elements: usize) -> CString {
+    cstring(&format!(
+        r#"{{"type":"ntensor","ndim":1,"shape":[{elements}],"strides":[1],
+            "dtype":"float32","byte_order":"little","encoding":"none",
+            "filter":"none","compression":"none","params":{{}}}}"#
+    ))
+}
+
+fn write(
+    enc: *mut TgmAsyncStreamingEncoder,
+    descriptor: &CString,
+    data: &[u8],
+    timeout_ms: u64,
+) -> TgmError {
+    run(|task| {
+        tgm_async_streaming_encoder_write_object(
+            enc,
+            descriptor.as_ptr(),
+            data.as_ptr(),
+            data.len(),
+            ptr::null_mut(),
+            timeout_ms,
+            task,
+        )
+    })
+}
+
+fn write_preceder(enc: *mut TgmAsyncStreamingEncoder, metadata: &str) -> TgmError {
+    let metadata = cstring(metadata);
+    run(|task| {
+        tgm_async_streaming_encoder_write_preceder(enc, metadata.as_ptr(), ptr::null_mut(), 0, task)
+    })
+}
+
+fn finish(enc: *mut TgmAsyncStreamingEncoder) -> TgmError {
+    run(|task| tgm_async_streaming_encoder_finish(enc, false, ptr::null_mut(), 0, task))
+}
+
+#[test]
+fn async_streaming_encoder_writes_a_preceder_before_every_object() {
+    use tensogram::FrameType::*;
+
+    let path = temp_path();
+    let enc = create(&path);
+    let descriptor = float_descriptor(1);
+    let data = 1.0f32.to_le_bytes();
+    assert!(matches!(
+        write_preceder(enc, r#"{"station":"here"}"#),
+        TgmError::Ok
+    ));
+    assert!(matches!(write(enc, &descriptor, &data, 0), TgmError::Ok));
+    assert!(matches!(write(enc, &descriptor, &data, 0), TgmError::Ok));
+    assert!(matches!(finish(enc), TgmError::Ok));
+    tgm_async_streaming_encoder_free(enc);
+
+    let wire = std::fs::read(&path).unwrap();
+    let types: Vec<_> = tensogram::frames(&wire)
+        .unwrap()
+        .map(|frame| frame.unwrap().frame_type)
+        .collect();
+    assert_eq!(
+        types,
+        [
+            HeaderMetadata,
+            PrecederMetadata,
+            NTensorFrame,
+            PrecederMetadata,
+            NTensorFrame,
+            FooterHash,
+            FooterIndex,
+            FooterMetadata,
+        ]
+    );
+    let report = tensogram::validate_message(&wire, &tensogram::ValidateOptions::default());
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    let meta = tensogram::decode_metadata(&wire).unwrap();
+    assert_eq!(meta.base[0]["station"].as_text(), Some("here"));
+    assert!(!meta.base[1].contains_key("station"));
+}
+
+/// A named pipe nobody reads fills up, so a large write is still going when
+/// its time is up.
+#[cfg(unix)]
+#[test]
+fn async_streaming_encoder_refuses_every_call_after_a_write_that_timed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("pipe.tgm");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Each side's open waits for the other's; the reader never reads.
+    let reader = std::thread::spawn({
+        let pipe = pipe.clone();
+        move || std::fs::File::open(pipe).unwrap()
+    });
+    let enc = create(&pipe);
+    let reader = reader.join().unwrap();
+
+    let elements = 1 << 20;
+    let descriptor = float_descriptor(elements);
+    let data = vec![0u8; 4 * elements];
+    assert!(matches!(
+        write(enc, &descriptor, &data, 500),
+        TgmError::Timeout
+    ));
+    assert_eq!(tgm_async_streaming_encoder_object_count(enc), 0);
+
+    let refused = |outcome: TgmError| {
+        assert!(matches!(outcome, TgmError::Framing), "{outcome:?}");
+        let message = unsafe { std::ffi::CStr::from_ptr(tgm_last_error()) }.to_string_lossy();
+        assert!(message.contains("cannot be used any further"), "{message}");
+    };
+    refused(write_preceder(enc, "{}"));
+    refused(write(enc, &descriptor, &data, 0));
+    refused(finish(enc));
+    tgm_async_streaming_encoder_free(enc);
+    // Ends the write still blocked in the pipe.
+    drop(reader);
+}
+
 #[test]
 fn async_streaming_encoder_pre_encoded_round_trip() {
     let path = temp_path();

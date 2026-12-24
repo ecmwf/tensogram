@@ -75,13 +75,19 @@ def test_parameters_are_those_of_the_same_values_as_float64(bits, decimal):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_parameters_refuse_non_finite_and_strided_values(dtype):
+def test_parameters_refuse_non_finite_values(dtype):
     with pytest.raises(ValueError, match=r"[Nn]a[Nn]"):
         tensogram.compute_packing_params(np.array([1.0, np.nan], dtype=dtype), 16, 0)
     with pytest.raises(ValueError, match="infinite"):
         tensogram.compute_packing_params(np.array([1.0, np.inf], dtype=dtype), 16, 0)
-    with pytest.raises(ValueError, match="contiguous"):
-        tensogram.compute_packing_params(np.arange(10, dtype=dtype)[::2], 16, 0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_parameters_of_strided_values(dtype):
+    strided = np.arange(10, dtype=dtype)[1::2]
+    assert tensogram.compute_packing_params(strided, 16, 0) == (
+        tensogram.compute_packing_params(strided.copy(), 16, 0)
+    )
 
 
 @pytest.mark.parametrize(

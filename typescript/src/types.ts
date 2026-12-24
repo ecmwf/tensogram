@@ -488,7 +488,11 @@ export interface MessageHeader {
   hasHeaderHashes: boolean;
   /** A `FooterHash` frame is present. */
   hasFooterHashes: boolean;
-  /** At least one `PrecederMetadata` frame appears in the body. */
+  /**
+   * Every data-object frame has a `PrecederMetadata` frame directly before
+   * it; when `false`, none has one.  {@link validate} reports a message
+   * that breaks this.
+   */
   hasPrecederMetadata: boolean;
   /**
    * Advisory: every frame in this message has its per-frame
@@ -720,6 +724,8 @@ export interface FromUrlOptions {
   /**
    * Custom fetch implementation. Defaults to `globalThis.fetch`.
    * Handy for tests and for browsers with a polyfilled fetch.
+   * It is called as `fetch(url, init)`, without a `this`: bind a
+   * method that needs its object.
    */
   fetch?: typeof globalThis.fetch;
   /** Extra request headers (e.g. auth tokens). */
@@ -769,7 +775,9 @@ export interface FromUrlOptions {
    * transition (`tensogram:scan:mode`, `tensogram:scan:fallback`,
    * `tensogram:scan:fwd-terminated`, `tensogram:scan:gap-closed`,
    * `tensogram:scan:hop`).  Mirrors the Rust `tracing` events at
-   * `target = "tensogram::remote_scan"`.  Default `false`.
+   * `target = "tensogram::remote_scan"`.  When the complete file is
+   * downloaded, `tensogram:scan:eager-download` gives the reason.
+   * Default `false`.
    */
   debug?: boolean;
 }

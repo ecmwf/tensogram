@@ -15,8 +15,12 @@ import { describe, expect, it } from 'vitest';
 import {
   decode,
   encode,
+  frames,
   InvalidArgumentError,
+  IoError,
+  messageHeader,
   StreamingEncoder,
+  validate,
 } from '../src/index.js';
 import { defaultMeta, initOnce, makeDescriptor } from './helpers.js';
 
@@ -247,6 +251,34 @@ describe('Scope C.1 — StreamingEncoder', () => {
     }
   });
 
+  it('writes a preceder before every object and gives the caller keys back', () => {
+    const enc = new StreamingEncoder(defaultMeta());
+    const values = new Float32Array([1]);
+    enc.writePreceder({ station: 'here' });
+    enc.writeObject(makeDescriptor([1], 'float32'), values);
+    enc.writeObject(makeDescriptor([1], 'float32'), values);
+    const message = enc.finish();
+
+    expect(frames(message).map((f) => f.frameType)).toEqual([
+      'HeaderMetadata',
+      'PrecederMetadata',
+      'NTensorFrame',
+      'PrecederMetadata',
+      'NTensorFrame',
+      'FooterHash',
+      'FooterIndex',
+      'FooterMetadata',
+    ]);
+    expect(messageHeader(message).hasPrecederMetadata).toBe(true);
+    expect(validate(message).issues).toEqual([]);
+    const decoded = decode(message);
+    try {
+      expect(decoded.metadata.base?.map((entry) => entry.station)).toEqual(['here', undefined]);
+    } finally {
+      decoded.close();
+    }
+  });
+
   it('rejects writeObjectPreEncoded when data is not a Uint8Array', () => {
     const enc = new StreamingEncoder(defaultMeta());
     try {
@@ -392,7 +424,7 @@ describe('Scope C.1 — StreamingEncoder streaming mode', () => {
     }
   });
 
-  it('propagates a callback exception as an error from the next write', () => {
+  it('refuses every call after a callback exception cut a write short', () => {
     let throwOnNextCall = false;
     const enc = new StreamingEncoder(defaultMeta(), {
       onBytes: (_chunk) => {
@@ -401,14 +433,23 @@ describe('Scope C.1 — StreamingEncoder streaming mode', () => {
         }
       },
     });
+    const descriptor = makeDescriptor([1], 'uint8');
+    const data = new Uint8Array([7]);
     try {
       // Flip the flag so the next emission raises.
       throwOnNextCall = true;
       // writeObject flushes a frame → callback fires → exception →
       // Rust-side io::Error → TensogramError::Io → TS IoError.
-      expect(() =>
-        enc.writeObject(makeDescriptor([1], 'uint8'), new Uint8Array([7])),
-      ).toThrow();
+      expect(() => enc.writeObject(descriptor, data)).toThrow(IoError);
+
+      // The sink takes chunks again, yet nothing more may go into it.
+      throwOnNextCall = false;
+      expect(enc.objectCount).toBe(0);
+      const refused = /cannot be used any further/;
+      expect(() => enc.writePreceder({ a: 1 })).toThrow(refused);
+      expect(() => enc.writeObject(descriptor, data)).toThrow(refused);
+      expect(() => enc.writeObjectPreEncoded(descriptor, data)).toThrow(refused);
+      expect(() => enc.finish()).toThrow(refused);
     } finally {
       enc.close();
     }

@@ -82,7 +82,7 @@ void print_header(const char* label, const std::vector<std::uint8_t>& msg) {
                 placement(h.has_header_index(), h.has_footer_index()).c_str(),
                 placement(h.has_header_hashes(), h.has_footer_hashes()).c_str());
     std::printf("  preceder metadata: %s   every frame hashed: %s\n",
-                h.has_preceder_metadata() ? "yes (advisory when streaming)" : "no",
+                h.has_preceder_metadata() ? "yes" : "no",
                 h.has_hashes_present() ? "yes" : "no");
 }
 

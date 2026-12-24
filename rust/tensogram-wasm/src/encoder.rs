@@ -12,7 +12,7 @@
 //! `StreamingEncoder<W: Write>` generic:
 //!
 //! - **Buffered (default).**  The sink is an in-memory `Vec<u8>`.  Every
-//!   `write_object` / `write_preceder` appends to the buffer; `finish()`
+//!   `write_object` appends to the buffer; `finish()`
 //!   returns the complete wire-format message as a `Uint8Array`.
 //!   Matches the Python `StreamingEncoder` model.
 //!
@@ -20,8 +20,8 @@
 //!   every chunk of bytes the core encoder emits to a caller-provided
 //!   `(chunk: Uint8Array) => void` JS callback.  No full-message
 //!   buffering — the callback is invoked during construction (preamble +
-//!   header frames), during each `write_object` (one data-object frame's
-//!   bytes), and during `finish()` (footer frames + postamble).
+//!   header frames), during each `write_object` (the preceder and
+//!   data-object frames), and during `finish()` (footer frames + postamble).
 //!   `finish()` still returns a `Uint8Array`, but in streaming mode it
 //!   is empty because every byte has already gone through the callback.
 //!
@@ -240,12 +240,14 @@ impl StreamingEncoder {
         Ok(StreamingEncoder { inner: Some(inner) })
     }
 
-    /// Write a PrecederMetadata frame for the next data object.
+    /// Add metadata to the preceder of the next data object.
     ///
-    /// The provided object is merged into a GlobalMetadata with a
-    /// single-entry `base` array.  Must be followed by exactly one
-    /// `write_object` / `write_object_pre_encoded` call before another
-    /// `write_preceder` or `finish`.
+    /// The encoder writes a PrecederMetadata frame before every data object;
+    /// the keys of the provided object go into its single `base` entry.
+    /// They are only held here, and the frame goes out with its object.
+    /// Must be followed by exactly one `write_object` /
+    /// `write_object_pre_encoded` call before another `write_preceder` or
+    /// `finish`.
     pub fn write_preceder(&mut self, metadata_js: JsValue) -> Result<(), JsValue> {
         let inner = self.inner.as_mut().ok_or_else(already_finished)?;
         // The entry is merged into `base` at the next object's index.
