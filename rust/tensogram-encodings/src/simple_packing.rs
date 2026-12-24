@@ -315,8 +315,10 @@ pub fn encode_with_threads(
     // NaN / Inf scan.  When parallel, this is fused into the packing
     // loop below; sequential goes through the fast check so the
     // first-offender-index guarantee holds.
+    // With 0 bits there is no packing loop to fuse the check into.
     #[cfg(feature = "threads")]
-    let parallel = threads >= 2 && values.len() >= PARALLEL_MIN_VALUES;
+    let parallel =
+        threads >= 2 && values.len() >= PARALLEL_MIN_VALUES && params.bits_per_value != 0;
     #[cfg(not(feature = "threads"))]
     let parallel = false;
 

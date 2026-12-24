@@ -452,6 +452,61 @@ fn build_zstd_compressor(
     }
 }
 
+/// The CCSDS flag that asks for each reference sample interval to be padded
+/// to a whole byte (`AEC_PAD_RSI`).
+const SZIP_PAD_RSI: u32 = 32;
+
+/// Why szip cannot compress `simple_packing` values of `bits_per_value` bits,
+/// or `None` when it can.
+///
+/// `simple_packing` writes the values one after the other, bit by bit, while
+/// szip reads every sample from a whole number of bytes.  The two agree only
+/// when a value fills its bytes; other bit counts are stored as wrong values.
+pub fn refused_szip_packing_bits(bits_per_value: u32) -> Option<String> {
+    if matches!(bits_per_value, 8 | 16 | 24 | 32) {
+        return None;
+    }
+    Some(format!(
+        "compression \"szip\" cannot take simple_packing values of {bits_per_value} bits: \
+         with simple_packing, szip works with 8, 16, 24 or 32 bits only; use one of \
+         these bit counts, or compress with zstd, lz4 or blosc2 instead"
+    ))
+}
+
+/// Why szip cannot be used with `flags`, or `None` when it can.
+///
+/// The szip libraries used here write no padding between reference sample
+/// intervals, but libaec skips it when reading, and returns wrong values.
+pub fn refused_szip_flags(flags: u32) -> Option<String> {
+    if flags & SZIP_PAD_RSI == 0 {
+        return None;
+    }
+    Some(format!(
+        "compression \"szip\" cannot be used with AEC_PAD_RSI (32) in szip_flags {flags}: \
+         the values come back wrong; remove 32 from szip_flags"
+    ))
+}
+
+/// Why szip cannot take what `config` would hand it, or `None` when it can.
+#[cfg(any(feature = "szip", feature = "szip-pure"))]
+fn refused_szip_input(config: &PipelineConfig, flags: u32, bits_per_sample: u32) -> Option<String> {
+    if let Some(reason) = refused_szip_flags(flags) {
+        return Some(reason);
+    }
+    let EncodingType::SimplePacking(params) = &config.encoding else {
+        return None;
+    };
+    refused_szip_packing_bits(params.bits_per_value).or_else(|| {
+        (bits_per_sample != params.bits_per_value).then(|| {
+            format!(
+                "bits_per_sample {bits_per_sample} does not match the {} bits of each \
+                 simple_packing value",
+                params.bits_per_value
+            )
+        })
+    })
+}
+
 /// Why ZFP and SZ3 cannot take what `config` would hand them, or `None` when
 /// they can.
 ///
@@ -489,7 +544,8 @@ fn refused_float64_input(config: &PipelineConfig) -> Option<String> {
 /// to FFI as earlier versions did).
 ///
 /// Encoding and decoding both build their codec here, so a ZFP or SZ3
-/// configuration that is not plain float64 elements is refused for both.
+/// configuration that is not plain float64 elements is refused for both, as is
+/// an szip configuration whose values would come back wrong.
 fn build_compressor(
     compression: &CompressionType,
     #[allow(unused_variables)] config: &PipelineConfig,
@@ -503,6 +559,9 @@ fn build_compressor(
             flags,
             bits_per_sample,
         } => {
+            if let Some(reason) = refused_szip_input(config, *flags, *bits_per_sample) {
+                return Err(CompressionError::Szip(reason).into());
+            }
             let backend = resolve_compression_backend(config.compression_backend)?;
             let mut szip_flags = *flags;
             // simple_packing output is MSB-first; tell the szip codec so its

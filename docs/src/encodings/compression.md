@@ -7,7 +7,7 @@ Compression is the third stage of the encoding pipeline. It reduces the total by
 | Compressor | Type | Random Access | Notes |
 |---|---|---|---|
 | `none` | Pass-through | Yes (trivial) | No compression |
-| `szip` | Lossless | Yes (RSI blocks) | CCSDS 121.0-B-3 via libaec. Best for integer/packed data |
+| `szip` | Lossless | Yes (RSI blocks) | CCSDS 121.0-B-3 via libaec. Best for integer/packed data; takes samples of 8, 16, 24 or 32 bits only |
 | `zstd` | Lossless | No | Zstandard. Excellent ratio/speed tradeoff |
 | `lz4` | Lossless | No | Fastest decompression. Good for real-time pipelines |
 | `blosc2` | Lossless | Yes (chunks) | Multi-codec meta-compressor with chunk-level access |
@@ -52,6 +52,41 @@ Szip implements CCSDS 121.0-B-3, a lossless compressor designed for scientific d
 > **Important**: libaec encodes integers only. For floating-point data, use either:
 > - `simple_packing` → `szip` (lossy quantization to integers, then compress)
 > - `shuffle` → `szip` (byte rearrangement, then compress as uint8)
+
+#### What szip takes
+
+szip reads every sample from a whole number of bytes, at most four:
+
+| Input to szip | Accepted |
+|---|---|
+| `simple_packing` | `sp_bits_per_value` of 8, 16, 24 or 32 |
+| Unencoded, unfiltered elements | 1, 2 or 4 bytes each (`int8` to `float32`) |
+| Unencoded, unfiltered `float64`, `int64`, `uint64`, complex, `bitmask` | No |
+| Any dtype after the `shuffle` filter | Yes (szip sees single bytes) |
+
+`szip_flags` must not contain `AEC_PAD_RSI` (32): the values would come back
+wrong.
+
+Everything else is refused, with an error that says what to use instead:
+another bit count, or `zstd`, `lz4` or `blosc2`.
+
+- `encode`, `encode_pre_encoded`, the streaming encoders and the GRIB and
+  NetCDF converters write nothing.
+- Decoding such an object returns an error. Its descriptor can still be read.
+- `validate` reports it as `unsupported_codec_input` at the metadata level.
+
+> **Files written by versions up to 0.24.0.** Those versions accepted
+> `simple_packing` with szip at other bit counts, such as 10 or 12, and stored
+> **wrong values** without an error. The values in such files cannot be
+> recovered. Encode them again from the source. Files with 8, 16, 24 or 32 bits
+> written through libaec (the default on native builds) are correct.
+>
+> The pure-Rust `szip-pure` writer (WebAssembly, or
+> `TENSOGRAM_COMPRESSION_BACKEND=pure`) of those versions also stored wrong
+> values for some 32-bit data, both packed and unencoded, which cannot be
+> detected from the file. Check such files against their source. Their reader
+> could also return wrong values for some single-byte samples written by
+> libaec; those files are intact and read correctly now.
 
 ### Zstd (Zstandard)
 
@@ -182,7 +217,7 @@ flowchart TD
 
 | Use case | Recommended | Why |
 |---|---|---|
-| Quantised floats with partial-access support | `simple_packing` + `szip` | RSI-block random access; interoperable with GRIB 2 CCSDS packing |
+| Quantised floats with partial-access support | `simple_packing` (8, 16, 24 or 32 bits) + `szip` | RSI-block random access; interoperable with GRIB 2 CCSDS packing |
 | Real-time streaming | `lz4` | Fastest decompression, low latency |
 | Archival storage | `zstd` (level 9-15) | Best lossless ratio |
 | ML model weights | `blosc2` | Chunk random access, good for large tensors |
@@ -196,6 +231,8 @@ Some pipeline combinations are rejected at configuration time:
 
 | Combination | Rejected? | Reason |
 |---|---|---|
+| `szip` + `simple_packing` at other than 8, 16, 24 or 32 bits | Yes | szip reads whole bytes |
+| `szip` + unencoded 8- or 16-byte elements, or `bitmask`, without `shuffle` | Yes | szip samples are 1 to 4 bytes |
 | `zfp`/`sz3` + a dtype other than `float64` | Yes | Both read their input as `float64` values |
 | `zfp` + `shuffle` | Yes | ZFP operates on typed floats; shuffle rearranges bytes |
 | `zfp` + `simple_packing` | Yes | ZFP IS the encoding for floats |

@@ -306,6 +306,53 @@ fn crosscheck_block8_ffi_to_pure() {
     roundtrip_ffi_to_pure(&data, &params);
 }
 
+// ── Coding options that only some data selects ───────────────────────────────
+
+/// Small, rare steps make libaec code a reference block with the second
+/// extension, whose first pair starts at the reference position.
+#[test]
+fn crosscheck_second_extension_in_reference_block() {
+    let data: Vec<u8> = (0..4096).map(|i| 40 + u8::from(i % 7 == 3)).collect();
+    for block_size in [8, 16, 32, 64] {
+        let params = AecParams {
+            bits_per_sample: 8,
+            block_size,
+            rsi: 4,
+            flags: AEC_DATA_PREPROCESS,
+        };
+        roundtrip_ffi_to_pure(&data, &params);
+        roundtrip_pure_to_ffi(&data, &params);
+    }
+}
+
+/// Samples spread over the whole 32-bit range do not compress, so whole
+/// blocks are written as they are, 32 bits at a time.
+#[test]
+fn crosscheck_32bit_incompressible() {
+    let mut state = 0x9e37_79b9_u32;
+    let data: Vec<u8> = (0..4099)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()
+        })
+        .collect();
+    for flags in [0, AEC_DATA_PREPROCESS] {
+        let params = AecParams {
+            bits_per_sample: 32,
+            block_size: 16,
+            rsi: 128,
+            flags,
+        };
+        let (compressed, _) = tensogram_szip::aec_compress(&data, &params).unwrap();
+        let own = tensogram_szip::aec_decompress(&compressed, data.len(), &params).unwrap();
+        assert!(own == data, "pure→pure mismatch for flags={flags}");
+        roundtrip_pure_to_ffi(&data, &params);
+        roundtrip_ffi_to_pure(&data, &params);
+    }
+}
+
 // ── Range decode cross-check ─────────────────────────────────────────────────
 
 #[test]

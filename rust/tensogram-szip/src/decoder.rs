@@ -421,8 +421,12 @@ fn decode_se(
     count: usize,
     se_table: &SeTable,
 ) -> Result<(), AecError> {
-    let mut decoded = 0usize;
-    while decoded < count {
+    // Pairs are aligned to the block, not to the samples still to be read.
+    // In a reference block `count` is odd: the first pair starts at the
+    // reference position, so only its second member is a sample.
+    let mut position = count % 2;
+    let end = position + count;
+    while position < end {
         let m = reader
             .read_fs()
             .ok_or_else(|| AecError::Data("unexpected end in SE FS".into()))?;
@@ -433,14 +437,12 @@ fn decode_se(
 
         let d1 = m as i32 - ms as i32;
 
-        if decoded & 1 == 0 {
+        if position & 1 == 0 {
             buffer.push((i as i32 - d1) as u32);
-            decoded += 1;
+            position += 1;
         }
-        if decoded < count {
-            buffer.push(d1 as u32);
-            decoded += 1;
-        }
+        buffer.push(d1 as u32);
+        position += 1;
     }
     Ok(())
 }

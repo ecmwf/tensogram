@@ -29,7 +29,8 @@ pub struct PipelineArgs {
 
     /// Bits per value for simple_packing encoding.  Default
     /// `tensogram::pipeline::DEFAULT_SIMPLE_PACKING_BITS` (16) when
-    /// `--encoding simple_packing` is set without `--bits`.
+    /// `--encoding simple_packing` is set without `--bits`.  With
+    /// `--compression szip` only 8, 16, 24 and 32 are accepted.
     #[arg(long, value_name = "N")]
     pub bits: Option<u32>,
 
@@ -44,6 +45,8 @@ pub struct PipelineArgs {
 
     /// Compression codec: none (default), szip, zstd, lz4, or blosc2.
     /// Codec must be compiled in; otherwise an error is returned at conversion time.
+    /// szip does not take float64 values as they are: add `--encoding
+    /// simple_packing` or `--filter shuffle`.
     #[arg(
         long,
         default_value = "none",

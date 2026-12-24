@@ -58,13 +58,19 @@ impl BitWriter {
             self.acc |= (val >> remaining) as u8;
             self.out.push(self.acc);
 
-            while remaining > 8 {
+            while remaining >= 8 {
                 remaining -= 8;
                 self.out.push((val >> remaining) as u8);
             }
 
+            // A full byte is never left pending: with `bits == 0` the next
+            // write of 32 bits would have to shift by the whole word.
             self.bits = 8 - remaining;
-            self.acc = (val as u8) << self.bits;
+            self.acc = if remaining == 0 {
+                0
+            } else {
+                (val as u8) << self.bits
+            };
         }
     }
 

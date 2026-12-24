@@ -31,7 +31,7 @@
 use std::path::PathBuf;
 
 use crate::decode::DecodeOptions;
-use crate::encode::build_pipeline_config;
+use crate::encode::build_decode_pipeline_config;
 use crate::error::Result;
 use crate::framing;
 use crate::types::DataObjectDescriptor;
@@ -171,7 +171,13 @@ impl Iterator for ObjectIter {
             Err(e) => return Some(Err(e)),
         };
 
-        let config = match build_pipeline_config(desc, num_elements, desc.dtype) {
+        let config = match build_decode_pipeline_config(
+            desc,
+            num_elements,
+            desc.dtype,
+            tensogram_encodings::pipeline::CompressionBackend::default(),
+            0,
+        ) {
             Ok(c) => c,
             Err(e) => return Some(Err(e)),
         };

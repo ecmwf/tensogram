@@ -21,7 +21,7 @@
 //! NaN / Inf in the decoded payload is an error.
 
 use crate::dtype::Dtype;
-use crate::encode::build_pipeline_config;
+use crate::encode::build_decode_pipeline_config;
 use crate::restore::DecodedMaskSet;
 use tensogram_encodings::ByteOrder;
 
@@ -103,7 +103,13 @@ pub(crate) fn validate_fidelity(
                             continue;
                         }
                     };
-                    match build_pipeline_config(desc, num_elements, desc.dtype) {
+                    match build_decode_pipeline_config(
+                        desc,
+                        num_elements,
+                        desc.dtype,
+                        tensogram_encodings::pipeline::CompressionBackend::default(),
+                        0,
+                    ) {
                         Ok(config) => {
                             match tensogram_encodings::pipeline::decode_pipeline(
                                 obj.payload,
