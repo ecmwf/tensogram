@@ -16,29 +16,51 @@ automatically split into separate Datasets.
 
 from __future__ import annotations
 
-import itertools
+import functools
 import logging
+import math
+import re
 import threading
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
+from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import xarray as xr
 from xarray.core import indexing
 
 from tensogram_xarray.array import (
     StackedBackendArray,
     TensogramBackendArray,
-    _supports_range_decode,
+    _same_values,
+)
+from tensogram_xarray.chunks import (
+    _Array,
+    _backend_array,
+    _join_chunks,
+    _object_reader,
 )
 from tensogram_xarray.coords import detect_coords
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
     STRUCTURAL_META_KEYS,
+    bind_hint,
+    coord_axes,
+    coord_dims,
+    describe_objects,
+    dim_sizes,
     parse_per_object_dim_names,
     resolve_dims_for_axes,
     resolve_variable_name,
     strip_structural_keys,
+)
+from tensogram_xarray.outer import (
+    _coord_array,
+    _make_hashable,
+    _no_hypercube,
+    _OuterPlan,
+    _plan_outer,
 )
 from tensogram_xarray.scanner import ObjectInfo, scan_file
 from tensogram_xarray.store import _to_numpy_dtype
@@ -58,8 +80,12 @@ def open_datasets(
     """Open a ``.tgm`` file, auto-grouping into compatible Datasets.
 
     Each returned Dataset represents a group of data objects that share
-    compatible shapes and metadata structure.  Objects whose metadata varies
-    on certain keys are stacked along new outer dimensions.
+    compatible shapes and metadata structure.  Objects of one variable are
+    stacked along outer dimensions taken from the metadata keys that vary
+    between them (see :func:`_plan_outer`).
+
+    Objects carrying a ``chunk_offset`` hint are first joined into the
+    larger array they are blocks of.
 
     Parameters
     ----------
@@ -82,67 +108,107 @@ def open_datasets(
         One Dataset per compatible group.
     """
     file_index = scan_file(path, storage_options=storage_options)
-
     if not file_index.objects:
         return []
 
     import tensogram
 
-    is_remote = tensogram.is_remote_url(path)
-    shared_file = None
-    if is_remote:
+    # One handle for all reads: opening a local file scans all its messages,
+    # which per block would make loading quadratic in the message count.
+    if tensogram.is_remote_url(path):
         shared_file = tensogram.TensogramFile.open_remote(path, storage_options or {})
+    else:
+        shared_file = tensogram.TensogramFile.open(path)
 
-    all_metas = [o.merged_meta for o in file_index.objects]
-    coord_indices, var_indices, coord_dim_map = detect_coords(all_metas)
+    arrays = _join_chunks(file_index.objects, _object_reader(shared_file, verify_hash))
 
     lock = threading.Lock()
     all_backend_arrays: list[TensogramBackendArray] = []
+    backend_kw = {
+        "file_path": path,
+        "lock": lock,
+        "range_threshold": range_threshold,
+        "verify_hash": verify_hash,
+        "storage_options": storage_options,
+        "shared_file": shared_file,
+        "backend_arrays": all_backend_arrays,
+    }
+
+    all_metas = [a.meta for a in arrays]
+    coord_indices, var_indices, coord_dim_map = detect_coords(all_metas)
+
     coord_vars: dict[str, xr.Variable] = {}
+    coord_values: dict[str, np.ndarray] = {}
+    shapes: dict[int, list[tuple[int, ...]]] = defaultdict(list)  # per message
+    for a in arrays:
+        shapes[a.first.msg_index].append(a.shape)
     for ci in coord_indices:
-        obj = file_index.objects[ci]
-        dim_name = coord_dim_map[ci]
-        np_dtype = _to_numpy_dtype(obj.dtype)
-        shape = obj.shape
-
-        backend_array = TensogramBackendArray(
-            file_path=path,
-            msg_index=obj.msg_index,
-            obj_index=obj.obj_index,
-            shape=shape,
-            dtype=np_dtype,
-            supports_range=_supports_range_decode(obj.descriptor),
-            range_threshold=range_threshold,
-            verify_hash=verify_hash,
-            lock=lock,
-            storage_options=storage_options,
-            shared_file=shared_file,
+        arr = arrays[ci]
+        name = coord_dim_map[ci]
+        first = arr.parts[0][1]
+        where = f"(msg_index={first.msg_index}, obj_index={first.obj_index})"
+        dims = coord_dims(
+            name,
+            arr.shape,
+            arr.per_object_meta,
+            arr.common_meta.get(EXTRA_DIM_NAMES_KEY),
+            shapes[first.msg_index],
+            names=arr.hinted_dims,
         )
-        all_backend_arrays.append(backend_array)
-        lazy_data = indexing.LazilyIndexedArray(backend_array)
-
-        if dim_name in coord_vars:
-            existing = coord_vars[dim_name]
-            if existing.shape != shape:
+        if name in coord_vars:
+            existing = coord_vars[name]
+            if existing.shape != arr.shape:
                 msg = (
-                    f"coordinate {dim_name!r} has conflicting shapes: "
-                    f"existing {existing.shape} vs new {shape} "
-                    f"(msg_index={obj.msg_index}, obj_index={obj.obj_index})"
+                    f"coordinate {name!r} has conflicting shapes: "
+                    f"existing {existing.shape} vs new {arr.shape} {where}"
                 )
                 raise ValueError(msg)
-            # Duplicate with matching shape -- skip (keep the first).
+            if existing.dims != dims:
+                msg = (
+                    f"coordinate {name!r} lies along {dims} {where} but along "
+                    f"{existing.dims} earlier in the file; "
+                    "open the messages one by one (message_index=)"
+                )
+                raise ValueError(msg)
+            # A copy (a writer may repeat the coordinates in every message)
+            # is skipped; other values for the same coordinate are an error.
+            if name not in coord_values:
+                coord_values[name] = existing.values
+            other = xr.Variable(
+                existing.dims, indexing.LazilyIndexedArray(_backend_array(arr, **backend_kw))
+            ).values
+            if not _same_values(coord_values[name], other):
+                msg = (
+                    f"coordinate {name!r} has other values {where} than earlier in the file; "
+                    "open the messages one by one (message_index=)"
+                )
+                raise ValueError(msg)
             continue
-
-        coord_vars[dim_name] = xr.Variable(
-            (dim_name,), lazy_data, strip_structural_keys(obj.per_object_meta)
+        coord_vars[name] = xr.Variable(
+            dims,
+            indexing.LazilyIndexedArray(_backend_array(arr, **backend_kw)),
+            strip_structural_keys(arr.parts[0][1].per_object_meta),
         )
 
-    # Group data objects by structural compatibility.
-    data_objects = [file_index.objects[i] for i in var_indices]
-    groups = _group_by_structure(data_objects)
+    # Group data arrays by structural compatibility.
+    groups = _group_by_structure([arrays[i] for i in var_indices])
+
+    # The variables of every group are settled before any outer dimension is
+    # named, so that none takes the name of another variable or of its axes.
+    planned = [
+        _plan_group(
+            group,
+            file_path=path,
+            coord_vars=coord_vars,
+            dim_names=dim_names,
+            variable_key=variable_key,
+        )
+        for group in groups
+    ]
+    reserved = _reserved_names([v for variables in planned for v in variables], coord_vars)
 
     datasets: list[xr.Dataset] = []
-    for group in groups:
+    for group, variables in zip(groups, planned):
         ds = _build_dataset_from_group(
             group,
             file_path=path,
@@ -155,6 +221,8 @@ def open_datasets(
             storage_options=storage_options,
             shared_file=shared_file,
             backend_arrays=all_backend_arrays,
+            variables=variables,
+            reserved=reserved,
         )
         if ds is not None:
             datasets.append(ds)
@@ -162,19 +230,70 @@ def open_datasets(
     if not datasets:
         datasets = [xr.Dataset(coords=coord_vars, attrs={"source": path})]
 
-    if shared_file is not None:
-
-        def _close_shared():
-            nonlocal shared_file
-            for arr in all_backend_arrays:
-                arr._shared_file = None
-            all_backend_arrays.clear()
-            shared_file = None
-
-        for ds in datasets:
-            ds.set_close(_close_shared)
+    # A module-level function, not a closure: the Datasets must pickle.
+    close = functools.partial(_release_shared_file, all_backend_arrays)
+    for ds in datasets:
+        ds.set_close(close)
 
     return datasets
+
+
+def _release_shared_file(backend_arrays: list[TensogramBackendArray]) -> None:
+    """Drop the arrays' references to the file; a later read opens it again."""
+    for arr in backend_arrays:
+        arr._shared_file = None
+    backend_arrays.clear()
+
+
+# ---------------------------------------------------------------------------
+# One Dataset from all
+# ---------------------------------------------------------------------------
+
+#: A dimension name given when nothing names the axis.
+_UNNAMED_DIM = re.compile(r"dim_\d+")
+
+
+def _as_one_dataset(datasets: Sequence[xr.Dataset]) -> xr.Dataset | None:
+    """The Datasets of :func:`open_datasets` as one, or ``None`` when they do not fit.
+
+    They fit when no variable name occurs twice and every named dimension has
+    one size and one set of labels.  An unnamed dimension (``dim_0``) with
+    several sizes is renamed after a variable, so that nothing clashes.
+    """
+    if len(datasets) == 1:
+        return datasets[0]
+    names = [name for ds in datasets for name in ds.data_vars]
+    if len(set(names)) != len(names):
+        return None
+
+    sizes: dict[str, set[int]] = defaultdict(set)
+    for ds in datasets:
+        for dim, size in ds.sizes.items():
+            sizes[dim].add(size)
+    clashing = {dim for dim, found in sizes.items() if len(found) > 1}
+    if any(not _UNNAMED_DIM.fullmatch(dim) for dim in clashing):
+        return None
+    parts = [
+        ds.rename_dims({d: f"{next(iter(ds.data_vars))}_{d}" for d in ds.dims if d in clashing})
+        for ds in datasets
+    ]
+
+    # An attribute of the whole must hold for every part.
+    attrs = {
+        key: value
+        for key, value in parts[0].attrs.items()
+        if all(
+            key in ds.attrs and _make_hashable(ds.attrs[key]) == _make_hashable(value)
+            for ds in parts[1:]
+        )
+    }
+    try:
+        merged = xr.merge(parts, join="exact", compat="equals", combine_attrs="override")
+    except ValueError:  # one name with other labels or values
+        return None
+    merged.attrs = attrs
+    merged.set_close(datasets[0].close)  # the Datasets share what it releases
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -185,10 +304,10 @@ _StructureKey = tuple[tuple[int, ...], str]  # (shape, dtype)
 
 
 def _group_by_structure(
-    objects: list[ObjectInfo],
-) -> list[list[ObjectInfo]]:
+    objects: list[Any],
+) -> list[list[Any]]:
     """Group objects by (shape, dtype) -- structural compatibility."""
-    buckets: dict[_StructureKey, list[ObjectInfo]] = defaultdict(list)
+    buckets: dict[_StructureKey, list[Any]] = defaultdict(list)
     for obj in objects:
         key: _StructureKey = (obj.shape, obj.dtype)
         buckets[key].append(obj)
@@ -200,8 +319,10 @@ def _group_by_structure(
 # ---------------------------------------------------------------------------
 
 
-def _extract_meta_keys(objects: list[ObjectInfo]) -> dict[str, list[Any]]:
+def _extract_meta_keys(objects: Sequence[Any]) -> dict[str, list[Any]]:
     """For each (non-structural) metadata key, collect values across all objects.
+
+    Nested maps are flattened to dotted keys (``mars.step``).
 
     :data:`STRUCTURAL_META_KEYS` are skipped so xarray-structural hints
     (currently ``dim_names``) never become a hypercube outer dimension
@@ -209,13 +330,13 @@ def _extract_meta_keys(objects: list[ObjectInfo]) -> dict[str, list[Any]]:
     """
     all_keys: set[str] = set()
     for obj in objects:
-        all_keys.update(k for k in obj.merged_meta if k not in STRUCTURAL_META_KEYS)
+        all_keys.update(k for k in obj.flat_meta if k not in STRUCTURAL_META_KEYS)
 
     key_values: dict[str, list[Any]] = {}
     for k in sorted(all_keys):
         values = []
         for obj in objects:
-            values.append(obj.merged_meta.get(k))
+            values.append(obj.flat_meta.get(k))
         key_values[k] = values
     return key_values
 
@@ -250,27 +371,6 @@ def _partition_keys(
             varying[k] = values
 
     return constant, varying
-
-
-def _make_hashable(val: Any) -> Any:
-    """Convert a value to a hashable form for set operations."""
-    if isinstance(val, dict):
-        return tuple(sorted((k, _make_hashable(v)) for k, v in val.items()))
-    if isinstance(val, list):
-        return tuple(_make_hashable(v) for v in val)
-    return val
-
-
-def _unique_values(values: list[Any]) -> list[Any]:
-    """Return unique values preserving order, handling unhashable types."""
-    seen: set[Any] = set()
-    result: list[Any] = []
-    for v in values:
-        h = _make_hashable(v)
-        if h not in seen:
-            seen.add(h)
-            result.append(v)
-    return result
 
 
 def _try_hypercube(
@@ -323,8 +423,69 @@ def _split_by_key(
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _Variable:
+    """A variable to be: the arrays shown, how they stack, and its inner dims."""
+
+    name: str
+    arrays: list[_Array]
+    plan: _OuterPlan
+    inner_dims: tuple[str, ...]
+
+
+def _plan_group(
+    group: Sequence[_Array],
+    *,
+    file_path: str,
+    coord_vars: Mapping[str, xr.Variable],
+    dim_names: Sequence[str] | None,
+    variable_key: str | None,
+) -> list[_Variable]:
+    """Split a group into variables, and settle each one's stacking and inner dims."""
+    by_var: dict[str, list[_Array]] = defaultdict(list)
+    for arr in group:
+        by_var[resolve_variable_name(arr.obj_index, arr.meta, variable_key)].append(arr)
+
+    variables = []
+    for var_name, arrs in by_var.items():
+        # Storage parameters never tell objects apart: they are not stacked on.
+        identities = [a.identity_meta for a in arrs]
+        plan = _plan_outer(identities)
+        shown = arrs
+        if plan is None:
+            left_out = [obj for a in arrs[1:] for _, obj in a.parts]
+            _no_hypercube(var_name, identities, file_path, left_out)
+            shown = arrs[:1]
+            plan = _OuterPlan([], [()])
+        inner_dims = _resolve_inner_dims(
+            var_name,
+            arrs,
+            stacked=bool(plan.dims),
+            user_dim_names=dim_names,
+            coord_vars=coord_vars,
+            file_path=file_path,
+        )
+        variables.append(_Variable(var_name, shown, plan, inner_dims))
+    return variables
+
+
+def _reserved_names(
+    variables: Sequence[_Variable], coord_vars: Mapping[str, xr.Variable]
+) -> set[str]:
+    """The names that no outer dimension, and no label on one, may take.
+
+    Every variable's name and inner dimensions, and the dimensions of the
+    coordinates.  A dimension coordinate (named like its dimension) is not
+    reserved for itself: an outer dimension with its very labels is it.
+    """
+    names = {v.name for v in variables}
+    names.update(dim for v in variables for dim in v.inner_dims)
+    names.update(dim for name, var in coord_vars.items() for dim in var.dims if dim != name)
+    return names
+
+
 def _build_dataset_from_group(
-    group: list[ObjectInfo],
+    group: list,
     file_path: str,
     coord_vars: dict[str, xr.Variable],
     dim_names: Sequence[str] | None,
@@ -336,499 +497,135 @@ def _build_dataset_from_group(
     *,
     shared_file: Any = None,
     backend_arrays: list | None = None,
+    variables: list[_Variable] | None = None,
+    reserved: Set[str] | None = None,
 ) -> xr.Dataset | None:
-    """Build a Dataset from a group of structurally compatible objects.
+    """Build a Dataset from a group of structurally compatible arrays.
 
-    If the group has a single object, it produces a simple Dataset.
-    Multiple objects are merged along varying metadata keys when they
-    form a clean hypercube; otherwise auto-split is attempted.
+    Arrays are split into variables by name (``variable_key`` first, then
+    the usual naming chain); the arrays of each variable are stacked along
+    the outer dimensions chosen by :func:`_plan_outer`.  *variables* and
+    *reserved* come from :func:`_plan_group` and :func:`_reserved_names`
+    over all groups of a file; without them the group stands alone.
     """
     if not group:
         return None
-
-    # Single object -> simple Dataset.
-    if len(group) == 1:
-        return _single_object_dataset(
-            group[0],
-            file_path,
-            coord_vars,
-            dim_names,
-            variable_key,
-            lock,
-            range_threshold=range_threshold,
-            verify_hash=verify_hash,
-            storage_options=storage_options,
-            shared_file=shared_file,
-            backend_arrays=backend_arrays,
-        )
-
-    # Multiple objects -> try hypercube merge.
-    key_values = _extract_meta_keys(group)
-    constant, varying = _partition_keys(key_values)
-
-    # If variable_key is specified, split by it first (each unique value
-    # becomes a separate variable in the Dataset).  Use resolved variable
-    # names rather than membership in ``varying`` so dotted keys such as
-    # "mars.param" are handled correctly.
-    if variable_key is not None:
-        variable_names = {
-            resolve_variable_name(obj.obj_index, obj.per_object_meta, variable_key)
-            for obj in group
-        }
-        if len(variable_names) > 1:
-            return _build_multi_variable_dataset(
-                group,
-                file_path,
-                coord_vars,
-                dim_names,
-                variable_key,
-                constant,
-                varying,
-                lock,
-                range_threshold=range_threshold,
-                verify_hash=verify_hash,
-                storage_options=storage_options,
-                shared_file=shared_file,
-                backend_arrays=backend_arrays,
-            )
-
-    # Check if the varying keys form a hypercube.
-    if not varying:
-        # All metadata identical -> can't distinguish objects.
-        # Return each as object_0, object_1, ...
-        return _flat_group_dataset(
+    group = [
+        a if isinstance(a, _Array) else _Array([((0,) * len(a.shape), a)], a.shape) for a in group
+    ]
+    if variables is None:
+        variables = _plan_group(
             group,
-            file_path,
-            coord_vars,
-            dim_names,
-            variable_key,
-            constant,
-            lock,
-            range_threshold=range_threshold,
-            verify_hash=verify_hash,
-            storage_options=storage_options,
-            shared_file=shared_file,
-            backend_arrays=backend_arrays,
-        )
-
-    if _try_hypercube(group, varying):
-        return _hypercube_dataset(
-            group,
-            file_path,
-            coord_vars,
-            dim_names,
-            variable_key,
-            constant,
-            varying,
-            lock,
-            range_threshold=range_threshold,
-            verify_hash=verify_hash,
-            storage_options=storage_options,
-            shared_file=shared_file,
-            backend_arrays=backend_arrays,
-        )
-
-    # Hypercube incomplete -> just return as separate variables.
-    return _flat_group_dataset(
-        group,
-        file_path,
-        coord_vars,
-        dim_names,
-        variable_key,
-        constant,
-        lock,
-        range_threshold=range_threshold,
-        verify_hash=verify_hash,
-        storage_options=storage_options,
-        shared_file=shared_file,
-    )
-
-
-def _single_object_dataset(
-    obj: ObjectInfo,
-    file_path: str,
-    coord_vars: dict[str, xr.Variable],
-    dim_names: Sequence[str] | None,
-    variable_key: str | None,
-    lock: threading.Lock,
-    range_threshold: float = 0.5,
-    verify_hash: bool = False,
-    storage_options: dict[str, Any] | None = None,
-    *,
-    shared_file: Any = None,
-    backend_arrays: list | None = None,
-) -> xr.Dataset:
-    """Build a Dataset from a single object."""
-    np_dtype = _to_numpy_dtype(obj.dtype)
-    shape = obj.shape
-
-    var_name = resolve_variable_name(obj.obj_index, obj.merged_meta, variable_key)
-    dims = _resolve_inner_dims(
-        [obj],
-        shape,
-        user_dim_names=dim_names,
-        coord_vars=coord_vars,
-    )
-
-    backend_array = TensogramBackendArray(
-        file_path=file_path,
-        msg_index=obj.msg_index,
-        obj_index=obj.obj_index,
-        shape=shape,
-        dtype=np_dtype,
-        supports_range=_supports_range_decode(obj.descriptor),
-        range_threshold=range_threshold,
-        verify_hash=verify_hash,
-        lock=lock,
-        storage_options=storage_options,
-        shared_file=shared_file,
-    )
-    if backend_arrays is not None:
-        backend_arrays.append(backend_array)
-    lazy_data = indexing.LazilyIndexedArray(backend_array)
-    var = xr.Variable(dims, lazy_data, strip_structural_keys(obj.merged_meta))
-
-    ds_attrs = strip_structural_keys(obj.common_meta)
-    ds = xr.Dataset({var_name: var}, coords=coord_vars, attrs=ds_attrs)
-    return ds
-
-
-def _flat_group_dataset(
-    group: list[ObjectInfo],
-    file_path: str,
-    coord_vars: dict[str, xr.Variable],
-    dim_names: Sequence[str] | None,
-    variable_key: str | None,
-    constant: dict[str, Any],
-    lock: threading.Lock,
-    range_threshold: float = 0.5,
-    verify_hash: bool = False,
-    storage_options: dict[str, Any] | None = None,
-    *,
-    shared_file: Any = None,
-    backend_arrays: list | None = None,
-) -> xr.Dataset:
-    """Build a Dataset with one variable per object (no stacking)."""
-    data_vars: dict[str, xr.Variable] = {}
-
-    inner_shape = group[0].shape
-    dims = _resolve_inner_dims(
-        group,
-        inner_shape,
-        user_dim_names=dim_names,
-        coord_vars=coord_vars,
-    )
-
-    for obj in group:
-        np_dtype = _to_numpy_dtype(obj.dtype)
-        var_name = resolve_variable_name(obj.obj_index, obj.per_object_meta, variable_key)
-
-        backend_array = TensogramBackendArray(
             file_path=file_path,
-            msg_index=obj.msg_index,
-            obj_index=obj.obj_index,
-            shape=obj.shape,
-            dtype=np_dtype,
-            supports_range=_supports_range_decode(obj.descriptor),
-            range_threshold=range_threshold,
-            verify_hash=verify_hash,
-            lock=lock,
-            storage_options=storage_options,
-            shared_file=shared_file,
+            coord_vars=coord_vars,
+            dim_names=dim_names,
+            variable_key=variable_key,
         )
-        if backend_arrays is not None:
-            backend_arrays.append(backend_array)
-        lazy_data = indexing.LazilyIndexedArray(backend_array)
-        data_vars[var_name] = xr.Variable(dims, lazy_data, strip_structural_keys(obj.merged_meta))
+    if reserved is None:
+        reserved = _reserved_names(variables, coord_vars)
+    backend_kw = {
+        "file_path": file_path,
+        "lock": lock,
+        "range_threshold": range_threshold,
+        "verify_hash": verify_hash,
+        "storage_options": storage_options,
+        "shared_file": shared_file,
+        "backend_arrays": backend_arrays,
+    }
 
-    ds_attrs = strip_structural_keys(constant)
-    ds = xr.Dataset(data_vars, coords=coord_vars, attrs=ds_attrs)
-    return ds
-
-
-def _hypercube_dataset(
-    group: list[ObjectInfo],
-    file_path: str,
-    coord_vars: dict[str, xr.Variable],
-    dim_names: Sequence[str] | None,
-    variable_key: str | None,
-    constant: dict[str, Any],
-    varying: dict[str, list[Any]],
-    lock: threading.Lock,
-    range_threshold: float = 0.5,
-    verify_hash: bool = False,
-    storage_options: dict[str, Any] | None = None,
-    *,
-    shared_file: Any = None,
-    backend_arrays: list | None = None,
-) -> xr.Dataset:
-    """Stack objects into a Dataset with outer dimensions from varying keys.
-
-    All objects in *group* must have the same inner shape.  Varying metadata
-    keys become outer dimensions whose coordinate values are the unique
-    metadata values.
-    """
+    constant, _ = _partition_keys(_extract_meta_keys(group))
     inner_shape = group[0].shape
     np_dtype = _to_numpy_dtype(group[0].dtype)
-    inner_dims = _resolve_inner_dims(
-        group,
-        inner_shape,
-        user_dim_names=dim_names,
-        coord_vars=coord_vars,
-    )
-
-    # Determine outer dimension names and coordinate values.
-    outer_keys = sorted(varying.keys())
-    outer_coords: dict[str, list] = {}
-    for k in outer_keys:
-        outer_coords[k] = _unique_values(varying[k])
-
-    # Build N-D index mapping: (val_for_key0, val_for_key1, ...) -> ObjectInfo
-    obj_by_coord: dict[tuple, ObjectInfo] = {}
-    for i, obj in enumerate(group):
-        coord_key = tuple(_make_hashable(varying[k][i]) for k in outer_keys)
-        obj_by_coord[coord_key] = obj
-
-    # Compute outer shape.
-    outer_shape = tuple(len(outer_coords[k]) for k in outer_keys)
-    outer_dims = tuple(outer_keys)
-    full_dims = outer_dims + inner_dims
-
-    # Build lazy backing arrays for each position in the outer grid
-    # (row-major order).  No payload data is decoded here.
-    backing_arrays: list[TensogramBackendArray] = []
-    for idx_tuple in itertools.product(*(range(s) for s in outer_shape)):
-        coord_key = tuple(
-            _make_hashable(outer_coords[outer_keys[d]][idx_tuple[d]])
-            for d in range(len(outer_keys))
-        )
-        obj = obj_by_coord.get(coord_key)
-        if obj is None:
-            msg = (
-                f"hypercube has a missing entry at {dict(zip(outer_keys, idx_tuple))} "
-                f"in {file_path}"
-            )
-            raise ValueError(msg)
-        backing_arrays.append(
-            TensogramBackendArray(
-                file_path=file_path,
-                msg_index=obj.msg_index,
-                obj_index=obj.obj_index,
-                shape=inner_shape,
-                dtype=np_dtype,
-                supports_range=_supports_range_decode(obj.descriptor),
-                range_threshold=range_threshold,
-                verify_hash=verify_hash,
-                lock=lock,
-                storage_options=storage_options,
-                shared_file=shared_file,
-            )
-        )
-
-    if backend_arrays is not None:
-        backend_arrays.extend(backing_arrays)
-    stacked = StackedBackendArray(backing_arrays, outer_shape, inner_shape, np_dtype)
-    lazy_data = indexing.LazilyIndexedArray(stacked)
-
-    var_name = resolve_variable_name(group[0].obj_index, group[0].merged_meta, variable_key)
-
-    # Add outer coordinates.
-    merged_coords = dict(coord_vars)
-    for k in outer_keys:
-        merged_coords[k] = xr.Variable((k,), outer_coords[k])
-
-    var = xr.Variable(full_dims, lazy_data, strip_structural_keys(constant))
-    ds = xr.Dataset({var_name: var}, coords=merged_coords, attrs=strip_structural_keys(constant))
-    return ds
-
-
-def _build_multi_variable_dataset(
-    group: list[ObjectInfo],
-    file_path: str,
-    coord_vars: dict[str, xr.Variable],
-    dim_names: Sequence[str] | None,
-    variable_key: str,
-    constant: dict[str, Any],
-    varying: dict[str, list[Any]],
-    lock: threading.Lock,
-    range_threshold: float = 0.5,
-    verify_hash: bool = False,
-    storage_options: dict[str, Any] | None = None,
-    *,
-    shared_file: Any = None,
-    backend_arrays: list | None = None,
-) -> xr.Dataset:
-    """Split group by variable_key, then stack each sub-group.
-
-    Each unique value of *variable_key* becomes a separate variable in the
-    Dataset.  Remaining varying keys become outer dimensions.
-    """
-    # Split by variable_key value.
-    sub_groups: dict[str, list[ObjectInfo]] = defaultdict(list)
-    for obj in group:
-        val = resolve_variable_name(obj.obj_index, obj.per_object_meta, variable_key)
-        sub_groups[val].append(obj)
-
-    # Remaining varying keys (exclude variable_key).
-    remaining_varying = {k: v for k, v in varying.items() if k != variable_key}
 
     data_vars: dict[str, xr.Variable] = {}
-    merged_coords = dict(coord_vars)
-    inner_shape = group[0].shape
-    np_dtype = _to_numpy_dtype(group[0].dtype)
+    coords: dict[str, xr.Variable] = dict(coord_vars)
+    for variable in variables:
+        var_name, arrs, plan = variable.name, variable.arrays, variable.plan
+        inner_dims = variable.inner_dims
+        attrs, _ = _partition_keys(_extract_meta_keys(arrs))
+        if not plan.dims:
+            backing = _backend_array(arrs[0], **backend_kw)
+            data_vars[var_name] = xr.Variable(
+                inner_dims, indexing.LazilyIndexedArray(backing), attrs
+            )
+            continue
 
-    for var_name, sub_group in sub_groups.items():
-        inner_dims = _resolve_inner_dims(
-            sub_group,
-            inner_shape,
-            user_dim_names=dim_names,
-            coord_vars=coord_vars,
+        renames: dict[str, str] = {}
+        keys = {name for name, _ in plan.dims}
+        for name, values in plan.dims:
+            # A name given to another axis of this variable is taken, whatever
+            # its labels; so is another axis's own key, which keeps it.
+            taken = reserved | set(renames.values()) | (keys - {name})
+            renames[name] = _free_dim_name(name, var_name, values, coords, taken)
+            coords[renames[name]] = xr.Variable((renames[name],), _coord_array(values))
+        outer_shape = tuple(len(values) for _, values in plan.dims)
+        slots: list[Any] = [None] * math.prod(outer_shape)
+        for arr, pos in zip(arrs, plan.positions):
+            slots[int(np.ravel_multi_index(pos, outer_shape))] = _backend_array(arr, **backend_kw)
+        stacked = StackedBackendArray(slots, outer_shape, inner_shape, np_dtype)
+        outer_dims = tuple(renames[name] for name, _ in plan.dims)
+        data_vars[var_name] = xr.Variable(
+            outer_dims + inner_dims, indexing.LazilyIndexedArray(stacked), attrs
         )
-        if len(sub_group) == 1:
-            # Single object for this variable -> no outer dims.
-            obj = sub_group[0]
-            backend_array = TensogramBackendArray(
-                file_path=file_path,
-                msg_index=obj.msg_index,
-                obj_index=obj.obj_index,
-                shape=inner_shape,
-                dtype=np_dtype,
-                supports_range=_supports_range_decode(obj.descriptor),
-                range_threshold=range_threshold,
-                verify_hash=verify_hash,
-                lock=lock,
-                storage_options=storage_options,
-                shared_file=shared_file,
+        for key, (dims, vals) in plan.coords.items():
+            on = tuple(renames[d] for d in dims)
+            # Nor may a label take the name that one of these axes was given.
+            given = {new for old, new in renames.items() if new != old}
+            cname = _free_coord_name(key, var_name, on, vals, coords, reserved | given)
+            coords[cname] = xr.Variable(on, vals)
+
+    return xr.Dataset(data_vars, coords=coords, attrs=constant)
+
+
+def _free_dim_name(
+    name: str,
+    var_name: str,
+    values: list[Any],
+    coords: Mapping[str, xr.Variable],
+    taken: Set[str],
+) -> str:
+    """*name*, with the variable's name appended until it is free.
+
+    Free means not in *taken* and not labelling something else: a dimension
+    that another variable is stacked along, or that a dimension coordinate
+    labels, is shared when the labels are the same.
+    """
+    labels = list(_coord_array(values))
+    while True:
+        existing = coords.get(name)
+        if name not in taken and (
+            existing is None or (existing.dims == (name,) and list(existing.values) == labels)
+        ):
+            return name
+        name = f"{name}_{var_name}"
+
+
+def _free_coord_name(
+    key: str,
+    var_name: str,
+    dims: tuple[str, ...],
+    vals: np.ndarray,
+    coords: Mapping[str, xr.Variable],
+    taken: Set[str],
+) -> str:
+    """*key*, with the variable's name appended until it is free.
+
+    Free means not in *taken*, and no coordinate of that name with other
+    dimensions or values.
+    """
+    while True:
+        existing = coords.get(key)
+        if key not in taken and (
+            existing is None
+            or (
+                existing.dims == dims
+                and np.array_equal(
+                    np.asarray(existing.values, dtype=object), np.asarray(vals, dtype=object)
+                )
             )
-            if backend_arrays is not None:
-                backend_arrays.append(backend_array)
-            lazy_data = indexing.LazilyIndexedArray(backend_array)
-            data_vars[var_name] = xr.Variable(
-                inner_dims, lazy_data, strip_structural_keys(obj.merged_meta)
-            )
-        elif remaining_varying:
-            # Re-extract varying keys for this sub-group.
-            sub_kv = _extract_meta_keys(sub_group)
-            sub_const, sub_vary = _partition_keys(sub_kv)
-
-            if sub_vary and _try_hypercube(sub_group, sub_vary):
-                # Build stacked variable.
-                outer_keys = sorted(sub_vary.keys())
-                outer_coords_local: dict[str, list] = {}
-                for k in outer_keys:
-                    outer_coords_local[k] = _unique_values(sub_vary[k])
-
-                outer_shape = tuple(len(outer_coords_local[k]) for k in outer_keys)
-                outer_dims = tuple(outer_keys)
-                full_dims = outer_dims + inner_dims
-
-                obj_by_coord: dict[tuple, ObjectInfo] = {}
-                for j, obj in enumerate(sub_group):
-                    coord_key = tuple(_make_hashable(sub_vary[k][j]) for k in outer_keys)
-                    obj_by_coord[coord_key] = obj
-
-                # Build lazy stacked array (no payload decode here).
-                backing: list[TensogramBackendArray] = []
-                for idx_tuple in itertools.product(*(range(s) for s in outer_shape)):
-                    coord_key = tuple(
-                        _make_hashable(outer_coords_local[outer_keys[d]][idx_tuple[d]])
-                        for d in range(len(outer_keys))
-                    )
-                    obj = obj_by_coord.get(coord_key)
-                    if obj is None:
-                        msg = (
-                            f"hypercube has a missing entry at "
-                            f"{dict(zip(outer_keys, idx_tuple))} in {file_path}"
-                        )
-                        raise ValueError(msg)
-                    backing.append(
-                        TensogramBackendArray(
-                            file_path=file_path,
-                            msg_index=obj.msg_index,
-                            obj_index=obj.obj_index,
-                            shape=inner_shape,
-                            dtype=np_dtype,
-                            supports_range=_supports_range_decode(obj.descriptor),
-                            range_threshold=range_threshold,
-                            verify_hash=verify_hash,
-                            lock=lock,
-                            storage_options=storage_options,
-                            shared_file=shared_file,
-                        )
-                    )
-
-                if backend_arrays is not None:
-                    backend_arrays.extend(backing)
-                stacked = StackedBackendArray(backing, outer_shape, inner_shape, np_dtype)
-                lazy_data = indexing.LazilyIndexedArray(stacked)
-
-                for k in outer_keys:
-                    merged_coords[k] = xr.Variable((k,), outer_coords_local[k])
-                data_vars[var_name] = xr.Variable(
-                    full_dims, lazy_data, strip_structural_keys(sub_const)
-                )
-            else:
-                # Can't form hypercube -> use first object only.
-                logger.warning(
-                    "variable %r: %d objects cannot form a hypercube, "
-                    "using only the first object (dropping %d)",
-                    var_name,
-                    len(sub_group),
-                    len(sub_group) - 1,
-                )
-                obj = sub_group[0]
-                backend_array = TensogramBackendArray(
-                    file_path=file_path,
-                    msg_index=obj.msg_index,
-                    obj_index=obj.obj_index,
-                    shape=inner_shape,
-                    dtype=np_dtype,
-                    supports_range=_supports_range_decode(obj.descriptor),
-                    range_threshold=range_threshold,
-                    verify_hash=verify_hash,
-                    lock=lock,
-                    storage_options=storage_options,
-                    shared_file=shared_file,
-                )
-                if backend_arrays is not None:
-                    backend_arrays.append(backend_array)
-                lazy_data = indexing.LazilyIndexedArray(backend_array)
-                data_vars[var_name] = xr.Variable(
-                    inner_dims, lazy_data, strip_structural_keys(obj.merged_meta)
-                )
-        else:
-            # No remaining varying keys -> use first object.
-            if len(sub_group) > 1:
-                logger.warning(
-                    "variable %r: %d duplicate objects with no distinguishing "
-                    "metadata, using only the first (dropping %d)",
-                    var_name,
-                    len(sub_group),
-                    len(sub_group) - 1,
-                )
-            obj = sub_group[0]
-            backend_array = TensogramBackendArray(
-                file_path=file_path,
-                msg_index=obj.msg_index,
-                obj_index=obj.obj_index,
-                shape=inner_shape,
-                dtype=np_dtype,
-                supports_range=_supports_range_decode(obj.descriptor),
-                range_threshold=range_threshold,
-                verify_hash=verify_hash,
-                lock=lock,
-                storage_options=storage_options,
-                shared_file=shared_file,
-            )
-            if backend_arrays is not None:
-                backend_arrays.append(backend_array)
-            lazy_data = indexing.LazilyIndexedArray(backend_array)
-            data_vars[var_name] = xr.Variable(
-                inner_dims, lazy_data, strip_structural_keys(obj.merged_meta)
-            )
-
-    ds = xr.Dataset(data_vars, coords=merged_coords, attrs=strip_structural_keys(constant))
-    return ds
+        ):
+            return key
+        key = f"{key}_{var_name}"
 
 
 # ---------------------------------------------------------------------------
@@ -836,110 +633,91 @@ def _build_multi_variable_dataset(
 # ---------------------------------------------------------------------------
 
 
-def _consistent_hint_meta(
-    objects: Sequence[ObjectInfo],
-    ndim: int,
-) -> Mapping[str, Any] | None:
-    """Return a representative per-object meta if all hints agree, else ``None``.
-
-    Inspects ``obj.per_object_meta`` (from ``meta.base[i]``) exclusively —
-    not ``merged_meta``, which also folds in ``common_meta`` and would
-    mis-classify a message-level ``_extra_["dim_names"]`` list as a
-    per-object hint.
-
-    Objects without a valid per-object ``dim_names`` hint are skipped.
-    If every object with a hint supplies the *same* list, that object's
-    ``per_object_meta`` is returned (its ``dim_names`` drives the resolver).
-    If two objects supply *different* valid hints, a warning is logged
-    and ``None`` is returned so the resolver falls through to
-    ``_extra_["dim_names"]`` and the generic fallback.
-    """
-    seen: list[tuple[str, ...]] = []
-    representative: Mapping[str, Any] | None = None
-    for obj in objects:
-        parsed = parse_per_object_dim_names(ndim, obj.per_object_meta)
-        if parsed is None:
-            continue
-        parsed_tuple = tuple(parsed)
-        if not seen:
-            seen.append(parsed_tuple)
-            representative = obj.per_object_meta
-        elif parsed_tuple not in seen:
-            seen.append(parsed_tuple)
-    if len(seen) > 1:
-        logger.warning(
-            "group has inconsistent per-object dim_names hints %s; "
-            "falling back to coord/_extra_/generic resolution",
-            [list(t) for t in seen],
-        )
-        return None
-    return representative
-
-
-def _consistent_extra_hint(objects: Sequence[ObjectInfo]) -> Any:
-    """Return a representative ``_extra_["dim_names"]`` if all agree, else ``None``.
-
-    Each :class:`ObjectInfo.common_meta` carries the per-message
-    ``_extra_`` dict.  When messages disagree on the hint, the resolver
-    cannot safely apply any single value across the group, so the hint
-    is discarded with a warning.
-    """
-    seen: list[Any] = []
-    seen_hashable: set[Any] = set()
-    for obj in objects:
-        raw = obj.common_meta.get(EXTRA_DIM_NAMES_KEY)
-        if raw is None:
-            continue
-        frozen = _make_hashable(raw)
-        if frozen not in seen_hashable:
-            seen_hashable.add(frozen)
-            seen.append(raw)
-    if len(seen) > 1:
-        logger.warning(
-            "group has inconsistent _extra_ %s hints across messages "
-            "(%d distinct); ignoring this hint and falling back to coord "
-            "matches, consistent per-object hints, or generic dim names",
-            EXTRA_DIM_NAMES_KEY,
-            len(seen),
-        )
-        return None
-    return seen[0] if seen else None
-
-
 def _resolve_inner_dims(
-    objects: Sequence[ObjectInfo],
-    inner_shape: tuple[int, ...],
+    var_name: str,
+    arrays: Sequence[_Array],
     *,
+    stacked: bool,
     user_dim_names: Sequence[str] | None,
     coord_vars: Mapping[str, xr.Variable],
+    file_path: str,
 ) -> tuple[str, ...]:
-    """Resolve dimension names for a group of structurally compatible objects.
+    """Dimension names of the inner axes of one variable.
 
-    Uses the same priority chain as :func:`TensogramDataStore.build_dataset`
-    (via :func:`resolve_dims_for_axes`).  Per-object and message-level
-    ``dim_names`` hints must agree across the group; disagreement triggers
-    a warning and falls back to lower-priority sources.
+    The hints that apply to each array (its own, else its message's) are
+    settled first.  Arrays that are *stacked* must not name an axis
+    differently (``ValueError``); one without a name for an axis takes the
+    others'.  Else only the first array is shown: its hints name the axes,
+    and where another disagrees, nothing does (a warning says so).
 
-    A final pass drops any hint name that would collide with an existing
-    coord dim at a different size — those axes are renamed to
-    ``obj_{i}_dim_{axis}`` to prevent ``xr.Dataset`` assembly from raising
-    ``conflicting sizes for dimension ...``.  Within-group fallback
-    collisions cannot occur because structurally compatible objects share
-    their inner shape.
+    The names then go through :func:`resolve_dims_for_axes`.  A final pass
+    drops any name that would collide with an existing coord dim of another
+    size — those axes are renamed to ``obj_{i}_dim_{axis}`` to prevent
+    ``xr.Dataset`` assembly from raising ``conflicting sizes for
+    dimension ...``.
     """
-    ndim = len(inner_shape)
-    coord_dim_sizes = {name: var.shape[0] for name, var in coord_vars.items()}
-    per_object_meta = _consistent_hint_meta(objects, ndim)
-    extra_hint = _consistent_extra_hint(objects)
+    inner_shape = arrays[0].shape
+    coord_dim_sizes = dim_sizes(coord_vars)
+    axes = coord_axes(coord_vars)
+
+    by_hint: dict[tuple[str | None, ...], list[_Array]] = defaultdict(list)
+    sources: set[str] = set()
+    for arr in arrays:
+        hints = arr.hinted_dims
+        if any(hints):
+            own = parse_per_object_dim_names(len(inner_shape), arr.per_object_meta)
+            sources.add("per-object" if own is not None else "_extra_")
+        bound = tuple(
+            None if hint is None else bind_hint(hint, size, coord_dim_sizes, axes)
+            for hint, size in zip(hints, inner_shape)
+        )
+        by_hint[bound].append(arr)
+
+    found = [{hints[axis] for hints in by_hint} - {None} for axis in range(len(inner_shape))]
+    agreed = [min(names) if names else None for names in found]
+    disagreeing = {axis for axis, names in enumerate(found) if len(names) > 1}
+    if len(by_hint) > 1:  # one name for two different axes is a disagreement too
+        disagreeing |= {
+            axis for axis, name in enumerate(agreed) if name is not None and agreed.count(name) > 1
+        }
+
+    if user_dim_names is None and disagreeing:
+        listed = "; ".join(
+            f"{hints} in "
+            + describe_objects((o.msg_index, o.obj_index) for a in same for _, o in a.parts)
+            for hints, same in by_hint.items()
+        )
+        if stacked:
+            msg = (
+                f"variable {var_name!r}: its objects name their dimensions differently "
+                f"({listed}) in {file_path}, so they cannot be stacked; "
+                "open one message with message_index="
+            )
+            raise ValueError(msg)
+        logger.warning(
+            "group has inconsistent %s dim_names hints for variable %r (%s); "
+            "using generic names for those axes",
+            " and ".join(sorted(sources, reverse=True)),
+            var_name,
+            listed,
+        )
+
+    if not stacked:  # only the first array is shown: nothing else names its axes
+        agreed = list(next(iter(by_hint)))
     dims_with_provenance = resolve_dims_for_axes(
         inner_shape,
         user_dim_names=user_dim_names,
         coord_dim_sizes=coord_dim_sizes,
-        per_object_meta=per_object_meta,
-        extra_dim_names_hint=extra_hint,
+        per_object_meta=None,
+        extra_dim_names_hint=None,
+        coord_axes=axes,
+        bound_hints=agreed,
     )
+    if user_dim_names is None:
+        for axis in disagreeing:
+            dims_with_provenance[axis] = (f"dim_{axis}", True)
 
-    representative_obj_index = objects[0].obj_index if objects else 0
+    representative_obj_index = arrays[0].obj_index
     warned: set[str] = set()
     result: list[str] = []
     for axis, (dim_name, is_generic) in enumerate(dims_with_provenance):

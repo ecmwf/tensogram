@@ -23,10 +23,17 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
+from tensogram_xarray.mapping import strip_structural_keys
+
 # The ``_reserved_`` key in base entries is populated by the encoder
 # with tensor info (ndim, shape, strides, dtype).  It must be excluded
 # from application-level metadata used for grouping and variable naming.
 RESERVED_KEY = "_reserved_"
+
+#: Prefixes of the descriptor parameters that say how a payload is stored
+#: (``sp_reference_value``, ``szip_block_offsets``, …).  Their values depend
+#: on the data, so they never tell which array an object is.
+STORAGE_PARAM_PREFIXES = ("sp_", "szip_", "shuffle_", "blosc2_", "zfp_", "sz3_", "zstd_", "lz4_")
 
 
 @dataclass
@@ -41,14 +48,60 @@ class ObjectInfo:
     descriptor: Any  # tensogram.DataObjectDescriptor
     per_object_meta: dict[str, Any]  # from meta.base[i] (filtered)
     common_meta: dict[str, Any]  # from meta.extra
+    storage_keys: frozenset[str] = frozenset()  # keys of per_object_meta about storage
+
+    @property
+    def identity_meta(self) -> dict[str, Any]:
+        """:attr:`flat_meta` without structural hints and storage parameters.
+
+        This is what says which array, and which part of it, an object is.
+        """
+        return {k: v for k, v in self.flat_meta.items() if k not in self.storage_keys}
 
     @property
     def merged_meta(self) -> dict[str, Any]:
-        """Return common + per-object metadata merged (per-object wins)."""
-        merged: dict[str, Any] = {}
-        merged.update(self.common_meta)
-        merged.update(self.per_object_meta)
-        return merged
+        """Return common + per-object metadata merged (per-object wins).
+
+        Nested maps are merged key by key, so a per-object ``mars`` map such
+        as ``{"param": "167"}`` adds to a message-level ``mars`` map holding
+        ``date`` and ``step`` instead of replacing it.
+        """
+        return deep_merge(self.common_meta, self.per_object_meta)
+
+    @property
+    def flat_meta(self) -> dict[str, Any]:
+        """:attr:`merged_meta` with nested maps flattened to dotted keys (``mars.step``).
+
+        Structural hints are left out first: a ``{size: name}``
+        ``dim_names`` map is a hint, not metadata keys ``dim_names.<size>``.
+        """
+        return flatten_meta(strip_structural_keys(self.merged_meta))
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Merge *override* into a copy of *base*, recursing into maps present in both."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def flatten_meta(meta: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Flatten nested maps to dotted keys; lists and scalars are leaves.
+
+    An empty map is kept as a leaf so that its key is not lost.
+    """
+    flat: dict[str, Any] = {}
+    for key, value in meta.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict) and value:
+            flat.update(flatten_meta(value, f"{name}."))
+        else:
+            flat[name] = value
+    return flat
 
 
 @dataclass
@@ -99,6 +152,12 @@ def _merge_per_object_meta(meta: Any, obj_index: int, desc: Any) -> dict[str, An
     return result
 
 
+def _storage_keys(meta: Any, obj_index: int, desc: Any) -> frozenset[str]:
+    """Keys that :func:`_merge_per_object_meta` took from the storage parameters."""
+    params = _desc_params(desc).keys() - _base_entry_from_meta(meta, obj_index).keys()
+    return frozenset(k for k in params if k.startswith(STORAGE_PARAM_PREFIXES))
+
+
 def _extra_from_meta(meta: Any) -> dict[str, Any]:
     """Extract message-level metadata from ``meta.extra``."""
     result: dict[str, Any] = {}
@@ -139,14 +198,10 @@ def scan_file(
     with f:
         n_messages = len(f)
         for msg_idx in range(n_messages):
-            if is_remote:
-                result = f.file_decode_descriptors(msg_idx)
-                meta = result["metadata"]
-                descriptors = result["descriptors"]
-            else:
-                raw = f.read_message(msg_idx)
-                meta = tensogram.decode_metadata(raw)
-                _, descriptors = tensogram.decode_descriptors(raw)
+            # Metadata and descriptor frames only: the payloads stay on disk.
+            result = f.file_decode_descriptors(msg_idx)
+            meta = result["metadata"]
+            descriptors = result["descriptors"]
 
             extra = _extra_from_meta(meta)
 
@@ -162,6 +217,7 @@ def scan_file(
                     descriptor=desc,
                     per_object_meta=per_obj,
                     common_meta=dict(extra),
+                    storage_keys=_storage_keys(meta, obj_idx, desc),
                 )
                 index.objects.append(info)
 
@@ -190,6 +246,7 @@ def scan_message(raw_msg: bytes) -> list[ObjectInfo]:
             descriptor=desc,
             per_object_meta=per_obj,
             common_meta=dict(extra),
+            storage_keys=_storage_keys(meta, obj_idx, desc),
         )
         result.append(info)
 

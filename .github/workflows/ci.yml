@@ -260,6 +260,7 @@ jobs:
           cd python/bindings && maturin develop && cd ../..
           uv pip install -e "python/tensogram-xarray/[dask]"
           python -m pytest python/tensogram-xarray/tests/ -v
+          python examples/python/22_xarray_point_cloud.py
           uv pip install -e python/tensogram-zarr/
           python -m pytest python/tensogram-zarr/tests/ -v
 
