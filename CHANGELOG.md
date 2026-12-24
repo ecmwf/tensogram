@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — earthkit-data 1.4
+
+`tensogram-earthkit` works with `earthkit-data` 1.4. `from_source("tensogram", …)`
+no longer raises `TypeError`, and `encoder="tensogram"` is found again. With 1.4,
+a script that has not read a tensogram source must first
+`import tensogram_earthkit`.
+
 ### Fixed — documentation
 
 The format pages and the encoding and decoding guides now match the code (postamble size, `EncodeOptions`, `DecodeOptions`, error behaviour and other details).

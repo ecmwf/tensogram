@@ -24,13 +24,18 @@ Contract:
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from importlib.metadata import entry_points, version
 from pathlib import Path
 
 import earthkit.data as ekd
 import entrypoints
 import numpy as np
 import pytest
-from earthkit.data.encoders import create_encoder
+from earthkit.data.encoders import EncoderMaker, create_encoder
+
+from tensogram_earthkit import TensogramEncoder
 
 
 class TestEncoderEntryPoint:
@@ -38,10 +43,74 @@ class TestEncoderEntryPoint:
         names = {e.name for e in entrypoints.get_group_all("earthkit.data.encoders")}
         assert "tensogram" in names
 
+    def test_encoder_entry_point_loads_the_encoder_class(self) -> None:
+        (entry,) = entry_points(group="earthkit.data.encoders", name="tensogram")
+        assert entry.load() is TensogramEncoder
+
     def test_encoder_resolvable_by_name(self) -> None:
         enc = create_encoder("tensogram")
         assert enc is not None
         assert type(enc).__module__.startswith("tensogram_earthkit")
+
+
+def _run_in_fresh_interpreter(script: str, *args: str) -> None:
+    """Run *script* where nothing has imported the plugin yet."""
+    result = subprocess.run(
+        [sys.executable, "-c", script, *args], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+class TestEncoderByNameInFreshInterpreter:
+    """``encoder="tensogram"`` works once the plugin has been loaded either way."""
+
+    @pytest.mark.skipif(
+        tuple(int(part) for part in version("earthkit-data").split(".")[:2]) >= (1, 4),
+        reason="earthkit-data 1.4 stopped reading encoder entry points",
+    )
+    def test_through_the_entry_point_alone(self) -> None:
+        _run_in_fresh_interpreter(
+            "import sys\n"
+            "from earthkit.data.encoders import create_encoder\n"
+            "assert 'tensogram_earthkit' not in sys.modules\n"
+            "enc = create_encoder('tensogram')\n"
+            "assert type(enc).__name__ == 'TensogramEncoder'\n"
+        )
+
+    def test_after_importing_the_package(self) -> None:
+        _run_in_fresh_interpreter(
+            "import tensogram_earthkit\n"
+            "from earthkit.data.encoders import create_encoder\n"
+            "enc = create_encoder('tensogram')\n"
+            "assert type(enc) is tensogram_earthkit.TensogramEncoder\n"
+        )
+
+    def test_after_reading_through_from_source(self, mars_tensogram_file, tmp_path) -> None:
+        out_path = tmp_path / "fresh.tgm"
+        _run_in_fresh_interpreter(
+            "import sys\n"
+            "import earthkit.data as ekd\n"
+            "fl = ekd.from_source('tensogram', sys.argv[1]).to_fieldlist()\n"
+            "fl.to_target('file', sys.argv[2], encoder='tensogram')\n",
+            str(mars_tensogram_file),
+            str(out_path),
+        )
+        assert out_path.read_bytes()[:8] == b"TENSOGRM"
+
+
+class TestEncoderRegistration:
+    def test_encoder_instance_needs_no_name_lookup(self, mars_tensogram_file, tmp_path) -> None:
+        fl = ekd.from_source("tensogram", str(mars_tensogram_file)).to_fieldlist()
+        out_path = tmp_path / "instance.tgm"
+        fl.to_target("file", str(out_path), encoder=TensogramEncoder())
+        assert out_path.read_bytes()[:8] == b"TENSOGRM"
+
+    def test_missing_registry_warns_and_names_the_alternative(self, monkeypatch) -> None:
+        from tensogram_earthkit.encoder import register_encoder
+
+        monkeypatch.delattr(EncoderMaker, "ENCODERS")
+        with pytest.warns(RuntimeWarning, match=r"encoder=TensogramEncoder\(\)"):
+            register_encoder()
 
 
 class TestFieldListRoundTrip:
