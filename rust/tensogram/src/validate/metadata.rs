@@ -8,7 +8,7 @@
 
 //! Level 2: Metadata validation — CBOR parsing and consistency checks.
 
-use crate::encode::unsupported_codec_input;
+use crate::encode::unreadable_codec_input;
 use crate::metadata;
 use crate::types::GlobalMetadata;
 use crate::wire::FrameType;
@@ -313,7 +313,7 @@ pub(crate) fn validate_metadata(
                 format!("unknown compression '{}'", desc.compression),
             ));
         }
-        if let Some(reason) = unsupported_codec_input(&desc, desc.dtype) {
+        if let Some(reason) = unreadable_codec_input(&desc, desc.dtype) {
             issues.push(err(
                 IssueCode::UnsupportedCodecInput,
                 ValidationLevel::Metadata,

@@ -170,8 +170,9 @@ pub(crate) fn postprocess_unsigned(
 /// The reference is sign-extended from its raw unsigned representation
 /// before the inverse mapping is applied.
 ///
-/// Returns samples as raw unsigned representations (same bit pattern as
-/// the original input to `preprocess_signed`).
+/// Returns the samples sign-extended to 32 bits, the reference included, as
+/// libaec writes them: a sample narrower than its container fills the unused
+/// bits with its sign.
 pub(crate) fn postprocess_signed(
     reference_raw: u32,
     mapped: &[u32],
@@ -190,46 +191,36 @@ pub(crate) fn postprocess_signed(
         ))
     })?;
 
-    // Sign extend the reference sample
-    let ref_signed = ((reference_raw ^ m).wrapping_sub(m)) as i32;
-    output.push(reference_raw);
+    let reference = (reference_raw ^ m).wrapping_sub(m);
+    output.push(reference);
 
-    let mut last = ref_signed;
-    let xmax_s = xmax as i32;
+    // In 64 bits throughout: a mapped difference covers the whole unsigned
+    // range, and its half reaches 2^31 for 32-bit samples.
+    let mut last = i64::from(reference as i32);
+    let xmax = i64::from(xmax);
 
     for &d in mapped {
-        let half_d = ((d >> 1) + (d & 1)) as i32;
+        let d = i64::from(d);
+        let half_d = (d >> 1) + (d & 1);
+        // The difference of an even code is positive, of an odd one negative.
+        let delta = if d & 1 == 0 { d >> 1 } else { -(d >> 1) - 1 };
 
+        // A code above twice the distance to the nearer limit is an offset
+        // from the other limit, not a difference.
         let next = if last < 0 {
-            if half_d <= xmax_s + last + 1 {
-                // Apply signed delta
-                if d & 1 == 0 {
-                    last + (d >> 1) as i32
-                } else {
-                    last - (d >> 1) as i32 - 1
-                }
+            if half_d <= xmax + last + 1 {
+                last + delta
             } else {
-                d as i32 - xmax_s - 1
+                d - xmax - 1
             }
-        } else if half_d <= xmax_s - last {
-            if d & 1 == 0 {
-                last + (d >> 1) as i32
-            } else {
-                last - (d >> 1) as i32 - 1
-            }
+        } else if half_d <= xmax - last {
+            last + delta
         } else {
-            xmax_s - d as i32
+            xmax - d
         };
 
-        // Store as unsigned representation (masking to bits_per_sample).
-        // For bps=32 the mask is u32::MAX; for bps<32 it is (1<<bps)-1.
-        let mask = if bits_per_sample >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << bits_per_sample) - 1
-        };
-        let raw = (next as u32) & mask;
-        output.push(raw);
+        // Two's complement in 32 bits, the sign extended.
+        output.push(next as u32);
         last = next;
     }
 
@@ -312,6 +303,15 @@ mod tests {
 
     // ── Signed preprocessing tests ──────────────────────────────────────
 
+    /// `bits`-wide two's complement samples, extended to 32 bits.
+    fn sign_extended(samples: &[u32], bits: u32) -> Vec<u32> {
+        let unused = 32 - bits;
+        samples
+            .iter()
+            .map(|&s| (((s << unused) as i32) >> unused) as u32)
+            .collect()
+    }
+
     #[test]
     fn preprocess_postprocess_signed_round_trip() {
         // 8-bit signed: values in [-128, 127]
@@ -322,7 +322,7 @@ mod tests {
         let (reference, mapped) = preprocess_signed(&samples, bps, xmax);
         let reconstructed = postprocess_signed(reference, &mapped, bps, xmax).unwrap();
 
-        assert_eq!(reconstructed, samples);
+        assert_eq!(reconstructed, sign_extended(&samples, bps));
     }
 
     #[test]
@@ -335,7 +335,7 @@ mod tests {
         let (reference, mapped) = preprocess_signed(&samples, bps, xmax);
         let reconstructed = postprocess_signed(reference, &mapped, bps, xmax).unwrap();
 
-        assert_eq!(reconstructed, samples);
+        assert_eq!(reconstructed, sign_extended(&samples, bps));
     }
 
     #[test]

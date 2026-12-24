@@ -8,7 +8,7 @@
 
 //! Level 3: Integrity validation — hash verification and decompression checks.
 
-use crate::encode::build_pipeline_config;
+use crate::encode::build_decode_pipeline_config;
 use crate::error::TensogramError;
 use crate::hash;
 use crate::metadata;
@@ -302,7 +302,13 @@ pub(crate) fn validate_integrity(
                 }
             };
             if let Some(num_elements) = num_elements {
-                match build_pipeline_config(desc, num_elements, desc.dtype) {
+                match build_decode_pipeline_config(
+                    desc,
+                    num_elements,
+                    desc.dtype,
+                    tensogram_encodings::pipeline::CompressionBackend::default(),
+                    0,
+                ) {
                     Ok(config) => {
                         match tensogram_encodings::pipeline::decode_pipeline(
                             obj.payload,

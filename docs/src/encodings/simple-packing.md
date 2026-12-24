@@ -174,6 +174,11 @@ If all values are identical (range = 0), `compute_params()` succeeds and stores 
 
 Valid range: **0 to 64**. More than 64 bits is rejected. Zero bits is accepted — `compute_params` stores the first value as the reference value (not the minimum) and `encode` produces an empty byte buffer. Decode reconstructs the reference value for every element, so this is only lossless for constant fields. Typical range for scientific floating-point data is 8–24 bits.
 
+With `szip` compression only **8, 16, 24 and 32** bits are accepted, because
+szip reads every value from a whole number of bytes (see
+[Compression](compression.md#what-szip-takes)). For any other bit count use
+`zstd`, `lz4` or `blosc2`.
+
 | bits_per_value | Packed values | Precision vs float64 |
 |---|---|---|
 | 8 | 256 levels | Coarse (rough categories) |
