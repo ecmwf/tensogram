@@ -125,12 +125,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  index=99 → error: {}", result.unwrap_err());
     }
 
-    // ── Integrity verification — use validate_message, not decode ────────────
+    // ── Integrity verification ───────────────────────────────────────────────
     //
-    // `DecodeOptions::verify_hash` is accepted for API compatibility but
-    // is a no-op — integrity verification lives in `validate_message` at
-    // level `Integrity` (see example 06).  Decode is deliberately
-    // hash-agnostic.
+    // The calls above ignore the frame hashes.  Set
+    // `DecodeOptions::verify_hash` to have `decode` and `decode_object` check
+    // them; `decode_range` reads only part of a payload and never does.  See
+    // example 06, also for `validate_message`, which checks a whole message.
 
     // ── decode_range() — partial sub-slice ────────────────────────────────────
     //

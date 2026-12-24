@@ -10,15 +10,16 @@
 //!
 //! Every frame carries an inline xxh3-64 hash slot.  When the
 //! preamble's `HASHES_PRESENT` flag is set (the default), those slots
-//! are populated at encode time and `validate_message` at level
-//! `Integrity` or above recomputes the per-frame body hashes and
-//! compares them to the inline values.
+//! are populated at encode time.  Two things check them:
 //!
-//! Importantly, **`decode` is not the integrity surface.**  Both the
-//! buffered and streaming decoders treat the inline hash slots as
-//! opaque: they round-trip corrupted messages without complaining.
-//! The canonical path to detect corruption is `validate_message`
-//! (or the `tensogram validate --checksum` CLI).
+//! * `decode` with `DecodeOptions::verify_hash = true` checks each data
+//!   object it decodes, and returns `TensogramError::MissingHash` or
+//!   `TensogramError::HashMismatch`.
+//! * `validate_message` at level `Integrity` or above (the default), or the
+//!   `tensogram validate --checksum` CLI, checks a whole message and returns
+//!   a report.  A message without hashes gets a warning, not an error.
+//!
+//! `decode` does not look at the hashes unless `verify_hash` is set.
 //!
 //! Run:
 //!
@@ -30,7 +31,8 @@ use std::collections::BTreeMap;
 
 use tensogram::{
     ByteOrder, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions, GlobalMetadata,
-    HASH_ALGORITHM_NAME, IssueCode, ValidateOptions, decode, encode, validate_message,
+    HASH_ALGORITHM_NAME, IssueCode, TensogramError, ValidateOptions, decode, encode,
+    validate_message,
 };
 
 fn make_descriptor() -> DataObjectDescriptor {
@@ -82,15 +84,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let unhashed = encode(&meta, &[(&desc, &data)], &no_hash_opts)?;
     println!("Unhashed message: {} bytes", unhashed.len());
 
-    // ── 3. Decode is hash-agnostic ────────────────────────────────────────────
+    // ── 3. Verification while decoding ────────────────────────────────────────
     //
-    // Both messages round-trip through `decode`.  Decode is a pure
-    // deserialisation in v3 — integrity checking lives in
-    // `validate_message`.
+    // By default `decode` ignores the hashes, so both messages decode.
 
     decode(&hashed, &DecodeOptions::default())?;
     decode(&unhashed, &DecodeOptions::default())?;
-    println!("\nBoth messages decode cleanly (decode is hash-agnostic).");
+    println!("\nBoth messages decode when no verification is requested.");
+
+    // `verify_hash` checks every data object against its hash.
+
+    let verify = DecodeOptions {
+        verify_hash: true,
+        ..Default::default()
+    };
+    decode(&hashed, &verify)?;
+    println!("The hashed message passes verification.");
+
+    // An unhashed message has nothing to check against.  Asking for
+    // verification is then an error, on purpose: a silent success would let
+    // you believe the data was checked.
+    assert!(matches!(
+        decode(&unhashed, &verify),
+        Err(TensogramError::MissingHash { object_index: 0 })
+    ));
+    println!("The unhashed message returns MissingHash for object 0.");
 
     // ── 4. validate_message at Integrity level checks inline hashes ───────────
 
@@ -159,6 +177,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "expected IssueCode::HashMismatch on a payload-byte flip",
     );
     println!("  -> inline xxh3 slot disagreed with recomputed body hash.");
+
+    // The same corruption, caught while decoding.
+    assert!(matches!(
+        decode(&corrupted, &verify),
+        Err(TensogramError::HashMismatch { .. })
+    ));
+    println!("  -> decode with verify_hash returns HashMismatch.");
 
     Ok(())
 }

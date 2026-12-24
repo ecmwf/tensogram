@@ -55,17 +55,25 @@ All classes are move-only (copy deleted). Handles are released automatically whe
 C error codes are mapped to a typed exception hierarchy:
 
 ```cpp
+tensogram::decode_options opts;
+opts.verify_hash = true;   // off by default
+
 try {
-    auto msg = tensogram::decode(buf, len);
+    auto msg = tensogram::decode(buf, len, opts);
 } catch (const tensogram::framing_error& e) {
     // Invalid message framing
 } catch (const tensogram::hash_mismatch_error& e) {
-    // Payload integrity check failed
+    // The stored hash differs from the data
+} catch (const tensogram::missing_hash_error& e) {
+    // An object has no hash
 } catch (const tensogram::error& e) {
     // Any Tensogram error (base class)
     std::cerr << e.what() << " (code=" << e.code() << ")\n";
 }
 ```
+
+`hash_mismatch_error` and `missing_hash_error` both derive from
+`tensogram::integrity_error`.
 
 ## Validation
 

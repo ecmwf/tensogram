@@ -43,6 +43,9 @@ struct Cli {
     /// section of the data-object frame.  By default (flag absent)
     /// the encoder rejects any NaN in the input with an error.
     ///
+    /// `convert-netcdf` accepts NaN with or without this flag, except
+    /// with `--encoding simple_packing`, which rejects NaN.
+    ///
     /// Set `TENSOGRAM_ALLOW_NAN=1` (or `true`, `yes`, `on`) in the
     /// environment for the same effect.  See
     /// `docs/src/guide/nan-inf-handling.md` for the contract and
