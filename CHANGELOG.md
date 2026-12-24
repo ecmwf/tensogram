@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — building with Rust 1.100 and later
+
+- The crates build with Rust 1.100 and later again. From crates.io, 0.19.0 to
+  0.24.0 do not: with the feature `szip` (on by default), the build script of
+  `tensogram-encodings` stops with "could not find `libaec.h`". With those
+  versions, either use Rust 1.99 or earlier, or, if you depend on `tensogram`
+  or `tensogram-encodings` directly, turn `szip` off: set
+  `default-features = false` and choose `szip-pure` and the other features you
+  need. `tensogram-cli` (also with `cargo install`) and `tensogram-ffi` always
+  turn `szip` on.
+- The oldest supported Rust is 1.88. The crates declared 1.87, which could not
+  compile `tensogram`.
+
 ### Added — structural introspection of a message in every binding
 
 A message's *structure* can now be read without decoding a payload or a byte

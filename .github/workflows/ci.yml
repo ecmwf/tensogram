@@ -201,6 +201,63 @@ jobs:
         if: always()
         run: rm -rf "$TMPDIR" target
 
+  # ── Linux: the latest stable Rust, and the oldest supported one ──
+  # rust-toolchain.toml pins the Rust version, also for the jobs that ask for
+  # `stable`. Only this job sets the pin aside, to see what a user with a newer
+  # Rust sees: whether the code still builds. It checks, it does not test, and
+  # warnings do not fail it (no `-D warnings`). The GRIB and NetCDF crates are
+  # left out: they need system libraries. The last check does the same for the
+  # oldest version, `rust-version` in Cargo.toml.
+  latest-rust:
+    name: Build (latest and oldest Rust)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
+    container:
+      image: eccr.ecmwf.int/tensogram/ci:1.4.1
+    env: *build_cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: mkdir -p "$TMPDIR"
+
+      # rustfmt as in a default installation: bindgen runs it in build scripts.
+      - name: Install the latest stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component rustfmt --target wasm32-unknown-unknown
+          rustc +stable -V
+
+      - name: Check with the latest stable Rust
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          rustc -V
+          cargo -V
+          cargo check --workspace --all-targets
+          cargo check -p tensogram-ffi --all-targets --features "remote,async,async-remote"
+          cargo check --manifest-path rust/tensogram-wasm/Cargo.toml --target wasm32-unknown-unknown
+          # The Python bindings need an interpreter to build against.
+          uv python install 3.13
+          uv venv .venv --python 3.13
+          . .venv/bin/activate
+          cargo check --manifest-path python/bindings/Cargo.toml
+
+      - name: Check with the oldest supported Rust
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal
+          rustc "+$oldest" -V
+          cargo "+$oldest" check --workspace
+
+      - name: sccache stats
+        if: always() && env.RUSTC_WRAPPER != ''
+        run: sccache --show-adv-stats
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$TMPDIR" .venv target rust/tensogram-wasm/target python/bindings/target
+
   # ── Linux: Python 3.13 bindings ────────────────────────────────
   test-python:
     name: Test (Python 3.13)
