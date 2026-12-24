@@ -126,7 +126,9 @@ its stored value equals `_FillValue` or one of the values of `missing_value`.
   hold (such as `100.5` or `356` for a `byte` variable) matches no point.
 - Nothing else marks a point as missing. The importer does not use
   `valid_min`, `valid_max` or `valid_range` for this, nor the NetCDF default
-  fill value of a variable without `_FillValue`.
+  fill value of a variable without `_FillValue`: points never written are
+  scaled like data. With `simple_packing`, such a variable is
+  [not packed](#variables-that-cannot-be-packed).
 
 ### `_Unsigned`
 
@@ -143,7 +145,8 @@ The classic NetCDF formats have no unsigned types. A `byte`, `short`, `int` or
 
 ### Attributes that cannot be used
 
-A variable is **not** unpacked if one of these holds:
+A variable with `scale_factor` or `add_offset` is **not** unpacked if one of
+these holds:
 
 - `scale_factor`, `add_offset`, `_FillValue` or `missing_value` is text, or
   cannot be read;
@@ -151,7 +154,8 @@ A variable is **not** unpacked if one of these holds:
 
 The importer then stores the values as they are in the file, with the on-disk
 dtype and **all** attributes, and prints a warning that names the variable and
-the attribute:
+the attribute. Such a variable is never packed, whatever its type, and also not
+in the records of a record split.
 
 ```
 warning: in.nc: variable 't' is not unpacked: its attribute 'scale_factor' is text. Its values are stored as they are in the file, with all its attributes
@@ -173,12 +177,17 @@ fill values are **not** turned into `NaN`: they stay ordinary numbers, and the
 
 ## NaN and Inf
 
-Without `--encoding simple_packing`, the importer accepts NaN, so
-`--allow-nan` is not needed: NaN positions are stored in a bitmask and
-restored on decode. ±Inf is rejected unless you pass `--allow-inf`. See
-[NaN / Inf Handling](nan-inf-handling.md). The same holds with
-`--encoding simple_packing`: a variable with NaN or Inf is
-[not packed](#variables-that-packing-would-damage).
+**NaN** is accepted, with or without `--encoding simple_packing`, so
+`--allow-nan` is not needed: NaN positions are stored in a bitmask and restored
+on decode.
+
+**±Inf stops the conversion with an error**, with or without
+`simple_packing`, unless you pass `--allow-inf`. With it, the positions are
+stored in a bitmask too.
+
+A variable that holds NaN or ±Inf is
+[not packed](#variables-that-cannot-be-packed). See
+[NaN / Inf Handling](nan-inf-handling.md).
 
 ## Time coordinates
 
@@ -261,7 +270,7 @@ The filter and the compression apply to every variable.
 | Variable | With `--encoding simple_packing` |
 |---|---|
 | Data variable of type `float` or `double`, or one that is unpacked from `scale_factor` / `add_offset` | Packed. A `float` variable decodes as `Float32`. |
-| The same, if [packing would damage its values](#variables-that-packing-would-damage) | Stored unpacked, with one warning per variable per file. |
+| The same, if it [cannot be packed](#variables-that-cannot-be-packed) | Stored unpacked, with one warning per variable per file. |
 | Any other data variable (integers) | Stored unpacked, with one warning per variable per file. |
 | Coordinate variable | Not packed, without a warning. |
 
@@ -291,23 +300,44 @@ Everything else is data, even if it looks like a coordinate:
 With `--split-by record`, a variable of the records that is packed in the file
 with integers is not unpacked, so it is not packed either.
 
-### Variables that packing would damage
+### Variables that cannot be packed
 
-A `float` or `double` data variable is **stored unpacked** if one of these
-holds:
+A `float` or `double` data variable, unpacked ones included, is **stored
+unpacked** if one of these holds:
 
-- it contains NaN or ±Inf, for example at the missing points of an unpacked
-  variable;
+- it contains NaN, for example at the missing points of an unpacked variable;
+- it contains ±Inf and you passed `--allow-inf` (without it, the conversion
+  stops);
 - it is not unpacked, and it contains a value equal to its `_FillValue` or to
   one of its `missing_value`s, compared in its own type;
-- it is not unpacked, it has no `_FillValue`, and it contains the NetCDF default
-  fill value of its type (`9.96921e36`), which marks points that were never
-  written.
+- it has no `_FillValue`, and it contains the NetCDF default fill value of its
+  on-disk type, which marks points that were never written (see below);
+- it was to be unpacked, but one of its
+  [attributes cannot be used](#attributes-that-cannot-be-used);
+- `simple_packing` cannot hold its values with the bits asked for: the range is
+  too wide or too narrow for any scale factor, or rounding would lift the
+  largest value out of the `float` or `double` range.
 
 `simple_packing` has no value for NaN or Inf. It would also change a fill value
 that is kept as a number, and a large one such as `1e20` would destroy the
 precision of all other values. Only values that are there count: a variable
 with a `_FillValue` attribute but no missing points is packed.
+
+The default fill value is looked for in the values **as they are in the file**,
+before any scale and offset:
+
+| On-disk type | Default fill value |
+|---|---|
+| `short` / `ushort` | `-32767` / `65535` |
+| `int` / `uint` | `-2147483647` / `4294967295` |
+| `int64` / `uint64` | `-9223372036854775806` / `18446744073709551614` |
+| `float`, `double` | `9.96921e36` |
+| `byte`, `ubyte` | none: every value may be data |
+
+For an unpacked variable, such points keep their scaled values: they are not
+turned into NaN. A variable written in no-fill mode is treated the same way:
+its unwritten points hold arbitrary values, so only a default fill value that
+is really there counts.
 
 The conversion goes on, and the warning gives the reason:
 
@@ -316,8 +346,7 @@ warning: in.nc: variable 'sst' is stored unpacked: it holds 1e20, its _FillValue
 ```
 
 With `--split-by record`, the importer decides record by record: only the
-records that contain such values are stored unpacked. ±Inf is still rejected
-unless you pass `--allow-inf`.
+records concerned are stored unpacked.
 
 ### `szip` and 8-byte variables
 

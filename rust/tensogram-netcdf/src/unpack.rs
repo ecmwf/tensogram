@@ -9,6 +9,10 @@
 //! Reading a variable that is packed with `scale_factor` / `add_offset`, and
 //! telling which values `simple_packing` would damage.
 //!
+//! Points never written hold the default fill value of the stored type, unless
+//! the variable has its own `_FillValue`.  `byte` and `ubyte` have none that
+//! counts: every value of theirs may be data.
+//!
 //! Points equal to `_FillValue` or `missing_value` are missing.  They are
 //! found by comparing the values as they are stored, before the scale and the
 //! offset: float64 cannot tell all 64-bit integers apart.
@@ -24,11 +28,6 @@ use tensogram::Dtype;
 
 use crate::coordinates::texts;
 use crate::error::NetcdfError;
-
-/// The default fill value of `double`, and of `float` once narrowed: what the
-/// library writes where a variable without `_FillValue` was never written
-/// (`NC_FILL_DOUBLE` and `NC_FILL_FLOAT`).
-const DEFAULT_FILL: f64 = 9.969_209_968_386_869e36;
 
 /// One element of a numeric attribute, exact for every NetCDF type.
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +90,9 @@ fn as_unsigned(number: Number, bits: u32) -> Number {
 
 /// A type the values of a variable are stored or meant in.
 trait StoredValue: NcTypeDescriptor + Copy + PartialEq + std::fmt::Debug {
+    /// What the library writes where a variable of this type, without
+    /// `_FillValue`, was never written (the `NC_FILL_*` values).
+    const DEFAULT_FILL: Option<Self>;
     /// The stored value an attribute element stands for, or `None` when this
     /// type cannot hold it, so that no point can be equal to it.
     fn from_number(number: Number) -> Option<Self>;
@@ -98,8 +100,9 @@ trait StoredValue: NcTypeDescriptor + Copy + PartialEq + std::fmt::Debug {
 }
 
 macro_rules! stored_integer {
-    ($($t:ty),*) => {$(
+    ($($t:ty: $default_fill:expr),*) => {$(
         impl StoredValue for $t {
+            const DEFAULT_FILL: Option<Self> = $default_fill;
             fn from_number(number: Number) -> Option<Self> {
                 match number {
                     Number::Int(i) => Self::try_from(i).ok(),
@@ -115,9 +118,19 @@ macro_rules! stored_integer {
     )*};
 }
 
-stored_integer!(i8, u8, i16, u16, i32, u32, i64, u64);
+stored_integer!(
+    i8: None,
+    u8: None,
+    i16: Some(-32_767),
+    u16: Some(u16::MAX),
+    i32: Some(-2_147_483_647),
+    u32: Some(u32::MAX),
+    i64: Some(-9_223_372_036_854_775_806),
+    u64: Some(u64::MAX - 1)
+);
 
 impl StoredValue for f32 {
+    const DEFAULT_FILL: Option<Self> = Some(9.969_21e36);
     fn from_number(number: Number) -> Option<Self> {
         match number {
             Number::Int(i) => Some(i as f32),
@@ -131,6 +144,7 @@ impl StoredValue for f32 {
 }
 
 impl StoredValue for f64 {
+    const DEFAULT_FILL: Option<Self> = Some(9.969_209_968_386_869e36);
     fn from_number(number: Number) -> Option<Self> {
         match number {
             Number::Int(i) => Some(i as f64),
@@ -140,6 +154,25 @@ impl StoredValue for f64 {
     fn to_f64(self) -> f64 {
         self
     }
+}
+
+/// Why packing would damage values that hold the default fill value.
+fn holds_default_fill<T: StoredValue>(
+    var: &netcdf::Variable<'_>,
+    mut values: impl Iterator<Item = T>,
+) -> Option<String> {
+    let default_fill = T::DEFAULT_FILL.filter(|_| var.attribute("_FillValue").is_none())?;
+    values.any(|v| v == default_fill).then(|| {
+        format!("it holds {default_fill:?}, the NetCDF default fill value of points never written")
+    })
+}
+
+/// The values of an unpacked variable.
+pub(crate) struct Unpacked {
+    /// Little-endian float64, with NaN at the missing points.
+    pub(crate) data: Vec<u8>,
+    /// Points never written were scaled like data: why they must not be packed.
+    pub(crate) default_fill: Option<String>,
 }
 
 /// An attribute that stops its variable from being unpacked.
@@ -213,13 +246,12 @@ impl Packing {
         })
     }
 
-    /// The whole variable as little-endian float64 bytes, with NaN at the
-    /// missing points.
+    /// The whole variable, unpacked.
     pub(crate) fn unpack(
         &self,
         var: &netcdf::Variable<'_>,
         var_name: &str,
-    ) -> Result<Vec<u8>, NetcdfError> {
+    ) -> Result<Unpacked, NetcdfError> {
         /// Unpack a variable stored as `$stored` whose values mean `$meant`.
         macro_rules! unpack {
             ($stored:ty as $meant:ty, $missing:expr) => {
@@ -273,9 +305,9 @@ impl Packing {
         var_name: &str,
         meaning: fn(S) -> M,
         missing: impl Iterator<Item = Number>,
-    ) -> Result<Vec<u8>, NetcdfError>
+    ) -> Result<Unpacked, NetcdfError>
     where
-        S: NcTypeDescriptor + Copy,
+        S: StoredValue,
         M: StoredValue,
     {
         let missing: Vec<M> = missing.filter_map(M::from_number).collect();
@@ -283,7 +315,8 @@ impl Packing {
             NetcdfError::InvalidData(format!("reading '{var_name}' for unpacking: {e}"))
         })?;
 
-        Ok(stored
+        let default_fill = holds_default_fill(var, stored.iter().copied());
+        let data = stored
             .into_iter()
             .flat_map(|stored| {
                 let meant = meaning(stored);
@@ -300,28 +333,30 @@ impl Packing {
                 }
                 value.to_le_bytes()
             })
-            .collect())
+            .collect();
+        Ok(Unpacked { data, default_fill })
     }
 }
 
-/// The elements of a little-endian payload.
-pub(crate) fn elements<const N: usize, T>(bytes: &[u8], from: fn([u8; N]) -> T) -> Vec<T> {
-    bytes
-        .chunks_exact(N)
-        .map(|chunk| {
-            let mut element = [0u8; N];
-            element.copy_from_slice(chunk);
-            from(element)
-        })
-        .collect()
+/// The elements of a little-endian payload, read one by one.
+pub(crate) fn elements<const N: usize, T>(
+    bytes: &[u8],
+    from: fn([u8; N]) -> T,
+) -> impl Iterator<Item = T> + Clone {
+    bytes.chunks_exact(N).map(move |chunk| {
+        let mut element = [0u8; N];
+        element.copy_from_slice(chunk);
+        from(element)
+    })
 }
 
 /// Why `simple_packing` would damage the float values in `data`, the payload of
-/// `var` with type `dtype`; `None` when it can pack them.
+/// `var` with type `dtype`; `None` when it would not.
 ///
 /// It has no NaN or infinity.  A variable that was not `unpacked` also holds
 /// its fill and missing values as numbers: packing would change them and, when
-/// they are large, every other value.  Only values that are there count.
+/// they are large, every other value.  Only values that are there count.  (What
+/// unpacking finds is in [`Unpacked`].)
 pub(crate) fn damage_by_packing(
     var: &netcdf::Variable<'_>,
     dtype: Dtype,
@@ -329,21 +364,21 @@ pub(crate) fn damage_by_packing(
     unpacked: bool,
 ) -> Option<String> {
     match dtype {
-        Dtype::Float32 => damage(var, &elements(data, f32::from_le_bytes), unpacked),
-        Dtype::Float64 => damage(var, &elements(data, f64::from_le_bytes), unpacked),
+        Dtype::Float32 => damage(var, elements(data, f32::from_le_bytes), unpacked),
+        Dtype::Float64 => damage(var, elements(data, f64::from_le_bytes), unpacked),
         _ => None,
     }
 }
 
 fn damage<T: StoredValue>(
     var: &netcdf::Variable<'_>,
-    values: &[T],
+    values: impl Iterator<Item = T> + Clone,
     unpacked: bool,
 ) -> Option<String> {
-    if values.iter().any(|v| v.to_f64().is_nan()) {
+    if values.clone().any(|v| v.to_f64().is_nan()) {
         return Some("it holds NaN".to_string());
     }
-    if values.iter().any(|v| v.to_f64().is_infinite()) {
+    if values.clone().any(|v| v.to_f64().is_infinite()) {
         return Some("it holds infinity".to_string());
     }
     if unpacked {
@@ -358,12 +393,9 @@ fn damage<T: StoredValue>(
             .flatten()
             .filter_map(T::from_number)
             .collect();
-        if let Some(found) = values.iter().find(|v| missing.contains(v)) {
+        if let Some(found) = values.clone().find(|v| missing.contains(v)) {
             return Some(format!("it holds {found:?}, its {attribute}"));
         }
     }
-    let default_fill = T::from_number(Number::Float(DEFAULT_FILL))?;
-    (var.attribute("_FillValue").is_none() && values.contains(&default_fill)).then(|| {
-        format!("it holds {default_fill:?}, the NetCDF default fill value of points never written")
-    })
+    holds_default_fill(var, values)
 }
