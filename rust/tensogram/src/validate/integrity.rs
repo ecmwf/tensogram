@@ -323,8 +323,13 @@ pub(crate) fn validate_integrity(
                             }
                             Err(e) => {
                                 obj.decode_state = DecodeState::DecodeFailed;
+                                let code = if e.is_decoded_size_mismatch() {
+                                    IssueCode::DecodedSizeMismatch
+                                } else {
+                                    IssueCode::DecodePipelineFailed
+                                };
                                 issues.push(err(
-                                    IssueCode::DecodePipelineFailed,
+                                    code,
                                     ValidationLevel::Integrity,
                                     Some(i),
                                     Some(obj.frame_offset),

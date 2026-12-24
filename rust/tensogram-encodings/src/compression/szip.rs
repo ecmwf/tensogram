@@ -8,7 +8,7 @@
 
 use crate::libaec::{self, AecParams};
 
-use super::{CompressResult, CompressionError, Compressor};
+use super::{CompressResult, CompressionError, Compressor, check_szip_offsets};
 
 pub struct SzipCompressor {
     pub rsi: u32,
@@ -41,6 +41,25 @@ impl Compressor for SzipCompressor {
     ) -> Result<Vec<u8>, CompressionError> {
         let params = self.aec_params();
         libaec::aec_decompress_range(data, block_offsets, byte_pos, byte_size, &params)
+    }
+
+    fn decompress_range_sized(
+        &self,
+        data: &[u8],
+        block_offsets: &[u64],
+        byte_pos: usize,
+        byte_size: usize,
+        decoded_size: usize,
+    ) -> Result<Vec<u8>, CompressionError> {
+        check_szip_offsets(
+            data.len(),
+            block_offsets,
+            decoded_size,
+            self.rsi,
+            self.block_size,
+            self.bits_per_sample,
+        )?;
+        self.decompress_range(data, block_offsets, byte_pos, byte_size)
     }
 }
 

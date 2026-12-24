@@ -242,6 +242,12 @@ impl<'a> BitReader<'a> {
         Some(fs)
     }
 
+    /// Whether a 1 bit is left to read.
+    pub fn one_left(&self) -> bool {
+        // `bitp` is below 64: at most seven bytes are loaded at a time.
+        self.acc & ((1u64 << self.bitp) - 1) != 0 || self.data[self.pos..].iter().any(|&b| b != 0)
+    }
+
     /// Return the total number of bits consumed so far.
     #[allow(dead_code)] // used in tests and available for future callers
     pub fn bits_consumed(&self) -> u64 {

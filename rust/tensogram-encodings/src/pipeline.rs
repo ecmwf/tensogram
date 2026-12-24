@@ -116,15 +116,9 @@ pub enum PipelineError {
     /// large *or* too small relative to the payload) is malformed
     /// input, never a legitimate message.
     ///
-    /// Compressed codecs are deliberately *not* guarded here — their
-    /// decoded size cannot be derived from the payload without
-    /// decompressing, and any fixed expansion-ratio ceiling would
-    /// risk false-rejecting legitimately highly-compressible
-    /// scientific data.  A hostile compressed descriptor instead
-    /// fails gracefully at the fallible allocation step (see
-    /// [`Compressor::decompress`](crate::compression::Compressor)),
-    /// which surfaces a structured allocation error rather than
-    /// aborting the process.
+    /// Compressed and filtered payloads are compared after decompression
+    /// instead, by [`PipelineError::DecodedSizeMismatch`]: their decoded
+    /// size cannot be derived from the length of the payload.
     #[error(
         "descriptor claims {claimed_bytes} decoded byte(s) but frame payload is \
          {payload_bytes} byte(s) (encoding {encoding}, dtype width {dtype_byte_width})"
@@ -135,6 +129,32 @@ pub enum PipelineError {
         encoding: String,
         dtype_byte_width: usize,
     },
+    /// The payload decompressed to another number of bytes than the
+    /// descriptor says.
+    #[error(
+        "decoded size mismatch: the payload decodes to {actual_bytes} byte(s), \
+         the descriptor says {expected_bytes}"
+    )]
+    DecodedSizeMismatch {
+        expected_bytes: u128,
+        actual_bytes: usize,
+    },
+}
+
+impl PipelineError {
+    /// Whether the payload was found to hold another amount of data than the
+    /// descriptor says.
+    pub fn is_decoded_size_mismatch(&self) -> bool {
+        matches!(
+            self,
+            Self::DecodedSizeMismatch { .. }
+                | Self::Compression(
+                    CompressionError::DecodedSizeMismatch { .. }
+                        | CompressionError::DecodedSizeExceeded { .. }
+                        | CompressionError::PayloadSizeMismatch { .. }
+                )
+        )
+    }
 }
 
 /// The encoding stage.  A `simple_packing` variant also says which elements
@@ -1143,6 +1163,10 @@ pub fn encode_pipeline_f64(
 /// output bytes are converted to the caller's native byte order so that a
 /// simple `reinterpret_cast` or `from_ne_bytes` produces correct values.
 /// When false, bytes are returned in the message's declared wire byte order.
+///
+/// The output is never larger than the configuration says, and a payload that
+/// decompresses to another size is an error.  szip and ZFP streams do not
+/// record their number of values: see their limits in the edge cases guide.
 #[tracing::instrument(skip(encoded, config), fields(encoded_len = encoded.len()))]
 pub fn decode_pipeline(
     encoded: &[u8],
@@ -1165,6 +1189,7 @@ pub fn decode_pipeline(
             Cow::Owned(compressor.decompress(encoded, expected_size)?)
         }
     };
+    check_decoded_size(decompressed.len(), config)?;
 
     // Step 2: Unshuffle
     let unfiltered: Cow<'_, [u8]> = match &config.filter {
@@ -1330,9 +1355,13 @@ pub fn decode_range_pipeline(
             }
             try_clone_bytes(&encoded[byte_start..byte_end])?
         }
-        Some(compressor) => {
-            compressor.decompress_range(encoded, block_offsets, byte_start, byte_size)?
-        }
+        Some(compressor) => compressor.decompress_range_sized(
+            encoded,
+            block_offsets,
+            byte_start,
+            byte_size,
+            estimate_decompressed_size(config),
+        )?,
     };
 
     let target_byte_order = if native_byte_order {
@@ -1372,10 +1401,10 @@ pub fn decode_range_pipeline(
 /// computed in `u128` so the multiplication never wraps.
 ///
 /// This is the single source of truth for the descriptor-implied
-/// decoded size.  Both [`estimate_decompressed_size`] (the
-/// decompression pre-allocation hint) and [`validate_descriptor_size`]
-/// (the structural consistency gate) derive from it, so the two can
-/// never drift apart.
+/// decoded size.  [`estimate_decompressed_size`] (the ceiling handed to the
+/// decompressor), [`validate_descriptor_size`] (the gate before decoding) and
+/// [`check_decoded_size`] (the check after decompression) derive from it, so
+/// they can never drift apart.
 ///
 /// For `encoding=none` this is `num_values × dtype_byte_width`
 /// (`ceil(num_values / 8)` for the bitmask dtype, whose
@@ -1408,10 +1437,21 @@ fn exact_decoded_bytes(config: &PipelineConfig) -> u128 {
 
 fn estimate_decompressed_size(config: &PipelineConfig) -> usize {
     // Clamp the exact (un-saturating) size down to `usize` for the
-    // pre-allocation hint.  Over-large values clamp to `usize::MAX`,
-    // which the fallible reservation downstream then rejects
-    // gracefully.
+    // decompressor.  Over-large values clamp to `usize::MAX`, which a
+    // fallible reservation downstream rejects, and no output reaches.
     exact_decoded_bytes(config).min(usize::MAX as u128) as usize
+}
+
+/// The bytes left after decompression are exactly those the descriptor says.
+fn check_decoded_size(actual_bytes: usize, config: &PipelineConfig) -> Result<(), PipelineError> {
+    let expected_bytes = exact_decoded_bytes(config);
+    if expected_bytes != actual_bytes as u128 {
+        return Err(PipelineError::DecodedSizeMismatch {
+            expected_bytes,
+            actual_bytes,
+        });
+    }
+    Ok(())
 }
 
 /// Structural consistency gate run *before* any decompression.
@@ -1424,13 +1464,9 @@ fn estimate_decompressed_size(config: &PipelineConfig) -> usize {
 /// and is rejected with [`PipelineError::DescriptorSizeMismatch`].
 ///
 /// Pipelines that apply a [`filter`](FilterType) (shuffle) or any
-/// compression are **not** gated here: a filter is size-preserving
-/// but the check is only wired for the uncompressed-no-filter case to
-/// keep the equality exact, and compressed payloads have no
-/// descriptor-derivable on-disk length (see the
-/// `DescriptorSizeMismatch` docs for why no ratio heuristic is
-/// imposed).  Those paths fail gracefully at the fallible
-/// decompression allocation instead.
+/// compression are **not** gated here: compressed payloads have no
+/// descriptor-derivable on-disk length.  [`check_decoded_size`] compares
+/// them after decompression.
 fn validate_descriptor_size(
     payload_len: usize,
     config: &PipelineConfig,

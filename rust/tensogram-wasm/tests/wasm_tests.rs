@@ -957,6 +957,61 @@ fn decode_metadata_empty_returns_error() {
     assert!(result.is_err());
 }
 
+/// The reason `result` failed with.
+fn refusal<T>(result: Result<T, wasm_bindgen::JsValue>) -> String {
+    let error = result.err().expect("decoded");
+    js_sys::Error::from(error).to_string().into()
+}
+
+#[wasm_bindgen_test]
+fn lz4_size_prefix_above_the_descriptor_returns_error() {
+    let desc = DataObjectDescriptor {
+        compression: "lz4".to_string(),
+        ..make_descriptor(vec![1024], Dtype::Float32)
+    };
+    let payload = f32_payload(&[1.5; 1024]);
+    let mut msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
+    let at = {
+        let message = tensogram::framing::decode_message(&msg).unwrap();
+        message.objects[0].1.as_ptr() as usize - msg.as_ptr() as usize
+    };
+    // Far more than the descriptor says; reserving the largest value the
+    // prefix can hold would end the module, not return.
+    msg[at..at + 4].copy_from_slice(&(32_u32 << 20).to_le_bytes());
+
+    let reason = refusal(tensogram_wasm::decode(&msg, None, None));
+    assert!(reason.contains("decoded size mismatch"), "{reason}");
+}
+
+/// A damaged shape, on a payload that records no size of its own.
+#[wasm_bindgen_test]
+fn payload_of_another_size_returns_error() {
+    for compression in ["lz4", "zstd", "rle", "roaring"] {
+        let bits = matches!(compression, "rle" | "roaring");
+        let dtype = if bits { Dtype::Bitmask } else { Dtype::Float32 };
+        let desc = DataObjectDescriptor {
+            compression: compression.to_string(),
+            ..make_descriptor(vec![1024], dtype)
+        };
+        let payload = vec![0x5A; if bits { 128 } else { 4096 }];
+        let mut msg = encode_native_no_hash(&default_metadata(), &[(&desc, &payload)]);
+        // The CBOR of `shape: [1024]`, the last one being the descriptor's.
+        let entry = b"\x65shape\x81\x19\x04\x00";
+        let at = msg
+            .windows(entry.len())
+            .rposition(|window| window == entry)
+            .expect("a shape entry");
+        for shape in [512u16, 2048] {
+            msg[at + entry.len() - 2..at + entry.len()].copy_from_slice(&shape.to_be_bytes());
+            let reason = refusal(tensogram_wasm::decode(&msg, None, None));
+            assert!(
+                reason.contains("decoded size mismatch"),
+                "{compression}, {shape}: {reason}"
+            );
+        }
+    }
+}
+
 #[wasm_bindgen_test]
 fn object_index_out_of_bounds_returns_error() {
     let desc = make_descriptor(vec![2], Dtype::Float32);
