@@ -452,6 +452,119 @@ fn build_zstd_compressor(
     }
 }
 
+/// The largest szip block size: libaec holds one coded block in a buffer for
+/// 64 samples of 32 bits, and writes a larger one past its end.
+pub const SZIP_MAX_BLOCK_SIZE: u32 = 64;
+
+/// libaec's `AEC_RESTRICTED`: a smaller set of coding options, for samples of
+/// up to 4 bits.
+const SZIP_RESTRICTED: u32 = 16;
+
+/// libaec's `AEC_PAD_RSI`: each reference sample interval padded to a whole
+/// byte.
+const SZIP_PAD_RSI: u32 = 32;
+
+/// Why szip cannot compress `simple_packing` values of `bits_per_value` bits,
+/// or `None` when it can.
+///
+/// `simple_packing` writes the values one after the other, bit by bit, while
+/// szip reads every sample from a whole number of bytes.  The two agree only
+/// when a value fills its bytes; other bit counts are stored as wrong values.
+pub fn refused_szip_packing_bits(bits_per_value: u32) -> Option<String> {
+    if matches!(bits_per_value, 8 | 16 | 24 | 32) {
+        return None;
+    }
+    Some(format!(
+        "compression \"szip\" cannot take simple_packing values of {bits_per_value} bits: \
+         with simple_packing, szip works with 8, 16, 24 or 32 bits only; use one of \
+         these bit counts, or compress with zstd, lz4 or blosc2 instead"
+    ))
+}
+
+/// Why szip cannot be used with `flags`, or `None` when it can.
+///
+/// * `AEC_PAD_RSI` (32): the szip libraries used here write no padding, but
+///   libaec skips it when reading, and returns wrong values.
+/// * `AEC_RESTRICTED` (16): for samples of 4 bits or less, which tensogram
+///   does not write.  Earlier versions of the pure-Rust library ignored it,
+///   so what one library took the other refused.
+///
+/// Flags libaec does not define, such as 128, have no effect.
+pub fn refused_szip_flags(flags: u32) -> Option<String> {
+    let (flag, name, why) = if flags & SZIP_PAD_RSI != 0 {
+        (
+            SZIP_PAD_RSI,
+            "AEC_PAD_RSI (32)",
+            "the values come back wrong",
+        )
+    } else if flags & SZIP_RESTRICTED != 0 {
+        (
+            SZIP_RESTRICTED,
+            "AEC_RESTRICTED (16)",
+            "it is only for samples of 4 bits or less",
+        )
+    } else {
+        return None;
+    };
+    Some(format!(
+        "compression \"szip\" cannot be used with {name} in szip_flags {flags}: {why}; \
+         remove {flag} from szip_flags"
+    ))
+}
+
+/// Why szip cannot take blocks of `block_size` samples, or `None` when the
+/// size fits its buffers.
+pub fn refused_szip_block_size(block_size: u32) -> Option<String> {
+    if block_size <= SZIP_MAX_BLOCK_SIZE {
+        return None;
+    }
+    Some(format!(
+        "compression \"szip\" cannot take szip_block_size {block_size}: the largest block \
+         is {SZIP_MAX_BLOCK_SIZE} samples"
+    ))
+}
+
+/// Why szip cannot take what `config` would hand it, or `None` when it can.
+///
+/// szip reads the low `bits_per_sample` bits of each sample and drops the
+/// rest, so the width it is told must be the width of what it is given: each
+/// value of `simple_packing`, single bytes after the shuffle filter, or else
+/// one element.
+#[cfg(any(feature = "szip", feature = "szip-pure"))]
+fn refused_szip_input(
+    config: &PipelineConfig,
+    flags: u32,
+    block_size: u32,
+    bits_per_sample: u32,
+) -> Option<String> {
+    if let Some(reason) = refused_szip_flags(flags).or_else(|| refused_szip_block_size(block_size))
+    {
+        return Some(reason);
+    }
+    let (width, what) = match (&config.encoding, &config.filter) {
+        (EncodingType::SimplePacking(params), _) => {
+            if let Some(reason) = refused_szip_packing_bits(params.bits_per_value) {
+                return Some(reason);
+            }
+            (params.bits_per_value as usize, "simple_packing value")
+        }
+        (EncodingType::None, FilterType::Shuffle { .. }) => (8, "shuffled byte"),
+        // A bitmask has no element width: its packed bytes go in.
+        (EncodingType::None, FilterType::None) if config.dtype_byte_width == 0 => {
+            (8, "byte of packed bits")
+        }
+        (EncodingType::None, FilterType::None) => {
+            (config.dtype_byte_width.saturating_mul(8), "element")
+        }
+    };
+    (bits_per_sample as usize != width).then(|| {
+        format!(
+            "bits_per_sample {bits_per_sample} does not match the {width} bits of each {what} \
+             that szip is given"
+        )
+    })
+}
+
 /// Why ZFP and SZ3 cannot take what `config` would hand them, or `None` when
 /// they can.
 ///
@@ -489,7 +602,8 @@ fn refused_float64_input(config: &PipelineConfig) -> Option<String> {
 /// to FFI as earlier versions did).
 ///
 /// Encoding and decoding both build their codec here, so a ZFP or SZ3
-/// configuration that is not plain float64 elements is refused for both.
+/// configuration that is not plain float64 elements is refused for both, as is
+/// an szip configuration whose values would come back wrong.
 fn build_compressor(
     compression: &CompressionType,
     #[allow(unused_variables)] config: &PipelineConfig,
@@ -503,6 +617,10 @@ fn build_compressor(
             flags,
             bits_per_sample,
         } => {
+            if let Some(reason) = refused_szip_input(config, *flags, *block_size, *bits_per_sample)
+            {
+                return Err(CompressionError::Szip(reason).into());
+            }
             let backend = resolve_compression_backend(config.compression_backend)?;
             let mut szip_flags = *flags;
             // simple_packing output is MSB-first; tell the szip codec so its
@@ -850,6 +968,18 @@ pub fn decode_range_pipeline(
     // uncompressed `encoding=none` / `simple_packing` paths, where the
     // full payload is present and `num_values × width` must match.
     validate_descriptor_size(encoded.len(), config)?;
+
+    // The bytes past the last value are padding, of the last byte or of the
+    // codec's last block, not values.
+    if sample_offset
+        .checked_add(sample_count)
+        .is_none_or(|end| end > config.num_values as u64)
+    {
+        return Err(PipelineError::Range(format!(
+            "range ({sample_offset}, {sample_count}) exceeds payload size of {} values",
+            config.num_values
+        )));
+    }
 
     // Phase 1: Compute byte range needed from the (possibly compressed) stream
     let (byte_start, byte_size, bit_offset_in_chunk) = match &config.encoding {

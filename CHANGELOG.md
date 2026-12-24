@@ -5,6 +5,64 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — wrong values with szip
+
+All of these affect 0.24.0 and earlier. "Native" means the libaec library, the
+default; "pure-Rust" means `szip-pure` (WebAssembly and TypeScript, builds
+without libaec, or `TENSOGRAM_COMPRESSION_BACKEND=pure`).
+
+**Damaged files: encode them again from the source.**
+
+- `simple_packing` with `szip` stored wrong values, without an error, for most
+  bit counts. Only 8, 16, 24 and 32 bits round-trip. The values of other files
+  cannot be recovered.
+- The pure-Rust writer stored wrong values for 32-bit samples that do not
+  compress (packed, `int32`, `uint32` or `float32`). The file does not show it:
+  check such files against their source.
+- `szip_flags` with `AEC_PAD_RSI` (32) gave wrong values on reading.
+
+**Intact files that the pure-Rust reader read wrongly** now read correctly:
+some 8-bit and shuffled data written by libaec, and signed 32-bit samples
+(`AEC_DATA_SIGNED`) with large steps. Signed samples narrower than their
+container are now sign-extended, as by libaec.
+
+**Now refused**, when writing, reading and validating:
+
+- `simple_packing` at another bit count than 8, 16, 24 or 32; unencoded,
+  unshuffled elements of more than 4 bytes, or bitmasks.
+- `szip_flags` containing 16 (`AEC_RESTRICTED`) or 32. The pure-Rust writer
+  ignored 16. Such a file can hold the other errors listed here: encode it again
+  from the source. If you no longer have the source, read the file with 0.24.0
+  and the same library, and check the values before you use them.
+- `szip_block_size` above 64 (possible with `AEC_NOT_ENFORCE`): libaec wrote
+  past its buffer.
+
+**Also fixed**
+
+- `decode_range` of the pure-Rust reader failed in the last, partly filled
+  reference sample interval and across two intervals.
+- A damaged szip block offset beyond 32 bits made the pure-Rust reader on
+  32-bit targets (WebAssembly) return values of another part of the array.
+- On 32-bit targets, `simple_packing` data of more than 512 MiB was packed and
+  unpacked at wrong positions.
+- `decode_range` returned bytes that are not values for a range past the end of
+  the array, and, natively, for a truncated szip stream. Both are errors now.
+- An incomplete compressed stream from libaec is an error.
+- `tensogram-encodings`: `bits_per_sample` must match the width of the samples
+  (12 on 16-bit elements dropped four bits).
+- `tensogram-szip`: `AEC_RESTRICTED` is 16, as in libaec, and `AEC_ALLOW_K13`
+  is gone; 128 has no effect, as in libaec. A stream of 1 to 4 bit samples
+  that the former version wrote with 128 uses the restricted options: read it
+  with 16, or it can give wrong values without an error. `tensogram` wrote such
+  samples only for `simple_packing` with 1 to 4 bits, which it refuses now
+  because those values are damaged anyway.
+
+### Fixed — constant fields
+
+- A constant field (`simple_packing` at 0 bits) failed to write with `blosc2`.
+- At 0 bits, NaN and Inf were not rejected with two or more threads and 8192 or
+  more values.
+
 ### Fixed — metadata-only reads of streamed messages
 
 `decode_metadata()` returned the header metadata of a streamed message, which

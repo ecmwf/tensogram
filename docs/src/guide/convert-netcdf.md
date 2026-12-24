@@ -62,7 +62,7 @@ tensogram convert-netcdf input.nc | tensogram info /dev/stdin
 | `--split-by MODE` | `file` | Grouping mode: `file`, `variable`, or `record`. See [Splitting modes](#splitting-modes). |
 | `--cf` | off | Extract the CF attribute allow-list into `base[i]["cf"]`. See [CF metadata mapping](reference/netcdf-cf-mapping.md). |
 | `--encoding ENC` | `none` | `none` or `simple_packing`. |
-| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64). |
+| `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64). With `--compression szip`: 8, 16, 24 or 32 only. |
 | `--filter FILTER` | `none` | `none` or `shuffle`. |
 | `--compression CODEC` | `none` | `none`, `zstd`, `lz4`, `blosc2`, or `szip`. |
 | `--compression-level N` | codec default | Level for `zstd` (1–22) and `blosc2` (0–9). |
@@ -219,7 +219,7 @@ wire format. They use the same names and semantics as `convert-grib`:
 | Compression | `--compression zstd --compression-level 3` | `zstd_level` defaults to 3. |
 | Compression | `--compression lz4` | No params. |
 | Compression | `--compression blosc2 --compression-level 9` | Uses `blosc2_codec=lz4` by default. |
-| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. **Requires** preceding `simple_packing` or `shuffle` because libaec szip caps at 32 bits per sample (raw `f64` is 64 bits). |
+| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. **Requires** `--filter shuffle`, or `--encoding simple_packing` with 8, 16 (the default), 24 or 32 bits, for `double` variables: szip takes samples of at most 32 bits, in whole bytes. Variables of 1, 2 or 4 bytes need neither. A combination that does not fit is refused and nothing is written. |
 
 Variables that contain `NaN` or `±Inf` (typically from unpacked
 `_FillValue` / `missing_value` substitution or degenerate arithmetic

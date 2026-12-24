@@ -6,7 +6,7 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-use crate::encode::build_pipeline_config_with_backend;
+use crate::encode::{build_decode_pipeline_config, unreadable_codec_input};
 use crate::error::{Result, TensogramError};
 use crate::framing;
 
@@ -743,6 +743,11 @@ pub fn decode_range_from_payload(
     ranges: &[(u64, u64)],
     options: &DecodeOptions,
 ) -> Result<Vec<Vec<u8>>> {
+    // First, so that an object whose values cannot be read at all says so,
+    // whatever else stands in the way of a partial read.
+    if let Some(reason) = unreadable_codec_input(desc, desc.dtype) {
+        return Err(TensogramError::Encoding(reason));
+    }
     if desc.filter != "none" {
         return Err(TensogramError::Encoding(
             "decode_range is not supported when a filter (e.g. shuffle) is applied".to_string(),
@@ -784,7 +789,7 @@ pub fn decode_range_from_payload(
     let use_axis_a = parallel && crate::parallel::use_axis_a(ranges.len(), budget, axis_b_friendly);
     let intra_codec_threads = if parallel && !use_axis_a { budget } else { 0 };
 
-    let config = build_pipeline_config_with_backend(
+    let config = build_decode_pipeline_config(
         desc,
         num_elements,
         desc.dtype,
@@ -858,13 +863,8 @@ fn decode_single_object_with_backend(
     // for programmatic per-frame verification — the decode path itself
     // is a pure deserialisation.
     let num_elements = desc.num_elements()?;
-    let config = build_pipeline_config_with_backend(
-        desc,
-        num_elements,
-        desc.dtype,
-        backend,
-        intra_codec_threads,
-    )?;
+    let config =
+        build_decode_pipeline_config(desc, num_elements, desc.dtype, backend, intra_codec_threads)?;
     let decoded = pipeline::decode_pipeline(payload_bytes, &config, options.native_byte_order)
         .map_err(|e| TensogramError::Encoding(e.to_string()))?;
 

@@ -779,6 +779,11 @@ Compression codecs split into two tiers:
   other dtype:
   `rle`, `roaring`.
 
+`szip` takes samples of 8, 16, 24 or 32 bits only: `simple_packing` at
+one of those bit counts, unfiltered elements of 1, 2 or 4 bytes, or the
+single bytes of the `shuffle` filter; anything else is refused.  So are
+`szip_flags` containing 16 or 32, and a `szip_block_size` above 64.
+
 The guard lives at pipeline-build time.  Attempting
 `compression = "rle"` or `"roaring"` on a non-bitmask dtype returns
 an `EncodingError("codec {codec} only supports dtype=bitmask, got

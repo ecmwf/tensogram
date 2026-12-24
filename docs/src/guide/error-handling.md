@@ -187,10 +187,8 @@ tensogram-netcdf errors (rust/tensogram-netcdf/src/error.rs)
   │         unreachable; if it fires the importer is buggy)
   │
   ├─ NetcdfError::Encode(String)
-  │     tensogram rejected the pipeline. Common cause:
-  │     szip on raw f64 (bits_per_sample=64 exceeds libaec's
-  │     32-bit cap). Fix: add --filter shuffle or --encoding
-  │     simple_packing first.
+  │     tensogram rejected the pipeline or the data, for
+  │     example NaN or Inf without the matching allow flag.
   │
   └─ NetcdfError::Io(std::io::Error)
         Used by to-netcdf when the finished file cannot be renamed
@@ -512,8 +510,8 @@ Every descriptor-derived allocation on the decode path is fallible:
   drives `set_len`. The FFI backend additionally runs the same
   `AecParams` validation as the pure-Rust backend (rejects
   `bits_per_sample ∉ [1..=32]`, `block_size == 0`, invalid block sizes
-  without `AEC_NOT_ENFORCE`, `rsi ∉ [1..=4096]`, and `AEC_RESTRICTED`
-  with `bits_per_sample > 4`).
+  without `AEC_NOT_ENFORCE`, `block_size > 64`, `rsi ∉ [1..=4096]`, and
+  `AEC_RESTRICTED` with `bits_per_sample > 4`).
 - **simple_packing** decode: `try_reserve_exact` on the output
   `Vec<f64>` in both aligned and generic paths (sequential and
   rayon-parallel); `checked_mul` on `num_values × bits_per_value`
@@ -601,13 +599,15 @@ immediately, before any data is read from disk.
 
 ### NetCDF Importer — szip on Raw f64
 
-libaec szip caps at 32 bits per sample, but raw `f64` gives
-`bits_per_sample = 64`, so `--compression szip` on unencoded f64
-produces a low-level `aec_encode_init failed` error from
-`tensogram` wrapped in `NetcdfError::Encode`. Fix:
+szip takes samples of 8, 16, 24 or 32 bits, but raw `f64` gives 64, so
+`--compression szip` on unencoded f64 is refused with
+`NetcdfError::InvalidData` and nothing is written. The same holds for
+`--encoding simple_packing` with another bit count than these four, and for
+`convert-grib`. Fix:
 
-- Combine with `--encoding simple_packing --bits N` (N ≤ 32), or
-- Combine with `--filter shuffle` (which makes the element size 8 bits).
+- Combine with `--encoding simple_packing --bits N` (N = 8, 16, 24 or 32), or
+- Combine with `--filter shuffle` (which makes the element size 8 bits), or
+- Use `zstd`, `lz4` or `blosc2`.
 
 ### Unknown Hash Algorithm (Forward Compatibility)
 

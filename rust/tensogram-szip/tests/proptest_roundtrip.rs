@@ -84,6 +84,39 @@ fn arb_data(params: &AecParams) -> impl Strategy<Value = Vec<u8>> + use<> {
     })
 }
 
+/// What decoding gives back: the input, except that signed preprocessed
+/// samples come out sign-extended into their containers, as from libaec.
+fn decoded_form(data: &[u8], params: &AecParams) -> Vec<u8> {
+    let flags = params.flags;
+    if flags & AEC_DATA_SIGNED == 0 || flags & AEC_DATA_PREPROCESS == 0 {
+        return data.to_vec();
+    }
+    let width = (params.bits_per_sample as usize).div_ceil(8);
+    let msb = flags & AEC_DATA_MSB != 0;
+    let unused = 32 - params.bits_per_sample;
+    data.chunks_exact(width)
+        .flat_map(|container| {
+            let mut word = [0; 4];
+            if msb {
+                word[4 - width..].copy_from_slice(container);
+            } else {
+                word[..width].copy_from_slice(container);
+            }
+            let raw = if msb {
+                u32::from_be_bytes(word)
+            } else {
+                u32::from_le_bytes(word)
+            };
+            let extended = ((raw << unused) as i32) >> unused;
+            if msb {
+                extended.to_be_bytes()[4 - width..].to_vec()
+            } else {
+                extended.to_le_bytes()[..width].to_vec()
+            }
+        })
+        .collect()
+}
+
 // ── Property tests ──────────────────────────────────────────────────────────
 
 proptest! {
@@ -95,18 +128,9 @@ proptest! {
         let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(1));
         let data = data_strategy.new_tree(&mut runner).unwrap().current();
 
-        // Catch panics from known 32-bit bitstream shift bug
-        let params_clone = params.clone();
-        let data_clone = data.clone();
-        let result = std::panic::catch_unwind(move || {
-            let (compressed, _) = aec_compress(&data_clone, &params_clone)?;
-            aec_decompress(&compressed, data_clone.len(), &params_clone)
-        });
-        match result {
-            Ok(Ok(decompressed)) => prop_assert_eq!(decompressed, data),
-            Ok(Err(e)) => return Err(proptest::test_runner::TestCaseError::fail(format!("{e}"))),
-            Err(_) => {} // known panic in 32-bit bitstream — skip
-        }
+        let (compressed, _) = aec_compress(&data, &params)?;
+        let decompressed = aec_decompress(&compressed, data.len(), &params)?;
+        prop_assert_eq!(decompressed, decoded_form(&data, &params));
     }
 
     #[test]
@@ -115,18 +139,9 @@ proptest! {
         let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(1));
         let data = data_strategy.new_tree(&mut runner).unwrap().current();
 
-        let params_clone = params.clone();
-        let data_clone = data.clone();
-        let result = std::panic::catch_unwind(move || {
-            let (with_offsets, _) = aec_compress(&data_clone, &params_clone)?;
-            let without_offsets = aec_compress_no_offsets(&data_clone, &params_clone)?;
-            Ok::<_, tensogram_szip::AecError>((with_offsets, without_offsets))
-        });
-        match result {
-            Ok(Ok((a, b))) => prop_assert_eq!(a, b),
-            Ok(Err(e)) => return Err(proptest::test_runner::TestCaseError::fail(format!("{e}"))),
-            Err(_) => {} // known panic
-        }
+        let (with_offsets, _) = aec_compress(&data, &params)?;
+        let without_offsets = aec_compress_no_offsets(&data, &params)?;
+        prop_assert_eq!(with_offsets, without_offsets);
     }
 
     #[test]
@@ -165,6 +180,6 @@ proptest! {
 
         let (compressed, _) = aec_compress(&data, &params)?;
         let decompressed = aec_decompress(&compressed, data.len(), &params)?;
-        prop_assert_eq!(decompressed, data);
+        prop_assert_eq!(decompressed, decoded_form(&data, &params));
     }
 }

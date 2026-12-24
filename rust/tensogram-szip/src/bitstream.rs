@@ -58,13 +58,19 @@ impl BitWriter {
             self.acc |= (val >> remaining) as u8;
             self.out.push(self.acc);
 
-            while remaining > 8 {
+            while remaining >= 8 {
                 remaining -= 8;
                 self.out.push((val >> remaining) as u8);
             }
 
+            // A full byte is never left pending: with `bits == 0` the next
+            // write of 32 bits would have to shift by the whole word.
             self.bits = 8 - remaining;
-            self.acc = (val as u8) << self.bits;
+            self.acc = if remaining == 0 {
+                0
+            } else {
+                (val as u8) << self.bits
+            };
         }
     }
 
@@ -142,9 +148,15 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    /// Create a reader starting at a specific bit offset.
-    pub fn from_bit_offset(data: &'a [u8], bit_offset: u64) -> Self {
-        let byte_offset = (bit_offset / 8) as usize;
+    /// Create a reader starting at a specific bit offset, or `None` when
+    /// the offset is not inside `data`.
+    pub fn from_bit_offset(data: &'a [u8], bit_offset: u64) -> Option<Self> {
+        // Compared as `u64` first: on a 32-bit target a large offset would be
+        // cut down to a position inside the data.
+        if bit_offset / 8 >= data.len() as u64 {
+            return None;
+        }
+        let byte_offset = usize::try_from(bit_offset / 8).ok()?;
         let bit_remainder = (bit_offset % 8) as u32;
 
         let mut reader = Self {
@@ -154,14 +166,14 @@ impl<'a> BitReader<'a> {
             bitp: 0,
         };
 
-        if bit_remainder > 0 && byte_offset < data.len() {
+        if bit_remainder > 0 {
             // Load the partial first byte
             reader.acc = (data[byte_offset] as u64) & ((1u64 << (8 - bit_remainder)) - 1);
             reader.bitp = 8 - bit_remainder;
             reader.pos = byte_offset + 1;
         }
 
-        reader
+        Some(reader)
     }
 
     /// Ensure at least `n` bits are available in the accumulator.
@@ -297,7 +309,7 @@ mod tests {
     fn reader_from_bit_offset() {
         let data = [0b1010_1100, 0b0011_1111];
         // Start reading from bit 4 (middle of first byte)
-        let mut r = BitReader::from_bit_offset(&data, 4);
+        let mut r = BitReader::from_bit_offset(&data, 4).unwrap();
         assert_eq!(r.read(4), Some(0b1100)); // lower nibble of first byte
         assert_eq!(r.read(4), Some(0b0011)); // upper nibble of second byte
     }

@@ -16,7 +16,8 @@
 pub struct AecParams {
     /// Bits per input sample (1–32).
     pub bits_per_sample: u32,
-    /// Samples per coding block (8, 16, 32, or 64).
+    /// Samples per coding block (8, 16, 32, or 64; any even number up to 64
+    /// with [`AEC_NOT_ENFORCE`]).
     pub block_size: u32,
     /// Number of blocks per Reference Sample Interval.
     pub rsi: u32,
@@ -34,16 +35,19 @@ pub const AEC_DATA_3BYTE: u32 = 2;
 pub const AEC_DATA_MSB: u32 = 4;
 /// Enable preprocessor (unit-delay delta coding).
 pub const AEC_DATA_PREPROCESS: u32 = 8;
-/// Allow k=13 extension (reserved, unused in this implementation).
-pub const AEC_ALLOW_K13: u32 = 16;
+/// Use restricted set of code options (for ≤4 bit samples).  As in libaec,
+/// which defines no flag 128.
+pub const AEC_RESTRICTED: u32 = 16;
 /// Pad each RSI to byte boundary.
 pub const AEC_PAD_RSI: u32 = 32;
-/// Allow non-standard block sizes (any even number).
+/// Allow non-standard block sizes (any even number up to 64).
 pub const AEC_NOT_ENFORCE: u32 = 64;
-/// Use restricted set of code options (for ≤4 bit samples).
-pub const AEC_RESTRICTED: u32 = 128;
 
 // ── Derived helpers ──────────────────────────────────────────────────────────
+
+/// The largest block size, as in libaec, which holds one coded block in a
+/// buffer for 64 samples of 32 bits.
+const MAX_BLOCK_SIZE: u32 = 64;
 
 /// Compute the byte width of each sample container in the input/output buffer.
 pub(crate) fn sample_byte_width(bits_per_sample: u32, flags: u32) -> usize {
@@ -111,6 +115,12 @@ pub(crate) fn validate(params: &AecParams) -> Result<(), crate::AecError> {
 
     if params.block_size == 0 {
         return Err(AecError::Config("block_size must be non-zero".to_string()));
+    }
+    if params.block_size > MAX_BLOCK_SIZE {
+        return Err(AecError::Config(format!(
+            "block_size must be at most {MAX_BLOCK_SIZE}, got {}",
+            params.block_size
+        )));
     }
     if params.flags & AEC_NOT_ENFORCE != 0 {
         if params.block_size & 1 != 0 {

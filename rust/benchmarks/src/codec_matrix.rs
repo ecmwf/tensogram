@@ -118,7 +118,9 @@ fn build_cases(n: usize, values: &[f64]) -> Result<Vec<Case>, BenchmarkError> {
         n,
         false,
     ));
-    c.push(make_case(
+    // szip takes samples of at most 32 bits: the same bytes, described as
+    // 4-byte elements.
+    let mut szip32 = make_case(
         "none+szip(32)",
         EncodingType::None,
         CompressionType::Szip {
@@ -127,9 +129,12 @@ fn build_cases(n: usize, values: &[f64]) -> Result<Vec<Case>, BenchmarkError> {
             flags: AEC_DATA_PREPROCESS,
             bits_per_sample: 32,
         },
-        n,
+        2 * n,
         false,
-    ));
+    );
+    szip32.config.dtype_byte_width = 4;
+    szip32.config.swap_unit_size = 4;
+    c.push(szip32);
 
     // ── simple_packing at 16/24/32 bits + each lossless compressor ───────────
     for bits in [16u32, 24, 32] {
