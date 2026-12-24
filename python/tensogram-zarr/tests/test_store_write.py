@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -265,3 +266,216 @@ class TestWriteZarrFormat2:
             write()
 
         assert not os.path.exists(output_path)
+
+
+# ── Arrays of which Zarr stores no chunk ─────────────────────────────────────
+#
+# Zarr writes no chunk that holds only the fill value.  Such arrays used to be
+# left out of the file, with only a log warning.
+
+FILLS = [
+    ("int8", -5),
+    ("int16", 0),
+    ("int32", 7),
+    ("int64", -(2**62)),
+    ("uint8", 0),
+    ("uint16", 65535),
+    ("uint32", 1),
+    ("uint64", 2**63),
+    ("float32", 0.0),
+    ("float32", np.nan),
+    ("float64", 1.5),
+    ("float64", np.inf),
+    ("float64", -np.inf),
+]
+
+
+def _create(store, name="x", **options):
+    options.setdefault("attributes", {"name": name, "units": "K"})
+    return zarr.open_group(store=store).create_array(name, **options)
+
+
+def _read_back(path: str, name: str = "x"):
+    """The array as a reader of the file finds it through the store."""
+    with TensogramStore(path, mode="r") as store:
+        array = zarr.open_group(store=store, mode="r")[name]
+        return array[...], array.attrs.asdict()
+
+
+def _assert_array(path: str, expected: np.ndarray, name: str = "x") -> None:
+    values, attributes = _read_back(path, name)
+    assert values.shape == expected.shape
+    assert values.dtype == expected.dtype
+    assert attributes["units"] == "K"
+    np.testing.assert_array_equal(values, expected)
+
+
+@pytest.mark.parametrize("written", [False, True], ids=["never-written", "written"])
+@pytest.mark.parametrize(("dtype", "fill"), FILLS)
+def test_array_of_fill_values_is_in_the_file(output_path: str, dtype, fill, written):
+    expected = np.full((3, 4), fill, dtype=dtype)
+
+    with TensogramStore(output_path, mode="w") as store:
+        array = _create(store, shape=expected.shape, dtype=dtype, fill_value=fill)
+        if written:
+            array[:] = expected
+
+    _assert_array(output_path, expected)
+
+
+def test_filled_arrays_beside_written_ones(output_path: str):
+    with TensogramStore(output_path, mode="w") as store:
+        _create(store, "zeros", shape=(4,), dtype="float32", fill_value=0.0)
+        ones = _create(
+            store, "ones", shape=(4,), dtype="float32", fill_value=0.0, compressors=None
+        )
+        ones[:] = 1.0
+
+    _assert_array(output_path, np.zeros(4, dtype="float32"), "zeros")
+    _assert_array(output_path, np.ones(4, dtype="float32"), "ones")
+
+
+def test_array_overwritten_with_the_fill_value(output_path: str):
+    """Zarr then deletes the chunk it had stored."""
+    with TensogramStore(output_path, mode="w") as store:
+        array = _create(store, shape=(4,), dtype="int32", fill_value=0, compressors=None)
+        array[:] = 5
+        array[:] = 0
+
+    _assert_array(output_path, np.zeros(4, dtype="int32"))
+
+
+@pytest.mark.parametrize("fill", [np.nan, np.inf])
+def test_partial_write_keeps_the_non_finite_fill_value(output_path: str, fill):
+    with TensogramStore(output_path, mode="w") as store:
+        array = _create(
+            store, shape=(4,), chunks=(4,), dtype="float64", fill_value=fill, compressors=None
+        )
+        array[1:3] = 2.0
+
+    _assert_array(output_path, np.array([fill, 2.0, 2.0, fill]))
+
+
+def test_several_chunks_none_of_them_stored(output_path: str):
+    with TensogramStore(output_path, mode="w") as store:
+        _create(store, shape=(5, 6), chunks=(2, 4), dtype="int16", fill_value=3)
+
+    _assert_array(output_path, np.full((5, 6), 3, dtype="int16"))
+
+
+@pytest.mark.parametrize(
+    ("shape", "chunks", "region"),
+    [
+        ((4,), (2,), slice(0, 2)),
+        # The one stored chunk has as many values as the array, but other ones.
+        ((2, 3), (3, 2), (slice(None), slice(0, 2))),
+    ],
+    ids=["fewer-bytes", "as-many-bytes"],
+)
+def test_several_chunks_partly_stored_are_refused(output_path: str, shape, chunks, region):
+    def write() -> None:
+        with TensogramStore(output_path, mode="w") as store:
+            array = _create(store, shape=shape, chunks=chunks, dtype="float32", compressors=None)
+            array[region] = 1.0
+
+    with pytest.raises(ValueError, match="single-chunk"):
+        write()
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, 0.0), (0.0, 0.0), (7.0, 7.0)])
+def test_zero_dimensional_array(output_path: str, value, expected):
+    with TensogramStore(output_path, mode="w") as store:
+        array = _create(store, shape=(), dtype="float32", fill_value=0.0, compressors=None)
+        if value is not None:
+            array[()] = value
+
+    _assert_array(output_path, np.array(expected, dtype="float32"))
+
+
+@pytest.mark.parametrize("shape", [(0,), (0, 3)])
+def test_empty_array(output_path: str, shape):
+    with TensogramStore(output_path, mode="w") as store:
+        _create(store, shape=shape, dtype="float32")
+
+    _assert_array(output_path, np.zeros(shape, dtype="float32"))
+
+
+@pytest.mark.parametrize(
+    "encoding",
+    [
+        {"name": "default", "separator": "."},
+        {"name": "v2", "separator": "."},
+        {"name": "v2", "separator": "/"},
+    ],
+    ids=["default-dot", "v2-dot", "v2-slash"],
+)
+def test_chunk_under_any_chunk_key_encoding(output_path: str, encoding):
+    expected = np.arange(6, dtype="float32").reshape(2, 3)
+
+    with TensogramStore(output_path, mode="w") as store:
+        array = _create(
+            store,
+            shape=expected.shape,
+            chunks=expected.shape,
+            dtype="float32",
+            compressors=None,
+            chunk_key_encoding=encoding,
+        )
+        array[:] = expected
+
+    _assert_array(output_path, expected)
+
+
+def test_appending_changed_attributes_keeps_the_data(output_path: str):
+    """The array's chunk is then the one the file already holds, not a filled one."""
+    with TensogramStore(output_path, mode="w") as store:
+        array = _create(store, shape=(3,), dtype="int32", compressors=None)
+        array[:] = [1, 2, 3]
+
+    with TensogramStore(output_path, mode="a") as store:
+        zarr.open_group(store=store, mode="a")["x"].attrs["units"] = "degC"
+
+    with tensogram.TensogramFile.open(output_path) as file:
+        meta, [(_, values)] = file.decode_message(1)
+    assert meta.base[0]["units"] == "degC"
+    np.testing.assert_array_equal(values, [1, 2, 3])
+
+
+@pytest.mark.parametrize("dtype", ["bool", "float16", "complex64"])
+def test_unsupported_dtype_is_an_error_without_a_chunk_too(output_path: str, dtype):
+    def write() -> None:
+        with TensogramStore(output_path, mode="w") as store:
+            _create(store, shape=(3,), dtype=dtype)
+
+    with pytest.raises(ValueError, match=r"unsupported Zarr dtype|must be a numpy array"):
+        write()
+
+
+def _peak_memory_of_writing(path: str, value: float | None) -> int:
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
+        with TensogramStore(path, mode="w") as store:
+            array = _create(
+                store,
+                shape=(128 * 1024,),  # 1 MiB
+                chunks=(128 * 1024,),
+                dtype="float64",
+                fill_value=0.0,
+                compressors=None,
+            )
+            if value is not None:
+                array[:] = value
+        return tracemalloc.get_traced_memory()[1] - before
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def test_filled_array_takes_no_more_memory_than_a_written_one(output_path: str):
+    written = _peak_memory_of_writing(output_path, 1.0)
+
+    assert _peak_memory_of_writing(output_path, None) <= written

@@ -241,10 +241,10 @@ Strides are validated for length: `strides.len()` must match `shape.len()`. Non-
 - **Bytes are not converted.** `bytes`, `bytearray`, a `memoryview` of bytes and
   `uint8` or `int8` arrays are stored as they are: they must already be in
   `byte_order`.
-- **Another width than the dtype.** An array such as `int32` under dtype `uint8`
-  is taken as its memory when both orders are native. When a conversion is
-  needed, which bytes belong together is unknown, and encoding raises
-  `ValueError`.
+- **Another width than the dtype.** The elements of an array must be as wide as
+  those of the dtype (for a complex dtype, as one part), in either byte order:
+  an `int32` array under dtype `uint8` raises `ValueError`. `uint8` and `int8`
+  arrays are raw bytes and fit any dtype.
 - **Buffers of wider elements** (`memoryview`, `array.array`) are refused; they
   would be read as one byte per element. Pass `np.asarray(data)` or
   `bytes(data)`.

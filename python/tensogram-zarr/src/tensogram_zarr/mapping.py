@@ -182,7 +182,7 @@ def build_array_zarr_json(
     zarr_dtype = tgm_dtype_to_zarr(desc.dtype)
 
     # Single chunk covering the whole array
-    chunk_shape = list(shape) if shape else [1]
+    chunk_shape = list(shape)
 
     # Build codec chain: just bytes (no Zarr-level compression; data is
     # already encoded/compressed inside TGM)

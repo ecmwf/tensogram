@@ -9,8 +9,20 @@
  * are: the descriptor says what they hold.
  */
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { decode, encode, InvalidArgumentError, StreamingEncoder } from '../src/index.js';
+import {
+  ComplexArray,
+  decode,
+  encode,
+  getFloat16ArrayCtor,
+  hasNativeFloat16Array,
+  InvalidArgumentError,
+  StreamingEncoder,
+  TensogramFile,
+} from '../src/index.js';
 import type { ByteOrder, DataObjectDescriptor, Dtype } from '../src/index.js';
 import { defaultMeta, initOnce, makeDescriptor } from './helpers.js';
 
@@ -51,10 +63,15 @@ function decodedValues(message: Uint8Array): Array<number | bigint> {
   return values;
 }
 
+/** The bytes behind what `data()` returns: a complex dtype's are wrapped. */
+function payloadBytes(data: unknown): number[] {
+  const view = data instanceof ComplexArray ? data.data : (data as ArrayBufferView);
+  return Array.from(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+}
+
 function storedBytes(message: Uint8Array): number[] {
   const decoded = decode(message, { nativeByteOrder: false });
-  const view = decoded.objects[0].data() as unknown as ArrayBufferView;
-  const bytes = Array.from(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+  const bytes = payloadBytes(decoded.objects[0].data());
   decoded.close();
   return bytes;
 }
@@ -99,6 +116,52 @@ describe('byte order of typed arrays on encode', () => {
     }
   });
 
+  it('takes only the elements of a view that starts inside its buffer', () => {
+    const whole = new Float32Array([-1, -1, 1.5, -2.25, 1000, -1]);
+    const view = whole.subarray(2, 5);
+    for (const order of ORDERS) {
+      const descriptor = { ...makeDescriptor([3], 'float32'), byte_order: order };
+      for (const message of encoded(descriptor, view)) {
+        expect(decodedValues(message)).toEqual([1.5, -2.25, 1000]);
+        expect(storedBytes(message)).toEqual(bytesIn(view, order, 4));
+      }
+    }
+    expect(Array.from(whole)).toEqual([-1, -1, 1.5, -2.25, 1000, -1]);
+  });
+
+  it('converts on TensogramFile#append too', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'tensogram-ts-byte-order-'));
+    const file = await TensogramFile.create(join(directory, 'appended.tgm'));
+    try {
+      const values = new Uint32Array([1, 2, 0x01020304]);
+      const descriptor = { ...makeDescriptor([3], 'uint32'), byte_order: 'big' as const };
+      await file.append(defaultMeta(), [{ descriptor, data: values }]);
+
+      const native = await file.message(0);
+      expect(Array.from(native.objects[0].data() as Uint32Array)).toEqual(Array.from(values));
+      native.close();
+      const wire = await file.message(0, { nativeByteOrder: false });
+      expect(payloadBytes(wire.objects[0].data())).toEqual(bytesIn(values, 'big', 4));
+      wire.close();
+    } finally {
+      file.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!hasNativeFloat16Array())('converts a Float16Array', () => {
+    const Float16 = getFloat16ArrayCtor();
+    const values = new Float16([1.5, -2.25, 1000]) as unknown as ArrayBufferView &
+      ArrayLike<number>;
+    for (const order of ORDERS) {
+      const descriptor = { ...makeDescriptor([3], 'float16'), byte_order: order };
+      for (const message of encoded(descriptor, values)) {
+        expect(decodedValues(message)).toEqual([1.5, -2.25, 1000]);
+        expect(storedBytes(message)).toEqual(bytesIn(values, order, 2));
+      }
+    }
+  });
+
   it('stores Uint8Array and DataView bytes as they are', () => {
     const wire = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
     const descriptor = { ...makeDescriptor([2], 'uint32'), byte_order: 'big' as const };
@@ -110,13 +173,22 @@ describe('byte order of typed arrays on encode', () => {
     }
   });
 
-  it('refuses an array whose elements have another width than the dtype', () => {
-    const descriptor = { ...makeDescriptor([12], 'uint8'), byte_order: 'big' as const };
-    const data = new Int32Array([1, 2, 3]);
-
-    expect(() => encode(defaultMeta(), [{ descriptor, data }])).toThrow(InvalidArgumentError);
-    const streaming = new StreamingEncoder(defaultMeta());
-    expect(() => streaming.writeObject(descriptor, data)).toThrow(InvalidArgumentError);
-    streaming.close();
-  });
+  for (const order of ORDERS) {
+    it(`refuses an array of another width than the dtype, declared ${order}-endian`, () => {
+      const cases: Array<[Dtype, number, ArrayBufferView]> = [
+        ['uint8', 12, new Int32Array([1, 2, 3])],
+        ['float32', 6, new Float64Array([1, 2, 3])],
+        ['float64', 1, new Float32Array([1, 2])],
+        ['complex64', 1, new BigUint64Array([1n])],
+        ['bitmask', 16, new Uint16Array([1])],
+      ];
+      for (const [dtype, count, data] of cases) {
+        const descriptor = { ...makeDescriptor([count], dtype), byte_order: order };
+        expect(() => encode(defaultMeta(), [{ descriptor, data }])).toThrow(InvalidArgumentError);
+        const streaming = new StreamingEncoder(defaultMeta());
+        expect(() => streaming.writeObject(descriptor, data)).toThrow(InvalidArgumentError);
+        streaming.close();
+      }
+    });
+  }
 });

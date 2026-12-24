@@ -186,9 +186,10 @@ export function toUint8View(view: ArrayBufferView): Uint8Array {
 /**
  * The payload of one object handed to the encoder: the bytes of `data`, those
  * of a typed array of wider elements put in the byte order that `descriptor`
- * declares, which is the order the encoder reads them in.  The bytes of a
- * `Uint8Array`, `Int8Array`, `Uint8ClampedArray` or `DataView` have no order of
- * their own and are taken as they are.
+ * declares, which is the order the encoder reads them in.  Such elements must
+ * be as wide as those of the dtype (for a complex dtype, as one part).  The
+ * bytes of a `Uint8Array`, `Int8Array`, `Uint8ClampedArray` or `DataView` are
+ * raw: they are taken as they are under any dtype.
  */
 export function toPayloadView(
   data: ArrayBufferView,
@@ -196,20 +197,17 @@ export function toPayloadView(
 ): Uint8Array {
   const bytes = toUint8View(data);
   const width = (data as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
-  if (width === 1 || (descriptor.byte_order === 'little') === HOST_LITTLE_ENDIAN) {
-    return bytes;
-  }
-  // Reversing the bytes of each element is right only when the array's elements
-  // are those of the descriptor: each part of a complex number is one.
+  if (width === 1) return bytes;
   const { dtype } = descriptor;
   const unit = DTYPE_BYTE_WIDTH[dtype] / (dtype.startsWith('complex') ? 2 : 1);
   if (width !== unit) {
     throw new InvalidArgumentError(
-      `cannot set the byte order of an array of ${width}-byte elements under dtype ` +
-        `'${dtype}', whose elements have another width; pass an array of the ` +
-        `descriptor's dtype, or its bytes as a Uint8Array`,
+      `an array of ${width}-byte elements does not fit dtype '${dtype}', whose ` +
+        `elements have another width; pass an array of that dtype (of its parts ` +
+        `for a complex one), or raw bytes as a Uint8Array`,
     );
   }
+  if ((descriptor.byte_order === 'little') === HOST_LITTLE_ENDIAN) return bytes;
   const swapped = bytes.slice();
   for (let start = 0; start < swapped.length; start += width) {
     swapped.subarray(start, start + width).reverse();

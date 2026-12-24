@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import array
 import asyncio
-import sys
 
 import numpy as np
 import pytest
@@ -118,7 +117,11 @@ def test_array_is_stored_in_the_byte_order_of_the_descriptor(
     for dtype in MULTI_BYTE_DTYPES:
         values = _values(dtype)
         source = _array_in(values, array_order)
-        for data in (source, np.asfortranarray(source), source[:, ::-1][:, ::-1]):
+        strided = np.repeat(source, 2, axis=1)[:, ::2]
+        assert not strided.flags.c_contiguous
+        assert not strided.flags.f_contiguous
+        assert strided.dtype == source.dtype
+        for data in (source, np.asfortranarray(source), strided):
             message = WAYS[way](_descriptor(values, descriptor_order), data, tmp_path)
 
             out = _decoded(message)
@@ -242,30 +245,75 @@ def test_compute_packing_params_reads_either_byte_order():
         assert tensogram.compute_packing_params(data, 16, 0) == expected
 
 
+@pytest.mark.parametrize("descriptor_order", DESCRIPTOR_ORDERS)
+@pytest.mark.parametrize("array_order", ["<", ">"])
 @pytest.mark.parametrize(
-    ("data", "dtype", "descriptor_order"),
+    ("array_dtype", "dtype"),
     [
-        (
-            np.arange(3, dtype="int32"),
-            "uint8",
-            "big" if sys.byteorder == "little" else "little",
-        ),
-        (np.arange(3).astype(np.dtype("int32").newbyteorder("S")), "uint8", None),
-        (np.arange(4, dtype="uint64"), "complex64", "big"),
-        (np.arange(4).astype(np.dtype("float64").newbyteorder("S")), "float32", None),
+        ("int32", "uint8"),
+        ("float64", "float32"),
+        ("float32", "float64"),
+        ("uint64", "complex64"),
+        ("uint16", "bitmask"),
     ],
 )
-def test_array_of_another_width_than_the_descriptor_cannot_be_reordered(
-    data, dtype, descriptor_order, tmp_path
+def test_array_of_another_width_than_the_descriptor_is_refused(
+    array_dtype, dtype, array_order, descriptor_order, tmp_path
 ):
-    """Which bytes belong together is not known then."""
-    descriptor = {"type": "ntensor", "shape": [data.nbytes // np.dtype(dtype).itemsize]}
-    descriptor["dtype"] = dtype
+    """Three ``int32`` values used to be stored as twelve ``uint8`` values."""
+    data = _array_in(np.arange(8).astype(array_dtype), array_order)
+    widths = {"uint8": 1, "float32": 4, "float64": 8, "complex64": 8}
+    shape = [data.nbytes * 8] if dtype == "bitmask" else [data.nbytes // widths[dtype]]
+    descriptor = {"type": "ntensor", "shape": shape, "dtype": dtype}
     if descriptor_order is not None:
         descriptor["byte_order"] = descriptor_order
 
     with pytest.raises(ValueError, match="another width"):
         _through_encode(descriptor, data, tmp_path)
+
+
+@pytest.mark.parametrize("descriptor_order", ["little", "big"])
+@pytest.mark.parametrize("array_dtype", ["uint8", "int8"])
+def test_arrays_of_bytes_fit_any_dtype(array_dtype, descriptor_order, tmp_path):
+    values = _values("float32")
+    raw = _array_in(values, NUMPY_ORDER[descriptor_order]).tobytes()
+    data = np.frombuffer(raw, dtype=array_dtype)
+
+    message = _through_encode(_descriptor(values, descriptor_order), data, tmp_path)
+
+    assert _stored_bytes(message) == raw
+    assert np.array_equal(_decoded(message), values)
+
+
+def test_bitmask_is_given_as_bytes(tmp_path):
+    data = np.array([0b10110000, 0b01000000], dtype=np.uint8)
+    for descriptor_order in ("little", "big"):
+        descriptor = {
+            "type": "ntensor",
+            "shape": [10],
+            "dtype": "bitmask",
+            "byte_order": descriptor_order,
+        }
+
+        message = _through_encode(descriptor, data, tmp_path)
+
+        assert _stored_bytes(message) == data.tobytes()
+
+
+@pytest.mark.parametrize("descriptor_order", ["little", "big"])
+@pytest.mark.parametrize("array_order", ["<", ">"])
+def test_bfloat16_values_through_a_view_of_their_bits(array_order, descriptor_order, tmp_path):
+    bits = np.array([0x3F80, 0x4000, 0xC040], dtype="uint16")  # 1.0, 2.0, -3.0
+    descriptor = {
+        "type": "ntensor",
+        "shape": [3],
+        "dtype": "bfloat16",
+        "byte_order": descriptor_order,
+    }
+
+    message = _through_encode(descriptor, _array_in(bits, array_order), tmp_path)
+
+    assert _stored_bytes(message) == _array_in(bits, NUMPY_ORDER[descriptor_order]).tobytes()
 
 
 # ── Bytes are stored as they are ─────────────────────────────────────────────

@@ -140,15 +140,45 @@ from tensogram_zarr import TensogramStore
 store = TensogramStore("output.tgm", mode="w")
 root = zarr.open_group(store=store, mode="w")
 
-# Create arrays — data is buffered in memory
-root.create_array("temperature", data=np.random.rand(100, 200).astype(np.float32))
-root.create_array("pressure", data=np.array([1000, 925, 850, 700], dtype=np.float64))
+# Create arrays — data is buffered in memory.
+# One chunk per array, and no Zarr compressor: the store does not decompress.
+temperature = np.random.rand(100, 200).astype(np.float32)
+root.create_array(
+    "temperature",
+    data=temperature,
+    chunks=temperature.shape,
+    compressors=None,
+    attributes={"name": "temperature"},
+)
+pressure = np.array([1000, 925, 850, 700], dtype=np.float64)
+root.create_array(
+    "pressure",
+    data=pressure,
+    chunks=pressure.shape,
+    compressors=None,
+    attributes={"name": "pressure"},
+)
 
 # Close flushes to .tgm
 store.close()
 ```
 
 The write path assembles all arrays into a single TGM message when the store is closed.
+
+### Arrays without a chunk
+
+Zarr stores no chunk that holds only the array's `fill_value`, and none for an
+array that was created and never written. The store writes such an array filled
+with its fill value, so every array is there when the file is read. In the file,
+and in memory while the store closes, it takes the space of its data. The fill
+value itself is not kept: read back, the array has the fill value that the store
+gives its dtype (NaN for floating point, 0 for integers).
+
+NaN and infinities are written like other values, and read back as such (a NaN
+as the standard NaN).
+
+`float16`, `complex64` and `complex128` arrays can be read but not written, and
+`bool` arrays neither: closing the store raises `ValueError`.
 
 Only Zarr format 3, the default, can be written. Creating a group or an array
 with `zarr_format=2` raises `ValueError`, and no file is written.
@@ -222,7 +252,7 @@ A message with no data objects is valid (metadata-only). The store produces a ro
 
 ### Single chunk per array
 
-Each TGM data object maps to a Zarr array with **chunk_shape == array_shape** (one chunk). There is no sub-chunking; partial reads within the array are handled by Zarr's byte-range support against the single chunk. If a Zarr writer attempts to store multiple chunks for the same variable, a `ValueError` is raised — TensogramStore does not silently drop extra chunks.
+Each TGM data object maps to a Zarr array with **chunk_shape == array_shape** (one chunk). There is no sub-chunking; partial reads within the array are handled by Zarr's byte-range support against the single chunk. If a Zarr writer stores a chunk of an array whose chunks are smaller than the array, a `ValueError` is raised — TensogramStore does not silently drop extra or missing chunks. Zarr's default chunking splits large arrays, so pass `chunks=shape`.
 
 ### Out-of-range message index
 

@@ -152,6 +152,10 @@ class TestAsyncSet:
                     "node_type": "array",
                     "shape": [3],
                     "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
+                    "chunk_key_encoding": {"name": "default"},
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "fill_value": 0.0,
                 }
             )
             await store.set("temp/zarr.json", proto.buffer.from_bytes(arr_json))
@@ -391,37 +395,6 @@ class TestFlushErrors:
             # close triggers flush, which warns
         assert "no arrays registered" in caplog.text
 
-    def test_array_without_chunk_warns(self, output_path: str, caplog):
-        with TensogramStore(output_path, mode="w") as store:
-            store._write_arrays["orphan"] = {
-                "shape": [2],
-                "data_type": "int32",
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "attributes": {
-                    "_tensogram_encoding": "none",
-                    "_tensogram_filter": "none",
-                    "_tensogram_compression": "none",
-                },
-            }
-            store._dirty = True
-        assert "no chunk data" in caplog.text
-
-    def test_all_arrays_skipped_warns(self, output_path: str, caplog):
-        """When every array is skipped (no chunk), should warn about no data."""
-        with TensogramStore(output_path, mode="w") as store:
-            store._write_arrays["a"] = {
-                "shape": [2],
-                "data_type": "int32",
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "attributes": {
-                    "_tensogram_encoding": "none",
-                    "_tensogram_filter": "none",
-                    "_tensogram_compression": "none",
-                },
-            }
-            store._dirty = True
-        assert "no data" in caplog.text or "no chunk data" in caplog.text
-
 
 # ===================================================================
 # 4. __exit__ exception handling
@@ -532,7 +505,7 @@ class TestBuildArrayParamsBranch:
         assert result["attributes"]["_tensogram_params"]["sp_bits_per_value"] == 16
 
     def test_scalar_shape(self):
-        """Empty shape → chunk_shape should be [1]."""
+        """A 0-d array has a 0-d chunk, as Zarr requires."""
 
         class Desc:
             shape: ClassVar[list[object]] = []
@@ -544,7 +517,7 @@ class TestBuildArrayParamsBranch:
             params: ClassVar[dict[str, object]] = {}
 
         result = build_array_zarr_json(Desc())
-        assert result["chunk_grid"]["configuration"]["chunk_shape"] == [1]
+        assert result["chunk_grid"]["configuration"]["chunk_shape"] == []
         assert result["shape"] == []
 
 

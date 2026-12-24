@@ -63,9 +63,9 @@ const COMPRESSION_BACKENDS: Record<CompressionBackend, true> = {
  * @throws {CompressionError} if a compression codec fails
  * @throws {InvalidArgumentError} if `aggregateHash` or `compressionBackend`
  *                         names an unknown value, `smallMaskThresholdBytes`
- *                         is not a non-negative safe integer, or the byte order
- *                         of a typed array cannot be set because its elements
- *                         have another width than the descriptor's dtype
+ *                         is not a non-negative safe integer, or a typed array
+ *                         has elements of another width than the descriptor's
+ *                         dtype (`Uint8Array` and `DataView` fit any)
  */
 export function encode(
   metadata: GlobalMetadata,

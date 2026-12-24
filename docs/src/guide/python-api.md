@@ -55,15 +55,16 @@ streaming encoders.
 **Byte order.** A NumPy array knows its own byte order, and it too does not
 matter: the values are stored in the descriptor's `byte_order`, converted if
 needed. Without `byte_order` that is the machine's own order, also for an array
-such as `>f4`. Two consequences:
+such as `>f4`.
 
-- `bytes`, `bytearray`, a `memoryview` of bytes and `uint8` or `int8` arrays have
-  no byte order: they are stored as they are, so they must already be in
-  `byte_order`.
-- A conversion needs the array's elements to have the width of the dtype (for
-  complex dtypes, of one part), else `encode` raises `ValueError`. Complex arrays
-  are not accepted: pass a view of their parts, `a.view(np.float32)` for
-  `complex64`.
+`bytes`, `bytearray`, a `memoryview` of bytes and `uint8` or `int8` arrays have
+no byte order: they are stored as they are under any dtype, so they must already
+be in `byte_order`.
+
+The elements of any other array must be as wide as those of the dtype (for a
+complex dtype, as one part), else `encode` raises `ValueError`: give `float16`
+and `bfloat16` values as `uint16`, and complex values as a view of their parts,
+`a.view(np.float32)` for `complex64` (complex arrays are not accepted).
 
 A `memoryview` or `array.array` of multi-byte elements is refused: it is neither
 bytes nor a NumPy array. Pass `np.asarray(data)`.

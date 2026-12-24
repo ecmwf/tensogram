@@ -44,6 +44,7 @@ try:
     from zarr.abc.store import ByteRequest, OffsetByteRequest, RangeByteRequest, SuffixByteRequest
     from zarr.abc.store import Store as ZarrStore
     from zarr.core.buffer import Buffer, BufferPrototype
+    from zarr.core.metadata.v3 import ArrayV3Metadata
 except ImportError as exc:
     raise ImportError(
         "tensogram-zarr requires zarr>=3.0. Install with: pip install 'zarr>=3.0'"
@@ -310,7 +311,8 @@ class TensogramStore(ZarrStore):
                 meta = deserialize_zarr_json(data)
                 if meta.get("node_type") == "array":
                     self._write_arrays[var_name] = meta
-        elif "/c/" in key:
+        else:
+            # A chunk, under whatever key the array's chunk key encoding gives it
             self._write_chunks[key] = data
 
     async def set_if_not_exists(self, key: str, value: Buffer) -> None:
@@ -562,8 +564,8 @@ class TensogramStore(ZarrStore):
 
             chunk_data = _find_chunk_data(var_name, self._write_chunks)
             if chunk_data is None:
-                _log.warning("array %r has metadata but no chunk data; skipping", var_name)
-                continue
+                # In mode "a" it may be a chunk that the file already holds.
+                chunk_data = _find_chunk_data(var_name, self._keys)
 
             shape = parsed["shape"]
             tgm_dtype = parsed["dtype"]
@@ -575,21 +577,28 @@ class TensogramStore(ZarrStore):
             except ValueError as exc:
                 raise ValueError(f"unsupported dtype for variable {var_name!r}: {exc}") from exc
 
-            # Validate byte count matches expected size
-            n_elements = int(np.prod(shape)) if shape else 1
-            expected_bytes = n_elements * np_dtype.itemsize
-            if len(chunk_data) != expected_bytes:
-                raise ValueError(
-                    f"chunk data for {var_name!r}: expected {expected_bytes} bytes "
-                    f"({n_elements} elements x {np_dtype.itemsize} bytes/element), "
-                    f"got {len(chunk_data)}"
-                )
+            if chunk_data is None:
+                # Zarr stores no chunk that holds only the fill value, and none
+                # for an array never written: every element is the fill value.
+                arr = np.full(shape, _fill_value(zarr_meta), dtype=np_dtype)
+            else:
+                _check_single_chunk(var_name, zarr_meta, shape)
 
-            arr = np.frombuffer(chunk_data, dtype=np_dtype).reshape(shape)
+                # Validate byte count matches expected size
+                n_elements = int(np.prod(shape)) if shape else 1
+                expected_bytes = n_elements * np_dtype.itemsize
+                if len(chunk_data) != expected_bytes:
+                    raise ValueError(
+                        f"chunk data for {var_name!r}: expected {expected_bytes} bytes "
+                        f"({n_elements} elements x {np_dtype.itemsize} bytes/element), "
+                        f"got {len(chunk_data)}"
+                    )
 
-            # Honor byte order from Zarr metadata — swap if big-endian
-            if byte_order == "big" and np_dtype.itemsize > 1:
-                arr = arr.byteswap().view(arr.dtype.newbyteorder("<"))
+                arr = np.frombuffer(chunk_data, dtype=np_dtype).reshape(shape)
+
+                # Honor byte order from Zarr metadata — swap if big-endian
+                if byte_order == "big" and np_dtype.itemsize > 1:
+                    arr = arr.byteswap().view(arr.dtype.newbyteorder("<"))
             desc_dict: dict[str, Any] = {
                 "type": "ntensor",
                 "shape": list(arr.shape),
@@ -609,19 +618,16 @@ class TensogramStore(ZarrStore):
                 base_entry.update({k: v for k, v in parsed["attrs"].items() if k != "_reserved_"})
             base_entries.append(base_entry)
 
-        if not descriptors_and_data:
-            _log.warning("flush to %r produced no data (all arrays skipped)", self._path)
-            return
-
         if base_entries:
             global_meta["base"] = base_entries
 
         if self._mode == "a":
-            with tensogram.TensogramFile.open(self._path) as f:
-                f.append(global_meta, descriptors_and_data)
+            file = tensogram.TensogramFile.open(self._path)
         else:
-            with tensogram.TensogramFile.create(self._path) as f:
-                f.append(global_meta, descriptors_and_data)
+            file = tensogram.TensogramFile.create(self._path)
+        with file as f:
+            # NaN and infinities are values of a Zarr array like any other.
+            f.append(global_meta, descriptors_and_data, allow_nan=True, allow_inf=True)
 
         self._dirty = False
 
@@ -672,8 +678,9 @@ def _apply_byte_range(data: bytes, byte_range: ByteRequest) -> bytes:
 def _find_chunk_data(var_name: str, chunks: dict[str, bytes]) -> bytes | None:
     """Find the single chunk data for a variable in the write buffer.
 
-    Matches any key that starts with ``<var_name>/c/`` — since we only
-    support single-chunk arrays, there must be at most one match.
+    Matches any key under ``<var_name>/`` but its ``zarr.json``: the key of a
+    chunk depends on the array's chunk key encoding.  Since we only support
+    single-chunk arrays, there must be at most one match.
 
     Raises
     ------
@@ -681,8 +688,12 @@ def _find_chunk_data(var_name: str, chunks: dict[str, bytes]) -> bytes | None:
         If multiple chunk keys are found for the same variable (Tensogram
         only supports single-chunk arrays).
     """
-    prefix = f"{var_name}/c/"
-    matches = [(key, data) for key, data in chunks.items() if key.startswith(prefix)]
+    prefix = f"{var_name}/"
+    matches = [
+        (key, data)
+        for key, data in chunks.items()
+        if key.startswith(prefix) and key != f"{prefix}zarr.json"
+    ]
     if not matches:
         return None
     if len(matches) > 1:
@@ -694,16 +705,33 @@ def _find_chunk_data(var_name: str, chunks: dict[str, bytes]) -> bytes | None:
     return matches[0][1]
 
 
+def _check_single_chunk(var_name: str, zarr_meta: dict[str, Any], shape: list[int]) -> None:
+    """Refuse the chunk of an array whose grid has more than one.
+
+    The other chunks may be missing because they hold the fill value, and one
+    chunk can have as many bytes as the whole array without being it.
+    """
+    grid = zarr_meta.get("chunk_grid", {}).get("configuration", {})
+    chunk_shape = grid.get("chunk_shape", shape)
+    if any(chunk < size for chunk, size in zip(chunk_shape, shape, strict=True)):
+        raise ValueError(
+            f"array {var_name!r} has chunks of shape {tuple(chunk_shape)}, smaller than its "
+            f"shape {tuple(shape)}; TensogramStore only supports single-chunk arrays"
+        )
+
+
+def _fill_value(zarr_meta: dict[str, Any]) -> Any:
+    """The value of every element of an array that has no chunk."""
+    return ArrayV3Metadata.from_dict(dict(zarr_meta)).fill_value
+
+
 def _chunk_key_for_shape(shape: list[int] | tuple[int, ...]) -> str:
     """Build the Zarr v3 chunk key for a single-chunk array.
 
     For a 2-D array the key is ``c/0/0``, for 3-D ``c/0/0/0``, etc.
-    Scalar arrays (ndim=0) use ``c/0``.
+    Scalar arrays (ndim=0) use ``c``.
     """
-    ndim = len(shape) if shape else 0
-    if ndim == 0:
-        return "c/0"
-    return "c/" + "/".join("0" for _ in range(ndim))
+    return "/".join(["c", *("0" for _ in shape or ())])
 
 
 def _sanitize_key_segment(name: str) -> str:

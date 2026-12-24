@@ -152,8 +152,8 @@ class TestZeroObjectMessage:
 
 class TestChunkKeyShapes:
     def test_0d(self):
-        assert _chunk_key_for_shape([]) == "c/0"
-        assert _chunk_key_for_shape(()) == "c/0"
+        assert _chunk_key_for_shape([]) == "c"
+        assert _chunk_key_for_shape(()) == "c"
 
     def test_1d(self):
         assert _chunk_key_for_shape([5]) == "c/0"

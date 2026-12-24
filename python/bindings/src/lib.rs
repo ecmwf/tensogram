@@ -5149,8 +5149,10 @@ fn c_ordered<'py>(item: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
 /// The payload of one object handed to the encoder: the bytes of `item`, as
 /// [`extract_single_data_item`] reads them, those of a NumPy array put in the
 /// byte order that `desc` declares.  The core reads the payload in that order.
-/// Bytes are taken as they are (the caller says what they are), and so are the
-/// elements of one byte of an array.
+///
+/// An array's elements must be as wide as those of the descriptor's dtype (for
+/// a complex dtype, as one part).  Bytes, and arrays of one-byte elements, are
+/// taken as they are under any dtype: the caller says what they are.
 fn extract_payload(item: &Bound<'_, PyAny>, desc: &DataObjectDescriptor) -> PyResult<Vec<u8>> {
     let mut bytes = extract_single_data_item(item)?;
     let Ok(array) = item.cast::<PyUntypedArray>() else {
@@ -5158,22 +5160,19 @@ fn extract_payload(item: &Bound<'_, PyAny>, desc: &DataObjectDescriptor) -> PyRe
     };
     let dtype = array.dtype();
     let width = dtype.itemsize();
-    let swap = desc.byte_order != ByteOrder::native();
-    if width == 1 || (!swap && dtype.is_native_byteorder() != Some(false)) {
+    if width == 1 {
         return Ok(bytes);
     }
-    // Reversing the bytes of each element is right only when the array's
-    // elements are those of the descriptor.
     if width != desc.dtype.swap_unit_size() {
         return Err(PyValueError::new_err(format!(
-            "cannot set the byte order of a numpy array of dtype '{}' under the descriptor \
-             dtype '{}', whose elements have another width; pass an array of the \
-             descriptor's dtype, or bytes",
+            "numpy array of dtype '{}' does not fit the descriptor dtype '{}', whose elements \
+             have another width; pass an array of that dtype (of its parts for a complex one), \
+             or raw bytes (a uint8 array or bytes)",
             dtype.getattr("str")?,
             desc.dtype
         )));
     }
-    if swap {
+    if desc.byte_order != ByteOrder::native() {
         bytes.chunks_exact_mut(width).for_each(<[u8]>::reverse);
     }
     Ok(bytes)
