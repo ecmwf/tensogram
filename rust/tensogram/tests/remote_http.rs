@@ -22,11 +22,14 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
+use common::{Frame, assert_index_matches_objects, frames, reassemble, with_header_base};
 use tensogram::decode::DecodeOptions;
 use tensogram::encode::{self, EncodeOptions};
 use tensogram::file::TensogramFile;
 use tensogram::types::{ByteOrder, DataObjectDescriptor, GlobalMetadata};
 use tensogram::{Dtype, RemoteScanOptions, is_remote_url};
+
+mod common;
 
 // ── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -808,6 +811,300 @@ async fn test_remote_streaming_message_open_and_decode() -> Result<(), Box<dyn E
     let (_, desc, data) = file.decode_object(0, 0, &DecodeOptions::default())?;
     assert_eq!(desc.shape, vec![4]);
     assert_eq!(data, vec![42u8; 16]);
+    Ok(())
+}
+
+// ── Per-object metadata of messages with a footer metadata frame ─────────────
+
+/// A streamed message of two objects, the first preceded by caller metadata.
+fn encode_streaming_message_with_preceder(backfill: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+    let desc = make_descriptor(vec![4]);
+    let mut enc = tensogram::streaming::StreamingEncoder::new(
+        std::io::Cursor::new(Vec::new()),
+        &make_global_meta(),
+        &EncodeOptions::default(),
+    )?;
+    enc.write_preceder(
+        [(
+            "station".to_string(),
+            ciborium::Value::Text("test-station".to_string()),
+        )]
+        .into(),
+    )?;
+    enc.write_object(&desc, &[1u8; 16])?;
+    enc.write_object(&desc, &[2u8; 16])?;
+    let writer = if backfill {
+        enc.finish_with_backfill()?
+    } else {
+        enc.finish()?
+    };
+    Ok(writer.into_inner())
+}
+
+/// A header-indexed message that also has a footer metadata frame, whose
+/// per-object metadata differs from the header frame's.
+fn encode_header_indexed_message_with_footer_metadata() -> Result<Vec<u8>, Box<dyn Error>> {
+    let footer_metadata = frames(&encode_streaming_message_with_preceder(false)?)
+        .into_iter()
+        .map(|(_, part)| part)
+        .find(|(kind, _)| *kind == tensogram::FrameType::FooterMetadata)
+        .ok_or("no footer metadata frame")?;
+    let buffered = encode_multi_object_message(&[vec![4], vec![4]], &[1, 2])?;
+    let mut parts: Vec<Frame> = frames(&buffered)
+        .into_iter()
+        .map(|(_, part)| part)
+        .collect();
+    parts.push(footer_metadata);
+    let message = reassemble(&buffered, parts);
+    assert_index_matches_objects(&message);
+    Ok(message)
+}
+
+/// A header-indexed message of two objects whose header metadata has one
+/// `base` entry per name.
+fn encode_header_indexed_message_with_base(names: &[&str]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let buffered = encode_multi_object_message(&[vec![4], vec![4]], &[1, 2])?;
+    let base = names
+        .iter()
+        .map(|name| {
+            [(
+                "station".to_string(),
+                ciborium::Value::Text(name.to_string()),
+            )]
+            .into()
+        })
+        .collect();
+    Ok(with_header_base(&buffered, base))
+}
+
+/// Every metadata-bearing remote read of `copies` of `msg` must agree with a
+/// full decode, whichever way the scan found them.
+async fn assert_remote_metadata_matches_full_decode(
+    msg: Vec<u8>,
+    copies: usize,
+) -> Result<(), Box<dyn Error>> {
+    let options = DecodeOptions::default();
+    let (full, _) = tensogram::decode::decode(&msg, &options)?;
+    assert_eq!(
+        full.get_at(0, "station").and_then(|v| v.as_str()),
+        Some("test-station")
+    );
+    let server = MockServer::start(msg.repeat(copies)).await?;
+    let indices: Vec<usize> = (0..copies).collect();
+
+    for bidirectional in [false, true] {
+        let open =
+            || TensogramFile::open_source(server.url(), Some(RemoteScanOptions { bidirectional }));
+        for &index in &indices {
+            assert_eq!(open()?.decode_metadata(index)?.base, full.base);
+            assert_eq!(open()?.decode_descriptors(index)?.0.base, full.base);
+            assert_eq!(open()?.decode_object(index, 0, &options)?.0.base, full.base);
+        }
+        let file = open()?;
+        assert_eq!(file.message_count()?, copies);
+        for (meta, _, _) in file.decode_object_batch(&indices, 0, &options)? {
+            assert_eq!(meta.base, full.base);
+        }
+
+        #[cfg(feature = "async")]
+        {
+            for &index in &indices {
+                assert_eq!(open()?.decode_metadata_async(index).await?.base, full.base);
+                let file = open()?;
+                assert_eq!(
+                    file.decode_descriptors_async(index).await?.0.base,
+                    full.base
+                );
+            }
+            for counted_first in [false, true] {
+                let file = open()?;
+                if counted_first {
+                    file.message_count_async().await?;
+                }
+                for (meta, _, _) in file
+                    .decode_object_batch_async(&indices, 0, &options)
+                    .await?
+                {
+                    assert_eq!(meta.base, full.base);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_streamed_metadata_matches_full_decode() -> Result<(), Box<dyn Error>> {
+    // A stream without its length filled in can only be the last message.
+    assert_remote_metadata_matches_full_decode(encode_streaming_message_with_preceder(false)?, 1)
+        .await?;
+    assert_remote_metadata_matches_full_decode(encode_streaming_message_with_preceder(true)?, 2)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_header_metadata_gets_a_base_entry_per_indexed_object()
+-> Result<(), Box<dyn Error>> {
+    assert_remote_metadata_matches_full_decode(
+        encode_header_indexed_message_with_base(&["test-station"])?,
+        2,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_surplus_header_base_entries_are_rejected() -> Result<(), Box<dyn Error>> {
+    let msg = encode_header_indexed_message_with_base(&["a", "b", "c"])?;
+    let server = MockServer::start(msg).await?;
+    let options = DecodeOptions::default();
+    for bidirectional in [false, true] {
+        let open =
+            || TensogramFile::open_source(server.url(), Some(RemoteScanOptions { bidirectional }));
+        let file = open()?;
+        // Asked twice: the rejected metadata must not have been cached.
+        for _ in 0..2 {
+            assert!(file.decode_metadata(0).is_err());
+        }
+        assert!(open()?.decode_descriptors(0).is_err());
+        assert!(open()?.decode_object(0, 0, &options).is_err());
+        assert!(open()?.decode_object_batch(&[0], 0, &options).is_err());
+        #[cfg(feature = "async")]
+        {
+            assert!(open()?.decode_metadata_async(0).await.is_err());
+            assert!(
+                open()?
+                    .decode_object_batch_async(&[0], 0, &options)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Footer discovery must refuse a `first_footer_offset` outside the message's
+/// frames before it asks the server for the range.
+#[cfg(feature = "async")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_batch_discovery_checks_the_footer_offset() -> Result<(), Box<dyn Error>> {
+    use tensogram::wire::{POSTAMBLE_SIZE, PREAMBLE_SIZE};
+
+    for backfill in [false, true] {
+        let message = encode_streaming_message_with_preceder(backfill)?;
+        let length = message.len() as u64;
+        let slot = message.len() - POSTAMBLE_SIZE;
+        for offset in [
+            0,
+            PREAMBLE_SIZE as u64 - 1,
+            length - POSTAMBLE_SIZE as u64,
+            length,
+            length * 10,
+            u64::MAX,
+        ] {
+            let mut hostile = message.clone();
+            hostile[slot..slot + 8].copy_from_slice(&offset.to_be_bytes());
+            let server = MockServer::start(hostile).await?;
+            let file = TensogramFile::open_source(
+                server.url(),
+                Some(RemoteScanOptions {
+                    bidirectional: false,
+                }),
+            )?;
+            server.reset_count();
+
+            let result = file
+                .decode_object_batch_async(&[0], 0, &DecodeOptions::default())
+                .await;
+
+            let error = result.err().ok_or("accepted a hostile offset")?.to_string();
+            assert!(error.contains("first_footer_offset"), "{offset}: {error}");
+            assert_eq!(server.request_count(), 1, "{offset}: only the postamble");
+            assert!(file.decode_metadata(0).is_err(), "{offset}");
+            assert!(file.decode_metadata_async(0).await.is_err(), "{offset}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_metadata_request_counts() -> Result<(), Box<dyn Error>> {
+    let cases = [
+        // Header index and header metadata only: one header chunk.
+        (encode_test_message(vec![4], 42)?, 1),
+        // Streamed: the postamble and the footer region.
+        (encode_streaming_message_with_preceder(true)?, 2),
+    ];
+    for (msg, expected) in cases {
+        let server = MockServer::start(msg).await?;
+        let file = TensogramFile::open_source(server.url(), None)?;
+        server.reset_count();
+        file.decode_metadata(0)?;
+        assert_eq!(server.request_count(), expected);
+        server.reset_count();
+        file.decode_metadata(0)?;
+        assert_eq!(server.request_count(), 0, "metadata must be cached");
+    }
+    Ok(())
+}
+
+/// The metadata and the request count of each way of reading a message of
+/// `msg`, the first one and one found by scanning forward.
+async fn remote_metadata_reads(msg: &[u8]) -> Result<Vec<(GlobalMetadata, usize)>, Box<dyn Error>> {
+    let options = DecodeOptions::default();
+    let server = MockServer::start(msg.repeat(2)).await?;
+    let mut reads = Vec::new();
+    // The bidirectional walker also fetches any footer region of a message it
+    // passes, whatever the layout, so the second message is read forward only.
+    for (bidirectional, index) in [(false, 0), (true, 0), (false, 1)] {
+        let open = || {
+            let file =
+                TensogramFile::open_source(server.url(), Some(RemoteScanOptions { bidirectional }));
+            server.reset_count();
+            file
+        };
+        let metadata = open()?.decode_metadata(index)?;
+        reads.push((metadata, server.request_count()));
+        let metadata = open()?.decode_descriptors(index)?.0;
+        reads.push((metadata, server.request_count()));
+        let metadata = open()?
+            .decode_object_batch(&[index], 0, &options)?
+            .remove(0)
+            .0;
+        reads.push((metadata, server.request_count()));
+        #[cfg(feature = "async")]
+        {
+            let metadata = open()?.decode_metadata_async(index).await?;
+            reads.push((metadata, server.request_count()));
+            let metadata = open()?
+                .decode_object_batch_async(&[index], 0, &options)
+                .await?
+                .remove(0)
+                .0;
+            reads.push((metadata, server.request_count()));
+        }
+    }
+    Ok(reads)
+}
+
+/// The format allows one metadata frame, and no Tensogram encoder writes a
+/// header index beside a footer metadata frame.  A remote read takes such a
+/// message by its header, at no more cost than any header-indexed message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_header_indexed_message_with_footer_metadata_is_read_from_the_header()
+-> Result<(), Box<dyn Error>> {
+    let ordinary = encode_multi_object_message(&[vec![4], vec![4]], &[1, 2])?;
+    let mixed = encode_header_indexed_message_with_footer_metadata()?;
+    // A read of the complete message takes the footer frame.
+    let complete = tensogram::decode_metadata(&mixed)?;
+    assert!(complete.base[0].contains_key("station"));
+
+    let ordinary = remote_metadata_reads(&ordinary).await?;
+    let mixed = remote_metadata_reads(&mixed).await?;
+
+    for ((_, expected), (metadata, requests)) in ordinary.iter().zip(&mixed) {
+        assert!(!metadata.base[0].contains_key("station"));
+        assert_eq!(requests, expected);
+    }
     Ok(())
 }
 
