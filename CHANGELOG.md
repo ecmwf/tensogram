@@ -18,8 +18,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   earlier that lack preceders. They still decode as before, and
   `tensogram reshuffle` rewrites them as messages that pass (see the
   [`reshuffle` page](docs/src/cli/reshuffle.md) for what a rewrite changes).
-- If writing an object fails part-way, or an async write is cut off, the
-  encoder refuses all later calls.
+- If writing an object fails part-way, or an async write to an output is cut
+  off, the encoder refuses all later calls. Python's async encoder writes to
+  memory, so a cancelled call does not affect it.
 - `tensogram validate` reports an error (`conflicting_metadata_frames`) for a
   message with both metadata frames and a header index. The library writes no
   such message.

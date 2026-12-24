@@ -523,9 +523,9 @@ about the body.  A message is in one of two valid states:
 With no data objects, either state is valid.  Streamed messages set
 the flag; buffered messages do not.  A message that breaks the rule is
 faulty and `tensogram validate` reports an error.  Decoders do not
-read the flag, so such a message still decodes: streams written by
-version 0.24.0 and earlier set it and have preceders only where the
-caller asked for them.
+reject a message because its flag is wrong, so such a message still
+decodes: streams written by version 0.24.0 and earlier set the flag
+and have preceders only where the caller asked for them.
 
 ### 6.5 `NTensorFrame` (type 9)
 

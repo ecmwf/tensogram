@@ -211,14 +211,14 @@ The decoder validates PrecederMetadata frames strictly:
 | Base has 0 or 2+ entries | `Metadata` | "PrecederMetadata base must have exactly 1 entry, got {n}" |
 | Metadata base entries > data objects | `Metadata` | "metadata base has {n} entries but message contains {m} objects" |
 
-A decoder does not read the preamble flag `PRECEDER_METADATA`. A message that breaks [its rule](format/wire-format.md#preceder-metadata-frame) still decodes, and `tensogram validate` reports a `flag_mismatch` error.
+A decoder does not reject a message because its preamble flag `PRECEDER_METADATA` is wrong. A message that breaks [its rule](format/wire-format.md#preceder-metadata-frame) still decodes, and `tensogram validate` reports a `flag_mismatch` error.
 
 On the encoder side:
 - `StreamingEncoder::write_preceder()` errors if called twice without an intervening `write_object()`.
 - `StreamingEncoder::finish()` errors if a preceder is held without a following `write_object()`.
 - `write_preceder()` writes nothing, so an output error shows in the object write. An object that is refused writes nothing either, and the keys stay held for the next attempt.
 - `finish()` and `finish_and_reset()` error, before writing anything, if the message metadata has more `base` entries than objects were written. After a refused `finish_and_reset()` the encoder still takes the missing objects. A refused `finish()` consumes the encoder.
-- If an object write fails part-way, or an async write is cut off, the output ends inside the object and every later call errors.
+- If an object write fails part-way, or an async write to an output is cut off, the output ends inside the object and every later call errors. Python's async encoder writes to memory, so a cancelled call cuts nothing off.
 
 ## File Concatenation
 

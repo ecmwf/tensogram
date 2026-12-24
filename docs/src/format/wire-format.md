@@ -244,7 +244,7 @@ With no data objects, either state is valid. Streaming encoders set the flag and
 
 A preceder written by a streaming encoder holds `_reserved_.tensor` (`ndim`, `shape`, `strides`, `dtype`) and the keys the caller gave for that object with `write_preceder`, if any. Callers must not write `_reserved_`.
 
-**Streams of version 0.24.0 and earlier** set the flag and have preceders only where the caller asked for them. They decode as before. `tensogram validate` reports a `flag_mismatch` error for them; [`tensogram reshuffle`](../cli/reshuffle.md) rewrites them as messages that pass.
+**Streams of version 0.24.0 and earlier** set the flag and have preceders only where the caller asked for them. They decode as before. If an object lacks its preceder, `tensogram validate` reports a `flag_mismatch` error; [`tensogram reshuffle`](../cli/reshuffle.md) rewrites such a stream as a message that passes.
 
 **Ordering rules:**
 - Must appear in the data objects phase (after headers, before footers).
