@@ -153,9 +153,11 @@ these holds:
 - `scale_factor` or `add_offset` is not a single finite number.
 
 The importer then stores the values as they are in the file, with the on-disk
-dtype and **all** attributes, and prints a warning that names the variable and
-the attribute. Such a variable is never packed, whatever its type, and also not
-in the records of a record split.
+dtype and **all** attributes it can read, and prints a warning that names the
+variable and the attribute. An attribute that the NetCDF library cannot read,
+such as one of an `enum` type, is left out, with a warning of its own. Such a
+variable is never packed, whatever its type, and also not in the records of a
+record split.
 
 The same attributes `_FillValue` and `missing_value` are checked on variables
 **without** scale and offset: if one is text or cannot be read, the missing
