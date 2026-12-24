@@ -7,7 +7,7 @@ Compression is the third stage of the encoding pipeline. It reduces the total by
 | Compressor | Type | Random Access | Notes |
 |---|---|---|---|
 | `none` | Pass-through | Yes (trivial) | No compression |
-| `szip` | Lossless | Yes (RSI blocks) | CCSDS 121.0-B-3 via libaec. Best for integer/packed data; takes samples of 8, 16, 24 or 32 bits only |
+| `szip` | Lossless | Yes (RSI blocks) | CCSDS 121.0-B-3 via libaec. Best for integer/packed data; takes samples of at most 32 bits |
 | `zstd` | Lossless | No | Zstandard. Excellent ratio/speed tradeoff |
 | `lz4` | Lossless | No | Fastest decompression. Good for real-time pipelines |
 | `blosc2` | Lossless | Yes (chunks) | Multi-codec meta-compressor with chunk-level access |
@@ -42,10 +42,12 @@ Szip implements CCSDS 121.0-B-3, a lossless compressor designed for scientific d
 
 **Random access**: Szip records RSI (Reference Sample Interval) block boundaries during encoding. These offsets are stored in metadata as `szip_block_offsets`, enabling seek-to-block partial decode via `decompress_range`. When using `encode_pre_encoded`, the caller must provide these bit-precise block offsets themselves to enable random access (see [Pre-encoded Payloads](../guide/encode-pre-encoded.md)).
 
+The offsets are needed for partial reads only. Where the array is present, every read, `validate` and `encode_pre_encoded` check that it has one offset for each reference sample interval, that it starts at 0 and increases, and that it stays inside the compressed bytes; otherwise the object is an error. They do not check that each offset is exactly where its interval starts: only decompressing everything could tell. An object with nothing to compress (no elements, or `simple_packing` of 0 bits) has an empty payload, and empty or no offsets.
+
 | Parameter | Type | Description |
 |---|---|---|
-| `szip_rsi` | uint | Reference sample interval (samples per RSI block) |
-| `szip_block_size` | uint | Block size (typically 8 or 16) |
+| `szip_rsi` | uint | Reference sample interval, in blocks: 1 to 4096 |
+| `szip_block_size` | uint | Samples per block: 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in `szip_flags`, any even number from 2 to 64 |
 | `szip_flags` | uint | AEC encoding flags (e.g., `AEC_DATA_PREPROCESS`) |
 | `szip_block_offsets` | array of uint | Bit offsets of RSI block boundaries (computed during encoding) |
 
@@ -59,7 +61,7 @@ szip reads every sample from a whole number of bytes, at most four:
 
 | Input to szip | Accepted |
 |---|---|
-| `simple_packing` | `sp_bits_per_value` of 8, 16, 24 or 32 |
+| `simple_packing` | `sp_bits_per_value` of 0 to 32 (see [With szip](simple-packing.md#with-szip)); after the `shuffle` filter, 0, 8, 16, 24 or 32 only |
 | Unencoded, unfiltered elements | 1, 2 or 4 bytes each (`int8` to `float32`) |
 | Unencoded, unfiltered `float64`, `int64`, `uint64`, complex, `bitmask` | No |
 | Any dtype after the `shuffle` filter | Yes (szip sees single bytes) |
@@ -69,10 +71,15 @@ Some parameters are refused too:
 - `szip_flags` must not contain `AEC_PAD_RSI` (32), because the values would
   come back wrong, nor `AEC_RESTRICTED` (16), which is for samples of up to 4
   bits. A flag libaec does not define, such as 128, has no effect.
-- `szip_block_size` is at most 64.
+- `szip_rsi` is 1 to 4096.
+- `szip_block_size` is 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in
+  `szip_flags`, any even number from 2 to 64.
+- `simple_packing_aligned`, the name under which the bit counts from 1 to 31
+  other than 8, 16 and 24 are stored, takes only `szip_flags` made of 2, 4, 8,
+  64 and 128.
 
-Everything else is refused, with an error that says what to use instead:
-another bit count, or `zstd`, `lz4` or `blosc2`.
+Everything else is refused, with an error that says what to use instead: fewer
+bits, or `zstd`, `lz4` or `blosc2`.
 
 - `encode`, `encode_pre_encoded`, the streaming encoders and the GRIB and
   NetCDF converters write nothing.
@@ -82,8 +89,10 @@ another bit count, or `zstd`, `lz4` or `blosc2`.
 > **Files written by versions up to 0.24.0.** Those versions accepted
 > `simple_packing` with szip at other bit counts, such as 10 or 12, and stored
 > **wrong values** without an error. The values in such files cannot be
-> recovered. Encode them again from the source. Files with 8, 16, 24 or 32 bits
-> written through libaec (the default on native builds) are correct.
+> recovered, and reading them is an error. Encode them again from the source.
+> (New files at these bit counts are stored as `simple_packing_aligned`, which
+> 0.24.0 cannot read.) Files with 8, 16, 24 or 32 bits written through libaec
+> (the default on native builds) are correct.
 >
 > The pure-Rust `szip-pure` writer (WebAssembly, or
 > `TENSOGRAM_COMPRESSION_BACKEND=pure`) of those versions also stored wrong
@@ -222,7 +231,7 @@ flowchart TD
 
 | Use case | Recommended | Why |
 |---|---|---|
-| Quantised floats with partial-access support | `simple_packing` (8, 16, 24 or 32 bits) + `szip` | RSI-block random access; interoperable with GRIB 2 CCSDS packing |
+| Quantised floats with partial-access support | `simple_packing` (up to 32 bits) + `szip` | RSI-block random access; the method of GRIB 2 CCSDS packing |
 | Real-time streaming | `lz4` | Fastest decompression, low latency |
 | Archival storage | `zstd` (level 9-15) | Best lossless ratio |
 | ML model weights | `blosc2` | Chunk random access, good for large tensors |
@@ -236,7 +245,9 @@ Some pipeline combinations are rejected at configuration time:
 
 | Combination | Rejected? | Reason |
 |---|---|---|
-| `szip` + `simple_packing` at other than 8, 16, 24 or 32 bits | Yes | szip reads whole bytes |
+| `szip` + `simple_packing` of more than 32 bits | Yes | szip samples are at most 32 bits |
+| `szip` + `shuffle` + `simple_packing` at other than 0, 8, 16, 24 or 32 bits | Yes | szip reads whole bytes |
+| `simple_packing_aligned` without `szip`, or with a filter | Yes | It is the layout for szip only |
 | `szip` + unencoded 8- or 16-byte elements, or `bitmask`, without `shuffle` | Yes | szip samples are 1 to 4 bytes |
 | `zfp`/`sz3` + a dtype other than `float64` | Yes | Both read their input as `float64` values |
 | `zfp` + `shuffle` | Yes | ZFP operates on typed floats; shuffle rearranges bytes |

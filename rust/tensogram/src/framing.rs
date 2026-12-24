@@ -1048,7 +1048,7 @@ pub fn decode_message(buf: &[u8]) -> Result<DecodedMessage<'_>> {
 
 /// Parse a preceder frame's payload into the metadata map it carries for the
 /// next data object.
-fn parse_preceder(payload: &[u8]) -> Result<BTreeMap<String, ciborium::Value>> {
+pub(crate) fn parse_preceder(payload: &[u8]) -> Result<BTreeMap<String, ciborium::Value>> {
     let preceder_meta = metadata::cbor_to_global_metadata(payload)?;
     // Preceder base must have exactly one entry
     let n = preceder_meta.base.len();
@@ -1084,7 +1084,7 @@ pub(crate) fn fit_base_to_objects(meta: &mut GlobalMetadata, object_count: usize
 ///
 /// The merge is key by key: preceder keys win over the metadata frame's keys,
 /// while keys only the metadata frame has (such as `_reserved_.tensor`) stay.
-fn merge_preceders(
+pub(crate) fn merge_preceders(
     meta: &mut GlobalMetadata,
     preceders: &[Option<BTreeMap<String, ciborium::Value>>],
 ) -> Result<()> {

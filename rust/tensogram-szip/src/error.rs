@@ -18,4 +18,7 @@ pub enum AecError {
     Data(String),
     #[error("buffer too small: {0}")]
     Buffer(String),
+    /// The stream goes on after the last sample asked for.
+    #[error("surplus data: {0}")]
+    Surplus(String),
 }

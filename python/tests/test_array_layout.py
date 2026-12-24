@@ -312,12 +312,17 @@ def _numpy_bytes_allocated_by(array):
     """
     encoder = tensogram.StreamingEncoder({})
     descriptor = _descriptor(array)
-    tracemalloc.start()
+    was_tracing = tracemalloc.is_tracing()  # a session of the caller is left running
+    if not was_tracing:
+        tracemalloc.start()
     try:
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
         encoder.write_object(descriptor, array)
-        return tracemalloc.get_traced_memory()[1]
+        return tracemalloc.get_traced_memory()[1] - before
     finally:
-        tracemalloc.stop()
+        if not was_tracing:
+            tracemalloc.stop()
 
 
 def test_c_contiguous_array_is_not_copied():

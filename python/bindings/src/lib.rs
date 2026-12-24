@@ -2576,17 +2576,19 @@ impl PyFrameIter {
 ///     has_footer_index (bool): A ``FooterIndex`` frame is present.
 ///     has_header_hashes (bool): A ``HeaderHash`` frame is present.
 ///     has_footer_hashes (bool): A ``FooterHash`` frame is present.
-///     has_preceder_metadata (bool): At least one ``PrecederMetadata``
-///         frame appears in the body.
+///     has_preceder_metadata (bool): Every data-object frame has a
+///         ``PrecederMetadata`` frame directly before it; when ``False``,
+///         none has one.
 ///     has_hashes_present (bool): Advisory — every frame has its per-frame
 ///         ``HASH_PRESENT`` bit set.  The per-frame :attr:`Frame.has_hash`
 ///         stays authoritative for any single frame.
 ///
 /// In a buffered (``encode``) message the flags describe the frames
 /// exactly.  A streaming message writes its preamble before any object, so
-/// its flags are advisory: a frame that *is* present is always advertised,
-/// but ``has_preceder_metadata`` may be set optimistically with no
-/// ``PrecederMetadata`` frame in the body.
+/// in general only "frame present means flag set" holds there.
+/// ``has_preceder_metadata`` is exact in every message the validator
+/// accepts; streams of version 0.24.0 and earlier set it without having
+/// the frames, and :func:`validate` reports them.
 #[pyclass(name = "MessageHeader")]
 struct PyMessageHeader {
     #[pyo3(get)]
@@ -2767,11 +2769,14 @@ fn py_doctor(py: Python<'_>) -> PyResult<PyObject> {
         .map(|v| v.unbind())
 }
 
-/// Compute simple-packing parameters for a float64 array.
+/// Compute simple-packing parameters for a float32 or float64 array.
+///
+/// The parameters of float32 values are those of the same values given as
+/// float64; the values are not copied to a float64 array first.
 ///
 /// Args:
-///     values: 1-d float64 numpy array of any memory layout and byte order
-///         (must not contain NaN).
+///     values: 1-d float32 or float64 numpy array of any memory layout and
+///         byte order (must not contain NaN or Inf).
 ///     bits_per_value: quantization depth (e.g. 16).
 ///     decimal_scale_factor: decimal scaling (usually 0).
 ///
@@ -2798,16 +2803,27 @@ fn compute_packing_params(
     bits_per_value: u32,
     decimal_scale_factor: i32,
 ) -> PyResult<PyObject> {
+    use tensogram_encodings::simple_packing::{compute_params, compute_params_f32};
+
+    let contiguous = |e| PyValueError::new_err(format!("{e}"));
     let values = c_ordered(values)?;
-    let values: numpy::PyReadonlyArray1<'_, f64> = values.extract()?;
-    let slice = values
-        .as_slice()
-        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-    let params = tensogram_encodings::simple_packing::compute_params(
-        slice,
-        bits_per_value,
-        decimal_scale_factor,
-    )
+    let params = if let Ok(array) = values.extract::<numpy::PyReadonlyArray1<'_, f32>>() {
+        compute_params_f32(
+            array.as_slice().map_err(contiguous)?,
+            bits_per_value,
+            decimal_scale_factor,
+        )
+    } else if let Ok(array) = values.extract::<numpy::PyReadonlyArray1<'_, f64>>() {
+        compute_params(
+            array.as_slice().map_err(contiguous)?,
+            bits_per_value,
+            decimal_scale_factor,
+        )
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "compute_packing_params expects a 1-d float32 or float64 numpy array",
+        ));
+    }
     .map_err(|e| PyValueError::new_err(format!("{e}")))?;
 
     let dict = PyDict::new(py);
@@ -2937,14 +2953,16 @@ impl PyStreamingEncoder {
         Ok(Self { inner: Some(inner) })
     }
 
-    /// Write a ``PrecederMetadata`` frame for the next data object.
+    /// Add metadata to the preceder of the next data object.
     ///
-    /// The *metadata* dict becomes ``base[0]`` of a metadata frame written
-    /// immediately *ahead* of the following object, so a progressive reader
-    /// learns that object's shape/dtype/annotations before its payload
-    /// bytes arrive.  Must be followed by exactly one :meth:`write_object`
-    /// or :meth:`write_object_pre_encoded` call before the next
-    /// :meth:`write_preceder` or :meth:`finish`.
+    /// The encoder writes a ``PrecederMetadata`` frame immediately *ahead*
+    /// of every object, so a progressive reader learns its shape and dtype
+    /// before its payload bytes arrive.  The keys of *metadata* go into that
+    /// frame's ``base`` entry.  They are only held here: the frame goes out
+    /// with the object, and :meth:`bytes_written` grows then.  An object
+    /// that is refused leaves them held.  Must be followed by exactly one
+    /// :meth:`write_object` or :meth:`write_object_pre_encoded` call before
+    /// the next :meth:`write_preceder` or :meth:`finish`.
     ///
     /// Mirrors the Rust ``StreamingEncoder::write_preceder``.
     ///
@@ -3075,7 +3093,9 @@ impl PyStreamingEncoder {
     /// but without the re-allocation of the encoder object.
     ///
     /// Raises ``RuntimeError`` if the encoder has already been exhausted
-    /// by :meth:`finish` or :meth:`finish_backfilled`.
+    /// by :meth:`finish` or :meth:`finish_backfilled`, and ``ValueError``,
+    /// with nothing written, if the metadata has more ``base`` entries than
+    /// objects were written: the encoder then takes the missing objects.
     fn finish_and_reset<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let inner = self
             .inner
@@ -4035,10 +4055,11 @@ impl PyAsyncStreamingEncoder {
         })
     }
 
-    /// Write a ``PrecederMetadata`` frame for the next object (async).
+    /// Add metadata to the preceder of the next object (async).
     ///
-    /// Mirrors :meth:`StreamingEncoder.write_preceder`.  Must be followed
-    /// by exactly one ``write_object`` / ``write_object_pre_encoded``.
+    /// Mirrors :meth:`StreamingEncoder.write_preceder`: the keys are held,
+    /// and the frame goes out with its object.  Must be followed by exactly
+    /// one ``write_object`` / ``write_object_pre_encoded``.
     fn write_preceder<'py>(
         &self,
         py: Python<'py>,
@@ -4257,6 +4278,8 @@ fn build_grib_options(
     threads: u32,
     parallel_threshold_bytes: Option<usize>,
     hash: Option<&str>,
+    allow_nan: bool,
+    allow_inf: bool,
 ) -> PyResult<tensogram_grib::ConvertOptions> {
     let grouping = match grouping {
         "one_to_one" => tensogram_grib::Grouping::OneToOne,
@@ -4272,7 +4295,11 @@ fn build_grib_options(
         grouping,
         preserve_all_keys,
         pipeline: build_data_pipeline(encoding, bits, filter, compression, compression_level),
-        encode_options: make_encode_options(hash, threads, parallel_threshold_bytes)?,
+        encode_options: EncodeOptions {
+            allow_nan,
+            allow_inf,
+            ..make_encode_options(hash, threads, parallel_threshold_bytes)?
+        },
     })
 }
 
@@ -4291,6 +4318,8 @@ fn build_netcdf_options(
     threads: u32,
     parallel_threshold_bytes: Option<usize>,
     hash: Option<&str>,
+    allow_nan: bool,
+    allow_inf: bool,
 ) -> PyResult<tensogram_netcdf::ConvertOptions> {
     let split_by = match split_by {
         "file" => tensogram_netcdf::SplitBy::File,
@@ -4307,7 +4336,11 @@ fn build_netcdf_options(
         split_by,
         cf,
         pipeline: build_data_pipeline(encoding, bits, filter, compression, compression_level),
-        encode_options: make_encode_options(hash, threads, parallel_threshold_bytes)?,
+        encode_options: EncodeOptions {
+            allow_nan,
+            allow_inf,
+            ..make_encode_options(hash, threads, parallel_threshold_bytes)?
+        },
     })
 }
 
@@ -4398,7 +4431,9 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
 /// - `bits`: bits-per-value for `simple_packing` (1..=64). Defaults to
 ///   16 when `encoding="simple_packing"` and `bits=None`; ignored for
 ///   `encoding="none"`. With `simple_packing`, values above 64 raise
-///   `ValueError`.
+///   `ValueError`. With `compression="szip"`, at most 32; other counts than
+///   8, 16, 24 and 32 are stored as encoding `"simple_packing_aligned"`,
+///   which releases up to 0.24.0 cannot read.
 /// - `filter`: `"none"` (default) or `"shuffle"`.
 /// - `compression`: `"none"` (default), `"zstd"`, `"lz4"`, `"blosc2"`,
 ///   `"szip"`.
@@ -4410,10 +4445,14 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
 /// - `parallel_threshold_bytes`: payload size from which the thread budget is
 ///   used (`None` = 64 KiB, `0` = always).
 /// - `hash`: `"xxh3"` (default) or `None` to skip hashing.
+/// - `allow_nan`: when `True`, NaN positions are stored in a mask that
+///   `decode` restores (the CLI's `--allow-nan`).  Default `False`: NaN
+///   raises `ValueError`.
+/// - `allow_inf`: the same for ±Inf (the CLI's `--allow-inf`).
 ///
-/// There are no `allow_nan` / `allow_inf` arguments: NaN or ±Inf values
-/// raise `ValueError`.  The `tensogram` CLI (`--allow-nan`,
-/// `--allow-inf`) can convert such files with `encoding="none"`.
+/// GRIB data is float64.  With `encoding="simple_packing"` a field with NaN
+/// or ±Inf raises `ValueError` whatever the two flags say, because the
+/// packing parameters are computed from the values as they are.
 #[pyfunction]
 #[pyo3(name = "convert_grib", signature = (
     path,
@@ -4428,6 +4467,8 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
     threads = 0,
     hash = Some("xxh3"),
     parallel_threshold_bytes=None,
+    allow_nan = false,
+    allow_inf = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_convert_grib(
@@ -4443,6 +4484,8 @@ fn py_convert_grib(
     threads: u32,
     hash: Option<&str>,
     parallel_threshold_bytes: Option<usize>,
+    allow_nan: bool,
+    allow_inf: bool,
 ) -> PyResult<PyObject> {
     #[cfg(feature = "grib")]
     {
@@ -4457,6 +4500,8 @@ fn py_convert_grib(
             threads,
             parallel_threshold_bytes,
             hash,
+            allow_nan,
+            allow_inf,
         )?;
         let path_buf = std::path::PathBuf::from(path);
 
@@ -4492,6 +4537,8 @@ fn py_convert_grib(
         threads,
         parallel_threshold_bytes,
         hash,
+        allow_nan,
+        allow_inf,
     )
 }
 
@@ -4500,8 +4547,8 @@ fn py_convert_grib(
 /// In-memory equivalent of [`convert_grib`].  Accepts any Python
 /// bytes-like object (`bytes`, `bytearray`, memoryview, `numpy.uint8[:]`)
 /// and releases the GIL during the conversion itself.  Accepts the
-/// same keyword arguments as [`convert_grib`] and, like it, has no
-/// `allow_nan` / `allow_inf`: NaN or ±Inf values raise `ValueError`.
+/// same keyword arguments as [`convert_grib`], `allow_nan` and `allow_inf`
+/// included, with the same behaviour.
 ///
 /// # Python exceptions raised
 /// - [`ValueError`] — `buffer` is not a bytes-like object; the buffer
@@ -4528,6 +4575,8 @@ fn py_convert_grib(
     threads = 0,
     hash = Some("xxh3"),
     parallel_threshold_bytes=None,
+    allow_nan = false,
+    allow_inf = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_convert_grib_buffer(
@@ -4543,6 +4592,8 @@ fn py_convert_grib_buffer(
     threads: u32,
     hash: Option<&str>,
     parallel_threshold_bytes: Option<usize>,
+    allow_nan: bool,
+    allow_inf: bool,
 ) -> PyResult<PyObject> {
     #[cfg(feature = "grib")]
     {
@@ -4569,6 +4620,8 @@ fn py_convert_grib_buffer(
             threads,
             parallel_threshold_bytes,
             hash,
+            allow_nan,
+            allow_inf,
         )?;
 
         let messages = py
@@ -4593,6 +4646,8 @@ fn py_convert_grib_buffer(
         threads,
         parallel_threshold_bytes,
         hash,
+        allow_nan,
+        allow_inf,
     )
 }
 
@@ -4629,11 +4684,19 @@ fn py_convert_grib_buffer(
 /// - `parallel_threshold_bytes`: see [`convert_grib`].
 /// - `hash`: `"xxh3"` (default) or `None` to skip hashing.
 ///
-/// There are no `allow_nan` / `allow_inf` arguments.  Without
-/// `encoding="simple_packing"`, NaN is accepted: its positions are stored
-/// in a mask and `decode` restores it.  ±Inf raises `ValueError`.
-/// `encoding="simple_packing"` raises `ValueError` on NaN, on ±Inf, and on
-/// any variable that is not `float64` after unpacking.
+/// - `allow_nan`: accepted for symmetry with [`convert_grib`]; it changes
+///   nothing, because NaN is always accepted: NetCDF marks missing values
+///   with it, so its positions are stored in a mask that `decode` restores.
+/// - `allow_inf`: when `True`, ±Inf positions are masked too (the CLI's
+///   `--allow-inf`).  Default `False`: ±Inf raises `ValueError`.
+///
+/// # `simple_packing`
+///
+/// `float32` and `float64` data variables are packed; a `float32` variable
+/// decodes to `float32`.  Coordinate variables are never packed.  A data
+/// variable that cannot be packed (an integer variable, or one with missing
+/// values, NaN or an accepted ±Inf) is stored without `simple_packing`, with a
+/// warning on standard error, and the conversion goes on.
 #[pyfunction]
 #[pyo3(name = "convert_netcdf", signature = (
     path,
@@ -4648,6 +4711,8 @@ fn py_convert_grib_buffer(
     threads = 0,
     hash = Some("xxh3"),
     parallel_threshold_bytes=None,
+    allow_nan = false,
+    allow_inf = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_convert_netcdf(
@@ -4663,6 +4728,8 @@ fn py_convert_netcdf(
     threads: u32,
     hash: Option<&str>,
     parallel_threshold_bytes: Option<usize>,
+    allow_nan: bool,
+    allow_inf: bool,
 ) -> PyResult<PyObject> {
     #[cfg(feature = "netcdf")]
     {
@@ -4677,6 +4744,8 @@ fn py_convert_netcdf(
             threads,
             parallel_threshold_bytes,
             hash,
+            allow_nan,
+            allow_inf,
         )?;
         let path_buf = std::path::PathBuf::from(path);
 
@@ -4709,6 +4778,8 @@ fn py_convert_netcdf(
         threads,
         parallel_threshold_bytes,
         hash,
+        allow_nan,
+        allow_inf,
     )
 }
 
@@ -5697,16 +5768,9 @@ fn numpy_via_frombuffer_bfloat16(
 
 /// Convert decoded object bytes to a shaped numpy array.
 fn bytes_to_numpy(py: Python<'_>, desc: &DataObjectDescriptor, bytes: &[u8]) -> PyResult<PyObject> {
-    // simple_packing always produces f64 output regardless of declared dtype.
-    let effective_dtype = if desc.encoding == "simple_packing" {
-        Dtype::Float64
-    } else {
-        desc.dtype
-    };
-
     let shape: Vec<usize> = desc.shape.iter().map(|&s| s as usize).collect();
 
-    match effective_dtype {
+    match desc.dtype {
         Dtype::Float32 => numpy_from_ne!(py, bytes, shape, f32, 4),
         Dtype::Float64 => numpy_from_ne!(py, bytes, shape, f64, 8),
         Dtype::Int8 => {

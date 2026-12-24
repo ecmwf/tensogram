@@ -194,7 +194,7 @@ fn test_adversarial_negative_cbor_int_wraps() {
 }
 
 #[test]
-fn test_adversarial_non_f64_simple_packing() {
+fn test_adversarial_non_float_simple_packing() {
     let mut params = BTreeMap::new();
     params.insert(
         "sp_reference_value".to_string(),
@@ -222,7 +222,7 @@ fn test_adversarial_non_f64_simple_packing() {
         ndim: 1,
         shape: vec![10],
         strides: vec![1],
-        dtype: Dtype::Float32,
+        dtype: Dtype::Int32,
         byte_order: ByteOrder::Big,
         encoding: "simple_packing".to_string(),
         filter: "none".to_string(),
@@ -235,13 +235,13 @@ fn test_adversarial_non_f64_simple_packing() {
     let result = encode(&global, &[(&desc, &data)], &EncodeOptions::default());
     assert!(
         result.is_err(),
-        "expected Err for simple_packing with Float32 but got Ok: {:?}",
+        "expected Err for simple_packing with Int32 but got Ok: {:?}",
         result
     );
     let msg = result.unwrap_err().to_string();
     assert!(
-        msg.contains("simple_packing") || msg.contains("float64") || msg.contains("f64"),
-        "expected 'simple_packing' or 'float64' in error message, got: {msg}"
+        msg.contains("simple_packing") && msg.contains("float32") && msg.contains("float64"),
+        "expected the supported dtypes in the error message, got: {msg}"
     );
 }
 

@@ -745,6 +745,14 @@ pub fn compress_into_with_config<V: SZ3Compressible, T: std::ops::Deref<Target =
     Ok(())
 }
 
+/// The number of values an SZ3 blob says it holds, read without decompressing.
+///
+/// [`decompress`] allocates this many values, so a caller that knows how many
+/// to expect can compare first.
+pub fn decompressed_len<T: std::ops::Deref<Target = [u8]>>(compressed_data: T) -> Result<usize> {
+    Ok(ParsedConfig::from_compressed(&compressed_data)?.len)
+}
+
 /// Decompress an SZ3 blob into a new `Vec<V>`, returning the recovered
 /// [`Config`] and [`DimensionedData`].
 pub fn decompress<V: SZ3Compressible, T: std::ops::Deref<Target = [u8]>>(

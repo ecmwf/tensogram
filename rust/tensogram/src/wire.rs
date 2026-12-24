@@ -154,7 +154,9 @@ impl MessageFlags {
     pub const FOOTER_INDEX: u16 = 1 << 3;
     pub const HEADER_HASHES: u16 = 1 << 4;
     pub const FOOTER_HASHES: u16 = 1 << 5;
-    /// At least one PrecederMetadata frame is present in the data objects section.
+    /// Every data-object frame has a PrecederMetadata frame directly before
+    /// it; when clear, none has one.  With no data objects either value is
+    /// valid.  See `plans/WIRE_FORMAT.md` §6.4.
     pub const PRECEDER_METADATA: u16 = 1 << 6;
     /// Message-level advisory: when set, the encoder guarantees
     /// that every frame in the message has its per-frame

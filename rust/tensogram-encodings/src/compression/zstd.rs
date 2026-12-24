@@ -7,6 +7,7 @@
 // does it submit to any jurisdiction.
 
 use super::{CompressResult, CompressionError, Compressor};
+use zstd::zstd_safe;
 
 pub struct ZstdCompressor {
     pub level: i32,
@@ -25,6 +26,44 @@ pub struct ZstdCompressor {
 #[inline]
 fn map_zstd_err<E: std::fmt::Display>(e: E) -> CompressionError {
     CompressionError::Zstd(e.to_string())
+}
+
+/// The most a byte of zstd payload can decode to: a block of repeated bytes
+/// takes 4 bytes and holds up to 128 KiB.
+const MAX_EXPANSION: usize = 32 * 1024;
+
+/// libzstd's `ZSTD_error_dstSize_tooSmall`, as its functions return it.
+const OUTPUT_TOO_SMALL: usize = 0_usize.wrapping_sub(70);
+
+/// Decompress every frame of `data`, to at most `expected_size` bytes.
+///
+/// Decompression is not affected by `nb_workers`: zstd always decodes frames
+/// one after the other.
+///
+/// The output is decompressed in one piece into its final buffer, so libzstd
+/// needs no window buffer of the size a frame header asks for.  The buffer is
+/// no larger than `expected_size`, nor than the payload can fill.
+pub(crate) fn decompress_to_size(
+    data: &[u8],
+    expected_size: usize,
+) -> Result<Vec<u8>, CompressionError> {
+    let room = expected_size.min(data.len().saturating_mul(MAX_EXPANSION));
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(room).map_err(|e| {
+        CompressionError::Zstd(format!(
+            "failed to reserve {room} bytes for decompression: {e}"
+        ))
+    })?;
+    match zstd_safe::decompress(&mut out, data) {
+        Ok(_) => Ok(out),
+        Err(code) if code == OUTPUT_TOO_SMALL && room == expected_size => {
+            Err(CompressionError::DecodedSizeExceeded {
+                codec: "zstd",
+                expected: expected_size,
+            })
+        }
+        Err(code) => Err(map_zstd_err(zstd_safe::get_error_name(code))),
+    }
 }
 
 impl Compressor for ZstdCompressor {
@@ -50,11 +89,8 @@ impl Compressor for ZstdCompressor {
         })
     }
 
-    fn decompress(&self, data: &[u8], _expected_size: usize) -> Result<Vec<u8>, CompressionError> {
-        // Decompression is not affected by NbWorkers — zstd always
-        // decodes frames sequentially regardless of how they were
-        // encoded.  Use the simple helper.
-        zstd::decode_all(data).map_err(map_zstd_err)
+    fn decompress(&self, data: &[u8], expected_size: usize) -> Result<Vec<u8>, CompressionError> {
+        decompress_to_size(data, expected_size)
     }
 
     fn decompress_range(

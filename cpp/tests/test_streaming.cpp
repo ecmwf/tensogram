@@ -17,7 +17,16 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <csignal>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 using test_helpers::TempFile;
 
@@ -302,6 +311,84 @@ TEST(StreamingTest, PrecederMixedObjects) {
     EXPECT_FLOAT_EQ(msg.object(0).data_as<float>()[0], 10.0f);
     EXPECT_FLOAT_EQ(msg.object(1).data_as<float>()[0], 20.0f);
 }
+
+// ---------------------------------------------------------------------------
+// A preceder before every object, and the flag that says so
+// ---------------------------------------------------------------------------
+
+TEST(StreamingTest, EveryObjectHasAPrecederAndTheKeysComeBack) {
+    TempFile tmp;
+    const std::vector<float> values = {1.0f};
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(values.data());
+    {
+        tensogram::streaming_encoder enc(tmp.path, "{}");
+        enc.write_preceder(R"({"station":"here"})");
+        enc.write_object(f32_descriptor(1), bytes, sizeof(float));
+        enc.write_object(f32_descriptor(1), bytes, sizeof(float));
+        enc.finish();
+    }
+
+    auto f = tensogram::file::open(tmp.path);
+    const auto raw = f.read_message(0);
+    std::vector<tensogram::frame_type> types;
+    for (const auto& frame : tensogram::frames(raw.data(), raw.size())) {
+        types.push_back(frame.type());
+    }
+    using tensogram::frame_type;
+    const std::vector<frame_type> expected{
+        frame_type::header_metadata,
+        frame_type::preceder_metadata,
+        frame_type::ntensor,
+        frame_type::preceder_metadata,
+        frame_type::ntensor,
+        frame_type::footer_hash,
+        frame_type::footer_index,
+        frame_type::footer_metadata,
+    };
+    EXPECT_EQ(types, expected);
+    EXPECT_TRUE(tensogram::read_message_header(raw.data(), raw.size()).has_preceder_metadata());
+    const auto report = tensogram::validate(raw.data(), raw.size());
+    EXPECT_NE(report.find(R"("issues":[])"), std::string::npos) << report;
+
+    const auto meta = tensogram::decode_metadata(raw.data(), raw.size());
+    EXPECT_EQ(meta.get_string_at(0, "station"), "here");
+    EXPECT_EQ(meta.get_string_at(1, "station"), "");
+}
+
+// ---------------------------------------------------------------------------
+// A write that fails half-way leaves the encoder unusable
+// ---------------------------------------------------------------------------
+
+#ifndef _WIN32
+TEST(StreamingTest, RefusesEveryCallAfterAFailedWrite) {
+    // A named pipe whose reader has gone: writing into it fails with EPIPE,
+    // once SIGPIPE is ignored.
+    TempFile pipe;
+    ASSERT_EQ(mkfifo(pipe.path.c_str(), 0600), 0);
+    auto* previous = std::signal(SIGPIPE, SIG_IGN);
+    {
+        // Each side's open waits for the other's.
+        std::thread reader([&] { ::close(::open(pipe.path.c_str(), O_RDONLY)); });
+        tensogram::streaming_encoder enc(pipe.path, "{}");
+        reader.join();
+
+        // Larger than any buffer in front of the pipe.
+        const std::vector<float> values(1 << 16, 1.0f);
+        const auto descriptor = f32_descriptor(values.size());
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(values.data());
+        const std::size_t size = values.size() * sizeof(float);
+        EXPECT_THROW(enc.write_object(descriptor, bytes, size), tensogram::io_error);
+        EXPECT_EQ(enc.object_count(), 0u);
+        EXPECT_THROW(enc.write_preceder("{}"), tensogram::framing_error);
+        EXPECT_THROW(enc.write_object(descriptor, bytes, size), tensogram::framing_error);
+        EXPECT_THROW(enc.write_object_pre_encoded(descriptor, bytes, size),
+                     tensogram::framing_error);
+        EXPECT_THROW(enc.finish(), tensogram::framing_error);
+    }
+    // The encoder is gone, and with it the last write into the pipe.
+    std::signal(SIGPIPE, previous);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Preceder: consecutive write_preceder without write_object throws

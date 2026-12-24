@@ -121,12 +121,15 @@ StreamingEncoder
   ├─ write_preceder(_reserved_) ──► Metadata error
   ├─ write_preceder twice ─────────► Framing error (no intervening write_object)
   ├─ finish() with pending prec ──► Framing error (dangling preceder)
+  ├─ base.len() > objects written ► Metadata error (finish; nothing written)
+  ├─ Call after a failed write ───► Framing error (output ends inside an object)
   ├─ write_object invalid shape ──► Metadata error
   ├─ Encoding pipeline failure ───► Encoding error
   └─ I/O write failure ───────────► I/O error
 ```
 
-After an I/O write failure, part of a frame may already be in the sink.
+After an I/O write failure, part of a frame may already be in the sink,
+and the encoder refuses every later call.
 
 ### CLI Operations
 
@@ -182,7 +185,8 @@ tensogram-netcdf errors (rust/tensogram-netcdf/src/error.rs)
   │     Catch-all for:
   │       - low-level read errors on a specific variable
   │       - unknown --encoding / --filter / --compression names
-  │       - simple_packing compute_params failures on edge-case data
+  │       - a number of bits for simple_packing outside 1 to 64, or settings
+  │         that the encoder refuses
   │       - extract_variable_record invariant violations (should be
   │         unreachable; if it fires the importer is buggy)
   │
@@ -206,12 +210,9 @@ warning: variable '{name}': failed to read attribute '{attr}': {cause}
 warning: failed to read global attribute '{name}': {cause}
 ```
 
-Note: NaN/Inf in a variable that targets `simple_packing` now
-**hard-fails** the conversion (see
-[NetCDF Importer — simple_packing on Mixed-dtype Files](#netcdf-importer--simple_packing-on-mixed-dtype-files)
-below).  The previous "warning: skipping simple_packing ... NaN value
-encountered" line no longer fires; that case is an error rather than
-a warning.
+A variable that `simple_packing` cannot take is also a warning, not an error
+(see
+[NetCDF Importer — variables that are not packed](#netcdf-importer--variables-that-are-not-packed)).
 
 The last two lines above are rare — they only fire on corrupt
 attribute values or unsupported upstream AttributeValue variants —
@@ -496,7 +497,8 @@ File indexing `file[N]` raises **IndexError** for out-of-range N.
 
 `compute_packing_params()` rejects both **NaN** and **±Inf** values
 with a **ValueError** that includes the index of the first offending
-sample. `simple_packing`'s scale-factor derivation has no meaningful
+sample. It takes `float32` or `float64` values; other data types raise
+**TypeError**. `simple_packing`'s scale-factor derivation has no meaningful
 value for non-finite input — rejecting them up front prevents the
 silent corruption path where an `i32::MAX`-saturated
 `binary_scale_factor` decodes to NaN everywhere.
@@ -508,13 +510,55 @@ silent corruption path where an `i32::MAX`-saturated
 with `0.0` and records their positions in a bitmask companion
 section.
 
+### Payload of Another Size Than the Descriptor Says
+
+The descriptor (`shape`, `dtype`, and `sp_bits_per_value` for
+`simple_packing`) says how many bytes a payload decompresses to. The result of
+decoding never holds more, and a payload found to hold another number of bytes
+is an error, from `decode`, `decode_object`, `decode_range` and the iterators.
+It reaches callers as `TensogramError::Encoding`. The reason says one of:
+
+- `descriptor claims … decoded byte(s) but frame payload is …`: an
+  uncompressed, unfiltered payload, compared before decoding.
+- `decoded size mismatch: …`: a compressed or filtered payload.
+- an `szip error`: an szip stream that ends before the last value.
+
+`validate` reports such an object as `DecodedSizeMismatch` from the integrity
+level (the default) up, except in these cases (a quick or checksum-only
+validation decodes nothing):
+
+| Case | What `validate` reports |
+|---|---|
+| object stored as it is (no encoding, filter or compression), integrity level | nothing: only the fidelity level compares its size, as `DecodedSizeMismatch` |
+| uncompressed, unfiltered `simple_packing` | `DecodePipelineFailed` |
+| szip stream that ends before the last value | `DecodePipelineFailed` |
+| payload that the decompressor cannot read (most truncated or damaged ones) | `DecodePipelineFailed` |
+| NaN or Infinity mask that cannot be read, fidelity level | `DecodeObjectFailed` |
+
+A size or a count that a payload records itself (the LZ4, RLE and Roaring
+prefixes, blosc2 chunk headers, the SZ3 value count) is compared with the
+descriptor before Tensogram reserves memory for it. The SZ3, c-blosc2 and pure
+Rust zstd libraries also reserve memory of their own from numbers in the
+payload, which this does not limit.
+
+szip and ZFP streams record no number of values, so some differences cannot be
+seen. The limits, and the library allocations, are listed in
+[the edge cases](../edge-cases.md#descriptor-size-inconsistent-with-payload).
+
 ### Malformed Descriptor — Pathological Tensor Size
 
 A corrupted or hostile `.tgm` file whose tensor descriptor declares an
 unrealistic element count (for example, `shape: [2^40]`) drives
 `num_values × dtype_byte_width` to a multi-terabyte value on decode.
 
-Every descriptor-derived allocation on the decode path is fallible:
+The memory Tensogram's own code reserves follows from the descriptor and the
+length of the payload. The codec libraries have buffers of their own (see
+above). There is **no limit on what the descriptor may say**: a size that the system grants is used, and a small payload can be valid
+for a large one (a constant field compresses very well, and `simple_packing`
+with 0 bits has no payload). A service that reads untrusted files should look
+at the shapes with `decode_descriptors` before it decodes.
+
+The allocations derived from the descriptor are fallible:
 
 - **szip** (both C FFI and pure-Rust backends): `Vec::try_reserve_exact`
   on the output buffer, the per-RSI scratch buffer and the sample
@@ -526,7 +570,7 @@ Every descriptor-derived allocation on the decode path is fallible:
   without `AEC_NOT_ENFORCE`, `block_size > 64`, `rsi ∉ [1..=4096]`, and
   `AEC_RESTRICTED` with `bits_per_sample > 4`).
 - **simple_packing** decode: `try_reserve_exact` on the output
-  `Vec<f64>` in both aligned and generic paths (sequential and
+  `Vec<f64>` (and, for a float32 object, on its float32 bytes) in both aligned and generic paths (sequential and
   rayon-parallel); `checked_mul` on `num_values × bits_per_value`
   (promoted to `u128`) and on the range-decode `bit_offset + num_values × bpv`
   arithmetic.
@@ -542,10 +586,12 @@ Every descriptor-derived allocation on the decode path is fallible:
 - **Shuffle filter**: `unshuffle` reserves its output buffer fallibly
   so a large decompressed stage cannot abort the shuffle stage even
   when the host is close to OOM.
-- **blosc2**: ignores the caller-supplied hint entirely and reserves
-  fallibly per chunk against its own frame-trailer metadata.
+- **lz4, zstd, blosc2**: the output buffer is reserved fallibly and is never
+  larger than the descriptor says. LZ4 and blosc2 compare the size in the
+  payload first. The C zstd library's buffer is also no larger than the payload
+  can fill; the pure Rust decoder's grows with what it decodes.
 
-A hostile size therefore surfaces through the normal error channel as
+A size that cannot be reserved therefore surfaces through the normal error channel as
 a typed error. The specific variants and their message prefixes:
 
 | Codec / stage | Error variant (as seen from `TensogramError`) | Prefix |
@@ -556,6 +602,8 @@ a typed error. The specific variants and their message prefixes:
 | zfp | `CompressionError::Zfp` | `"failed to reserve"` |
 | sz3 | `CompressionError::Sz3` | `"failed to reserve"` |
 | blosc2 | `CompressionError::Blosc2` | `"failed to reserve"` |
+| lz4 | `CompressionError::Lz4` | `"failed to reserve"` |
+| zstd | `CompressionError::Zstd` | `"failed to reserve"` |
 | shuffle | `ShuffleError::AllocationFailed` | `"failed to reserve"` |
 | pipeline f64↔bytes + range math | `PipelineError::Range` | `"failed to reserve"` / `"overflow"` / `"exceeds usize"` |
 
@@ -564,10 +612,10 @@ but the wrapper in `tensogram-encodings/src/compression/szip_pure.rs`
 converts it to `CompressionError::Szip` at the trait boundary, so
 callers always see the FFI form.
 
-This means a caller processing untrusted `.tgm` input (remote reads,
-user uploads, multi-tenant services) can rely on the normal
-`Result<_, TensogramError>` / exception channel to signal the problem.
-No defensive size-cap is needed at the call site.
+These errors use the normal `Result<_, TensogramError>` / exception channel.
+They do not replace a limit on the size of untrusted input: where the system
+grants more memory than it has, a large reservation succeeds and the process
+can be stopped for lack of memory when the values are written.
 
 ### File Not Found / Permission Denied
 
@@ -582,26 +630,20 @@ no unlimited dimension hard-errors with
 message includes the path so the caller can identify which file in a
 multi-input batch triggered it.
 
-### NetCDF Importer — `simple_packing` on Mixed-dtype Files
+### NetCDF Importer — variables that are not packed
 
-`--encoding simple_packing` is f64-only by design. It applies to every
-variable in the conversion, so a mixed file (for example `f32` lat/lon
-coordinates next to `f64` data) **fails**: the importer returns
-`NetcdfError::InvalidData("simple_packing requires float64 payload for
-{var}, ...")`. Convert such a file with `encoding="none"` instead.
+With `--encoding simple_packing` (`encoding="simple_packing"` in Python), only
+`float32` and `float64` data variables are packed. A mixed file converts:
+coordinate variables are left as they are, and a data variable that cannot be
+packed is stored without `simple_packing`, with one warning on standard error
+that names it, and the conversion goes on. This covers integer variables,
+variables with NaN, fill values or an accepted ±Inf, and variables with
+unusable packing attributes. See
+[Which variables are packed](convert-netcdf.md#which-variables-are-packed).
 
-**NaN or Inf in a targeted f64 variable is now a hard error** (0.17+).
-The importer fails with
-`NetcdfError::InvalidData("simple_packing failed for {var}: ...")`
-and a recovery hint, rather than silently downgrading the variable
-to `encoding="none"`. Pre-0.17 soft-downgrade hid data-quality
-problems; the new behaviour surfaces them at conversion time.
-`--allow-nan` / `--allow-inf` do not change this: `simple_packing`
-rejects non-finite values in all cases. Callers relying on the old
-fallback should either pick a non-simple_packing encoding (NaN is then
-masked automatically; Inf needs `--allow-inf`, see
-[NaN / Inf Handling](nan-inf-handling.md)), or pre-process NaN / Inf
-out of the data.
+±Inf without `--allow-inf` (`allow_inf=True`) still stops the conversion with an
+error. A number of bits outside 1 to 64, and any other setting the encoder
+refuses, is an error even if no variable would be packed.
 
 ### NetCDF Importer — Unknown Codec Name
 
@@ -610,15 +652,21 @@ with `NetcdfError::InvalidData` listing the expected values. The
 pre-validation fires inside `apply_pipeline` so the error surfaces
 immediately, before any data is read from disk.
 
-### NetCDF Importer — szip on Raw f64
+### Importers — `szip` and bit widths
 
-szip takes samples of 8, 16, 24 or 32 bits, but raw `f64` gives 64, so
-`--compression szip` on unencoded f64 is refused with
-`NetcdfError::InvalidData` and nothing is written. The same holds for
-`--encoding simple_packing` with another bit count than these four, and for
-`convert-grib`. Fix:
+szip takes samples of whole bytes, at most 32 bits. With
+`--encoding simple_packing`, `--compression szip` takes any `--bits` up to 32
+(see [With szip](../encodings/simple-packing.md#with-szip)). `convert-netcdf`
+uses the `shuffle` filter by itself for 8-byte variables that are not packed,
+such as raw `f64`. Both importers refuse, and write nothing for:
 
-- Combine with `--encoding simple_packing --bits N` (N = 8, 16, 24 or 32), or
+- `--bits` above 32 with `--compression szip`;
+- `--filter shuffle` with a `--bits` other than 8, 16, 24 or 32;
+- `convert-grib` only: `--compression szip` on unencoded `f64`.
+
+Fix:
+
+- Combine with `--encoding simple_packing --bits N` (N up to 32), or
 - Combine with `--filter shuffle` (which makes the element size 8 bits), or
 - Use `zstd`, `lz4` or `blosc2`.
 

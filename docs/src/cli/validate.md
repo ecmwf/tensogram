@@ -28,6 +28,8 @@ The command runs up to four validation levels:
 | checksum | 3 | Hash verification only (structural errors still reported, no decompression) |
 | full | 1–4 | All levels including fidelity (NaN/Inf check) |
 
+Level 1 reports a preamble flag that disagrees with the frames as a `flag_mismatch` warning. `PRECEDER_METADATA` is [exact](../format/wire-format.md#preceder-metadata-frame), so there it is an error. Streams of version 0.24.0 and earlier can get it: [`reshuffle`](reshuffle.md) rewrites them. A message with both metadata frames and a header index gets a `conflicting_metadata_frames` error.
+
 Level selectors (`--quick`, `--checksum`, `--full`) are mutually exclusive. `--canonical` is independent and can be combined with any level selector.
 
 ## All flags

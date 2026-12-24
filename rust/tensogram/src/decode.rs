@@ -781,10 +781,15 @@ pub fn decode_range_from_payload(
     // Work is proportional to decoded output, not the input payload —
     // sum the requested counts × element byte width.
     let elem_bytes = desc.dtype.byte_width();
-    let total_bytes: usize = ranges
+    // Nothing has checked the counts against the object yet: saturate.
+    let total_bytes = ranges
         .iter()
-        .map(|(_, c)| (*c as usize).saturating_mul(elem_bytes))
-        .sum();
+        .map(|&(_, count)| {
+            usize::try_from(count)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(elem_bytes)
+        })
+        .fold(0, usize::saturating_add);
     let parallel =
         crate::parallel::should_parallelise(budget, total_bytes, options.parallel_threshold_bytes);
     let axis_b_friendly =
@@ -798,9 +803,12 @@ pub fn decode_range_from_payload(
         desc.dtype,
         options.compression_backend,
         intra_codec_threads,
+        payload_bytes.len(),
     )?;
 
-    let block_offsets = if desc.compression == "szip" {
+    // A stream without samples has no offsets to give.
+    let has_intervals = pipeline::szip_intervals(&config) != Some(0);
+    let block_offsets = if desc.compression == "szip" && has_intervals {
         extract_block_offsets(&desc.params)?
     } else {
         Vec::new()
@@ -866,8 +874,14 @@ pub(crate) fn decode_single_object_with_backend(
     // for programmatic per-frame verification — the decode path itself
     // is a pure deserialisation.
     let num_elements = desc.num_elements()?;
-    let config =
-        build_decode_pipeline_config(desc, num_elements, desc.dtype, backend, intra_codec_threads)?;
+    let config = build_decode_pipeline_config(
+        desc,
+        num_elements,
+        desc.dtype,
+        backend,
+        intra_codec_threads,
+        payload_bytes.len(),
+    )?;
     let decoded = pipeline::decode_pipeline(payload_bytes, &config, options.native_byte_order)
         .map_err(|e| TensogramError::Encoding(e.to_string()))?;
 

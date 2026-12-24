@@ -29,7 +29,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use tempfile::tempdir;
-use tensogram::{TensogramFile, decode_metadata};
+use tensogram::{DecodeOptions, TensogramFile, decode};
 use tensogram_netcdf::{ConvertOptions, DataPipeline, SplitBy, convert_netcdf_file};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -55,15 +55,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         split_by: SplitBy::Variable,
         // Lift CF metadata into a stable allow-list under base[i]["cf"].
         cf: true,
-        // Encode float64 variables with 24-bit simple_packing and zstd
-        // compression. Non-f64 variables (the f32 lat/lon coordinates)
-        // are skipped for the encoding stage with a stderr warning, but
-        // still get zstd compression.
+        // Pack the data with 12-bit simple_packing and compress with szip.
+        // Only data variables are packed: here the temperature, unpacked from
+        // int16 to float64. The coordinates (lat, lon, time) stay exact. szip
+        // takes at most 32 bits per value, so the float64 time coordinate is
+        // shuffled first. szip reads whole bytes: at bit counts other than 8,
+        // 16, 24 and 32 the packed variable is stored under the encoding
+        // `simple_packing_aligned`, which the last step prints.
         pipeline: DataPipeline {
             encoding: "simple_packing".to_string(),
-            bits: Some(24),
-            compression: "zstd".to_string(),
-            compression_level: Some(3),
+            bits: Some(12),
+            compression: "szip".to_string(),
             ..Default::default()
         },
         ..Default::default()
@@ -94,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for i in 0..count {
         let raw = tgm.read_message(i)?;
-        let meta = decode_metadata(&raw)?;
+        let (meta, objects) = decode(&raw, &DecodeOptions::default())?;
         let entry = meta.base.first();
         let name = entry.and_then(|e| e.get("name")).and_then(|v| {
             if let ciborium::Value::Text(s) = v {
@@ -104,8 +106,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
         let has_cf = entry.is_some_and(|e| e.contains_key("cf"));
+        let (desc, _) = objects.first().ok_or("a message without an object")?;
         println!(
-            "   message[{i}] name={name:?} cf_lifted={has_cf}",
+            "   message[{i}] name={name:?} cf_lifted={has_cf} encoding={} filter={} \
+             compression={}",
+            desc.encoding,
+            desc.filter,
+            desc.compression,
             name = name.unwrap_or("?")
         );
     }

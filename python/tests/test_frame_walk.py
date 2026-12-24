@@ -63,6 +63,17 @@ def _buffered(n_objects: int = 2, **kwargs) -> bytes:
     return tensogram.encode({"base": [{} for _ in range(n_objects)]}, pairs, **kwargs)
 
 
+def _streamed_types(n_objects: int) -> list[str]:
+    """The frames of a hashed stream: a preceder before every object."""
+    return [
+        "HeaderMetadata",
+        *["PrecederMetadata", "NTensorFrame"] * n_objects,
+        "FooterHash",
+        "FooterIndex",
+        "FooterMetadata",
+    ]
+
+
 def _streamed(n_objects: int = 1, *, preceders: bool = False, **kwargs) -> bytes:
     """Streaming encode: index/hash land in the footer."""
     enc = tensogram.StreamingEncoder({"base": [{}]}, **kwargs)
@@ -227,31 +238,28 @@ class TestFrames:
         assert "FrameIter(" in repr(tensogram.frames(_buffered(1)))
 
     def test_streaming_frame_type_sequence(self):
-        # Streaming mode writes the metadata header first, then objects, and
-        # defers metadata/hash/index to the footer.
+        # Streaming mode writes the metadata header first, then each object
+        # behind its preceder, and defers hash/index/metadata to the footer.
         assert _types(_streamed(2)) == [
             "HeaderMetadata",
+            "PrecederMetadata",
             "NTensorFrame",
+            "PrecederMetadata",
             "NTensorFrame",
-            "FooterMetadata",
             "FooterHash",
             "FooterIndex",
+            "FooterMetadata",
         ]
 
-    def test_streaming_preceder_metadata_frames_are_walked(self):
-        types = _types(_streamed(2, preceders=True))
-        assert types.count("PrecederMetadata") == 2
-        # Each preceder immediately precedes its data-object frame.
-        for i, name in enumerate(types):
-            if name == "PrecederMetadata":
-                assert types[i + 1] == "NTensorFrame"
+    def test_caller_keys_add_no_preceder_frame(self):
+        assert _types(_streamed(2, preceders=True)) == _streamed_types(2)
 
     def test_streaming_message_without_backfilled_length_still_walks(self):
         # finish() leaves total_length = 0; the walk must still stop at the
         # postamble rather than mistaking it for a frame.
         msg = _streamed(1)
         assert tensogram.message_header(msg).total_length == 0
-        assert _types(msg)[-1] == "FooterIndex"
+        assert _types(msg) == _streamed_types(1)
 
     def test_garbage_buffer_raises(self):
         with pytest.raises(ValueError, match=r"(?i)framing|magic|too short"):
@@ -394,9 +402,9 @@ class TestMessageHeader:
         assert tensogram.message_header(_buffered(1, hash=None)).has_hashes_present is False
 
     def test_streaming_flags_never_understate_the_frames_present(self):
-        # The streaming preamble is written before any object, so it is
-        # advisory: PRECEDER_METADATA is set optimistically.  The invariant
-        # that always holds is "frame present ⇒ flag set".
+        # The streaming preamble is written before any object, so the general
+        # invariant is "frame present ⇒ flag set".  PRECEDER_METADATA is
+        # exact: the encoder writes a preceder before every object.
         msg = _streamed(1)
         header = tensogram.message_header(msg)
         present = set(_types(msg))
@@ -407,11 +415,13 @@ class TestMessageHeader:
             "FooterIndex": header.has_footer_index,
             "HeaderHash": header.has_header_hashes,
             "FooterHash": header.has_footer_hashes,
-            "PrecederMetadata": header.has_preceder_metadata,
         }
         for name, flag in implications.items():
             assert (name not in present) or flag, name
         assert "FooterIndex" in present
+        assert header.has_preceder_metadata
+        types = _types(msg)
+        assert types.count("PrecederMetadata") == types.count("NTensorFrame") == 1
 
     def test_streaming_total_length_is_zero_until_backfilled(self):
         enc = tensogram.StreamingEncoder({"base": [{}]})

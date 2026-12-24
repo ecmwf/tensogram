@@ -41,7 +41,7 @@ pub fn encode_lz4(bits: &[bool]) -> Result<Vec<u8>, MaskError> {
 
 #[cfg(feature = "lz4")]
 pub fn decode_lz4(bytes: &[u8], n_elements: usize) -> Result<Bitmask, MaskError> {
-    let packed = lz4_flex::decompress_size_prepended(bytes)
+    let packed = crate::compression::lz4::decompress_to_size(bytes, n_elements.div_ceil(8))
         .map_err(|e| MaskError::Codec(format!("lz4 decompress: {e}")))?;
     packing::unpack(&packed, n_elements)
 }
@@ -68,8 +68,8 @@ pub fn encode_zstd(bits: &[bool], level: Option<i32>) -> Result<Vec<u8>, MaskErr
 
 #[cfg(feature = "zstd")]
 pub fn decode_zstd(bytes: &[u8], n_elements: usize) -> Result<Bitmask, MaskError> {
-    let packed =
-        zstd::decode_all(bytes).map_err(|e| MaskError::Codec(format!("zstd decode: {e}")))?;
+    let packed = crate::compression::zstd::decompress_to_size(bytes, n_elements.div_ceil(8))
+        .map_err(|e| MaskError::Codec(format!("zstd decode: {e}")))?;
     packing::unpack(&packed, n_elements)
 }
 
@@ -131,21 +131,11 @@ pub fn encode_blosc2(
 
 #[cfg(feature = "blosc2")]
 pub fn decode_blosc2(bytes: &[u8], n_elements: usize) -> Result<Bitmask, MaskError> {
-    use blosc2::chunk::SChunk;
-
     if bytes.is_empty() {
         return packing::unpack(&[], n_elements);
     }
-    let schunk = SChunk::from_buffer(bytes.into())
-        .map_err(|e| MaskError::Codec(format!("blosc2 from_buffer: {e}")))?;
-    let num_items = schunk.items_num();
-    let packed = if num_items == 0 {
-        Vec::new()
-    } else {
-        schunk
-            .items(0..num_items)
-            .map_err(|e| MaskError::Codec(format!("blosc2 items: {e}")))?
-    };
+    let packed = crate::compression::blosc2::decompress_to_size(bytes, n_elements.div_ceil(8))
+        .map_err(|e| MaskError::Codec(format!("blosc2 decompress: {e}")))?;
     packing::unpack(&packed, n_elements)
 }
 

@@ -49,7 +49,7 @@ All options after `path` must be supplied as keyword arguments.
 | `path` | `str` | — | Destination file path or remote URL |
 | `encoding` | `str` | `"none"` | `"none"` or `"simple_packing"` |
 | `bits` | `int` | `None` | Bits per value (required when `encoding="simple_packing"`) |
-| `compression` | `str` | `"zstd"` | `"none"`, `"zstd"`, `"lz4"`, `"szip"`, `"blosc2"` |
+| `compression` | `str` | `"zstd"` | `"none"`, `"zstd"`, `"lz4"`, `"szip"`, `"blosc2"`. `"szip"` uses `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`, and takes `float64` fields only when packed ([With szip](../encodings/simple-packing.md#with-szip)). With tensogram 0.24.0, packed `szip` needs `bits` of 8, 16, 24 or 32; other counts that are not divisible by 8 are refused |
 | `dtype` | `str` | `"float32"` | Field array dtype: `"float32"` or `"float64"` |
 | `storage_options` | `dict` | `{}` | Forwarded to fsspec for remote paths |
 | `stack_pressure_levels` | `bool` | `False` | Stack pressure-level fields into 2-D objects |
@@ -267,8 +267,13 @@ print(desc.compression)  # "zstd", "lz4", etc.
 ```
 
 Coordinate arrays are always `float64` regardless of the `dtype` setting.
-Field arrays use the configured `dtype` (`"float32"` by default), promoted to
-`float64` automatically when `encoding="simple_packing"`.
+Field arrays use the configured `dtype` (`"float32"` by default), also with
+`encoding="simple_packing"`: packed `float32` fields are stored and decode as
+`float32`.
+
+The plugin also works with `tensogram` 0.24.0, whose `simple_packing` takes
+`float64` only. It asks the installed library once whether it can pack
+`float32`; if it cannot, packed fields are stored and decode as `float64`.
 
 ### Full inspection example
 

@@ -57,6 +57,16 @@ function typesOf(fs: readonly Frame[]): FrameTypeName[] {
   return fs.map((f) => f.frameType);
 }
 
+/** The frames of `streamedMessage()`: a preceder before its object. */
+const STREAMED_FRAMES: readonly FrameTypeName[] = [
+  'HeaderMetadata',
+  'PrecederMetadata',
+  'NTensorFrame',
+  'FooterHash',
+  'FooterIndex',
+  'FooterMetadata',
+];
+
 describe('frames', () => {
   it('walks a buffered message in wire order', async () => {
     await init();
@@ -177,13 +187,10 @@ describe('frames', () => {
 
   it('walks a streaming message including its footer frames', async () => {
     await init();
-    const types = typesOf(frames(streamedMessage()));
-    expect(types[0]).toBe('HeaderMetadata');
-    expect(types).toContain('NTensorFrame');
     // Streaming defers index / metadata to the footer region; the walk
     // must reach them even though `total_length` may never have been
     // back-filled.
-    expect(types).toContain('FooterIndex');
+    expect(typesOf(frames(streamedMessage()))).toEqual(STREAMED_FRAMES);
   });
 
   it('throws on a buffer that is not a message', async () => {
@@ -304,8 +311,9 @@ describe('messageHeader', () => {
     const h = messageHeader(msg);
     expect(h.version).toBe(WIRE_VERSION);
     const types = new Set(typesOf(frames(msg)));
-    // The streaming encoder writes the preamble before any object, so
-    // its flags are advisory: only `frame present => flag set` holds.
+    // The streaming encoder writes the preamble before any object, so in
+    // general only `frame present => flag set` holds.
+    // `PRECEDER_METADATA` is exact: a preceder before every object.
     const implies = (present: boolean, flag: boolean): boolean => !present || flag;
     expect(implies(types.has('HeaderMetadata'), h.hasHeaderMetadata)).toBe(true);
     expect(implies(types.has('FooterMetadata'), h.hasFooterMetadata)).toBe(true);
@@ -313,7 +321,8 @@ describe('messageHeader', () => {
     expect(implies(types.has('FooterIndex'), h.hasFooterIndex)).toBe(true);
     expect(implies(types.has('HeaderHash'), h.hasHeaderHashes)).toBe(true);
     expect(implies(types.has('FooterHash'), h.hasFooterHashes)).toBe(true);
-    expect(implies(types.has('PrecederMetadata'), h.hasPrecederMetadata)).toBe(true);
+    expect(h.hasPrecederMetadata).toBe(true);
+    expect(typesOf(frames(msg))).toEqual(STREAMED_FRAMES);
   });
 
   it('refuses a total length beyond the safe integer range', async () => {

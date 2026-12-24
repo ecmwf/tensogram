@@ -124,7 +124,7 @@ Use `offset` / `length` when you want the whole frame — including its
 In the borrowing bindings, copy the bytes out if you need them to outlive
 the message buffer.
 
-### Header flags: exact when buffered, advisory when streaming
+### Header flags: exact when buffered
 
 The eight predicates are the preamble's structural flags decoded into
 named booleans:
@@ -134,7 +134,7 @@ named booleans:
 | `has_header_metadata` / `has_footer_metadata` | a metadata frame is present in the header / footer |
 | `has_header_index` / `has_footer_index` | an object-index frame is present in the header / footer |
 | `has_header_hashes` / `has_footer_hashes` | an aggregate-hash frame is present in the header / footer |
-| `has_preceder_metadata` | at least one `PrecederMetadata` frame appears in the body |
+| `has_preceder_metadata` | every data object frame has a `PrecederMetadata` frame before it; when `false`, none has one |
 | `has_hashes_present` | advisory: every frame has its per-frame `HASH_PRESENT` bit set |
 
 For a **buffered** message (one produced by `encode` / `append`) the
@@ -143,20 +143,14 @@ flag is an exact statement about the frames present, and `total_length`
 is the real byte count.
 
 For a **streaming** message the preamble is written before the first
-object exists, so the flags are *advisory*. Only one direction is
-guaranteed:
+object exists. In general only one direction is guaranteed:
 
-> **frame present ⇒ flag set.** The converse does not hold. In
-> particular the streaming encoder sets the `PRECEDER_METADATA` flag
-> unconditionally — it cannot know at preamble-write time whether any
-> preceder will follow — so `has_preceder_metadata` may be `true` for a
-> message whose body holds no `PrecederMetadata` frame. Walk the frames
-> if you need certainty.
->
-> Note that the flag table in `plans/WIRE_FORMAT.md` §3.1 (and its
-> rendering under [Message Layout](../format/wire-format.md#preamble-flags))
-> states the flag definitively; the behaviour described here is what the
-> encoder actually writes.
+> **frame present ⇒ flag set.**
+
+`has_preceder_metadata` is exact in both directions: the streaming
+encoder writes a preceder before every object. The rule, and what it
+means for streams of version 0.24.0 and earlier, is in [Preceder
+Metadata Frame](../format/wire-format.md#preceder-metadata-frame).
 
 `total_length` is `0` in a streaming message whose length was never
 back-filled (`finish()` rather than the back-filling variant). That is

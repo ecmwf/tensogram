@@ -109,6 +109,33 @@ async def test_write_preceder_metadata_lands_in_base() -> None:
 
 
 @pytest.mark.asyncio
+async def test_every_streamed_object_has_a_preceder_and_the_keys_come_back() -> None:
+    enc = await tensogram.AsyncStreamingEncoder.create({})
+    written = enc.bytes_written()
+    await enc.write_preceder({"step": 1})
+    assert enc.bytes_written() == written
+    await enc.write_object(_DESCRIPTOR, _PAYLOAD)
+    await enc.write_object(_DESCRIPTOR, _PAYLOAD)
+    msg = await enc.finish()
+
+    assert [frame.frame_type for frame in tensogram.frames(msg)] == [
+        "HeaderMetadata",
+        "PrecederMetadata",
+        "NTensorFrame",
+        "PrecederMetadata",
+        "NTensorFrame",
+        "FooterHash",
+        "FooterIndex",
+        "FooterMetadata",
+    ]
+    assert tensogram.message_header(msg).has_preceder_metadata
+    assert tensogram.validate(msg)["issues"] == []
+    first, second = tensogram.decode(msg).metadata.base
+    assert first["step"] == 1
+    assert "step" not in second
+
+
+@pytest.mark.asyncio
 async def test_write_object_pre_encoded() -> None:
     # `encoding="none"` + `compression="none"` → the encoded payload is just
     # the native-endian bytes, so we can feed them straight to pre_encoded.

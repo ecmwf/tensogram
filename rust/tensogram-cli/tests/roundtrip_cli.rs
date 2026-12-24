@@ -42,6 +42,80 @@ fn run_ok(args: &[&str]) {
     assert!(status.success(), "CLI failed: tensogram {}", args.join(" "));
 }
 
+/// The decoded objects of the first message of `path`.
+fn objects_of(path: &Path) -> Vec<(tensogram::DataObjectDescriptor, Vec<u8>)> {
+    let file = tensogram::TensogramFile::open(path).unwrap();
+    let message = file.read_message(0).unwrap();
+    tensogram::decode(&message, &tensogram::DecodeOptions::default())
+        .unwrap()
+        .1
+}
+
+/// The values of a float32 or float64 object decoded in native byte order.
+fn floats(desc: &tensogram::DataObjectDescriptor, bytes: &[u8]) -> Vec<f64> {
+    match desc.dtype {
+        tensogram::Dtype::Float32 => bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()).into())
+            .collect(),
+        _ => bytes
+            .chunks_exact(8)
+            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .collect(),
+    }
+}
+
+/// `command` with `--bits 12 --compression szip` packs as
+/// `simple_packing_aligned`; its values are those of the plain conversion
+/// within the packing error.
+fn check_szip_at_12_bits(command: &str, src: &Path) {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.tgm");
+    let packed = dir.path().join("packed.tgm");
+    let src = src.to_str().unwrap();
+    run_ok(&[command, src, "-o", plain.to_str().unwrap()]);
+    run_ok(&[
+        command,
+        "--encoding",
+        "simple_packing",
+        "--bits",
+        "12",
+        "--compression",
+        "szip",
+        src,
+        "-o",
+        packed.to_str().unwrap(),
+    ]);
+    let (plain, packed) = (objects_of(&plain), objects_of(&packed));
+    assert_eq!(plain.len(), packed.len());
+
+    let mut packed_objects = 0;
+    for ((desc, bytes), (original, expected)) in packed.iter().zip(&plain) {
+        assert_eq!(desc.compression, "szip", "{src}");
+        assert_eq!((desc.dtype, &desc.shape), (original.dtype, &original.shape));
+        // Coordinates and integer variables are not packed.
+        if desc.encoding == "none" {
+            assert_eq!(bytes, expected, "{src}");
+            continue;
+        }
+        packed_objects += 1;
+        assert_eq!(desc.encoding, "simple_packing_aligned", "{src}");
+        assert_eq!(
+            desc.params["sp_bits_per_value"],
+            ciborium::Value::Integer(12.into())
+        );
+        let ciborium::Value::Integer(scale) = desc.params["sp_binary_scale_factor"] else {
+            panic!("{src}: no binary scale factor");
+        };
+        let step = 2f64.powi(i32::try_from(scale).unwrap());
+        for (got, want) in floats(desc, bytes).iter().zip(floats(original, expected)) {
+            let bound = step / 2.0 + want.abs() * f64::from(f32::EPSILON);
+            assert!((got - want).abs() <= bound, "{src}: {got} for {want}");
+        }
+    }
+    assert!(packed_objects > 0, "{src}: nothing was packed");
+}
+
 #[cfg(feature = "grib")]
 mod grib {
     use super::*;
@@ -89,6 +163,11 @@ mod grib {
             String::from_utf8_lossy(&cmp.stdout),
             String::from_utf8_lossy(&cmp.stderr),
         );
+    }
+
+    #[test]
+    fn cli_grib_szip_at_12_bits() {
+        check_szip_at_12_bits("convert-grib", &fixture("2t.grib2"));
     }
 
     #[test]
@@ -164,6 +243,13 @@ mod netcdf {
             ncdump_normalised(&out),
             "ncdump round-trip mismatch for {name}"
         );
+    }
+
+    #[test]
+    fn cli_netcdf_szip_at_12_bits() {
+        for name in ["simple_2d.nc", "cf_temperature.nc"] {
+            check_szip_at_12_bits("convert-netcdf", &fixture(name));
+        }
     }
 
     #[test]

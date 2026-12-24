@@ -308,6 +308,7 @@ pub(crate) fn validate_integrity(
                     desc.dtype,
                     tensogram_encodings::pipeline::CompressionBackend::default(),
                     0,
+                    obj.payload.len(),
                 ) {
                     Ok(config) => {
                         match tensogram_encodings::pipeline::decode_pipeline(
@@ -322,8 +323,13 @@ pub(crate) fn validate_integrity(
                             }
                             Err(e) => {
                                 obj.decode_state = DecodeState::DecodeFailed;
+                                let code = if e.is_decoded_size_mismatch() {
+                                    IssueCode::DecodedSizeMismatch
+                                } else {
+                                    IssueCode::DecodePipelineFailed
+                                };
                                 issues.push(err(
-                                    IssueCode::DecodePipelineFailed,
+                                    code,
                                     ValidationLevel::Integrity,
                                     Some(i),
                                     Some(obj.frame_offset),

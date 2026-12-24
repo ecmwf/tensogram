@@ -41,14 +41,58 @@ trailing bytes is now rejected rather than silently tolerated.
 claiming a terabyte-scale tensor is caught here structurally — no
 allocation is attempted, so there is no risk of an out-of-memory abort.
 
-**Compressed objects:** Codecs such as `zstd`, `szip`, `blosc2`, `zfp`,
-and `sz3` are *not* subject to this exact check — their on-disk length is
-the compressed length, which the descriptor does not determine. No fixed
-compression-ratio ceiling is imposed (it would risk false-rejecting
-legitimately highly-compressible scientific data). A malformed
-compressed descriptor instead fails gracefully at the fallible
-decompression allocation, surfacing a structured error rather than
-aborting the process.
+**Compressed and filtered objects:** their length on disk is not determined by
+the descriptor, so the number of bytes is compared after decompression, or
+before it where the payload records it. The result never holds more than the
+descriptor says, and a payload found to hold another number of bytes is an
+error. No compression-ratio ceiling is imposed (it would refuse legitimately
+highly-compressible scientific data).
+
+**What this does not cover: memory the codec libraries reserve.** Tensogram's
+own code reserves nothing from a size or a count that the payload claims before
+comparing it with the descriptor. Three libraries do, on their own:
+
+| Library | What it reserves | How much |
+|---|---|---|
+| SZ3 (C++) | the buffer of its inner zstd step | whatever the stream states, without a limit |
+| c-blosc2 | its chunk index, when a frame is opened | two arrays of 8 bytes per chunk that the frame header counts, up to about 16 GiB each |
+| ruzstd (pure Rust zstd: WebAssembly, `TENSOGRAM_COMPRESSION_BACKEND=pure`) | the window of the frame | what the frame header asks, up to 128 MiB |
+
+A damaged or hostile payload can therefore still use far more memory than its
+descriptor says, or end the process, although the result is never larger.
+
+**Where a difference cannot be seen.** szip and ZFP streams do not record
+their number of values:
+
+- **szip**, decoded whole, is refused when the stream goes on after the block
+  that holds the last value of the descriptor. What is coded together with that
+  value cannot be told from padding:
+  - the rest of its block (at most 63 values);
+  - where that block belongs to a run of blocks coded as one (equal values with
+    preprocessing, the default; zeros without it), the rest of the run. A run
+    ends after 64 blocks at most, or with the reference sample interval.
+
+  A descriptor with *fewer* values within these limits decodes the first values
+  of the payload. One with *more* values decodes values that were not written
+  up to the same limits, and is an error beyond them. Zero bytes after a stream
+  are padding and are accepted.
+- **szip, `decode_range`**, reads only the intervals it needs. It refuses the
+  payload only when the block offsets list more reference sample intervals than
+  the descriptor's values take. One entry more is accepted if it lies within the
+  last block of the stream, as the list of libaec ends with the end of the
+  stream.
+- **ZFP** compares the length of the stream with the length that the decoded
+  values take. That shows nothing within one block of 4 values. In the
+  fixed-precision and fixed-accuracy modes a block of zeros takes one bit, so
+  up to 63 blocks (252 values) can fit into the last word of the stream. A
+  `decode_range` of ZFP compares the same way.
+
+The same holds where a bit count is not a multiple of 8: a `bitmask` of 4095
+and one of 4096 elements take the same bytes. A NaN or Infinity mask stored as
+`roaring` lists positions, not a length: it shows a difference only if a
+position lies past the last element.
+
+Use [integrity hashes](guide/error-handling.md) to detect damaged files.
 
 ## NaN in Simple Packing
 
@@ -240,10 +284,14 @@ The decoder validates PrecederMetadata frames strictly:
 | Base has 0 or 2+ entries | `Metadata` | "PrecederMetadata base must have exactly 1 entry, got {n}" |
 | Metadata base entries > data objects | `Metadata` | "metadata base has {n} entries but message contains {m} objects" |
 
+A decoder does not reject a message because its preamble flag `PRECEDER_METADATA` is wrong. A message that breaks [its rule](format/wire-format.md#preceder-metadata-frame) still decodes, and `tensogram validate` reports a `flag_mismatch` error.
+
 On the encoder side:
 - `StreamingEncoder::write_preceder()` errors if called twice without an intervening `write_object()`.
-- `StreamingEncoder::finish()` errors if a preceder was written without a following `write_object()`.
-- `encode()` (buffered mode) errors if `emit_preceders: true` — use `StreamingEncoder::write_preceder()` instead.
+- `StreamingEncoder::finish()` errors if a preceder is held without a following `write_object()`.
+- `write_preceder()` writes nothing, so an output error shows in the object write. An object that is refused writes nothing either, and the keys stay held for the next attempt.
+- `finish()` and `finish_and_reset()` error, before writing anything, if the message metadata has more `base` entries than objects were written. After a refused `finish_and_reset()` the encoder still takes the missing objects. A refused `finish()` consumes the encoder.
+- If an object write fails part-way, or an async write to an output is cut off, the output ends inside the object and every later call errors. Python's async encoder writes to memory, so a cancelled call cuts nothing off.
 
 ## File Concatenation
 
@@ -500,7 +548,7 @@ For scalar tensors (`ndim: 0`), `shape` and `strides` are empty arrays `[]`.
 
 **Decoder side:** When the decoder encounters a `_reserved_` key in a preceder's `base[0]`, it **strips** the key rather than rejecting the message. This is permissive — the data may come from a non-standard producer. The encoder-populated `_reserved_.tensor` from the footer metadata is preserved.
 
-**Merge order in `finish()`:** Footer metadata is populated first (`_reserved_.tensor`), then preceder payloads are merged on top. Since the decoder strips `_reserved_` from preceders, there is no risk of preceder `_reserved_` clobbering the encoder's `_reserved_.tensor`.
+**Merge order in `finish()`:** Footer metadata is populated first (`_reserved_.tensor`), then the caller's preceder keys are merged on top. The `_reserved_.tensor` the library writes into a preceder is stripped on decode like any other, and the footer's is used.
 
 ### Backward Compatibility with Old CBOR Keys
 

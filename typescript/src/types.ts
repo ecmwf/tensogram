@@ -45,8 +45,12 @@ export type Dtype =
 /** Endianness of payload bytes on the wire. */
 export type ByteOrder = 'big' | 'little';
 
-/** Stage 1 of the encoding pipeline. */
-export type Encoding = 'none' | 'simple_packing' | (string & {});
+/**
+ * Stage 1 of the encoding pipeline.  `simple_packing_aligned` is what
+ * `simple_packing` with `szip` is stored as at bit counts that do not fill
+ * whole bytes: ask for `simple_packing`, and read either name.
+ */
+export type Encoding = 'none' | 'simple_packing' | 'simple_packing_aligned' | (string & {});
 
 /** Stage 2 of the encoding pipeline. */
 export type Filter = 'none' | 'shuffle' | (string & {});
@@ -492,7 +496,11 @@ export interface MessageHeader {
   hasHeaderHashes: boolean;
   /** A `FooterHash` frame is present. */
   hasFooterHashes: boolean;
-  /** At least one `PrecederMetadata` frame appears in the body. */
+  /**
+   * Every data-object frame has a `PrecederMetadata` frame directly before
+   * it; when `false`, none has one.  {@link validate} reports a message
+   * that breaks this.
+   */
   hasPrecederMetadata: boolean;
   /**
    * Advisory: every frame in this message has its per-frame
@@ -724,6 +732,8 @@ export interface FromUrlOptions {
   /**
    * Custom fetch implementation. Defaults to `globalThis.fetch`.
    * Handy for tests and for browsers with a polyfilled fetch.
+   * It is called as `fetch(url, init)`, without a `this`: bind a
+   * method that needs its object.
    */
   fetch?: typeof globalThis.fetch;
   /** Extra request headers (e.g. auth tokens). */
@@ -773,7 +783,9 @@ export interface FromUrlOptions {
    * transition (`tensogram:scan:mode`, `tensogram:scan:fallback`,
    * `tensogram:scan:fwd-terminated`, `tensogram:scan:gap-closed`,
    * `tensogram:scan:hop`).  Mirrors the Rust `tracing` events at
-   * `target = "tensogram::remote_scan"`.  Default `false`.
+   * `target = "tensogram::remote_scan"`.  When the complete file is
+   * downloaded, `tensogram:scan:eager-download` gives the reason.
+   * Default `false`.
    */
   debug?: boolean;
 }
@@ -853,6 +865,8 @@ export interface PreEncodedInput {
  * const params = await simplePackingComputeParams(values, 16, 0);
  * const desc = { encoding: "simple_packing", shape: [N], dtype: "float64", ...params };
  * ```
+ *
+ * `dtype` is `"float32"` or `"float64"`; the object decodes to that type.
  *
  * The encoder also auto-computes these values when the descriptor
  * carries only `sp_bits_per_value` (and optionally

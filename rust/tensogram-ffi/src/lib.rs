@@ -4532,6 +4532,7 @@ fn cache_cstr(m: &TgmMetadata, key: String, build: impl FnOnce() -> String) -> *
 ///
 /// Returns TgmError::Ok on success, filling the out-params.
 /// Returns Encoding error if data contains NaN.
+/// For f32 values use tgm_simple_packing_compute_params_f32.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_simple_packing_compute_params(
     values: *const f64,
@@ -4551,11 +4552,56 @@ pub extern "C" fn tgm_simple_packing_compute_params(
         Err(code) => return code,
     };
 
-    match tensogram_encodings::simple_packing::compute_params(
+    let params = tensogram_encodings::simple_packing::compute_params(
         vals,
         bits_per_value,
         decimal_scale_factor,
-    ) {
+    );
+    write_packing_params(params, out_reference_value, out_binary_scale_factor)
+}
+
+/// Compute simple_packing parameters for a set of f32 values.
+///
+/// The parameters are those that tgm_simple_packing_compute_params gives for
+/// the same values as f64.  The out-params and errors are the same.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_simple_packing_compute_params_f32(
+    values: *const f32,
+    num_values: usize,
+    bits_per_value: u32,
+    decimal_scale_factor: i32,
+    out_reference_value: *mut f64,
+    out_binary_scale_factor: *mut i32,
+) -> TgmError {
+    if values.is_null() || out_reference_value.is_null() || out_binary_scale_factor.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+
+    let vals = match unsafe { c_arg_slice(values, num_values, "values") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let params = tensogram_encodings::simple_packing::compute_params_f32(
+        vals,
+        bits_per_value,
+        decimal_scale_factor,
+    );
+    write_packing_params(params, out_reference_value, out_binary_scale_factor)
+}
+
+/// Fill the out-params of the two parameter computations.  The caller has
+/// checked that neither pointer is null.
+fn write_packing_params(
+    params: Result<
+        tensogram_encodings::simple_packing::SimplePackingParams,
+        tensogram_encodings::simple_packing::PackingError,
+    >,
+    out_reference_value: *mut f64,
+    out_binary_scale_factor: *mut i32,
+) -> TgmError {
+    match params {
         Ok(params) => {
             unsafe {
                 *out_reference_value = params.reference_value;
@@ -5242,9 +5288,9 @@ pub struct TgmMessageHeader {
     pub has_header_hashes: bool,
     /// A `FooterHash` frame is present.
     pub has_footer_hashes: bool,
-    /// At least one `PrecederMetadata` frame appears in the body.  Advisory in
-    /// streaming mode: the encoder sets it before it knows whether any
-    /// preceder will be written, so `true` does not guarantee a frame.
+    /// Every data-object frame has a `PrecederMetadata` frame directly before
+    /// it; when `false`, none has one.  Says nothing of a message without
+    /// data objects.  `tgm_validate` reports a message that breaks this.
     pub has_preceder_metadata: bool,
     /// Advisory: every frame in this message has its per-frame `HASH_PRESENT`
     /// bit set.  For any single frame, `tgm_frame_has_hash` stays authoritative.
@@ -10341,8 +10387,8 @@ mod tests {
     }
 
     /// A streaming message: index / hashes land in the footer, `total_length`
-    /// stays 0 (never back-filled by the non-seeking `finish`), and
-    /// `PRECEDER_METADATA` is set advisorily even with no preceder frame.
+    /// stays 0 (never back-filled by the non-seeking `finish`), and every
+    /// data object has a preceder.
     fn frame_walk_streamed_message() -> Vec<u8> {
         let (desc, data) = frame_walk_object();
         let mut enc = StreamingEncoder::new(
@@ -10645,9 +10691,9 @@ mod tests {
 
     #[test]
     fn ffi_streaming_message_header_never_understates_its_frames() {
-        // Streaming mode writes the preamble before any object, so it sets
-        // PRECEDER_METADATA advisorily even with no preceder frame. Only
-        // "frame present => flag set" holds in that direction.
+        // Streaming mode writes the preamble before any object, so in general
+        // only "frame present => flag set" holds. PRECEDER_METADATA is exact:
+        // a preceder is written before every object.
         let msg = frame_walk_streamed_message();
         let mut h = blank_message_header();
         assert!(matches!(
@@ -10684,10 +10730,8 @@ mod tests {
             has(super::TgmFrameType::FooterHash),
             h.has_footer_hashes
         ));
-        assert!(implies(
-            has(super::TgmFrameType::PrecederMetadata),
-            h.has_preceder_metadata
-        ));
+        assert!(h.has_preceder_metadata);
+        assert!(has(super::TgmFrameType::PrecederMetadata));
         // The walk still stops cleanly at the postamble even though
         // `total_length` was never back-filled.
         assert!(
@@ -12585,14 +12629,21 @@ pub extern "C" fn tgm_streaming_encoder_create(
     }
 }
 
-/// Write a PrecederMetadata frame for the next data object.
+/// Add metadata to the preceder of the next data object.
 ///
+/// The encoder writes a PrecederMetadata frame before every data object.
 /// `metadata_json` is a JSON object with per-object metadata keys
-/// (e.g. `{"mars": {"param": "2t"}, "units": "K"}`).  The keys
-/// become `payload[0]` in a GlobalMetadata CBOR with empty `common`.
+/// (e.g. `{"mars": {"param": "2t"}, "units": "K"}`) that go into the
+/// `base` entry of that frame, beside the `_reserved_.tensor` the library
+/// fills in.
 ///
-/// Must be followed by exactly one `tgm_streaming_encoder_write` call
-/// before another preceder or `tgm_streaming_encoder_finish`.
+/// The keys are only held here: nothing is written until the object is, so
+/// an error of the output shows in the object write.  An object that is
+/// refused leaves them held.
+///
+/// Must be followed by exactly one `tgm_streaming_encoder_write` or
+/// `tgm_streaming_encoder_write_pre_encoded` call before another preceder
+/// or `tgm_streaming_encoder_finish`.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_streaming_encoder_write_preceder(
     enc: *mut TgmStreamingEncoder,
@@ -12647,6 +12698,11 @@ pub extern "C" fn tgm_streaming_encoder_write_preceder(
 /// `descriptor_json` is a JSON object with the descriptor fields
 /// (type, ndim, shape, strides, dtype, byte_order, encoding, filter,
 /// compression, etc.).
+///
+/// If the output fails part-way (`TGM_ERROR_IO`), the file ends inside the
+/// object: every later write and `tgm_streaming_encoder_finish` returns
+/// `TGM_ERROR_FRAMING`.  An object that is refused before anything is
+/// written leaves the encoder usable.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_streaming_encoder_write(
     enc: *mut TgmStreamingEncoder,
@@ -12776,7 +12832,10 @@ pub extern "C" fn tgm_streaming_encoder_count(enc: *const TgmStreamingEncoder) -
 /// Finalize the streaming encoder, writing footer and closing the file.
 ///
 /// After calling this, the handle is still valid but empty — the caller
-/// must still call `tgm_streaming_encoder_free` to release it.
+/// must still call `tgm_streaming_encoder_free` to release it.  This holds
+/// when the call is refused too: a preceder without its object, or more
+/// `base` entries in the metadata than objects were written
+/// (`TGM_ERROR_METADATA`), leave no footer in the file.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_streaming_encoder_finish(enc: *mut TgmStreamingEncoder) -> TgmError {
     if enc.is_null() {

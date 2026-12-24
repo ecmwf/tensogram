@@ -21,6 +21,7 @@
  * is out of scope for this helper.
  */
 
+import { resolveFetch } from '../internal/fetch.js';
 import { signAwsV4Request, type SigV4Credentials } from './signAwsV4.js';
 
 /** Options accepted by [`createAwsSigV4Fetch`]. */
@@ -49,8 +50,8 @@ export function createAwsSigV4Fetch(
   creds: SigV4Credentials,
   options: AwsSigV4FetchOptions = {},
 ): typeof globalThis.fetch {
-  const baseFetch = options.fetchImpl ?? globalThis.fetch;
-  if (typeof baseFetch !== 'function') {
+  const baseFetch = resolveFetch(options.fetchImpl);
+  if (baseFetch === undefined) {
     throw new Error(
       'createAwsSigV4Fetch: no fetch implementation available; ' +
         'pass options.fetchImpl explicitly',

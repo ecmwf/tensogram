@@ -109,6 +109,7 @@ pub(crate) fn validate_fidelity(
                         desc.dtype,
                         tensogram_encodings::pipeline::CompressionBackend::default(),
                         0,
+                        obj.payload.len(),
                     ) {
                         Ok(config) => {
                             match tensogram_encodings::pipeline::decode_pipeline(
@@ -126,8 +127,13 @@ pub(crate) fn validate_fidelity(
                                 }
                                 Err(e) => {
                                     obj.decode_state = DecodeState::DecodeFailed;
+                                    let code = if e.is_decoded_size_mismatch() {
+                                        IssueCode::DecodedSizeMismatch
+                                    } else {
+                                        IssueCode::DecodeObjectFailed
+                                    };
                                     issues.push(err(
-                                        IssueCode::DecodeObjectFailed,
+                                        code,
                                         ValidationLevel::Fidelity,
                                         Some(i),
                                         Some(obj.frame_offset),

@@ -88,9 +88,7 @@ async def test_a_cancelled_write_leaves_a_whole_message(cancelled) -> None:
     without = list(everything)
     del without[1 if cancelled == "running" else 2]
     assert _holds(message, everything) or _holds(message, without)
-    # A streamed message without preceders has a flag warning of its own.
-    issues = tensogram.validate(message)["issues"]
-    assert [issue for issue in issues if issue["severity"] == "error"] == []
+    assert tensogram.validate(message)["issues"] == []
 
 
 @pytest.mark.asyncio

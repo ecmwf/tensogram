@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use crate::encode::{
-    EncodeOptions, MaskMethod, build_pipeline_config, populate_base_entries,
-    populate_reserved_provenance, validate_no_szip_offsets_for_non_szip, validate_object,
-    validate_szip_block_offsets,
+    EncodeOptions, MaskMethod, build_pipeline_config, check_szip_stream, encoded_values_len,
+    populate_base_entries, populate_reserved_provenance, validate_no_szip_offsets_for_non_szip,
+    validate_object,
 };
 use crate::error::{Result, TensogramError};
 use crate::framing::EncodedObject;
@@ -35,6 +35,14 @@ use tensogram_encodings::pipeline;
 /// The trade-off is that header-based index and hash frames are not possible;
 /// instead, these are written as footer frames when [`finish`](StreamingEncoder::finish)
 /// is called.
+///
+/// Every data object frame has a PrecederMetadata frame directly before it,
+/// which describes the object's tensor and carries the keys given to
+/// [`write_preceder`](StreamingEncoder::write_preceder).  The preamble flag
+/// `PRECEDER_METADATA` says so.
+///
+/// If writing an object to the sink fails, the message ends inside it, and
+/// every later call returns an error.
 ///
 /// # Example
 /// ```no_run
@@ -75,12 +83,16 @@ pub struct StreamingEncoder<W: Write> {
     emit_footer_hash_frame: bool,
     /// Original global metadata — re-used to build the footer metadata frame.
     global_meta: GlobalMetadata,
-    /// True when a PrecederMetadata frame has been written but the
-    /// corresponding DataObject has not yet been written.
-    pending_preceder: bool,
-    /// Per-object preceder payloads — stored so the footer metadata can
-    /// include all per-object metadata (for decoders that skip preceders).
+    /// The caller's preceder keys for the next data object, held until the
+    /// object, and so its shape and data type, is there.
+    held_preceder: Option<BTreeMap<String, ciborium::Value>>,
+    /// The caller's preceder keys of each written object — stored so the
+    /// footer metadata can include all per-object metadata (for decoders
+    /// that skip preceders).
     preceder_payloads: Vec<Option<BTreeMap<String, ciborium::Value>>>,
+    /// Set while a data object is going out, and left set if that fails: the
+    /// sink then ends inside the object's frames, and nothing may follow.
+    output_incomplete: bool,
     /// Intra-codec thread budget resolved from `EncodeOptions.threads`
     /// at construction time.  Passed through to every `write_object`
     /// pipeline call; axis A is not applicable in streaming mode
@@ -149,8 +161,9 @@ impl<W: Write> StreamingEncoder<W> {
             hashing: options.hashing,
             emit_footer_hash_frame: emit_footer_hash,
             global_meta: global_meta.clone(),
-            pending_preceder: false,
+            held_preceder: None,
             preceder_payloads: Vec::new(),
+            output_incomplete: false,
             intra_codec_threads,
             parallel_threshold_bytes: options.parallel_threshold_bytes,
             compression_backend: options.compression_backend,
@@ -163,15 +176,22 @@ impl<W: Write> StreamingEncoder<W> {
         })
     }
 
-    /// Write a PrecederMetadata frame for the next data object.
+    /// Add metadata to the preceder of the next data object.
     ///
-    /// The `metadata` map becomes `base[0]` in a `GlobalMetadata` CBOR
-    /// wrapper.  Must be followed by exactly one
-    /// [`write_object`](Self::write_object) or
+    /// The encoder writes a PrecederMetadata frame before every data object.
+    /// The keys of `metadata` go into its single `base` entry, beside the
+    /// `_reserved_.tensor` the library fills in.  Must be followed by exactly
+    /// one [`write_object`](Self::write_object) or
     /// [`write_object_pre_encoded`](Self::write_object_pre_encoded) call
     /// before another `write_preceder` or [`finish`](Self::finish).
+    ///
+    /// Nothing is written here: the frame goes out with the object, so
+    /// [`bytes_written`](Self::bytes_written) does not grow and an error of
+    /// the sink shows in the object write.  An object that is refused leaves
+    /// the metadata held for the next attempt.
     pub fn write_preceder(&mut self, metadata: BTreeMap<String, ciborium::Value>) -> Result<()> {
-        if self.pending_preceder {
+        check_output_complete(self.output_incomplete)?;
+        if self.held_preceder.is_some() {
             return Err(TensogramError::Framing(
                 "write_preceder called twice without an intervening write_object/write_object_pre_encoded".to_string(),
             ));
@@ -186,20 +206,7 @@ impl<W: Write> StreamingEncoder<W> {
             )));
         }
 
-        let preceder_meta = GlobalMetadata {
-            base: vec![metadata.clone()],
-            ..Default::default()
-        };
-        let cbor = crate::metadata::global_metadata_to_cbor(&preceder_meta)?;
-        let frame_bytes = build_frame(FrameType::PrecederMetadata, 1, 0, &cbor, self.hashing);
-        self.writer.write_all(&frame_bytes)?;
-        self.bytes_written += frame_bytes.len() as u64;
-
-        write_padding(&mut self.writer, &mut self.bytes_written)?;
-
-        self.pending_preceder = true;
-        // Store for inclusion in footer metadata
-        self.preceder_payloads.push(Some(metadata));
+        self.held_preceder = Some(metadata);
         Ok(())
     }
 
@@ -215,6 +222,7 @@ impl<W: Write> StreamingEncoder<W> {
     /// streaming mode — each `write_object` is a caller-paced event
     /// with no cross-object parallelism opportunity.
     pub fn write_object(&mut self, desc: &DataObjectDescriptor, data: &[u8]) -> Result<()> {
+        check_output_complete(self.output_incomplete)?;
         validate_object(desc, data.len())?;
 
         let num_elements = desc.num_elements()?;
@@ -308,9 +316,9 @@ impl<W: Write> StreamingEncoder<W> {
     /// that was already applied (encoding, filter, compression, params) so
     /// that decoders can reconstruct the original payload.
     ///
-    /// This method participates in the same preceder consumption logic as
-    /// [`write_object`](Self::write_object) and can be freely intermixed
-    /// with it.
+    /// The frame has a preceder like one of
+    /// [`write_object`](Self::write_object), with which this method can be
+    /// freely intermixed.
     ///
     /// # Errors
     ///
@@ -322,19 +330,18 @@ impl<W: Write> StreamingEncoder<W> {
         descriptor: &DataObjectDescriptor,
         pre_encoded_bytes: &[u8],
     ) -> Result<()> {
+        check_output_complete(self.output_incomplete)?;
         validate_object(descriptor, pre_encoded_bytes.len())?;
 
         let num_elements = descriptor.num_elements()?;
 
         // Validate descriptor pipeline configuration without encoding.
-        build_pipeline_config(descriptor, num_elements, descriptor.dtype)?;
+        let config = build_pipeline_config(descriptor, num_elements, descriptor.dtype)?;
 
         // Validate szip metadata — same checks as buffered encode_pre_encoded.
         validate_no_szip_offsets_for_non_szip(descriptor)?;
-        if descriptor.compression == "szip" && descriptor.params.contains_key("szip_block_offsets")
-        {
-            validate_szip_block_offsets(&descriptor.params, pre_encoded_bytes.len())?;
-        }
+        let encoded_len = encoded_values_len(descriptor, pre_encoded_bytes.len());
+        check_szip_stream(descriptor, &config, encoded_len)?;
 
         self.write_object_inner(descriptor.clone(), pre_encoded_bytes)
     }
@@ -342,26 +349,41 @@ impl<W: Write> StreamingEncoder<W> {
     /// Shared inner implementation for both [`write_object`](Self::write_object) and
     /// [`write_object_pre_encoded`](Self::write_object_pre_encoded).
     ///
-    /// Writes the data object frame directly to the sink and — when a hash
-    /// algorithm is configured — computes the xxh3-64 digest inline with
-    /// the payload write.  The payload bytes are therefore walked exactly
-    /// once: no intermediate frame buffer is built in memory.
+    /// Writes the object's preceder and data object frames directly to the
+    /// sink and — when a hash algorithm is configured — computes the xxh3-64
+    /// digest inline with the payload write.  The payload bytes are therefore
+    /// walked exactly once: no intermediate frame buffer is built in memory.
     ///
-    /// Updates all bookkeeping and consumes any pending preceder.
+    /// Updates all bookkeeping and consumes any held preceder.
     fn write_object_inner(
         &mut self,
-        mut final_desc: DataObjectDescriptor,
+        final_desc: DataObjectDescriptor,
         encoded_bytes: &[u8],
     ) -> Result<()> {
-        let start_offset = self.bytes_written;
+        let object = EncodedObject {
+            descriptor: final_desc,
+            encoded_payload: Vec::new(),
+        };
 
-        let (frame_len, inline_digest) = write_data_object_frame_hashed(
+        // Everything that can refuse the object happens before the first byte.
+        let (cbor_bytes, frame_len) =
+            data_object_frame_parts(&object.descriptor, encoded_bytes.len())?;
+        let preceder = build_preceder_frame(&object, self.held_preceder.as_ref(), self.hashing)?;
+        let start_offset = self.bytes_written + preceder.len() as u64;
+
+        self.output_incomplete = true;
+        self.writer.write_all(&preceder)?;
+        let inline_digest = write_data_object_frame_hashed(
             &mut self.writer,
-            &mut final_desc,
+            &cbor_bytes,
+            frame_len,
             encoded_bytes,
             self.hashing,
         )?;
-        self.bytes_written += frame_len;
+        self.bytes_written = start_offset + frame_len;
+        // Align to 8 bytes
+        write_padding(&mut self.writer, &mut self.bytes_written)?;
+        self.output_incomplete = false;
 
         // v3: the per-object hash lives in the inline slot of the
         // frame footer (see `plans/WIRE_FORMAT.md` §2.4).  The
@@ -382,36 +404,29 @@ impl<W: Write> StreamingEncoder<W> {
         // Retain only the descriptor for footer metadata population.
         // The encoded payload has already been written to the stream;
         // keeping it in memory would negate streaming's memory benefits.
-        self.completed_objects.push(EncodedObject {
-            descriptor: final_desc,
-            encoded_payload: Vec::new(),
-        });
-
-        // Consume pending preceder — if no preceder was written for this
-        // object, record None so preceder_payloads stays aligned with objects.
-        if self.pending_preceder {
-            self.pending_preceder = false;
-        } else {
-            self.preceder_payloads.push(None);
-        }
-
-        // Align to 8 bytes
-        write_padding(&mut self.writer, &mut self.bytes_written)?;
+        self.completed_objects.push(object);
+        self.preceder_payloads.push(self.held_preceder.take());
 
         Ok(())
     }
 
     /// Finalize the streaming message.
     ///
-    /// Writes footer frames (payload metadata + hash + index) and the postamble.
+    /// Writes footer frames (hash + index + payload metadata) and the postamble.
     /// Consumes the encoder and returns the underlying writer.
+    ///
+    /// # Errors
+    ///
+    /// Refused, with nothing written, while a preceder is held without its
+    /// object, or when the message metadata has more `base` entries than
+    /// objects were written.  The same holds for the other ways of finishing.
     pub fn finish(mut self) -> Result<W> {
         self.write_footer_frames_and_postamble()?;
         self.writer.flush()?;
         Ok(self.writer)
     }
 
-    /// Write footer frames (metadata + optional hash + index) and the postamble
+    /// Write footer frames (optional hash + index + metadata) and the postamble
     /// to the underlying writer.
     ///
     /// This is the shared inner implementation for [`finish`](Self::finish),
@@ -426,14 +441,53 @@ impl<W: Write> StreamingEncoder<W> {
     /// (via [`std::mem::take`]) and left empty; callers that reset the encoder
     /// must also clear the remaining fields.
     fn write_footer_frames_and_postamble(&mut self) -> Result<()> {
-        if self.pending_preceder {
+        check_output_complete(self.output_incomplete)?;
+        if self.held_preceder.is_some() {
             return Err(TensogramError::Framing(
                 "dangling PrecederMetadata: finish called without a following write_object/write_object_pre_encoded"
                     .to_string(),
             ));
         }
+        check_base_fits_objects(&self.global_meta, self.completed_objects.len())?;
 
         let footer_start = self.bytes_written;
+
+        // Footer hash frame — only when the caller opted in via
+        // `EncodeOptions.aggregate_hash` (resolved to `Footer` for
+        // streaming mode at construction time).  With no objects it is empty,
+        // and still there as the preamble flag says.
+        if self.emit_footer_hash_frame {
+            let algorithm = if self.hashing {
+                crate::hash::HASH_ALGORITHM_NAME.to_string()
+            } else {
+                String::new()
+            };
+            let hashes: Vec<String> = self
+                .hash_entries
+                .iter()
+                .map(|e| e.as_ref().map(|(_, v)| v.clone()).unwrap_or_default())
+                .collect();
+            let hash_frame = HashFrame { algorithm, hashes };
+            let hash_cbor = metadata::hash_frame_to_cbor(&hash_frame)?;
+            let frame_bytes = build_frame(FrameType::FooterHash, 1, 0, &hash_cbor, self.hashing);
+            self.writer.write_all(&frame_bytes)?;
+            self.bytes_written += frame_bytes.len() as u64;
+
+            write_padding(&mut self.writer, &mut self.bytes_written)?;
+        }
+
+        // Footer index frame — `mem::take` moves the vecs out without cloning,
+        // leaving empty vecs in `self` (relevant for finish_and_reset callers).
+        let index = IndexFrame {
+            offsets: std::mem::take(&mut self.object_offsets),
+            lengths: std::mem::take(&mut self.object_lengths),
+        };
+        let index_cbor = metadata::index_to_cbor(&index)?;
+        let frame_bytes = build_frame(FrameType::FooterIndex, 1, 0, &index_cbor, self.hashing);
+        self.writer.write_all(&frame_bytes)?;
+        self.bytes_written += frame_bytes.len() as u64;
+
+        write_padding(&mut self.writer, &mut self.bytes_written)?;
 
         // Footer metadata frame: updated global metadata with per-object payload entries.
         // The header metadata was written without knowing the objects; here we write
@@ -472,42 +526,6 @@ impl<W: Write> StreamingEncoder<W> {
             self.bytes_written += frame_bytes.len() as u64;
             write_padding(&mut self.writer, &mut self.bytes_written)?;
         }
-
-        // Footer hash frame — only when the caller opted in via
-        // `EncodeOptions.aggregate_hash` (resolved to `Footer` for
-        // streaming mode at construction time).
-        if self.emit_footer_hash_frame && self.hash_entries.iter().any(|e| e.is_some()) {
-            let algorithm = if self.hashing {
-                crate::hash::HASH_ALGORITHM_NAME.to_string()
-            } else {
-                String::new()
-            };
-            let hashes: Vec<String> = self
-                .hash_entries
-                .iter()
-                .map(|e| e.as_ref().map(|(_, v)| v.clone()).unwrap_or_default())
-                .collect();
-            let hash_frame = HashFrame { algorithm, hashes };
-            let hash_cbor = metadata::hash_frame_to_cbor(&hash_frame)?;
-            let frame_bytes = build_frame(FrameType::FooterHash, 1, 0, &hash_cbor, self.hashing);
-            self.writer.write_all(&frame_bytes)?;
-            self.bytes_written += frame_bytes.len() as u64;
-
-            write_padding(&mut self.writer, &mut self.bytes_written)?;
-        }
-
-        // Footer index frame — `mem::take` moves the vecs out without cloning,
-        // leaving empty vecs in `self` (relevant for finish_and_reset callers).
-        let index = IndexFrame {
-            offsets: std::mem::take(&mut self.object_offsets),
-            lengths: std::mem::take(&mut self.object_lengths),
-        };
-        let index_cbor = metadata::index_to_cbor(&index)?;
-        let frame_bytes = build_frame(FrameType::FooterIndex, 1, 0, &index_cbor, self.hashing);
-        self.writer.write_all(&frame_bytes)?;
-        self.bytes_written += frame_bytes.len() as u64;
-
-        write_padding(&mut self.writer, &mut self.bytes_written)?;
 
         // Postamble.
         //
@@ -623,7 +641,9 @@ impl StreamingEncoder<std::io::Cursor<Vec<u8>>> {
     /// Returns [`TensogramError::Framing`] if a
     /// [`write_preceder`](StreamingEncoder::write_preceder) call has no
     /// corresponding [`write_object`](StreamingEncoder::write_object)
-    /// (dangling preceder).
+    /// (dangling preceder), and [`TensogramError::Metadata`] if the message
+    /// metadata has more `base` entries than objects were written.  Nothing
+    /// is written then, and the encoder takes the missing objects.
     pub fn finish_and_reset(&mut self) -> Result<Vec<u8>> {
         self.write_footer_frames_and_postamble()?;
         self.writer.flush()?;
@@ -647,10 +667,7 @@ impl StreamingEncoder<std::io::Cursor<Vec<u8>>> {
     ///
     /// # Errors
     ///
-    /// Returns [`TensogramError::Framing`] if a
-    /// [`write_preceder`](StreamingEncoder::write_preceder) call has no
-    /// corresponding [`write_object`](StreamingEncoder::write_object)
-    /// (dangling preceder).
+    /// As [`finish_and_reset`](Self::finish_and_reset).
     pub fn finish_and_reset_with_backfill(&mut self) -> Result<Vec<u8>> {
         use std::io::{Seek, SeekFrom};
         self.write_footer_frames_and_postamble()?;
@@ -682,8 +699,9 @@ impl StreamingEncoder<std::io::Cursor<Vec<u8>>> {
         self.object_lengths.clear();
         self.hash_entries.clear();
         self.completed_objects.clear();
-        self.pending_preceder = false;
+        self.held_preceder = None;
         self.preceder_payloads.clear();
+        self.output_incomplete = false;
         self.bytes_written = 0;
         // Snapshot fields that cannot be borrowed while self.writer is mutably
         // borrowed by write_preamble_and_header.
@@ -701,6 +719,51 @@ impl StreamingEncoder<std::io::Cursor<Vec<u8>>> {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Refuse to go on once an object write has left the output incomplete.
+pub(crate) fn check_output_complete(output_incomplete: bool) -> Result<()> {
+    if output_incomplete {
+        return Err(TensogramError::Framing(
+            "an earlier object write did not complete, so the output ends inside it; \
+             the encoder cannot be used any further"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse to finish a stream whose message metadata has more `base` entries
+/// than objects were written: the footer metadata frame holds one per
+/// object, so the surplus would be dropped.  Buffered encoding refuses the
+/// same.
+pub(crate) fn check_base_fits_objects(meta: &GlobalMetadata, objects: usize) -> Result<()> {
+    if meta.base.len() > objects {
+        return Err(TensogramError::Metadata(format!(
+            "metadata base has {} entries but the stream has {objects} data objects; \
+             extra base entries would be discarded",
+            meta.base.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The PrecederMetadata frame of `object`, with its alignment padding: one
+/// `base` entry holding the caller's keys and `_reserved_.tensor`.
+pub(crate) fn build_preceder_frame(
+    object: &EncodedObject,
+    caller_keys: Option<&BTreeMap<String, ciborium::Value>>,
+    hashing: bool,
+) -> Result<Vec<u8>> {
+    let mut base = vec![caller_keys.cloned().unwrap_or_default()];
+    populate_base_entries(&mut base, std::slice::from_ref(object));
+    let cbor = metadata::global_metadata_to_cbor(&GlobalMetadata {
+        base,
+        ..Default::default()
+    })?;
+    let mut frame = build_frame(FrameType::PrecederMetadata, 1, 0, &cbor, hashing);
+    frame.resize(frame.len().next_multiple_of(8), 0);
+    Ok(frame)
+}
 
 /// Write the streaming-mode preamble (`total_length = 0`) and the
 /// `HeaderMetadata` frame to `writer`, updating `bytes_written` accordingly.
@@ -739,8 +802,8 @@ pub(crate) fn build_preamble_and_header_bytes(
     let meta_cbor = metadata::global_metadata_to_cbor(global_meta)?;
 
     // Streaming preamble: total_length=0 signals unknown length at write time.
-    // Always set PRECEDER_METADATA in streaming mode — the flag is advisory
-    // and decoders handle the absence of actual preceder frames gracefully.
+    // PRECEDER_METADATA: the encoder writes a preceder before every data
+    // object.
     let mut flags = MessageFlags::default();
     flags.set(MessageFlags::HEADER_METADATA);
     flags.set(MessageFlags::FOOTER_METADATA);
@@ -842,57 +905,23 @@ fn write_padding(writer: &mut impl Write, bytes_written: &mut u64) -> std::io::R
     Ok(())
 }
 
-/// Write a data object frame directly to `writer` while optionally hashing
-/// the payload in a single pass.
-///
-/// This is the streaming equivalent of
-/// [`crate::framing::encode_data_object_frame`], but instead of allocating a
-/// `Vec<u8>` for the whole frame it streams pieces straight to the sink.
-/// When `hash_algorithm` is `Some(_)`, the payload is fed to an
-/// `Xxh3Default` hasher in 64 KiB chunks as it is written, so the payload
-/// is walked exactly once end-to-end.
-///
-/// v3 frame layout (always `CBOR_AFTER_PAYLOAD`):
-///
-/// ```text
-/// [FrameHeader 16B][Payload][CBOR][cbor_offset 8B][hash 8B][ENDF 4B]
-/// ```
-///
-/// The inline hash slot is populated with the xxh3-64 digest of the
-/// frame *body* (`payload + CBOR` in this layout — the hash scope
-/// excludes the 16-byte header and the 20-byte type-specific
-/// footer; see `plans/WIRE_FORMAT.md` §2.4).  In v3 the descriptor
-/// no longer carries a `hash` field, so there is no CBOR-length
-/// placeholder dance — the CBOR length is known exactly up front.
-///
-/// # Returns
-///
-/// `(total_length, inline_digest)` — the number of bytes written to
-/// `writer` (excluding any trailing 8-byte alignment padding,
-/// which is the caller's responsibility) and the raw xxh3-64
-/// digest installed in the inline slot (or `None` when
-/// `hash_algorithm` is `None`).
+/// The CBOR descriptor of a data object frame and the frame's
+/// `total_length`, worked out before any byte of it is written.
 ///
 /// # Errors
 ///
-/// * [`TensogramError::Framing`] if the frame's `total_length`
-///   would overflow `u64`.  No bytes are written in that case.
+/// * [`TensogramError::Framing`] if `total_length` would overflow `u64`.
 /// * [`TensogramError::Metadata`] if CBOR serialisation fails.
-/// * [`TensogramError::Io`] on any `writer` failure — partial
-///   writes may already be on the sink.
-fn write_data_object_frame_hashed<W: Write>(
-    writer: &mut W,
-    descriptor: &mut DataObjectDescriptor,
-    payload: &[u8],
-    hashing: bool,
-) -> Result<(u64, Option<u64>)> {
-    use crate::wire::{DATA_OBJECT_FOOTER_SIZE, DataObjectFlags, FRAME_END};
+fn data_object_frame_parts(
+    descriptor: &DataObjectDescriptor,
+    payload_len: usize,
+) -> Result<(Vec<u8>, u64)> {
+    use crate::wire::DATA_OBJECT_FOOTER_SIZE;
 
     // Serialise the CBOR descriptor up front — in v3 its length is
     // deterministic (no hash placeholder needed).
     let cbor_bytes = metadata::object_descriptor_to_cbor(descriptor)?;
     let cbor_len = cbor_bytes.len();
-    let payload_len = payload.len();
 
     // Compute `total_length` with checked arithmetic.  An overflow
     // (only reachable on pathological 32-bit inputs) becomes a
@@ -909,6 +938,55 @@ fn write_data_object_frame_hashed<W: Write>(
                 FRAME_HEADER_SIZE + DATA_OBJECT_FOOTER_SIZE
             ))
         })?;
+    Ok((cbor_bytes, total_length))
+}
+
+/// Write a data object frame directly to `writer` while optionally hashing
+/// the payload in a single pass.
+///
+/// This is the streaming equivalent of
+/// [`crate::framing::encode_data_object_frame`], but instead of allocating a
+/// `Vec<u8>` for the whole frame it streams pieces straight to the sink.
+/// When `hashing` is true, the payload is fed to an `Xxh3Default` hasher in
+/// 64 KiB chunks as it is written, so the payload is walked exactly once
+/// end-to-end.
+///
+/// v3 frame layout (always `CBOR_AFTER_PAYLOAD`):
+///
+/// ```text
+/// [FrameHeader 16B][Payload][CBOR][cbor_offset 8B][hash 8B][ENDF 4B]
+/// ```
+///
+/// `cbor_bytes` and `total_length` come from [`data_object_frame_parts`].
+///
+/// The inline hash slot is populated with the xxh3-64 digest of the
+/// frame *body* (`payload + CBOR` in this layout — the hash scope
+/// excludes the 16-byte header and the 20-byte type-specific
+/// footer; see `plans/WIRE_FORMAT.md` §2.4).  In v3 the descriptor
+/// no longer carries a `hash` field, so there is no CBOR-length
+/// placeholder dance — the CBOR length is known exactly up front.
+///
+/// # Returns
+///
+/// The raw xxh3-64 digest installed in the inline slot (or `None` when
+/// `hashing` is false).  The `total_length` bytes written exclude any
+/// trailing 8-byte alignment padding, which is the caller's
+/// responsibility.
+///
+/// # Errors
+///
+/// [`TensogramError::Io`] on any `writer` failure — partial writes may
+/// already be on the sink.
+fn write_data_object_frame_hashed<W: Write>(
+    writer: &mut W,
+    cbor_bytes: &[u8],
+    total_length: u64,
+    payload: &[u8],
+    hashing: bool,
+) -> Result<Option<u64>> {
+    use crate::wire::{DataObjectFlags, FRAME_END};
+
+    let payload_len = payload.len();
 
     // ── 1) Frame header ──────────────────────────────────────────────
     //
@@ -951,9 +1029,9 @@ fn write_data_object_frame_hashed<W: Write>(
     }
 
     // ── 3) CBOR descriptor — written, then folded into the hash ─────
-    writer.write_all(&cbor_bytes)?;
+    writer.write_all(cbor_bytes)?;
     if let Some(h) = &mut inline_hasher {
-        h.update(&cbor_bytes);
+        h.update(cbor_bytes);
     }
 
     // ── 4) cbor_offset — NOT part of the hash scope ─────────────────
@@ -972,7 +1050,7 @@ fn write_data_object_frame_hashed<W: Write>(
     // ── 6) ENDF terminator ──────────────────────────────────────────
     writer.write_all(FRAME_END)?;
 
-    Ok((total_length, digest))
+    Ok(digest)
 }
 
 #[cfg(test)]
