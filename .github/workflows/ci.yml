@@ -203,11 +203,10 @@ jobs:
 
   # ── Linux: the latest stable Rust, and the oldest supported one ──
   # rust-toolchain.toml pins the Rust version, also for the jobs that ask for
-  # `stable`. Only this job sets the pin aside, to see what a user with a newer
-  # Rust sees: whether the code still builds. It checks, it does not test, and
-  # warnings do not fail it (no `-D warnings`). The GRIB and NetCDF crates are
-  # left out: they need system libraries. The last check does the same for the
-  # oldest version, `rust-version` in Cargo.toml.
+  # `stable`. Only this job sets the pin aside, to see whether users with the
+  # newest Rust, or with the oldest version we support (`rust-version` in
+  # Cargo.toml), can build every published crate. It checks, it does not test,
+  # and warnings do not fail it (no `-D warnings`).
   latest-rust:
     name: Build (latest and oldest Rust)
     needs: route
@@ -220,6 +219,13 @@ jobs:
         with:
           persist-credentials: false
       - run: mkdir -p "$TMPDIR"
+
+      - name: Install system dependencies (libeccodes + libnetcdf + libhdf5)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libeccodes-dev libnetcdf-dev libhdf5-dev
+          apt-get clean && rm -rf /var/lib/apt/lists/*
 
       # rustfmt as in a default installation: bindgen runs it in build scripts.
       - name: Install the latest stable Rust
@@ -236,6 +242,7 @@ jobs:
           cargo -V
           cargo check --workspace --all-targets
           cargo check -p tensogram-ffi --all-targets --features "remote,async,async-remote"
+          cargo check -p tensogram-cli --features grib,netcdf
           cargo check --manifest-path rust/tensogram-wasm/Cargo.toml --target wasm32-unknown-unknown
           # The Python bindings need an interpreter to build against.
           uv python install 3.13
@@ -246,9 +253,13 @@ jobs:
       - name: Check with the oldest supported Rust
         run: |
           oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
-          rustup toolchain install "$oldest" --profile minimal
+          rustup toolchain install "$oldest" --profile minimal \
+            --component rustfmt --target wasm32-unknown-unknown
           rustc "+$oldest" -V
           cargo "+$oldest" check --workspace
+          cargo "+$oldest" check -p tensogram-cli --features grib,netcdf
+          cargo "+$oldest" check --manifest-path rust/tensogram-wasm/Cargo.toml \
+            --target wasm32-unknown-unknown
 
       - name: sccache stats
         if: always() && env.RUSTC_WRAPPER != ''
