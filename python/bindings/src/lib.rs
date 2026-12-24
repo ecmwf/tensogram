@@ -17,7 +17,9 @@ use std::path::Path;
 
 use numpy::PyArrayMethods;
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyIOError, PyRuntimeError, PyUserWarning, PyValueError};
+use pyo3::exceptions::{
+    PyException, PyIOError, PyOverflowError, PyRuntimeError, PyUserWarning, PyValueError,
+};
 // `PyFileNotFoundError` is only referenced from the GRIB/NetCDF converter
 // error-mapping helpers, which are themselves cfg-gated.  Gate the import
 // so `--no-default-features --features async` builds do not warn.
@@ -184,9 +186,7 @@ fn cbor_to_py(py: Python<'_>, val: &ciborium::Value) -> PyResult<PyObject> {
         ciborium::Value::Text(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
         ciborium::Value::Integer(i) => {
             let n: i128 = (*i).into();
-            let v = i64::try_from(n)
-                .map_err(|_| PyValueError::new_err(format!("CBOR integer {n} out of i64 range")))?;
-            Ok(v.into_pyobject(py)?.into_any().unbind())
+            Ok(n.into_pyobject(py)?.into_any().unbind())
         }
         ciborium::Value::Float(f) => Ok(f.into_pyobject(py)?.into_any().unbind()),
         ciborium::Value::Bool(b) => Ok((*b).into_pyobject(py)?.to_owned().into_any().unbind()),
@@ -210,15 +210,31 @@ fn cbor_to_py(py: Python<'_>, val: &ciborium::Value) -> PyResult<PyObject> {
     }
 }
 
-fn py_to_cbor(obj: &Bound<'_, pyo3::PyAny>) -> PyResult<ciborium::Value> {
+/// Convert a Python value to CBOR.  `key` builds the path of the value
+/// (such as `base[0].mars.levels[2]`) for error messages.
+///
+/// Integers are written exactly or rejected, never rounded: the range is that
+/// of a signed or unsigned 64-bit integer, which every reader can hold.  CBOR
+/// itself reaches down to -2^64, but below -2^63 C, C++ and Fortran could not
+/// read the value back as an integer.
+fn py_to_cbor(obj: &Bound<'_, pyo3::PyAny>, key: &dyn Fn() -> String) -> PyResult<ciborium::Value> {
     if let Ok(s) = obj.extract::<String>() {
         return Ok(ciborium::Value::Text(s));
     }
     if let Ok(b) = obj.extract::<bool>() {
         return Ok(ciborium::Value::Bool(b));
     }
-    if let Ok(i) = obj.extract::<i64>() {
-        return Ok(ciborium::Value::Integer(i.into()));
+    match obj.extract::<i64>() {
+        Ok(i) => return Ok(ciborium::Value::Integer(i.into())),
+        // Only an integer overflows, and it must not fall through to the
+        // float conversion below.
+        Err(e) if e.is_instance_of::<PyOverflowError>(obj.py()) => {
+            return match obj.extract::<u64>() {
+                Ok(u) => Ok(ciborium::Value::Integer(u.into())),
+                Err(_) => Err(integer_out_of_range(obj, &key())),
+            };
+        }
+        Err(_) => {}
     }
     if let Ok(f) = obj.extract::<f64>() {
         return Ok(ciborium::Value::Float(f));
@@ -229,18 +245,35 @@ fn py_to_cbor(obj: &Bound<'_, pyo3::PyAny>) -> PyResult<ciborium::Value> {
     if let Ok(dict) = obj.cast::<PyDict>() {
         let mut entries = Vec::new();
         for (k, v) in dict.iter() {
-            entries.push((py_to_cbor(&k)?, py_to_cbor(&v)?));
+            let value_key = || format!("{}.{k}", key());
+            entries.push((py_to_cbor(&k, key)?, py_to_cbor(&v, &value_key)?));
         }
         return Ok(ciborium::Value::Map(entries));
     }
     if let Ok(list) = obj.cast::<PyList>() {
-        let items: PyResult<Vec<_>> = list.iter().map(|v| py_to_cbor(&v)).collect();
+        let items: PyResult<Vec<_>> = list
+            .iter()
+            .enumerate()
+            .map(|(i, v)| py_to_cbor(&v, &|| format!("{}[{i}]", key())))
+            .collect();
         return Ok(ciborium::Value::Array(items?));
     }
     Err(PyValueError::new_err(format!(
         "cannot convert {} to CBOR",
         obj.get_type().name()?
     )))
+}
+
+fn integer_out_of_range(obj: &Bound<'_, pyo3::PyAny>, key: &str) -> PyErr {
+    // Python refuses to print integers of more than a few thousand digits.
+    let value = obj.str().map_or_else(
+        |_| "(too many digits to print)".to_string(),
+        |s| s.to_string(),
+    );
+    PyValueError::new_err(format!(
+        "integer at key '{key}' is out of range: {value}. Metadata integers go from \
+         -2**63 to 2**64 - 1; store it as text, for example str(value)"
+    ))
 }
 
 fn extra_to_py(py: Python<'_>, extra: &BTreeMap<String, ciborium::Value>) -> PyResult<PyObject> {
@@ -328,8 +361,9 @@ impl PyDataObjectDescriptor {
     /// **Deprecated in v3.**  The per-object hash moved from the
     /// CBOR descriptor to the frame footer's inline slot (see
     /// `plans/WIRE_FORMAT.md` §2.4).  This getter returns `None`
-    /// unconditionally; use `Message.object_inline_hashes()` or
-    /// `Message.object_hash(i)` to read the inline slot.
+    /// unconditionally.  The Python API does not expose the stored
+    /// hash; to check it, decode with `verify_hash=True` or call
+    /// `validate()`.
     #[getter]
     fn hash(&self, py: Python<'_>) -> PyResult<PyObject> {
         Ok(py.None())
@@ -2816,8 +2850,8 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
 /// - `encoding`: `"none"` (default) or `"simple_packing"`.
 /// - `bits`: bits-per-value for `simple_packing` (1..=64). Defaults to
 ///   16 when `encoding="simple_packing"` and `bits=None`; ignored for
-///   `encoding="none"`. Values outside `1..=64` cause the encoder to
-///   emit a warning to stderr and silently fall back to `encoding="none"`.
+///   `encoding="none"`. With `simple_packing`, values above 64 raise
+///   `ValueError`.
 /// - `filter`: `"none"` (default) or `"shuffle"`.
 /// - `compression`: `"none"` (default), `"zstd"`, `"lz4"`, `"blosc2"`,
 ///   `"szip"`.
@@ -2827,6 +2861,10 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
 ///   be overridden by `TENSOGRAM_THREADS=N`; use `1` to force
 ///   single-threaded execution.
 /// - `hash`: `"xxh3"` (default) or `None` to skip hashing.
+///
+/// There are no `allow_nan` / `allow_inf` arguments: NaN or ±Inf values
+/// raise `ValueError`.  The `tensogram` CLI (`--allow-nan`,
+/// `--allow-inf`) can convert such files with `encoding="none"`.
 #[pyfunction]
 #[pyo3(name = "convert_grib", signature = (
     path,
@@ -2909,7 +2947,8 @@ fn py_convert_grib(
 /// In-memory equivalent of [`convert_grib`].  Accepts any Python
 /// bytes-like object (`bytes`, `bytearray`, memoryview, `numpy.uint8[:]`)
 /// and releases the GIL during the conversion itself.  Accepts the
-/// same `reject_nan` / `reject_inf` kwargs as [`convert_grib`].
+/// same keyword arguments as [`convert_grib`] and, like it, has no
+/// `allow_nan` / `allow_inf`: NaN or ±Inf values raise `ValueError`.
 ///
 /// # Python exceptions raised
 /// - [`ValueError`] — `buffer` is not a bytes-like object; the buffer
@@ -3031,6 +3070,12 @@ fn py_convert_grib_buffer(
 ///   be overridden by `TENSOGRAM_THREADS=N`; use `1` to force
 ///   single-threaded execution.
 /// - `hash`: `"xxh3"` (default) or `None` to skip hashing.
+///
+/// There are no `allow_nan` / `allow_inf` arguments.  Without
+/// `encoding="simple_packing"`, NaN is accepted: its positions are stored
+/// in a mask and `decode` restores it.  ±Inf raises `ValueError`.
+/// `encoding="simple_packing"` raises `ValueError` on NaN, on ±Inf, and on
+/// any variable that is not `float64` after unpacking.
 #[pyfunction]
 #[pyo3(name = "convert_netcdf", signature = (
     path,
@@ -3561,8 +3606,8 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
                 .cast::<PyList>()
                 .map_err(|_| PyValueError::new_err("'base' must be a list of dicts"))?;
             let mut entries = Vec::with_capacity(list.len());
-            for item in list.iter() {
-                let entry = py_dict_to_btree(&item)?;
+            for (i, item) in list.iter().enumerate() {
+                let entry = py_dict_to_btree(&item, &|| format!("base[{i}]"))?;
                 // Validate: no _reserved_ keys in base entries
                 if entry.contains_key(RESERVED_KEY) {
                     return Err(PyValueError::new_err(format!(
@@ -3584,7 +3629,7 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
             if v.cast::<PyDict>().is_err() {
                 return Err(PyValueError::new_err("'_extra_' must be a dict"));
             }
-            py_dict_to_btree(&v)?
+            py_dict_to_btree(&v, &|| "_extra_".to_string())?
         }
         None => match dict.get_item("extra")? {
             Some(v) => {
@@ -3593,7 +3638,7 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
                         "'extra' must be a dict when provided as a convenience alias for '_extra_'",
                     ));
                 }
-                py_dict_to_btree(&v)?
+                py_dict_to_btree(&v, &|| "extra".to_string())?
             }
             None => BTreeMap::new(),
         },
@@ -3616,7 +3661,8 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
         if !known_keys.contains(&key.as_str()) && !extra.contains_key(&key) {
-            extra.insert(key, py_to_cbor(&v)?);
+            let value = py_to_cbor(&v, &|| key.clone())?;
+            extra.insert(key, value);
         }
     }
 
@@ -3628,14 +3674,18 @@ fn dict_to_global_metadata(dict: &Bound<'_, PyDict>) -> PyResult<GlobalMetadata>
 }
 
 /// Convert a Python dict (or dict-like CBOR map value) to `BTreeMap<String, CborValue>`.
-fn py_dict_to_btree(obj: &Bound<'_, pyo3::PyAny>) -> PyResult<BTreeMap<String, ciborium::Value>> {
+fn py_dict_to_btree(
+    obj: &Bound<'_, pyo3::PyAny>,
+    path: &dyn Fn() -> String,
+) -> PyResult<BTreeMap<String, ciborium::Value>> {
     let dict = obj
         .cast::<PyDict>()
         .map_err(|_| PyValueError::new_err("expected a dict"))?;
     let mut map = BTreeMap::new();
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
-        map.insert(key, py_to_cbor(&v)?);
+        let value = py_to_cbor(&v, &|| format!("{}.{key}", path()))?;
+        map.insert(key, value);
     }
     Ok(map)
 }
@@ -3717,7 +3767,8 @@ fn dict_to_data_object_descriptor(dict: &Bound<'_, PyDict>) -> PyResult<DataObje
             if is_metadata_like_key(&key) {
                 misplaced_metadata_keys.push(key.clone());
             }
-            params.insert(key, py_to_cbor(&v)?);
+            let value = py_to_cbor(&v, &|| key.clone())?;
+            params.insert(key, value);
         }
     }
     if !misplaced_metadata_keys.is_empty() {
