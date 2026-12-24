@@ -182,7 +182,8 @@ tensogram-netcdf errors (rust/tensogram-netcdf/src/error.rs)
   │     Catch-all for:
   │       - low-level read errors on a specific variable
   │       - unknown --encoding / --filter / --compression names
-  │       - simple_packing compute_params failures on edge-case data
+  │       - a number of bits for simple_packing outside 1 to 64, or settings
+  │         that the encoder refuses
   │       - extract_variable_record invariant violations (should be
   │         unreachable; if it fires the importer is buggy)
   │
@@ -206,12 +207,9 @@ warning: variable '{name}': failed to read attribute '{attr}': {cause}
 warning: failed to read global attribute '{name}': {cause}
 ```
 
-Note: NaN/Inf in a variable that targets `simple_packing` now
-**hard-fails** the conversion (see
-[NetCDF Importer — simple_packing on Mixed-dtype Files](#netcdf-importer--simple_packing-on-mixed-dtype-files)
-below).  The previous "warning: skipping simple_packing ... NaN value
-encountered" line no longer fires; that case is an error rather than
-a warning.
+A variable that `simple_packing` cannot take is also a warning, not an error
+(see
+[NetCDF Importer — variables that are not packed](#netcdf-importer--variables-that-are-not-packed)).
 
 The last two lines above are rare — they only fire on corrupt
 attribute values or unsupported upstream AttributeValue variants —
@@ -496,7 +494,8 @@ File indexing `file[N]` raises **IndexError** for out-of-range N.
 
 `compute_packing_params()` rejects both **NaN** and **±Inf** values
 with a **ValueError** that includes the index of the first offending
-sample. `simple_packing`'s scale-factor derivation has no meaningful
+sample. It takes `float32` or `float64` values; other data types raise
+**TypeError**. `simple_packing`'s scale-factor derivation has no meaningful
 value for non-finite input — rejecting them up front prevents the
 silent corruption path where an `i32::MAX`-saturated
 `binary_scale_factor` decodes to NaN everywhere.
@@ -526,7 +525,7 @@ Every descriptor-derived allocation on the decode path is fallible:
   without `AEC_NOT_ENFORCE`, `block_size > 64`, `rsi ∉ [1..=4096]`, and
   `AEC_RESTRICTED` with `bits_per_sample > 4`).
 - **simple_packing** decode: `try_reserve_exact` on the output
-  `Vec<f64>` in both aligned and generic paths (sequential and
+  `Vec<f64>` (and, for a float32 object, on its float32 bytes) in both aligned and generic paths (sequential and
   rayon-parallel); `checked_mul` on `num_values × bits_per_value`
   (promoted to `u128`) and on the range-decode `bit_offset + num_values × bpv`
   arithmetic.
@@ -582,26 +581,20 @@ no unlimited dimension hard-errors with
 message includes the path so the caller can identify which file in a
 multi-input batch triggered it.
 
-### NetCDF Importer — `simple_packing` on Mixed-dtype Files
+### NetCDF Importer — variables that are not packed
 
-`--encoding simple_packing` is f64-only by design. It applies to every
-variable in the conversion, so a mixed file (for example `f32` lat/lon
-coordinates next to `f64` data) **fails**: the importer returns
-`NetcdfError::InvalidData("simple_packing requires float64 payload for
-{var}, ...")`. Convert such a file with `encoding="none"` instead.
+With `--encoding simple_packing` (`encoding="simple_packing"` in Python), only
+`float32` and `float64` data variables are packed. A mixed file converts:
+coordinate variables are left as they are, and a data variable that cannot be
+packed is stored without `simple_packing`, with one warning on standard error
+that names it, and the conversion goes on. This covers integer variables,
+variables with NaN, fill values or an accepted ±Inf, and variables with
+unusable packing attributes. See
+[Which variables are packed](convert-netcdf.md#which-variables-are-packed).
 
-**NaN or Inf in a targeted f64 variable is now a hard error** (0.17+).
-The importer fails with
-`NetcdfError::InvalidData("simple_packing failed for {var}: ...")`
-and a recovery hint, rather than silently downgrading the variable
-to `encoding="none"`. Pre-0.17 soft-downgrade hid data-quality
-problems; the new behaviour surfaces them at conversion time.
-`--allow-nan` / `--allow-inf` do not change this: `simple_packing`
-rejects non-finite values in all cases. Callers relying on the old
-fallback should either pick a non-simple_packing encoding (NaN is then
-masked automatically; Inf needs `--allow-inf`, see
-[NaN / Inf Handling](nan-inf-handling.md)), or pre-process NaN / Inf
-out of the data.
+±Inf without `--allow-inf` (`allow_inf=True`) still stops the conversion with an
+error. A number of bits outside 1 to 64, and any other setting the encoder
+refuses, is an error even if no variable would be packed.
 
 ### NetCDF Importer — Unknown Codec Name
 

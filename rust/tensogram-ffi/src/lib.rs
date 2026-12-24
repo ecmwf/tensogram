@@ -4532,6 +4532,7 @@ fn cache_cstr(m: &TgmMetadata, key: String, build: impl FnOnce() -> String) -> *
 ///
 /// Returns TgmError::Ok on success, filling the out-params.
 /// Returns Encoding error if data contains NaN.
+/// For f32 values use tgm_simple_packing_compute_params_f32.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_simple_packing_compute_params(
     values: *const f64,
@@ -4551,11 +4552,56 @@ pub extern "C" fn tgm_simple_packing_compute_params(
         Err(code) => return code,
     };
 
-    match tensogram_encodings::simple_packing::compute_params(
+    let params = tensogram_encodings::simple_packing::compute_params(
         vals,
         bits_per_value,
         decimal_scale_factor,
-    ) {
+    );
+    write_packing_params(params, out_reference_value, out_binary_scale_factor)
+}
+
+/// Compute simple_packing parameters for a set of f32 values.
+///
+/// The parameters are those that tgm_simple_packing_compute_params gives for
+/// the same values as f64.  The out-params and errors are the same.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgm_simple_packing_compute_params_f32(
+    values: *const f32,
+    num_values: usize,
+    bits_per_value: u32,
+    decimal_scale_factor: i32,
+    out_reference_value: *mut f64,
+    out_binary_scale_factor: *mut i32,
+) -> TgmError {
+    if values.is_null() || out_reference_value.is_null() || out_binary_scale_factor.is_null() {
+        set_last_error("null argument");
+        return TgmError::InvalidArg;
+    }
+
+    let vals = match unsafe { c_arg_slice(values, num_values, "values") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let params = tensogram_encodings::simple_packing::compute_params_f32(
+        vals,
+        bits_per_value,
+        decimal_scale_factor,
+    );
+    write_packing_params(params, out_reference_value, out_binary_scale_factor)
+}
+
+/// Fill the out-params of the two parameter computations.  The caller has
+/// checked that neither pointer is null.
+fn write_packing_params(
+    params: Result<
+        tensogram_encodings::simple_packing::SimplePackingParams,
+        tensogram_encodings::simple_packing::PackingError,
+    >,
+    out_reference_value: *mut f64,
+    out_binary_scale_factor: *mut i32,
+) -> TgmError {
+    match params {
         Ok(params) => {
             unsafe {
                 *out_reference_value = params.reference_value;

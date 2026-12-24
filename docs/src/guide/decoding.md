@@ -253,10 +253,10 @@ let floats: Vec<f32> = data
     .collect();
 ```
 
-simple_packing accepts only `float64`, so its decoded output is always **f64** bytes (8 bytes per element):
+A `simple_packing` object decodes to its `dtype` like any other: **f32** bytes (4 per element) for a `float32` object, **f64** bytes (8 per element) for a `float64` object. The same holds for `decode_object` and `decode_range`:
 
 ```rust
-// simple_packing always decodes to f64, in native byte order
+// A float64 object packed with simple_packing
 let values: Vec<f64> = data
     .chunks_exact(8)
     .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
