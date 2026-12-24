@@ -6,7 +6,7 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-use crate::encode::{build_decode_pipeline_config, unreadable_codec_input};
+use crate::encode::{build_decode_pipeline_config, has_no_szip_stream, unreadable_codec_input};
 use crate::error::{Result, TensogramError};
 use crate::framing;
 
@@ -800,7 +800,7 @@ pub fn decode_range_from_payload(
         intra_codec_threads,
     )?;
 
-    let block_offsets = if desc.compression == "szip" {
+    let block_offsets = if desc.compression == "szip" && !has_no_szip_stream(desc) {
         extract_block_offsets(&desc.params)?
     } else {
         Vec::new()

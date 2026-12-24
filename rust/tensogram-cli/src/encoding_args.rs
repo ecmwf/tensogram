@@ -30,7 +30,8 @@ pub struct PipelineArgs {
     /// Bits per value for simple_packing encoding.  Default
     /// `tensogram::pipeline::DEFAULT_SIMPLE_PACKING_BITS` (16) when
     /// `--encoding simple_packing` is set without `--bits`.  With
-    /// `--compression szip` only 8, 16, 24 and 32 are accepted.
+    /// `--compression szip` at most 32; bit counts other than 8, 16, 24 and
+    /// 32 are then stored as encoding `simple_packing_aligned`.
     #[arg(long, value_name = "N")]
     pub bits: Option<u32>,
 

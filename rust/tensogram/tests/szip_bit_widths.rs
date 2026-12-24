@@ -236,19 +236,10 @@ fn shuffled_wide_and_bit_samples_round_trip() {
     }
 }
 
-/// Every way of writing the object fails, with the same explanation.
-fn refusals(desc: &DataObjectDescriptor, data: &[u8]) -> Vec<String> {
-    let meta = GlobalMetadata::default();
-    let options = EncodeOptions::default();
-    let mut streaming = StreamingEncoder::new(Vec::new(), &meta, &options).unwrap();
-    let mut results = vec![
-        encode(&meta, &[(desc, data)], &options).map(|_| ()),
-        encode_pre_encoded(&meta, &[(desc, data)], &options).map(|_| ()),
-        streaming.write_object(desc, data),
-        streaming.write_object_pre_encoded(desc, data),
-    ];
+/// The message of each result, which must be an encoding error.
+fn encoding_errors(results: Vec<Result<(), TensogramError>>) -> Vec<String> {
     results
-        .drain(..)
+        .into_iter()
         .map(|result| match result {
             Err(TensogramError::Encoding(message)) => message,
             other => panic!("expected an encoding error, got {other:?}"),
@@ -256,24 +247,70 @@ fn refusals(desc: &DataObjectDescriptor, data: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Every way of writing the object with its bytes already encoded fails, with
+/// the same explanation.
+fn pre_encoded_refusals(desc: &DataObjectDescriptor, data: &[u8]) -> Vec<String> {
+    let meta = GlobalMetadata::default();
+    let options = EncodeOptions::default();
+    let mut streaming = StreamingEncoder::new(Vec::new(), &meta, &options).unwrap();
+    encoding_errors(vec![
+        encode_pre_encoded(&meta, &[(desc, data)], &options).map(|_| ()),
+        streaming.write_object_pre_encoded(desc, data),
+    ])
+}
+
+/// Every way of writing the object fails, with the same explanation.
+fn refusals(desc: &DataObjectDescriptor, data: &[u8]) -> Vec<String> {
+    let meta = GlobalMetadata::default();
+    let options = EncodeOptions::default();
+    let mut streaming = StreamingEncoder::new(Vec::new(), &meta, &options).unwrap();
+    let mut messages = encoding_errors(vec![
+        encode(&meta, &[(desc, data)], &options).map(|_| ()),
+        streaming.write_object(desc, data),
+    ]);
+    messages.extend(pre_encoded_refusals(desc, data));
+    messages
+}
+
+/// The refusals of a `simple_packing` object that szip cannot take at `bits`,
+/// both after the shuffle filter and without it.  Without it, bit counts below
+/// 32 are stored as `simple_packing_aligned` by the encoders, so only bytes
+/// that the caller has encoded are refused.
+fn check_packing_refused(desc: DataObjectDescriptor, data: &[u8], bits: u32) {
+    let why = if bits < 32 {
+        "8, 16, 24 or 32 bits"
+    } else {
+        "at most 32 bits"
+    };
+    let plain = if bits < 32 {
+        pre_encoded_refusals(&desc, data)
+    } else {
+        refusals(&desc, data)
+    };
+    for message in refusals(&shuffled(desc, 1), data).into_iter().chain(plain) {
+        for expected in [
+            &format!("values of {bits} bits"),
+            why,
+            "zstd, lz4 or blosc2",
+        ] {
+            assert!(message.contains(expected), "{bits} bits: {message}");
+        }
+        assert!(!message.contains("damaged"), "{bits} bits: {message}");
+    }
+}
+
+/// The bit counts that `simple_packing` with szip does not store under that
+/// name.
+fn other_bit_counts() -> impl Iterator<Item = u32> {
+    (1..=64).filter(|bits| !WHOLE_BYTE_BITS.contains(bits))
+}
+
 #[test]
 fn other_bit_counts_are_refused_on_writing() {
     let values = noise(128);
     let data = bytes(&values);
-    for bits in (0..=64).filter(|bits| !WHOLE_BYTE_BITS.contains(bits)) {
-        let desc = packed(&values, bits, "szip");
-        for desc in [shuffled(desc.clone(), 1), desc] {
-            for message in refusals(&desc, &data) {
-                for expected in [
-                    &format!("values of {bits} bits"),
-                    "8, 16, 24 or 32 bits",
-                    "zstd, lz4 or blosc2",
-                ] {
-                    assert!(message.contains(expected), "{bits} bits: {message}");
-                }
-                assert!(!message.contains("damaged"), "{bits} bits: {message}");
-            }
-        }
+    for bits in other_bit_counts() {
+        check_packing_refused(packed(&values, bits, "szip"), &data, bits);
     }
 }
 
@@ -282,7 +319,7 @@ fn other_bit_counts_are_refused_on_writing() {
 fn bit_count_is_refused_when_the_other_parameters_are_computed() {
     let mut desc = descriptor(64, Dtype::Float64, "szip");
     desc.encoding = "simple_packing".to_string();
-    desc.params.insert("sp_bits_per_value".to_string(), int(12));
+    desc.params.insert("sp_bits_per_value".to_string(), int(40));
     let error = encode(
         &GlobalMetadata::default(),
         &[(&desc, &bytes(&smooth(64)))],
@@ -290,7 +327,7 @@ fn bit_count_is_refused_when_the_other_parameters_are_computed() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("values of 12 bits"), "{error}");
+    assert!(error.contains("values of 40 bits"), "{error}");
 }
 
 #[test]
@@ -573,8 +610,8 @@ fn converter_pipeline_refuses_what_encoding_would() {
             "temperature",
         )
     };
-    for bits in [0, 12, 40] {
-        let error = apply("simple_packing", Some(bits), "none").unwrap_err();
+    for (bits, filter) in [(12, "shuffle"), (40, "none")] {
+        let error = apply("simple_packing", Some(bits), filter).unwrap_err();
         assert!(error.starts_with("temperature: "), "{error}");
         assert!(error.contains(&format!("values of {bits} bits")), "{error}");
     }
@@ -588,11 +625,11 @@ fn converter_pipeline_refuses_what_encoding_would() {
 }
 
 /// A constant field packed to 0 bits has an empty payload, which every
-/// compression but szip takes.
+/// compression takes.
 #[test]
 fn constant_field_at_zero_bits_round_trips() {
     let values = vec![273.15; 9000];
-    for compression in ["none", "zstd", "lz4", "blosc2"] {
+    for compression in ["none", "szip", "zstd", "lz4", "blosc2"] {
         let available = match compression {
             "zstd" => cfg!(any(feature = "zstd", feature = "zstd-pure")),
             "lz4" => cfg!(feature = "lz4"),
@@ -614,7 +651,7 @@ fn constant_field_at_zero_bits_round_trips() {
 async fn async_streaming_refuses_on_both_write_paths() {
     let values = noise(128);
     let data = bytes(&values);
-    let desc = packed(&values, 12, "szip");
+    let desc = shuffled(packed(&values, 12, "szip"), 2);
     let mut encoder = tensogram::AsyncStreamingEncoder::new(
         Vec::new(),
         &GlobalMetadata::default(),
@@ -704,27 +741,15 @@ fn float32_whole_byte_bit_counts_decode_ranges() {
 fn float32_other_bit_counts_are_refused_on_writing() {
     let values = narrowed(&noise(128));
     let data = bytes32(&values);
-    for bits in (0..=64).filter(|bits| !WHOLE_BYTE_BITS.contains(bits)) {
-        let desc = packed32(&values, bits, "szip");
-        for desc in [shuffled(desc.clone(), 1), desc] {
-            for message in refusals(&desc, &data) {
-                for expected in [
-                    &format!("values of {bits} bits"),
-                    "8, 16, 24 or 32 bits",
-                    "zstd, lz4 or blosc2",
-                ] {
-                    assert!(message.contains(expected), "{bits} bits: {message}");
-                }
-                assert!(!message.contains("damaged"), "{bits} bits: {message}");
-            }
-        }
+    for bits in other_bit_counts() {
+        check_packing_refused(packed32(&values, bits, "szip"), &data, bits);
     }
     // Also when the encoder computes the other parameters.
     let mut desc = descriptor(values.len(), Dtype::Float32, "szip");
     desc.encoding = "simple_packing".to_string();
-    desc.params.insert("sp_bits_per_value".to_string(), int(12));
+    desc.params.insert("sp_bits_per_value".to_string(), int(40));
     for message in refusals(&desc, &data) {
-        assert!(message.contains("values of 12 bits"), "{message}");
+        assert!(message.contains("values of 40 bits"), "{message}");
     }
 }
 
@@ -810,18 +835,15 @@ fn converter_pipeline_refuses_float32_as_encoding_would() {
         );
         (result, desc)
     };
-    for bits in [0, 12, 40] {
-        for filter in ["none", "shuffle"] {
-            let (result, desc) = apply(Some(bits), filter);
-            let error = result.unwrap_err();
-            assert!(error.starts_with("temperature: "), "{error}");
-            assert!(error.contains(&format!("values of {bits} bits")), "{error}");
-            assert!(error.contains("8, 16, 24 or 32 bits"), "{error}");
-            assert_eq!(desc.encoding, "none");
-            assert_eq!(desc.compression, "none");
-        }
+    for (bits, filter) in [(12, "shuffle"), (40, "none"), (40, "shuffle")] {
+        let (result, desc) = apply(Some(bits), filter);
+        let error = result.unwrap_err();
+        assert!(error.starts_with("temperature: "), "{error}");
+        assert!(error.contains(&format!("values of {bits} bits")), "{error}");
+        assert_eq!(desc.encoding, "none");
+        assert_eq!(desc.compression, "none");
     }
-    for bits in [None, Some(8), Some(24), Some(32)] {
+    for bits in [None, Some(0), Some(8), Some(12), Some(24), Some(32)] {
         apply(bits, "none").0.unwrap();
     }
 }
@@ -830,7 +852,7 @@ fn converter_pipeline_refuses_float32_as_encoding_would() {
 fn float32_constant_field_at_zero_bits_round_trips() {
     let values = vec![273.15f32; 9000];
     let data = bytes32(&values);
-    for compression in ["none", "zstd", "lz4", "blosc2"] {
+    for compression in ["none", "szip", "zstd", "lz4", "blosc2"] {
         let available = match compression {
             "zstd" => cfg!(any(feature = "zstd", feature = "zstd-pure")),
             "lz4" => cfg!(feature = "lz4"),
@@ -847,9 +869,6 @@ fn float32_constant_field_at_zero_bits_round_trips() {
             "{compression}"
         );
     }
-    for message in refusals(&packed32(&values, 0, "szip"), &data) {
-        assert!(message.contains("values of 0 bits"), "{message}");
-    }
 }
 
 #[cfg(feature = "async")]
@@ -857,7 +876,7 @@ fn float32_constant_field_at_zero_bits_round_trips() {
 async fn async_streaming_refuses_float32_on_both_write_paths() {
     let values = narrowed(&noise(128));
     let data = bytes32(&values);
-    let desc = packed32(&values, 12, "szip");
+    let desc = shuffled(packed32(&values, 12, "szip"), 2);
     let mut encoder = tensogram::AsyncStreamingEncoder::new(
         Vec::new(),
         &GlobalMetadata::default(),

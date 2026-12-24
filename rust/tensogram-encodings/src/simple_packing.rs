@@ -77,6 +77,14 @@ pub enum PackingError {
     /// so the library remains panic-free even on developer error.
     #[error("internal error: aligned packing does not support byte width {0}")]
     UnsupportedAlignedWidth(usize),
+    /// A packed integer held in whole bytes has a bit set above its width, so
+    /// it was not written by a packer.  `index` counts from the first decoded
+    /// value.
+    #[error(
+        "simple_packing_aligned: packed value {index} has bits set above its {bits_per_value} \
+         bits; the data is damaged"
+    )]
+    BitsAboveWidth { index: usize, bits_per_value: u32 },
     /// The pipeline was given elements that are neither float32 nor float64,
     /// or whose size does not fit the type it was told to pack.
     #[error(
@@ -484,9 +492,43 @@ fn grid_overflows(params: &SimplePackingParams) -> bool {
         .is_finite()
 }
 
+/// How packed integers are laid out in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// One after the other, without gaps: `simple_packing`.
+    BitPacked,
+    /// Each in its own `ceil(bits_per_value / 8)` bytes, most significant byte
+    /// first, the bits above its width zero: `simple_packing_aligned`.  For 1
+    /// to 32 bits.
+    WholeBytes,
+}
+
+impl Layout {
+    /// The bytes of each value, when every value has bytes of its own.
+    pub(crate) fn value_width(self, bits_per_value: u32) -> Option<usize> {
+        match (self, bits_per_value) {
+            (Layout::BitPacked, 8 | 16 | 24 | 32) | (Layout::WholeBytes, 1..=32) => {
+                Some((bits_per_value as usize).div_ceil(8))
+            }
+            _ => None,
+        }
+    }
+
+    /// Refuse a bit count this layout cannot hold.
+    fn check_bits(self, bits_per_value: u32) -> Result<(), PackingError> {
+        if self == Layout::WholeBytes && self.value_width(bits_per_value).is_none() {
+            return Err(PackingError::InvalidParams {
+                field: "bits_per_value",
+                reason: format!("whole-byte packing takes 1 to 32 bits, got {bits_per_value}"),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Pack values that will be read back as float32 elements.
 ///
-/// The bytes are those of [`encode_with_threads`].  Parameters under which a
+/// The bytes are those of [`encode_in_layout`].  Parameters under which a
 /// value would not be read back as a finite float32 are refused: rounding to
 /// the packing grid can lift a value near `f32::MAX` above it, and given
 /// parameters can place the grid outside the float32 range.
@@ -494,8 +536,9 @@ pub(crate) fn encode_for_float32(
     values: &[f64],
     params: &SimplePackingParams,
     threads: u32,
+    layout: Layout,
 ) -> Result<Vec<u8>, PackingError> {
-    let packed = encode_with_threads(values, params, threads)?;
+    let packed = encode_in_layout(values, params, threads, layout)?;
     let fits = |back: f64| (back as f32).is_finite();
     match misread_extreme(values, params, threads, fits)? {
         Some((value, read_back)) => Err(PackingError::OutsideFloat32Range { value, read_back }),
@@ -525,7 +568,17 @@ pub fn encode_with_threads(
     params: &SimplePackingParams,
     threads: u32,
 ) -> Result<Vec<u8>, PackingError> {
-    let packed = pack(values, params, threads)?;
+    encode_in_layout(values, params, threads, Layout::BitPacked)
+}
+
+/// [`encode_with_threads`], laying the packed integers out as `layout` says.
+pub(crate) fn encode_in_layout(
+    values: &[f64],
+    params: &SimplePackingParams,
+    threads: u32,
+    layout: Layout,
+) -> Result<Vec<u8>, PackingError> {
+    let packed = pack(values, params, threads, layout)?;
     if grid_overflows(params)
         && let Some((value, read_back)) = misread_extreme(values, params, threads, f64::is_finite)?
     {
@@ -539,6 +592,7 @@ fn pack(
     values: &[f64],
     params: &SimplePackingParams,
     #[allow(unused_variables)] threads: u32,
+    layout: Layout,
 ) -> Result<Vec<u8>, PackingError> {
     // Safety net: check params before any real work.  Catches
     // hand-crafted or mutated params that would otherwise produce
@@ -549,6 +603,7 @@ fn pack(
     if params.bits_per_value > 64 {
         return Err(PackingError::BitsPerValueTooLarge(params.bits_per_value));
     }
+    layout.check_bits(params.bits_per_value)?;
 
     // NaN / Inf scan.  When parallel, this is fused into the packing
     // loop below; sequential goes through the fast check so the
@@ -576,25 +631,26 @@ fn pack(
     let scale = packing_scale(params);
     let refv = params.reference_value;
     let max_packed = max_packed_int(bpv);
+    let width = layout.value_width(bpv);
 
     if parallel {
         #[cfg(feature = "threads")]
         {
-            return match bpv {
-                8 => encode_aligned_par::<1>(values, refv, scale, max_packed),
-                16 => encode_aligned_par::<2>(values, refv, scale, max_packed),
-                24 => encode_aligned_par::<3>(values, refv, scale, max_packed),
-                32 => encode_aligned_par::<4>(values, refv, scale, max_packed),
+            return match width {
+                Some(1) => encode_aligned_par::<1>(values, refv, scale, max_packed),
+                Some(2) => encode_aligned_par::<2>(values, refv, scale, max_packed),
+                Some(3) => encode_aligned_par::<3>(values, refv, scale, max_packed),
+                Some(4) => encode_aligned_par::<4>(values, refv, scale, max_packed),
                 _ => encode_generic_par(values, refv, scale, max_packed, bpv),
             };
         }
     }
 
-    match bpv {
-        8 => encode_aligned::<1>(values, refv, scale, max_packed),
-        16 => encode_aligned::<2>(values, refv, scale, max_packed),
-        24 => encode_aligned::<3>(values, refv, scale, max_packed),
-        32 => encode_aligned::<4>(values, refv, scale, max_packed),
+    match width {
+        Some(1) => encode_aligned::<1>(values, refv, scale, max_packed),
+        Some(2) => encode_aligned::<2>(values, refv, scale, max_packed),
+        Some(3) => encode_aligned::<3>(values, refv, scale, max_packed),
+        Some(4) => encode_aligned::<4>(values, refv, scale, max_packed),
         _ => encode_generic(values, refv, scale, max_packed, bpv),
     }
 }
@@ -844,8 +900,19 @@ pub fn decode_with_threads(
     params: &SimplePackingParams,
     threads: u32,
 ) -> Result<Vec<f64>, PackingError> {
+    decode_in_layout(packed, num_values, params, threads, Layout::BitPacked)
+}
+
+/// [`decode_with_threads`], for packed integers laid out as `layout` says.
+pub(crate) fn decode_in_layout(
+    packed: &[u8],
+    num_values: usize,
+    params: &SimplePackingParams,
+    threads: u32,
+    layout: Layout,
+) -> Result<Vec<f64>, PackingError> {
     validate_params(params)?;
-    let values = unpack(packed, num_values, params, threads)?;
+    let values = unpack(packed, num_values, params, threads, layout)?;
     check_decoded(values, params)
 }
 
@@ -865,10 +932,12 @@ fn unpack(
     num_values: usize,
     params: &SimplePackingParams,
     #[allow(unused_variables)] threads: u32,
+    layout: Layout,
 ) -> Result<Vec<f64>, PackingError> {
     if params.bits_per_value > 64 {
         return Err(PackingError::BitsPerValueTooLarge(params.bits_per_value));
     }
+    layout.check_bits(params.bits_per_value)?;
 
     if params.bits_per_value == 0 {
         let mut values: Vec<f64> = Vec::new();
@@ -889,8 +958,12 @@ fn unpack(
                 num_values,
                 bits_per_value: bpv,
             })?;
+    let total_bytes = match layout {
+        Layout::BitPacked => total_bits.div_ceil(8),
+        Layout::WholeBytes => (num_values as u128) * u128::from(bpv.div_ceil(8)),
+    };
     let required_bytes =
-        usize::try_from(total_bits.div_ceil(8)).map_err(|_| PackingError::OutputSizeOverflow {
+        usize::try_from(total_bytes).map_err(|_| PackingError::OutputSizeOverflow {
             num_values,
             bytes_per_value: bpv.div_ceil(8) as usize,
         })?;
@@ -899,6 +972,10 @@ fn unpack(
             expected: required_bytes,
             actual: packed.len(),
         });
+    }
+    let width = layout.value_width(bpv);
+    if layout == Layout::WholeBytes {
+        check_bits_above_width(&packed[..required_bytes], bpv)?;
     }
 
     let refv = params.reference_value;
@@ -913,22 +990,41 @@ fn unpack(
     if parallel {
         #[cfg(feature = "threads")]
         {
-            return match bpv {
-                8 => decode_aligned_par::<1>(packed, num_values, refv, inv_scale),
-                16 => decode_aligned_par::<2>(packed, num_values, refv, inv_scale),
-                24 => decode_aligned_par::<3>(packed, num_values, refv, inv_scale),
-                32 => decode_aligned_par::<4>(packed, num_values, refv, inv_scale),
+            return match width {
+                Some(1) => decode_aligned_par::<1>(packed, num_values, refv, inv_scale),
+                Some(2) => decode_aligned_par::<2>(packed, num_values, refv, inv_scale),
+                Some(3) => decode_aligned_par::<3>(packed, num_values, refv, inv_scale),
+                Some(4) => decode_aligned_par::<4>(packed, num_values, refv, inv_scale),
                 _ => decode_generic_par(packed, num_values, refv, inv_scale, bpv),
             };
         }
     }
 
-    match bpv {
-        8 => decode_aligned::<1>(packed, num_values, refv, inv_scale),
-        16 => decode_aligned::<2>(packed, num_values, refv, inv_scale),
-        24 => decode_aligned::<3>(packed, num_values, refv, inv_scale),
-        32 => decode_aligned::<4>(packed, num_values, refv, inv_scale),
+    match width {
+        Some(1) => decode_aligned::<1>(packed, num_values, refv, inv_scale),
+        Some(2) => decode_aligned::<2>(packed, num_values, refv, inv_scale),
+        Some(3) => decode_aligned::<3>(packed, num_values, refv, inv_scale),
+        Some(4) => decode_aligned::<4>(packed, num_values, refv, inv_scale),
         _ => decode_generic(packed, num_values, refv, inv_scale, bpv),
+    }
+}
+
+/// Refuse whole-byte packed integers with a bit set above `bits_per_value`,
+/// which is from 1 to 32.
+fn check_bits_above_width(packed: &[u8], bits_per_value: u32) -> Result<(), PackingError> {
+    let width = bits_per_value.div_ceil(8);
+    // Only the first, most significant byte of a value can have such bits.
+    let used = bits_per_value - 8 * (width - 1);
+    let above = (0xff_u32 << used) as u8;
+    match packed
+        .chunks_exact(width as usize)
+        .position(|value| value[0] & above != 0)
+    {
+        Some(index) => Err(PackingError::BitsAboveWidth {
+            index,
+            bits_per_value,
+        }),
+        None => Ok(()),
     }
 }
 

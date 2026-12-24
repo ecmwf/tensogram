@@ -43,6 +43,7 @@
 use std::sync::OnceLock;
 
 use crate::error::{Result, TensogramError};
+use tensogram_encodings::pipeline::SIMPLE_PACKING_ALIGNED;
 
 /// Default threshold below which the library runs sequentially even when
 /// `threads > 0`.  Chosen to be well above the per-call rayon pool
@@ -150,7 +151,7 @@ pub(crate) fn should_parallelise(
 #[inline]
 pub(crate) fn is_axis_b_friendly(encoding: &str, filter: &str, compression: &str) -> bool {
     matches!(compression, "blosc2" | "zstd")
-        || matches!(encoding, "simple_packing")
+        || matches!(encoding, "simple_packing" | SIMPLE_PACKING_ALIGNED)
         || matches!(filter, "shuffle")
 }
 
@@ -403,6 +404,7 @@ mod tests {
         assert!(is_axis_b_friendly("none", "none", "blosc2"));
         assert!(is_axis_b_friendly("none", "none", "zstd"));
         assert!(is_axis_b_friendly("simple_packing", "none", "none"));
+        assert!(is_axis_b_friendly(SIMPLE_PACKING_ALIGNED, "none", "szip"));
         assert!(is_axis_b_friendly("none", "shuffle", "none"));
         assert!(!is_axis_b_friendly("none", "none", "none"));
         assert!(!is_axis_b_friendly("none", "none", "lz4"));

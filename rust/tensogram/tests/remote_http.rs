@@ -2021,3 +2021,103 @@ async fn test_remote_range_reads_restore_non_finite() -> Result<(), Box<dyn Erro
     }
     Ok(())
 }
+
+// ── simple_packing with szip ─────────────────────────────────────────────────
+
+/// A message holding a 12-bit `simple_packing_aligned` object relabelled as 16
+/// bits, which that encoding does not take, written without any check.
+#[cfg(any(feature = "szip", feature = "szip-pure"))]
+fn aligned_at_16_bits() -> Result<Vec<u8>, Box<dyn Error>> {
+    use tensogram::framing::{self, EncodedObject, HashFramePolicy};
+
+    let mut desc = make_descriptor(vec![64]);
+    desc.encoding = "simple_packing".to_string();
+    desc.compression = "szip".to_string();
+    for (key, value) in [
+        ("sp_bits_per_value", 12u64),
+        ("szip_rsi", 128),
+        ("szip_block_size", 16),
+        ("szip_flags", 8),
+    ] {
+        desc.params
+            .insert(key.to_string(), ciborium::Value::Integer(value.into()));
+    }
+    let data: Vec<u8> = (0..64u8).flat_map(|i| f32::from(i).to_ne_bytes()).collect();
+    let message = encode::encode(
+        &make_global_meta(),
+        &[(&desc, &data)],
+        &EncodeOptions::default(),
+    )?;
+    let decoded = framing::decode_message(&message)?;
+    let (mut written, payload) = (decoded.objects[0].0.clone(), decoded.objects[0].1.to_vec());
+    assert_eq!(written.encoding, "simple_packing_aligned");
+    written.params.insert(
+        "sp_bits_per_value".to_string(),
+        ciborium::Value::Integer(16.into()),
+    );
+    Ok(framing::encode_message(
+        &make_global_meta(),
+        &[EncodedObject {
+            descriptor: written,
+            encoded_payload: payload,
+        }],
+        true,
+        HashFramePolicy::default(),
+    )?)
+}
+
+#[cfg(any(feature = "szip", feature = "szip-pure"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_refuses_simple_packing_szip_that_breaks_a_rule() -> Result<(), Box<dyn Error>>
+{
+    let damaged: &[&str] = &["values of 12 bits", "damaged when it was written"];
+    for (message, expected) in [
+        (
+            include_bytes!("damaged_0_24_0/buffered_12bit.tgm").to_vec(),
+            damaged,
+        ),
+        (
+            include_bytes!("damaged_0_24_0/streamed_12bit.tgm").to_vec(),
+            damaged,
+        ),
+        (
+            aligned_at_16_bits()?,
+            &["simple_packing_aligned", "not 16 bits"],
+        ),
+    ] {
+        let server = MockServer::start(message).await?;
+        let file = TensogramFile::open_source(server.url(), None)?;
+        let options = DecodeOptions::default();
+        let ranges = [(0, 1)];
+        let blocking = [
+            file.decode_message(0, &options).err(),
+            file.decode_object(0, 0, &options).err(),
+            file.decode_range(0, 0, &ranges, &options).err(),
+            file.decode_object_batch(&[0], 0, &options).err(),
+            file.decode_range_batch(&[0], 0, &ranges, &options).err(),
+        ];
+        #[cfg(feature = "async")]
+        let awaited = [
+            file.decode_message_async(0, &options).await.err(),
+            file.decode_object_async(0, 0, &options).await.err(),
+            file.decode_range_async(0, 0, &ranges, &options).await.err(),
+            file.decode_object_batch_async(&[0], 0, &options)
+                .await
+                .err(),
+            file.decode_range_batch_async(&[0], 0, &ranges, &options)
+                .await
+                .err(),
+        ];
+        #[cfg(not(feature = "async"))]
+        let awaited = [const { None }; 0];
+        for (reader, error) in blocking.into_iter().chain(awaited).enumerate() {
+            let error = error
+                .unwrap_or_else(|| panic!("reader {reader} returned values"))
+                .to_string();
+            for part in expected {
+                assert!(error.contains(part), "reader {reader}: {error}");
+            }
+        }
+    }
+    Ok(())
+}

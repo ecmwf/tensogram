@@ -23,6 +23,7 @@ use tensogram_encodings::pipeline::Sz3ErrorBound;
 use tensogram_encodings::pipeline::ZfpMode;
 use tensogram_encodings::pipeline::{
     self, ByteOrder, CompressionType, EncodingType, FilterType, PipelineConfig,
+    SIMPLE_PACKING_ALIGNED,
 };
 use tensogram_encodings::simple_packing::{self, SimplePackingParams};
 
@@ -471,9 +472,7 @@ fn encode_one_object(
             // for defence-in-depth validation of the declared
             // encoding/compression params.
             validate_no_szip_offsets_for_non_szip(desc)?;
-            if desc.compression == "szip" && desc.params.contains_key("szip_block_offsets") {
-                validate_szip_block_offsets(&desc.params, data.len())?;
-            }
+            validate_pre_encoded_szip(desc, data.len())?;
             (data.to_vec(), None)
         }
     };
@@ -878,14 +877,16 @@ fn check_readable(params: &SimplePackingParams, dtype: Dtype) -> Result<()> {
 fn resolve_encoding(desc: &DataObjectDescriptor, dtype: Dtype) -> Result<EncodingType> {
     match desc.encoding.as_str() {
         "none" => Ok(EncodingType::None),
-        "simple_packing" => {
+        name @ ("simple_packing" | SIMPLE_PACKING_ALIGNED) => {
             check_simple_packing_dtype(dtype)?;
             let params = extract_simple_packing_params(&desc.params)?;
             check_readable(&params, dtype)?;
-            Ok(if dtype == Dtype::Float32 {
-                EncodingType::SimplePackingFloat32(params)
-            } else {
-                EncodingType::SimplePacking(params)
+            let float32 = dtype == Dtype::Float32;
+            Ok(match (name == SIMPLE_PACKING_ALIGNED, float32) {
+                (false, false) => EncodingType::SimplePacking(params),
+                (false, true) => EncodingType::SimplePackingFloat32(params),
+                (true, false) => EncodingType::SimplePackingAligned(params),
+                (true, true) => EncodingType::SimplePackingAlignedFloat32(params),
             })
         }
         other => Err(TensogramError::Encoding(format!(
@@ -943,14 +944,10 @@ fn resolve_compression(
                 })?;
             let flags = u32::try_from(get_u64_param(&desc.params, "szip_flags")?)
                 .map_err(|_| TensogramError::Metadata("szip_flags out of u32 range".to_string()))?;
-            let bits_per_sample = match (encoding, filter) {
-                (
-                    EncodingType::SimplePacking(params)
-                    | EncodingType::SimplePackingFloat32(params),
-                    _,
-                ) => params.bits_per_value,
-                (EncodingType::None, FilterType::Shuffle { .. }) => 8,
-                (EncodingType::None, FilterType::None) => (dtype.byte_width() * 8) as u32,
+            let bits_per_sample = match (encoding.packing_params(), filter) {
+                (Some(params), _) => params.bits_per_value,
+                (None, FilterType::Shuffle { .. }) => 8,
+                (None, FilterType::None) => (dtype.byte_width() * 8) as u32,
             };
             Ok(CompressionType::Szip {
                 rsi,
@@ -999,16 +996,12 @@ fn resolve_compression(
                     "blosc2_clevel value {clevel_i64} out of i32 range"
                 ))
             })?;
-            let typesize = match (encoding, filter) {
+            let typesize = match (encoding.packing_params(), filter) {
                 // A constant field packs to 0 bits and an empty payload;
                 // blosc2 takes no element size below one byte.
-                (
-                    EncodingType::SimplePacking(params)
-                    | EncodingType::SimplePackingFloat32(params),
-                    _,
-                ) => (params.bits_per_value as usize).div_ceil(8).max(1),
-                (EncodingType::None, FilterType::Shuffle { .. }) => 1,
-                (EncodingType::None, FilterType::None) => dtype.byte_width(),
+                (Some(params), _) => (params.bits_per_value as usize).div_ceil(8).max(1),
+                (None, FilterType::Shuffle { .. }) => 1,
+                (None, FilterType::None) => dtype.byte_width(),
             };
             Ok(CompressionType::Blosc2 {
                 codec,
@@ -1104,12 +1097,20 @@ fn resolve_compression(
 ///
 /// ZFP and SZ3 read their input as float64 numbers.  Any other dtype, and any
 /// encoding or filter that runs before them, would be stored as wrong values.
-/// For szip see [`unsupported_szip_input`].
+/// For szip see [`unsupported_szip_input`].  `simple_packing_aligned` is
+/// refused wherever it is not used.
 ///
 /// Encoding (through [`build_pipeline_config_with_backend`]), decoding and
 /// validation (both through [`unreadable_codec_input`]) share this rule.
 pub(crate) fn unsupported_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<String> {
     let codec = desc.compression.as_str();
+    if desc.encoding == SIMPLE_PACKING_ALIGNED
+        && let Some(reason) = u32_param(desc, "sp_bits_per_value").and_then(|bits| {
+            pipeline::refused_aligned_packing(bits, desc.filter != "none", codec == "szip")
+        })
+    {
+        return Some(reason);
+    }
     if codec == "szip" {
         return unsupported_szip_input(desc, dtype);
     }
@@ -1132,27 +1133,32 @@ pub(crate) fn unsupported_codec_input(desc: &DataObjectDescriptor, dtype: Dtype)
     ))
 }
 
+/// A parameter that is a `u32`.  One that is missing or of another type is
+/// left to the stage that reads it.
+fn u32_param(desc: &DataObjectDescriptor, key: &str) -> Option<u32> {
+    get_u64_param(&desc.params, key)
+        .ok()
+        .and_then(|value| u32::try_from(value).ok())
+}
+
 /// Why szip cannot take the object `desc` describes, or `None` when it can.
 ///
 /// szip reads every sample from a whole number of bytes, at most four.  A
 /// parameter that is missing or of the wrong type is left to the stage that
 /// reads it.
 fn unsupported_szip_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<String> {
-    let param = |key| {
-        get_u64_param(&desc.params, key)
-            .ok()
-            .and_then(|value| u32::try_from(value).ok())
-    };
-    if let Some(reason) = param("szip_flags")
+    let flags = u32_param(desc, "szip_flags");
+    if let Some(reason) = flags
         .and_then(pipeline::refused_szip_flags)
-        .or_else(|| param("szip_block_size").and_then(pipeline::refused_szip_block_size))
+        .or_else(|| u32_param(desc, "szip_block_size").and_then(pipeline::refused_szip_block_size))
     {
         return Some(reason);
     }
     match (desc.encoding.as_str(), desc.filter.as_str()) {
         ("simple_packing", _) => {
-            param("sp_bits_per_value").and_then(pipeline::refused_szip_packing_bits)
+            u32_param(desc, "sp_bits_per_value").and_then(pipeline::refused_szip_packing_bits)
         }
+        (SIMPLE_PACKING_ALIGNED, _) => flags.and_then(pipeline::refused_aligned_szip_flags),
         ("none", "none") => {
             let bits = match dtype {
                 Dtype::Bitmask => 1,
@@ -1174,14 +1180,16 @@ fn unsupported_szip_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<S
 /// [`unsupported_codec_input`] for an object that already exists, saying what
 /// became of its values when an earlier version wrote it.
 pub(crate) fn unreadable_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<String> {
-    let reason = unsupported_codec_input(desc, dtype)?;
+    let Some(reason) = unsupported_codec_input(desc, dtype) else {
+        return stray_szip_offsets(desc);
+    };
     // Versions up to 0.24.0 wrote these bit counts without complaint.  They
     // packed float64 only, so no float32 object comes from them.
     let damaged = dtype == Dtype::Float64
         && desc.compression == "szip"
         && desc.encoding == "simple_packing"
-        && get_u64_param(&desc.params, "sp_bits_per_value")
-            .is_ok_and(|bits| (1..32).contains(&bits) && !bits.is_multiple_of(8));
+        && u32_param(desc, "sp_bits_per_value")
+            .is_some_and(|bits| (1..32).contains(&bits) && !bits.is_multiple_of(8));
     if !damaged {
         return Some(reason);
     }
@@ -1189,6 +1197,81 @@ pub(crate) fn unreadable_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) 
         "{reason}. The values of this object were damaged when it was written, in versions \
          up to 0.24.0: they cannot be read back, and must be encoded again from the source"
     ))
+}
+
+/// Whether `desc` is a constant field at 0 bits with szip: it has no szip
+/// stream, its encoded values are empty, and its `szip_block_offsets` are empty
+/// or absent.
+pub(crate) fn has_no_szip_stream(desc: &DataObjectDescriptor) -> bool {
+    desc.compression == "szip"
+        && desc.encoding == "simple_packing"
+        && u32_param(desc, "sp_bits_per_value") == Some(0)
+}
+
+/// Why the `szip_block_offsets` of an object without a szip stream cannot be
+/// right, or `None` when they are, or the object has a stream.
+fn stray_szip_offsets(desc: &DataObjectDescriptor) -> Option<String> {
+    let none = match desc.params.get("szip_block_offsets") {
+        None => true,
+        Some(ciborium::Value::Array(offsets)) => offsets.is_empty(),
+        Some(_) => false,
+    };
+    (has_no_szip_stream(desc) && !none).then(|| {
+        "szip_block_offsets must be empty or absent for simple_packing values of 0 bits, \
+         which have no szip stream"
+            .to_string()
+    })
+}
+
+/// Check what an already encoded szip payload of `payload_len` bytes comes
+/// with.
+pub(crate) fn validate_pre_encoded_szip(
+    desc: &DataObjectDescriptor,
+    payload_len: usize,
+) -> Result<()> {
+    if desc.compression != "szip" {
+        return Ok(());
+    }
+    if has_no_szip_stream(desc) {
+        if payload_len != 0 {
+            return Err(TensogramError::Encoding(format!(
+                "simple_packing values of 0 bits have no szip stream, so there must be no \
+                 encoded bytes, got {payload_len}"
+            )));
+        }
+        return match stray_szip_offsets(desc) {
+            Some(reason) => Err(TensogramError::Metadata(reason)),
+            None => Ok(()),
+        };
+    }
+    match desc.params.get("szip_block_offsets") {
+        None => Ok(()),
+        // An array without elements compresses to no bytes and no intervals.
+        Some(ciborium::Value::Array(offsets))
+            if offsets.is_empty() && payload_len == 0 && desc.num_elements()? == 0 =>
+        {
+            Ok(())
+        }
+        Some(_) => validate_szip_block_offsets(&desc.params, payload_len),
+    }
+}
+
+/// With szip and no filter, values whose bit count does not fill whole bytes
+/// are stored as `simple_packing_aligned`: write that name into a
+/// `simple_packing` descriptor it applies to.
+pub(crate) fn name_packing_for_compression(desc: &mut DataObjectDescriptor) {
+    let aligned = desc.encoding == "simple_packing"
+        && u32_param(desc, "sp_bits_per_value").is_some_and(|bits| {
+            pipeline::refused_aligned_packing(
+                bits,
+                desc.filter != "none",
+                desc.compression == "szip",
+            )
+            .is_none()
+        });
+    if aligned {
+        desc.encoding = SIMPLE_PACKING_ALIGNED.to_string();
+    }
 }
 
 /// [`build_pipeline_config_with_backend`] for decoding an existing object.
@@ -1291,7 +1374,10 @@ fn extract_simple_packing_params(
 /// stays self-describing.
 ///
 /// Contract:
-/// * No-op when `encoding != "simple_packing"`.
+/// * No-op when `encoding` is neither `"simple_packing"` nor
+///   `"simple_packing_aligned"`.
+/// * Writes the name that fits the compression into a `simple_packing`
+///   descriptor: see [`name_packing_for_compression`].
 /// * No-op when both `sp_reference_value` and `sp_binary_scale_factor`
 ///   are already present — explicit user values win and are not
 ///   recomputed.  This supports advanced workflows that pin the
@@ -1312,11 +1398,15 @@ pub(crate) fn resolve_simple_packing_params(
     desc: &mut DataObjectDescriptor,
     data_bytes: &[u8],
 ) -> Result<()> {
-    if desc.encoding != "simple_packing" {
+    if !matches!(
+        desc.encoding.as_str(),
+        "simple_packing" | SIMPLE_PACKING_ALIGNED
+    ) {
         return Ok(());
     }
 
     check_simple_packing_dtype(desc.dtype)?;
+    name_packing_for_compression(desc);
 
     let expected_bytes = desc
         .num_elements()?

@@ -147,10 +147,10 @@ fn float32_file() -> NcFile {
 }
 
 #[test]
-fn szip_refuses_other_bit_counts_before_anything_is_converted() {
+fn szip_refuses_what_it_cannot_take_before_anything_is_converted() {
     for file in [mixed_types_file(), float32_file()] {
         for split_by in SPLITS {
-            for (bits, filter) in [(12, "none"), (12, "shuffle"), (20, "none"), (40, "none")] {
+            for (bits, filter) in [(12, "shuffle"), (33, "none"), (40, "none")] {
                 let options = ConvertOptions {
                     split_by: split_by.clone(),
                     pipeline: DataPipeline {
@@ -164,11 +164,7 @@ fn szip_refuses_other_bit_counts_before_anything_is_converted() {
                 let Err(NetcdfError::InvalidData(message)) = messages(&file.path, &options) else {
                     panic!("{what}: not refused as invalid settings");
                 };
-                for expected in [
-                    &format!("values of {bits} bits"),
-                    "8, 16, 24 or 32 bits",
-                    "zstd, lz4 or blosc2",
-                ] {
+                for expected in [&format!("values of {bits} bits"), "zstd, lz4 or blosc2"] {
                     assert!(message.contains(expected), "{what}: {message}");
                 }
             }
@@ -177,10 +173,10 @@ fn szip_refuses_other_bit_counts_before_anything_is_converted() {
 }
 
 #[test]
-fn szip_takes_float32_data_at_every_whole_byte_bit_count() {
+fn szip_takes_float32_data_at_every_bit_count() {
     for file in [mixed_types_file(), float32_file()] {
         let plain = convert(&file.path, &ConvertOptions::default());
-        for bits in [8, 16, 24, 32] {
+        for bits in [1, 7, 8, 12, 16, 20, 24, 31, 32] {
             let options = ConvertOptions {
                 pipeline: DataPipeline {
                     compression: "szip".to_string(),
