@@ -1504,7 +1504,7 @@ fn error_string_all_codes() {
         (TgmError::Cancelled, "async task cancelled"),
     ];
     for (code, expected) in cases {
-        let p = tgm_error_string(code);
+        let p = tgm_error_string(code as i32);
         assert!(!p.is_null());
         assert_eq!(unsafe { CStr::from_ptr(p) }.to_str().unwrap(), expected);
     }

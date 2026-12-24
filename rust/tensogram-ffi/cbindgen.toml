@@ -19,6 +19,10 @@ usize_is_size_t = true
 [export]
 # No global prefix — types use [export.rename] for clean tgm_ names.
 # Functions use explicit #[no_mangle] names in Rust.
+# Arguments and fields that C fills are plain integers, so nothing refers to
+# the enums that name their values: list them to keep the constants in the
+# header.
+include = ["TgmMaskKind", "TgmAggregateHashPolicy", "TgmCompressionBackend"]
 
 [export.rename]
 # Error enum uses no _t suffix so prefix_with_name produces TGM_ERROR_OK not TGM_ERROR_T_OK

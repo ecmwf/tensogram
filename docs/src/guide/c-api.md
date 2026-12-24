@@ -330,6 +330,28 @@ zero-initialised option struct asks for exactly the previous behaviour:
 `tgm_frame_type` (above) follows the same pattern, except that *its*
 numbers really are wire values.
 
+### Passing constants to the library
+
+Where *you* hand a constant to the library, the C type is a plain
+`int32_t`. Use the named constants; the library checks the number.
+
+| Argument or field | Constants |
+|---|---|
+| `TgmEncodeOptions.aggregate_hash` | `TGM_AGGREGATE_HASH_POLICY_*` |
+| `TgmEncodeOptions.compression_backend` | `TGM_COMPRESSION_BACKEND_*` |
+| `kind` of `tgm_object_mask` | `TGM_MASK_KIND_NAN` / `_POS_INF` / `_NEG_INF` |
+| `err` of `tgm_error_string` | `TGM_ERROR_*` |
+
+An unknown option value makes the call fail with `TGM_ERROR_INVALID_ARG`,
+and `tgm_last_error()` names the field and the value. `tgm_object_mask`
+returns a buffer, not a code: for an unknown `kind` it returns an empty
+buffer and sets `tgm_last_error()`. `tgm_error_string` answers
+`"unknown error"`.
+
+An absent mask is not an error. `tgm_object_mask` returns an empty buffer
+and leaves `tgm_last_error()` as it was, both for an object without that
+mask and for a message decoded without masks.
+
 Two typed accessors join the existing string getters, which are
 unchanged and still supported:
 
@@ -391,6 +413,22 @@ any data object exists.
   error message. The string is owned by the FFI layer; do not free it.
   Treat it as valid only until the next `tgm_*` call on the same
   thread.
+
+## Buffers you pass in
+
+For every pointer that comes with a length or a count:
+
+- `NULL` is at most allowed when the length is `0` (many functions refuse
+  it even then);
+- the size in bytes must not exceed `PTRDIFF_MAX` (`isize::MAX`), so a
+  negative length converted to `size_t` is refused;
+- arrays such as `ranges_offsets`, `data_ptrs` or `data_lens` must be
+  aligned for their element type.
+
+A call that breaks one of these rules fails with `TGM_ERROR_INVALID_ARG`
+(or `NULL` / `false` where the function has no error code) and
+`tgm_last_error()` names the argument. The library cannot check that the
+memory is really as long as you say.
 
 ## Error handling
 

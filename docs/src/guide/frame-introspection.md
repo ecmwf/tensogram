@@ -59,7 +59,9 @@ as malformed. Only the spelling of the names differs per language:
 > **The preamble and postamble are not frames.** They are the envelope,
 > they are never yielded by the walk, and everything they hold is
 > available from the message header instead. Inter-frame alignment
-> padding is likewise part of no frame: the walk steps over it.
+> padding is likewise part of no frame: the walk steps over it. It steps
+> over nothing else (see [End of walk vs malformed
+> chain](#end-of-walk-vs-malformed-chain)).
 
 ### One message per call
 
@@ -174,6 +176,16 @@ Two more asymmetries worth knowing:
 A walk stops for two very different reasons, and every binding keeps them
 distinguishable. Frames that parsed before the damage are always yielded
 first — corruption is never silently rendered as "fewer frames".
+
+The chain is malformed when:
+
+- anything other than a frame or alignment padding comes next. A frame may
+  start right after the previous one; otherwise only zero bytes up to the
+  next 8-byte boundary of the message may come first. A damaged `FR`
+  magic, a non-zero padding byte and extra zeros are all errors;
+- a frame's header is cut off, or its type is unknown;
+- a frame declares a length that is shorter than its own header and footer,
+  or longer than what is left before the postamble.
 
 | Binding | Clean end | Malformed chain | Unreadable preamble |
 |---|---|---|---|

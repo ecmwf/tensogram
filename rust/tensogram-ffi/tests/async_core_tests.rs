@@ -470,7 +470,7 @@ fn tgm_error_string_covers_all_codes() {
         TgmError::Cancelled,
     ];
     for code in codes {
-        let p = tgm_error_string(code);
+        let p = tgm_error_string(code as i32);
         assert!(!p.is_null(), "tgm_error_string returned NULL for {code:?}");
         let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap();
         assert_ne!(
@@ -1334,4 +1334,77 @@ fn async_file_read_message_null_out_task_is_invalid_arg() {
     let err = tgm_async_file_read_message(file, 0, ptr::null_mut(), 0, ptr::null_mut());
     assert!(matches!(err, TgmError::InvalidArg));
     tgm_async_file_close(file);
+}
+
+/// Assert that a launch was refused and that the reason names `argument`.
+fn assert_refused(err: TgmError, argument: &str) {
+    assert!(matches!(err, TgmError::InvalidArg), "got {err:?}");
+    let text = unsafe { std::ffi::CStr::from_ptr(tgm_last_error()) }
+        .to_str()
+        .unwrap();
+    assert!(text.contains(argument), "{text:?} should name {argument:?}");
+}
+
+#[test]
+fn async_file_decode_range_rejects_bad_range_arrays() {
+    let f = make_test_file();
+    let path = cstring(f.path().to_str().unwrap());
+    let mut task: *mut TgmAsyncTask = ptr::null_mut();
+    let _ = tgm_async_file_open(path.as_ptr(), ptr::null_mut(), 0, &mut task);
+    let mut file: *mut TgmAsyncFile = ptr::null_mut();
+    assert!(matches!(
+        tgm_async_task_join_async_file(task, &mut file),
+        TgmError::Ok
+    ));
+    tgm_async_task_free(task);
+
+    let storage = [0u64; 4];
+    let aligned = storage.as_ptr();
+    let misaligned = unsafe { aligned.cast::<u8>().add(1) }.cast::<u64>();
+    for (offsets, counts, n_ranges, argument) in [
+        (misaligned, aligned, 1, "offsets"),
+        (aligned, misaligned, 1, "counts"),
+        (aligned, aligned, usize::MAX, "offsets"),
+    ] {
+        let mut task: *mut TgmAsyncTask = ptr::null_mut();
+        let err = tgm_async_file_decode_range(
+            file,
+            0,
+            0,
+            offsets,
+            counts,
+            n_ranges,
+            false,
+            0,
+            ptr::null_mut(),
+            0,
+            &mut task,
+        );
+        assert_refused(err, argument);
+        assert!(task.is_null());
+    }
+    tgm_async_file_close(file);
+}
+
+#[cfg(feature = "async-remote")]
+#[test]
+fn async_file_open_remote_rejects_misaligned_storage_arrays() {
+    let url = cstring("s3://test/file.tgm");
+    let storage = [0u64; 4];
+    let aligned = storage.as_ptr().cast::<*const std::os::raw::c_char>();
+    let misaligned =
+        unsafe { storage.as_ptr().cast::<u8>().add(1) }.cast::<*const std::os::raw::c_char>();
+    let mut task: *mut TgmAsyncTask = ptr::null_mut();
+    let err = tgm_async_file_open_remote(
+        url.as_ptr(),
+        misaligned,
+        aligned,
+        1,
+        false,
+        ptr::null_mut(),
+        0,
+        &mut task,
+    );
+    assert_refused(err, "storage_keys");
+    assert!(task.is_null());
 }

@@ -209,6 +209,66 @@ pub extern "C" fn tgm_last_error_object_index() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Slices from C pointers
+// ---------------------------------------------------------------------------
+
+/// Borrow `len` values of `T` from the pointer that a C caller passed as
+/// `argument`.
+///
+/// NULL is accepted with `len == 0` only.  A size over `isize::MAX` bytes and
+/// a misaligned pointer are refused: `slice::from_raw_parts` must not be given
+/// either.
+///
+/// # Safety
+///
+/// A non-NULL, aligned `ptr` must point to `len` readable values that live and
+/// stay unchanged for `'a`.
+pub(crate) unsafe fn c_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+    argument: &str,
+) -> Result<&'a [T], String> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(format!("{argument} is NULL but its length is {len}"));
+    }
+    if len
+        .checked_mul(std::mem::size_of::<T>())
+        .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        return Err(format!(
+            "length {len} of {argument} is more than isize::MAX bytes"
+        ));
+    }
+    if !ptr.is_aligned() {
+        return Err(format!(
+            "{argument} is not aligned to {} bytes",
+            std::mem::align_of::<T>()
+        ));
+    }
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// [`c_slice`] for an argument of an FFI call: a refused one becomes the last
+/// error, and the returned code is the one to hand back.
+///
+/// # Safety
+///
+/// As for [`c_slice`].
+pub(crate) unsafe fn c_arg_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+    argument: &str,
+) -> Result<&'a [T], TgmError> {
+    unsafe { c_slice(ptr, len, argument) }.map_err(|msg| {
+        set_last_error(&msg);
+        TgmError::InvalidArg
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Byte buffer
 // ---------------------------------------------------------------------------
 
@@ -329,6 +389,25 @@ pub enum TgmAggregateHashPolicy {
     Both = 4,
 }
 
+/// The error text for an integer that is none of the constants it should be.
+fn unknown_constant(argument: &str, value: i32, constants: &str) -> String {
+    format!("invalid value {value} for {argument}: expected one of the {constants}* constants")
+}
+
+impl TgmAggregateHashPolicy {
+    fn from_c(value: i32) -> Option<Self> {
+        [
+            Self::Auto,
+            Self::None,
+            Self::Header,
+            Self::Footer,
+            Self::Both,
+        ]
+        .into_iter()
+        .find(|&p| p as i32 == value)
+    }
+}
+
 impl From<TgmAggregateHashPolicy> for tensogram::AggregateHashPolicy {
     fn from(p: TgmAggregateHashPolicy) -> Self {
         match p {
@@ -357,6 +436,14 @@ pub enum TgmCompressionBackend {
     Ffi = 1,
     /// Use the pure-Rust codecs (tensogram-szip, ruzstd).
     Pure = 2,
+}
+
+impl TgmCompressionBackend {
+    fn from_c(value: i32) -> Option<Self> {
+        [Self::Auto, Self::Ffi, Self::Pure]
+            .into_iter()
+            .find(|&b| b as i32 == value)
+    }
 }
 
 impl From<TgmCompressionBackend> for tensogram::CompressionBackend {
@@ -389,6 +476,9 @@ impl From<TgmCompressionBackend> for tensogram::CompressionBackend {
 /// | `*_mask_method` | NULL | the library default (`"roaring"`) |
 /// | `small_mask_threshold_bytes` | negative | the library default (128) |
 ///
+/// `aggregate_hash` and `compression_backend` are plain integers that take the
+/// named constants; any other value is [`TgmError::InvalidArg`].
+///
 /// `hash` is `"xxh3"` (v3's only algorithm), `"none"`, or NULL; anything else
 /// is [`TgmError::InvalidArg`].  Each `*_mask_method` is one of `"none"`,
 /// `"rle"`, `"roaring"`, `"lz4"`, `"zstd"`, `"blosc2"`.
@@ -399,11 +489,14 @@ impl From<TgmCompressionBackend> for tensogram::CompressionBackend {
 pub struct TgmEncodeOptions {
     /// Hash algorithm name (`"xxh3"`, `"none"`) or NULL for no hashing.
     pub hash: *const c_char,
-    /// Where to write the aggregate hash frame.  Ignored when `hash` is NULL
-    /// or `"none"` — there is nothing to aggregate.
-    pub aggregate_hash: TgmAggregateHashPolicy,
-    /// Which codec implementation to prefer for szip / zstd.
-    pub compression_backend: TgmCompressionBackend,
+    /// Where to write the aggregate hash frame: one of the
+    /// `TGM_AGGREGATE_HASH_POLICY_*` constants ([`TgmAggregateHashPolicy`]).
+    /// Ignored when `hash` is NULL or `"none"` — there is nothing to
+    /// aggregate.
+    pub aggregate_hash: i32,
+    /// Which codec implementation to prefer for szip / zstd: one of the
+    /// `TGM_COMPRESSION_BACKEND_*` constants ([`TgmCompressionBackend`]).
+    pub compression_backend: i32,
     /// Substitute NaN with `0.0` and record a bitmask companion frame.
     pub allow_nan: bool,
     /// Substitute `±Inf` with `0.0` and record per-sign bitmask companions.
@@ -421,7 +514,8 @@ pub struct TgmEncodeOptions {
 /// Apply the optional [`TgmEncodeOptions`] pointer to an [`EncodeOptions`].
 /// `NULL` is a no-op, leaving the caller's defaults in place.  Returns an
 /// error message (routed to [`set_last_error`] by the caller) when the hash
-/// algorithm or a mask method name is invalid UTF-8 or unknown.
+/// algorithm or a mask method name is invalid UTF-8 or unknown, or a field
+/// that takes constants holds some other integer.
 ///
 /// # Safety
 ///
@@ -435,8 +529,24 @@ unsafe fn apply_encode_options(
         return Ok(());
     };
     encode_opts.hashing = parse_hash_algo(opts.hash).map_err(|(_code, msg)| msg)?;
-    encode_opts.aggregate_hash = opts.aggregate_hash.into();
-    encode_opts.compression_backend = opts.compression_backend.into();
+    encode_opts.aggregate_hash = TgmAggregateHashPolicy::from_c(opts.aggregate_hash)
+        .ok_or_else(|| {
+            unknown_constant(
+                "options->aggregate_hash",
+                opts.aggregate_hash,
+                "TGM_AGGREGATE_HASH_POLICY_",
+            )
+        })?
+        .into();
+    encode_opts.compression_backend = TgmCompressionBackend::from_c(opts.compression_backend)
+        .ok_or_else(|| {
+            unknown_constant(
+                "options->compression_backend",
+                opts.compression_backend,
+                "TGM_COMPRESSION_BACKEND_",
+            )
+        })?
+        .into();
     encode_opts.allow_nan = opts.allow_nan;
     encode_opts.allow_inf = opts.allow_inf;
     encode_opts.nan_mask_method =
@@ -588,10 +698,10 @@ pub struct TgmScanOptions {
 
 /// Which non-finite bitmask kind to fetch from a mask-aware decode.
 ///
-/// Passed to [`tgm_object_mask`].  Mirrors the three slots of
-/// [`tensogram::DecodedMaskSet`] (`nan` / `pos_inf` / `neg_inf`).
-/// Any out-of-range integer value is rejected with
-/// [`TgmError::InvalidArg`] by the accessor.
+/// The constants for the `kind` argument of [`tgm_object_mask`].  Mirrors the
+/// three slots of [`tensogram::DecodedMaskSet`] (`nan` / `pos_inf` /
+/// `neg_inf`).  The accessor takes a plain integer and refuses any other
+/// value.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TgmMaskKind {
@@ -601,6 +711,14 @@ pub enum TgmMaskKind {
     PosInf = 1,
     /// Positions that held `−∞` at encode time.
     NegInf = 2,
+}
+
+impl TgmMaskKind {
+    fn from_c(value: i32) -> Option<Self> {
+        [Self::Nan, Self::PosInf, Self::NegInf]
+            .into_iter()
+            .find(|&k| k as i32 == value)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -942,39 +1060,14 @@ unsafe fn collect_data_slices<'a>(
     data_lens: *const usize,
     num_objects: usize,
 ) -> Result<Vec<&'a [u8]>, (TgmError, String)> {
-    if num_objects == 0 {
-        return Ok(vec![]);
-    }
-    if data_ptrs.is_null() || data_lens.is_null() {
-        return Err((
-            TgmError::InvalidArg,
-            "null data_ptrs or data_lens".to_string(),
-        ));
-    }
-    let ptrs = unsafe { slice::from_raw_parts(data_ptrs, num_objects) };
-    let lens = unsafe { slice::from_raw_parts(data_lens, num_objects) };
-    for (i, (&p, &l)) in ptrs.iter().zip(lens.iter()).enumerate() {
-        if p.is_null() && l > 0 {
-            return Err((
-                TgmError::InvalidArg,
-                format!("null data pointer at index {i}"),
-            ));
-        }
-    }
-    Ok(ptrs
-        .iter()
-        .zip(lens.iter())
-        .map(|(&p, &l)| {
-            if l == 0 {
-                // Avoid calling slice::from_raw_parts with a potentially null
-                // pointer when length is zero — that is UB even for zero-length
-                // slices per the Rust reference.
-                &[] as &[u8]
-            } else {
-                unsafe { slice::from_raw_parts(p, l) }
-            }
-        })
-        .collect())
+    let invalid = |msg| (TgmError::InvalidArg, msg);
+    let ptrs = unsafe { c_slice(data_ptrs, num_objects, "data_ptrs") }.map_err(invalid)?;
+    let lens = unsafe { c_slice(data_lens, num_objects, "data_lens") }.map_err(invalid)?;
+    ptrs.iter()
+        .zip(lens)
+        .enumerate()
+        .map(|(i, (&p, &l))| unsafe { c_slice(p, l, &format!("data_ptrs[{i}]")) }.map_err(invalid))
+        .collect()
 }
 
 /// Parse and validate the common arguments for `tgm_encode` / `tgm_file_append`.
@@ -1300,7 +1393,10 @@ pub extern "C" fn tgm_decode_with_options(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let mut options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
@@ -1761,7 +1857,10 @@ pub extern "C" fn tgm_decode(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
@@ -1836,7 +1935,10 @@ pub extern "C" fn tgm_decode_with_masks(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
@@ -1891,7 +1993,10 @@ pub extern "C" fn tgm_decode_metadata(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
 
     match decode_metadata(data) {
         Ok(global_metadata) => {
@@ -1931,7 +2036,10 @@ pub extern "C" fn tgm_decode_object(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
@@ -2005,26 +2113,29 @@ pub extern "C" fn tgm_decode_range(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         threads,
         ..Default::default()
     };
 
-    let ranges: Vec<(u64, u64)> = if num_ranges == 0 {
-        vec![]
-    } else {
-        unsafe {
-            let offsets = slice::from_raw_parts(ranges_offsets, num_ranges);
-            let counts = slice::from_raw_parts(ranges_counts, num_ranges);
-            offsets
-                .iter()
-                .zip(counts.iter())
-                .map(|(&o, &c)| (o, c))
-                .collect()
-        }
+    let offsets = match unsafe { c_arg_slice(ranges_offsets, num_ranges, "ranges_offsets") } {
+        Ok(s) => s,
+        Err(code) => return code,
     };
+    let counts = match unsafe { c_arg_slice(ranges_counts, num_ranges, "ranges_counts") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let ranges: Vec<(u64, u64)> = offsets
+        .iter()
+        .copied()
+        .zip(counts.iter().copied())
+        .collect();
 
     match decode_range(data, object_index, &ranges, &options) {
         Ok((_, parts)) => {
@@ -2087,7 +2198,10 @@ pub extern "C" fn tgm_scan(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let offsets = scan(data);
     let entries: Vec<TgmScanEntry> = offsets
         .into_iter()
@@ -2235,7 +2349,10 @@ pub extern "C" fn tgm_scan_with_options(
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let options = unsafe { scan_options_from_ptr(opts) };
     unsafe { emit_scan_result(scan_with_options(data, &options), out) };
     TgmError::Ok
@@ -2331,7 +2448,10 @@ pub extern "C" fn tgm_data_object_inline_hashes(
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let hashes = match tensogram::framing::data_object_inline_hashes(data) {
         Ok(h) => h,
         Err(e) => {
@@ -2760,14 +2880,10 @@ pub extern "C" fn tgm_object_has_masks(msg: *const TgmMessage, obj_index: usize)
 /// `obj_index`, or an unknown `kind` set the last error and also return
 /// an empty buffer; a genuinely absent mask does not touch it.
 ///
-/// `kind` is a [`TgmMaskKind`] (`TGM_MASK_KIND_NAN` / `_POS_INF` /
-/// `_NEG_INF`).
+/// `kind` is one of the `TGM_MASK_KIND_NAN` / `_POS_INF` / `_NEG_INF`
+/// constants ([`TgmMaskKind`]).
 #[unsafe(no_mangle)]
-pub extern "C" fn tgm_object_mask(
-    msg: *const TgmMessage,
-    obj_index: usize,
-    kind: TgmMaskKind,
-) -> TgmBytes {
+pub extern "C" fn tgm_object_mask(msg: *const TgmMessage, obj_index: usize, kind: i32) -> TgmBytes {
     let empty = TgmBytes {
         data: ptr::null_mut(),
         len: 0,
@@ -2777,12 +2893,20 @@ pub extern "C" fn tgm_object_mask(
         set_last_error("null message handle");
         return empty;
     };
-    let Some(set) = m.object_masks.get(obj_index) else {
+    if obj_index >= m.objects.len() {
         set_last_error(&format!(
             "object index {} out of range (num_objects={})",
             obj_index,
             m.objects.len()
         ));
+        return empty;
+    }
+    let Some(kind) = TgmMaskKind::from_c(kind) else {
+        set_last_error(&unknown_constant("kind", kind, "TGM_MASK_KIND_"));
+        return empty;
+    };
+    // Only `tgm_decode_with_masks` keeps mask sets.
+    let Some(set) = m.object_masks.get(obj_index) else {
         return empty;
     };
 
@@ -3819,7 +3943,10 @@ pub extern "C" fn tgm_file_append_raw(
         return TgmError::InvalidArg;
     }
 
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let f = unsafe { &mut (*file).file };
 
     // Write raw bytes using std::fs
@@ -4029,9 +4156,9 @@ unsafe fn collect_storage_options(
             "storage option arrays must both be non-NULL when n_options ({n_options}) > 0"
         ));
     }
-    for i in 0..n_options {
-        let kp = unsafe { *keys.add(i) };
-        let vp = unsafe { *values.add(i) };
+    let keys = unsafe { c_slice(keys, n_options, "keys") }?;
+    let values = unsafe { c_slice(values, n_options, "values") }?;
+    for (i, (&kp, &vp)) in keys.iter().zip(values).enumerate() {
         if kp.is_null() || vp.is_null() {
             return Err(format!("storage option {i} has a NULL key or value"));
         }
@@ -4321,7 +4448,10 @@ pub extern "C" fn tgm_simple_packing_compute_params(
         return TgmError::InvalidArg;
     }
 
-    let vals = unsafe { slice::from_raw_parts(values, num_values) };
+    let vals = match unsafe { c_arg_slice(values, num_values, "values") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
 
     match tensogram_encodings::simple_packing::compute_params(
         vals,
@@ -4424,10 +4554,8 @@ pub extern "C" fn tgm_verify_canonical_cbor(cbor: *const u8, cbor_len: usize) ->
         set_last_error("null cbor with non-zero cbor_len");
         return false;
     }
-    let data = if cbor.is_null() {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(cbor, cbor_len) }
+    let Ok(data) = (unsafe { c_arg_slice(cbor, cbor_len, "cbor") }) else {
+        return false;
     };
     match verify_canonical_cbor(data) {
         Ok(()) => true,
@@ -4465,7 +4593,10 @@ pub extern "C" fn tgm_buffer_iter_create(
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let offsets = scan(data);
     let iter = Box::new(TgmBufferIter {
         offsets,
@@ -4626,7 +4757,10 @@ pub extern "C" fn tgm_object_iter_create(
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
-    let data = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let options = DecodeOptions {
         native_byte_order: native_byte_order != 0,
         verify_hash: verify_hash != 0,
@@ -4855,7 +4989,10 @@ pub extern "C" fn tgm_frame_iter_create(msg: *const u8, msg_len: usize) -> *mut 
     // `TgmFrameIter`: the C contract requires `msg` to outlive the handle, and
     // the handle never exposes the slice beyond the borrowed `payload`
     // pointers it hands back, which carry the same contract.
-    let data: &'static [u8] = unsafe { slice::from_raw_parts(msg, msg_len) };
+    let data: Result<&'static [u8], _> = unsafe { c_arg_slice(msg, msg_len, "msg") };
+    let Ok(data) = data else {
+        return ptr::null_mut();
+    };
     match tensogram::frames(data) {
         Ok(inner) => Box::into_raw(Box::new(TgmFrameIter { inner })),
         Err(e) => {
@@ -4939,13 +5076,14 @@ pub extern "C" fn tgm_frame_iter_free(it: *mut TgmFrameIter) {
 /// Binds [`tensogram::FrameInfo::has_hash`].
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_frame_has_hash(frame: *const TgmFrame) -> bool {
-    match unsafe { frame.as_ref() } {
-        Some(f) => f.flags & tensogram::wire::FrameFlags::HASH_PRESENT != 0,
-        None => {
-            set_last_error("null argument");
-            false
-        }
+    if frame.is_null() {
+        set_last_error("null argument");
+        return false;
     }
+    // Read the one field needed: a reference to the whole struct would also
+    // claim that `frame_type` holds a known constant, which C does not promise.
+    let flags = unsafe { ptr::addr_of!((*frame).flags).read() };
+    flags & tensogram::wire::FrameFlags::HASH_PRESENT != 0
 }
 
 /// A message's envelope (the 24-byte preamble) as a flat C POD.
@@ -5009,7 +5147,10 @@ pub extern "C" fn tgm_message_header(
         set_last_error("null argument");
         return TgmError::InvalidArg;
     }
-    let data = unsafe { slice::from_raw_parts(msg, msg_len) };
+    let data = match unsafe { c_arg_slice(msg, msg_len, "msg") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     match core_message_header(data) {
         Ok(h) => {
             let header = TgmMessageHeader {
@@ -5040,16 +5181,12 @@ pub extern "C" fn tgm_message_header(
 // Error code to string
 // ---------------------------------------------------------------------------
 
-/// Convert an error code to a human-readable string.
-/// Returns a static string (always valid, never NULL).
-///
-/// Accepts a raw integer and matches by value so that invalid discriminants
-/// from C callers do not trigger undefined behaviour in Rust.
+/// Convert an error code (a `TGM_ERROR_*` constant) to a human-readable
+/// string.  Returns a static string (always valid, never NULL); any other
+/// value gives `"unknown error"`.
 #[unsafe(no_mangle)]
-pub extern "C" fn tgm_error_string(err: TgmError) -> *const c_char {
-    // Convert to integer for safe matching — C callers may pass invalid values.
-    let code = err as i32;
-    let s: &[u8] = match code {
+pub extern "C" fn tgm_error_string(err: i32) -> *const c_char {
+    let s: &[u8] = match err {
         0 => b"ok\0",
         1 => b"framing error\0",
         2 => b"metadata error\0",
@@ -6062,6 +6199,13 @@ mod tests {
         v
     }
 
+    /// The thread's last error message; panics when there is none.
+    fn last_error_text() -> String {
+        let p = super::tgm_last_error();
+        assert!(!p.is_null(), "expected a last error");
+        unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string()
+    }
+
     fn zeroed_bytes() -> super::TgmBytes {
         super::TgmBytes {
             data: ptr::null_mut(),
@@ -6477,7 +6621,7 @@ mod tests {
     }
 
     fn mask_bytes(msg: *const super::TgmMessage, idx: usize, kind: super::TgmMaskKind) -> Vec<u8> {
-        let bytes = super::tgm_object_mask(msg, idx, kind);
+        let bytes = super::tgm_object_mask(msg, idx, kind as i32);
         if bytes.data.is_null() {
             return Vec::new();
         }
@@ -6557,7 +6701,7 @@ mod tests {
     #[test]
     fn tgm_object_mask_null_and_oob() {
         // Null handle → empty + error recorded.
-        let b = super::tgm_object_mask(ptr::null(), 0, super::TgmMaskKind::Nan);
+        let b = super::tgm_object_mask(ptr::null(), 0, super::TgmMaskKind::Nan as i32);
         assert!(b.data.is_null());
         assert!(!super::tgm_last_error().is_null());
 
@@ -6565,12 +6709,35 @@ mod tests {
         let msg = encode_masked_f32(&[1.0, f32::NAN], true, false);
         let mut out: *mut super::TgmMessage = ptr::null_mut();
         super::tgm_decode_with_masks(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
-        let b = super::tgm_object_mask(out, 99, super::TgmMaskKind::Nan);
+        let b = super::tgm_object_mask(out, 99, super::TgmMaskKind::Nan as i32);
         assert!(b.data.is_null());
         let err = unsafe { CStr::from_ptr(super::tgm_last_error()) }
             .to_str()
             .unwrap();
         assert!(err.contains("out of range"), "got: {err}");
+        super::tgm_message_free(out);
+    }
+
+    /// A handle from a decode that keeps no masks answers like an object
+    /// without a mask: an empty buffer and no error.  Only the object number
+    /// can be wrong.
+    #[test]
+    fn tgm_object_mask_on_a_handle_without_masks_is_empty_not_an_error() {
+        let msg = encode_test_message();
+        let mut out: *mut super::TgmMessage = ptr::null_mut();
+        let err = super::tgm_decode(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+        assert!(matches!(err, super::TgmError::Ok));
+
+        super::clear_last_error();
+        assert!(mask_bytes(out, 0, super::TgmMaskKind::Nan).is_empty());
+        assert!(
+            super::tgm_last_error().is_null(),
+            "asking for an absent mask is not an error"
+        );
+
+        let objects = super::tgm_message_num_objects(out);
+        assert!(mask_bytes(out, objects, super::TgmMaskKind::Nan).is_empty());
+        assert!(last_error_text().contains("out of range"));
         super::tgm_message_free(out);
     }
 
@@ -6589,7 +6756,7 @@ mod tests {
         assert!(matches!(err, super::TgmError::Ok));
         assert!(!super::tgm_object_has_masks(out, 0));
         assert!(
-            super::tgm_object_mask(out, 0, super::TgmMaskKind::Nan)
+            super::tgm_object_mask(out, 0, super::TgmMaskKind::Nan as i32)
                 .data
                 .is_null()
         );
@@ -6943,6 +7110,7 @@ mod tests {
             last.contains("object 0"),
             "last error should name the offending object: {last}"
         );
+        assert_eq!(super::tgm_last_error_object_index(), 0);
     }
 
     #[test]
@@ -8262,7 +8430,7 @@ mod tests {
     #[test]
     fn ffi_error_string_all_variants() {
         let check = |err: super::TgmError, expected: &str| {
-            let ptr = super::tgm_error_string(err);
+            let ptr = super::tgm_error_string(err as i32);
             assert!(!ptr.is_null());
             let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
             assert_eq!(s, expected);
@@ -8279,6 +8447,18 @@ mod tests {
         check(super::TgmError::InvalidArg, "invalid argument");
         check(super::TgmError::EndOfIter, "end of iteration");
         check(super::TgmError::Remote, "remote error");
+        check(super::TgmError::MissingHash, "missing hash");
+        check(super::TgmError::Timeout, "async task timed out");
+        check(super::TgmError::Cancelled, "async task cancelled");
+    }
+
+    #[test]
+    fn ffi_error_string_accepts_any_integer() {
+        for code in [-1, 14, i32::MIN, i32::MAX] {
+            let ptr = super::tgm_error_string(code);
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
+            assert_eq!(s, "unknown error", "{code}");
+        }
     }
 
     // ── tgm_bytes_free safety ──
@@ -9318,10 +9498,10 @@ mod tests {
     /// `tgm_validate` at the `integrity` / `checksum` level (the
     /// v3 integrity channel — see `plans/WIRE_FORMAT.md` §11).
     ///
-    /// `tgm_decode` in v3 does **not** verify frame-level hashes
-    /// (decode is a pure deserialisation path); the `verify_hash`
-    /// flag on decode is retained for source compatibility but is
-    /// a no-op.  Hash integrity is always a validate-level check.
+    /// Validation finds this without decoding.  A decode with
+    /// `verify_hash != 0` checks the same frame hashes and fails with
+    /// `TGM_ERROR_HASH_MISMATCH`, or `TGM_ERROR_MISSING_HASH` when a frame
+    /// records none.
     #[test]
     fn ffi_validate_detects_tampered_payload() {
         let values = vec![1.0f32; 256];
@@ -11162,8 +11342,8 @@ mod tests {
     fn blank_encode_options() -> super::TgmEncodeOptions {
         super::TgmEncodeOptions {
             hash: ptr::null(),
-            aggregate_hash: super::TgmAggregateHashPolicy::Auto,
-            compression_backend: super::TgmCompressionBackend::Auto,
+            aggregate_hash: super::TgmAggregateHashPolicy::Auto as i32,
+            compression_backend: super::TgmCompressionBackend::Auto as i32,
             allow_nan: false,
             allow_inf: false,
             nan_mask_method: ptr::null(),
@@ -11306,7 +11486,7 @@ mod tests {
         ] {
             let mut opts = blank_encode_options();
             opts.hash = algo.as_ptr();
-            opts.aggregate_hash = policy;
+            opts.aggregate_hash = policy as i32;
             let (err, msg) = encode_with_encode_options(&values, "none", &opts);
             assert!(matches!(err, super::TgmError::Ok), "{policy:?}");
 
@@ -11357,7 +11537,7 @@ mod tests {
         let values = [1.0f32, 2.0, 3.0, 4.0];
         for backend in [Backend::Auto, Backend::Ffi, Backend::Pure] {
             let mut opts = blank_encode_options();
-            opts.compression_backend = backend;
+            opts.compression_backend = backend as i32;
             let (err, msg) = encode_with_encode_options(&values, "zstd", &opts);
             assert!(matches!(err, super::TgmError::Ok), "{backend:?}: {err:?}");
             assert_eq!(
@@ -11453,7 +11633,7 @@ mod tests {
         let algo = CString::new("xxh3").unwrap();
         let mut opts = blank_encode_options();
         opts.hash = algo.as_ptr();
-        opts.aggregate_hash = super::TgmAggregateHashPolicy::Both;
+        opts.aggregate_hash = super::TgmAggregateHashPolicy::Both as i32;
         let err = super::tgm_file_append_with_encode_options(
             file,
             json.as_ptr(),
@@ -11591,7 +11771,7 @@ mod tests {
         let algo = CString::new("xxh3").unwrap();
         let mut opts = blank_encode_options();
         opts.hash = algo.as_ptr();
-        opts.aggregate_hash = super::TgmAggregateHashPolicy::Footer;
+        opts.aggregate_hash = super::TgmAggregateHashPolicy::Footer as i32;
         let footer_path = dir.path().join("stream_footer.tgm");
         assert!(matches!(
             stream_one_object(&footer_path, &values, &opts),
@@ -11617,7 +11797,7 @@ mod tests {
         ] {
             let mut opts = blank_encode_options();
             opts.hash = algo.as_ptr();
-            opts.aggregate_hash = policy;
+            opts.aggregate_hash = policy as i32;
             let path = dir.path().join(format!("stream_reject_{policy:?}.tgm"));
             let err = stream_one_object(&path, &[1.0f32], &opts);
             assert!(
@@ -11670,6 +11850,346 @@ mod tests {
         ));
         assert!(enc.is_null());
     }
+
+    // ── values that C passes in ──────────────────────────────────────
+
+    #[test]
+    fn ffi_unknown_mask_kind_is_an_invalid_argument() {
+        let msg = encode_masked_f32(&[1.0, f32::NAN], true, false);
+        type Decode = extern "C" fn(
+            *const u8,
+            usize,
+            i32,
+            u32,
+            i32,
+            *mut *mut super::TgmMessage,
+        ) -> super::TgmError;
+        // With masks retained and without.
+        for decode in [super::tgm_decode_with_masks as Decode, super::tgm_decode] {
+            let mut out: *mut super::TgmMessage = ptr::null_mut();
+            let err = decode(msg.as_ptr(), msg.len(), 0, 0, 0, &mut out);
+            assert!(matches!(err, super::TgmError::Ok));
+            for kind in [-1, 3, i32::MAX] {
+                super::clear_last_error();
+                let mask = super::tgm_object_mask(out, 0, kind);
+                assert!(mask.data.is_null() && mask.len == 0);
+                let text = last_error_text();
+                assert!(
+                    text.contains("kind") && text.contains(&kind.to_string()),
+                    "{text:?} should name the argument and the value"
+                );
+            }
+            super::tgm_message_free(out);
+        }
+    }
+
+    #[test]
+    fn ffi_unknown_encode_option_values_are_invalid_arguments() {
+        type Spoil = fn(&mut super::TgmEncodeOptions, i32);
+        let cases: [(&str, Spoil, [i32; 2]); 2] = [
+            (
+                "options->aggregate_hash",
+                |o, v| o.aggregate_hash = v,
+                [-1, 5],
+            ),
+            (
+                "options->compression_backend",
+                |o, v| o.compression_backend = v,
+                [-1, 3],
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().join("never.tgm").to_str().unwrap()).unwrap();
+        let existing = CString::new(dir.path().join("file.tgm").to_str().unwrap()).unwrap();
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_file_create(existing.as_ptr(), &mut file),
+            super::TgmError::Ok
+        ));
+        let data = [0u8; 8];
+        let data_ptr = data.as_ptr();
+        let data_len = data.len();
+        let json = encode_json_with_compression(2, "none");
+        let meta = CString::new("{}").unwrap();
+
+        for (name, spoil, values) in cases {
+            for value in values {
+                let mut opts = blank_encode_options();
+                spoil(&mut opts, value);
+                let check = |err: super::TgmError| {
+                    assert_rejected(err, name);
+                    assert!(last_error_text().contains(&value.to_string()));
+                };
+
+                check(encode_with_encode_options(&[1.0, 2.0], "none", &opts).0);
+
+                let mut enc: *mut super::TgmStreamingEncoder = ptr::null_mut();
+                check(super::tgm_streaming_encoder_create_with_encode_options(
+                    path.as_ptr(),
+                    meta.as_ptr(),
+                    0,
+                    &opts,
+                    &mut enc,
+                ));
+                assert!(enc.is_null());
+                assert!(!dir.path().join("never.tgm").exists());
+
+                check(super::tgm_file_append_with_encode_options(
+                    file,
+                    json.as_ptr(),
+                    &data_ptr,
+                    &data_len,
+                    1,
+                    0,
+                    &opts,
+                ));
+            }
+        }
+        super::tgm_file_close(file);
+    }
+
+    #[test]
+    fn ffi_frame_has_hash_needs_only_the_flags() {
+        // C may hand in a struct it filled itself, whatever its frame type.
+        let mut frame = std::mem::MaybeUninit::<super::TgmFrame>::zeroed();
+        let p = frame.as_mut_ptr();
+        unsafe {
+            ptr::addr_of_mut!((*p).flags).write(tensogram::wire::FrameFlags::HASH_PRESENT);
+        }
+        assert!(super::tgm_frame_has_hash(p));
+    }
+
+    // ── slices built from C pointers ─────────────────────────────────
+
+    fn assert_rejected(err: super::TgmError, needle: &str) {
+        assert!(matches!(err, super::TgmError::InvalidArg), "got {err:?}");
+        let msg = last_error_text();
+        assert!(msg.contains(needle), "{msg:?} should name {needle:?}");
+    }
+
+    #[test]
+    fn ffi_byte_lengths_over_isize_max_are_rejected() {
+        let buf = [0u8; 8];
+        let p = buf.as_ptr();
+        let huge = isize::MAX as usize + 1;
+        let mut bytes = zeroed_bytes();
+        let mut msg: *mut super::TgmMessage = ptr::null_mut();
+        let mut meta: *mut super::TgmMetadata = ptr::null_mut();
+        let mut scan: *mut super::TgmScanResult = ptr::null_mut();
+        let mut buffers: *mut super::TgmBufferIter = ptr::null_mut();
+        let mut objects: *mut super::TgmObjectIter = ptr::null_mut();
+        let mut header = blank_message_header();
+        let mut count = 0usize;
+
+        assert_rejected(super::tgm_decode(p, huge, 0, 0, 0, &mut msg), "buf");
+        assert_rejected(
+            super::tgm_decode_with_options(p, huge, 0, 0, 0, ptr::null(), &mut msg),
+            "buf",
+        );
+        assert_rejected(
+            super::tgm_decode_with_masks(p, huge, 0, 0, 0, &mut msg),
+            "buf",
+        );
+        assert_rejected(super::tgm_decode_metadata(p, huge, &mut meta), "buf");
+        assert_rejected(
+            super::tgm_decode_object(p, huge, 0, 0, 0, 0, &mut msg),
+            "buf",
+        );
+        assert_rejected(
+            super::tgm_decode_range(
+                p,
+                huge,
+                0,
+                ptr::null(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                1,
+                &mut bytes,
+                &mut count,
+            ),
+            "buf",
+        );
+        assert_rejected(super::tgm_scan(p, huge, &mut scan), "buf");
+        assert_rejected(
+            super::tgm_scan_with_options(p, huge, ptr::null(), &mut scan),
+            "buf",
+        );
+        assert_rejected(
+            super::tgm_data_object_inline_hashes(p, huge, &mut bytes),
+            "buf",
+        );
+        assert_rejected(super::tgm_buffer_iter_create(p, huge, &mut buffers), "buf");
+        assert_rejected(
+            super::tgm_object_iter_create(p, huge, 0, 0, &mut objects),
+            "buf",
+        );
+        assert_rejected(super::tgm_message_header(p, huge, &mut header), "msg");
+        assert_rejected(
+            super::tgm_compute_hash(p, huge, ptr::null(), &mut bytes),
+            "data",
+        );
+        assert_rejected(
+            super::tgm_validate(p, huge, ptr::null(), 0, &mut bytes),
+            "buf",
+        );
+        assert_rejected(
+            super::tgm_validate_buffer(p, huge, ptr::null(), 0, &mut bytes),
+            "buf",
+        );
+
+        super::clear_last_error();
+        assert!(super::tgm_frame_iter_create(p, huge).is_null());
+        assert!(last_error_text().contains("msg"));
+        super::clear_last_error();
+        assert!(!super::tgm_verify_canonical_cbor(p, huge));
+        assert!(last_error_text().contains("cbor"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().join("big.tgm").to_str().unwrap()).unwrap();
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_file_create(path.as_ptr(), &mut file),
+            super::TgmError::Ok
+        ));
+        assert_rejected(super::tgm_file_append_raw(file, p, huge), "buf");
+        super::tgm_file_close(file);
+
+        let meta_json = CString::new("{}").unwrap();
+        let mut enc: *mut super::TgmStreamingEncoder = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_streaming_encoder_create(
+                path.as_ptr(),
+                meta_json.as_ptr(),
+                ptr::null(),
+                0,
+                &mut enc
+            ),
+            super::TgmError::Ok
+        ));
+        let desc = CString::new(
+            r#"{"type":"ntensor","ndim":1,"shape":[2],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}"#,
+        )
+        .unwrap();
+        assert_rejected(
+            super::tgm_streaming_encoder_write(enc, desc.as_ptr(), p, huge),
+            "data",
+        );
+        assert_rejected(
+            super::tgm_streaming_encoder_write_pre_encoded(enc, desc.as_ptr(), p, huge),
+            "data",
+        );
+        super::tgm_streaming_encoder_free(enc);
+
+        let data_ptr = p;
+        let data_len = huge;
+        let json = encode_json_with_compression(2, "none");
+        assert_rejected(
+            super::tgm_encode(
+                json.as_ptr(),
+                &data_ptr,
+                &data_len,
+                1,
+                ptr::null(),
+                0,
+                &mut bytes,
+            ),
+            "data_ptrs[0]",
+        );
+    }
+
+    #[test]
+    fn ffi_misaligned_typed_pointers_are_rejected() {
+        // Eight-byte aligned storage, so that one byte in is misaligned for
+        // every type wider than a byte.
+        let storage = [0u64; 4];
+        let off_by_one = unsafe { storage.as_ptr().cast::<u8>().add(1) };
+        let numbers = off_by_one.cast::<u64>();
+        let aligned = storage.as_ptr();
+        let mut bytes = zeroed_bytes();
+        let mut count = 0usize;
+
+        let msg = encode_test_message();
+        for (offsets, counts, name) in [
+            (numbers, aligned, "ranges_offsets"),
+            (aligned, numbers, "ranges_counts"),
+        ] {
+            assert_rejected(
+                super::tgm_decode_range(
+                    msg.as_ptr(),
+                    msg.len(),
+                    0,
+                    offsets,
+                    counts,
+                    1,
+                    0,
+                    0,
+                    1,
+                    &mut bytes,
+                    &mut count,
+                ),
+                name,
+            );
+        }
+
+        let mut reference = 0.0f64;
+        let mut scale = 0i32;
+        assert_rejected(
+            super::tgm_simple_packing_compute_params(
+                off_by_one.cast::<f64>(),
+                2,
+                16,
+                0,
+                &mut reference,
+                &mut scale,
+            ),
+            "values",
+        );
+
+        let json = encode_json_with_compression(2, "none");
+        let data_ptr = aligned.cast::<u8>();
+        let data_len = 8usize;
+        assert_rejected(
+            super::tgm_encode(
+                json.as_ptr(),
+                off_by_one.cast::<*const u8>(),
+                &data_len,
+                1,
+                ptr::null(),
+                0,
+                &mut bytes,
+            ),
+            "data_ptrs",
+        );
+        assert_rejected(
+            super::tgm_encode(
+                json.as_ptr(),
+                &data_ptr,
+                off_by_one.cast::<usize>(),
+                1,
+                ptr::null(),
+                0,
+                &mut bytes,
+            ),
+            "data_lens",
+        );
+
+        let url = CString::new("http://localhost/x.tgm").unwrap();
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert_rejected(
+            super::tgm_file_open_remote(
+                url.as_ptr(),
+                off_by_one.cast::<*const c_char>(),
+                aligned.cast::<*const c_char>(),
+                1,
+                ptr::null(),
+                &mut file,
+            ),
+            "keys",
+        );
+        assert!(file.is_null());
+    }
 }
 
 /// Compute a hash of the given data.
@@ -11709,7 +12229,10 @@ pub extern "C" fn tgm_compute_hash(
         }
     }
 
-    let input = unsafe { slice::from_raw_parts(data, data_len) };
+    let input = match unsafe { c_arg_slice(data, data_len, "data") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let hex = tensogram::hash::compute_hash(input);
     // Rebuild via boxed slice to guarantee capacity == len for tgm_bytes_free.
     let mut bytes = hex.into_bytes().into_boxed_slice().into_vec();
@@ -12026,7 +12549,10 @@ pub extern "C" fn tgm_streaming_encoder_write(
         }
     };
 
-    let data_slice = unsafe { slice::from_raw_parts(data, data_len) };
+    let data_slice = match unsafe { c_arg_slice(data, data_len, "data") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let encoder = unsafe { &mut *enc };
 
     match encoder.inner.as_mut() {
@@ -12091,7 +12617,10 @@ pub extern "C" fn tgm_streaming_encoder_write_pre_encoded(
         }
     };
 
-    let data_slice = unsafe { slice::from_raw_parts(data, data_len) };
+    let data_slice = match unsafe { c_arg_slice(data, data_len, "data") } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let encoder = unsafe { &mut *enc };
 
     match encoder.inner.as_mut() {
@@ -12242,10 +12771,9 @@ pub extern "C" fn tgm_validate(
         }
     };
 
-    let data = if buf.is_null() {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(buf, buf_len) }
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
     };
     let report = validate_message(data, &options);
 
@@ -12320,10 +12848,9 @@ pub extern "C" fn tgm_validate_buffer(
         }
     };
 
-    let data = if buf.is_null() {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(buf, buf_len) }
+    let data = match unsafe { c_arg_slice(buf, buf_len, "buf") } {
+        Ok(s) => s,
+        Err(code) => return code,
     };
     let report = validate_buffer(data, &options);
 

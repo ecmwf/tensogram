@@ -75,70 +75,6 @@ typedef enum {
 } tgm_error;
 
 /**
- * Where to place the aggregate hash frame (cbindgen:
- * `tgm_aggregate_hash_policy`, variants `TGM_AGGREGATE_HASH_POLICY_*`).
- *
- * Mirrors [`tensogram::AggregateHashPolicy`].  `AUTO` is the zero value, so a
- * zero-initialised [`TgmEncodeOptions`] asks the encoder to choose
- * (`HEADER` when buffering, `FOOTER` when streaming) — the same default the
- * Rust API has.
- *
- * `HEADER` and `BOTH` are **buffered-mode only**: a streaming encoder writes
- * its header before any data object exists, so the per-object hashes are not
- * yet known.  [`tgm_streaming_encoder_create_with_encode_options`] rejects
- * them with `TGM_ERROR_ENCODING` and an explanatory
- * [`tgm_last_error`] message.
- */
-typedef enum {
-  /**
-   * Encoder picks: buffered → header, streaming → footer.
-   */
-  TGM_AGGREGATE_HASH_POLICY_AUTO = 0,
-  /**
-   * Emit no aggregate hash frame.  Per-frame inline hash slots are
-   * unaffected.
-   */
-  TGM_AGGREGATE_HASH_POLICY_NONE = 1,
-  /**
-   * Emit a `TGM_FRAME_TYPE_HEADER_HASH` frame.  Buffered mode only.
-   */
-  TGM_AGGREGATE_HASH_POLICY_HEADER = 2,
-  /**
-   * Emit a `TGM_FRAME_TYPE_FOOTER_HASH` frame.  Valid in both modes.
-   */
-  TGM_AGGREGATE_HASH_POLICY_FOOTER = 3,
-  /**
-   * Emit both a header and a footer hash frame carrying identical hash
-   * lists.  Buffered mode only.
-   */
-  TGM_AGGREGATE_HASH_POLICY_BOTH = 4,
-} tgm_aggregate_hash_policy;
-
-/**
- * Which codec implementation to use where both are compiled in (cbindgen:
- * `tgm_compression_backend`, variants `TGM_COMPRESSION_BACKEND_*`).
- *
- * Mirrors [`tensogram::CompressionBackend`].  `AUTO` is the zero value:
- * consult `TENSOGRAM_COMPRESSION_BACKEND`, else the platform default (FFI on
- * native, pure-Rust on wasm32).  `FFI` and `PURE` are explicit overrides that
- * always win over the environment.
- */
-typedef enum {
-  /**
-   * Consult the environment, then the platform default.
-   */
-  TGM_COMPRESSION_BACKEND_AUTO = 0,
-  /**
-   * Use the C FFI codecs (libaec for szip, libzstd for zstd).
-   */
-  TGM_COMPRESSION_BACKEND_FFI = 1,
-  /**
-   * Use the pure-Rust codecs (tensogram-szip, ruzstd).
-   */
-  TGM_COMPRESSION_BACKEND_PURE = 2,
-} tgm_compression_backend;
-
-/**
  * An element type (cbindgen: `tgm_dtype`, variants `TGM_DTYPE_*`).
  *
  * Mirrors [`tensogram::Dtype`] one-for-one, numbered densely from `0` in core
@@ -186,29 +122,6 @@ typedef enum {
   TGM_BYTE_ORDER_LITTLE = 0,
   TGM_BYTE_ORDER_BIG = 1,
 } tgm_byte_order;
-
-/**
- * Which non-finite bitmask kind to fetch from a mask-aware decode.
- *
- * Passed to [`tgm_object_mask`].  Mirrors the three slots of
- * [`tensogram::DecodedMaskSet`] (`nan` / `pos_inf` / `neg_inf`).
- * Any out-of-range integer value is rejected with
- * [`TgmError::InvalidArg`] by the accessor.
- */
-typedef enum {
-  /**
-   * Positions that held `NaN` at encode time.
-   */
-  TGM_MASK_KIND_NAN = 0,
-  /**
-   * Positions that held `+∞` at encode time.
-   */
-  TGM_MASK_KIND_POS_INF = 1,
-  /**
-   * Positions that held `−∞` at encode time.
-   */
-  TGM_MASK_KIND_NEG_INF = 2,
-} tgm_mask_kind;
 
 /**
  * The kind of a metadata value (cbindgen: `tgm_value_type`, variants
@@ -304,6 +217,93 @@ typedef enum {
    */
   TGM_OBJECT_COUNT_STATUS_FINISHED = 3,
 } TgmObjectCountStatus;
+
+/**
+ * Which non-finite bitmask kind to fetch from a mask-aware decode.
+ *
+ * The constants for the `kind` argument of [`tgm_object_mask`].  Mirrors the
+ * three slots of [`tensogram::DecodedMaskSet`] (`nan` / `pos_inf` /
+ * `neg_inf`).  The accessor takes a plain integer and refuses any other
+ * value.
+ */
+typedef enum {
+  /**
+   * Positions that held `NaN` at encode time.
+   */
+  TGM_MASK_KIND_NAN = 0,
+  /**
+   * Positions that held `+∞` at encode time.
+   */
+  TGM_MASK_KIND_POS_INF = 1,
+  /**
+   * Positions that held `−∞` at encode time.
+   */
+  TGM_MASK_KIND_NEG_INF = 2,
+} tgm_mask_kind;
+
+/**
+ * Where to place the aggregate hash frame (cbindgen:
+ * `tgm_aggregate_hash_policy`, variants `TGM_AGGREGATE_HASH_POLICY_*`).
+ *
+ * Mirrors [`tensogram::AggregateHashPolicy`].  `AUTO` is the zero value, so a
+ * zero-initialised [`TgmEncodeOptions`] asks the encoder to choose
+ * (`HEADER` when buffering, `FOOTER` when streaming) — the same default the
+ * Rust API has.
+ *
+ * `HEADER` and `BOTH` are **buffered-mode only**: a streaming encoder writes
+ * its header before any data object exists, so the per-object hashes are not
+ * yet known.  [`tgm_streaming_encoder_create_with_encode_options`] rejects
+ * them with `TGM_ERROR_ENCODING` and an explanatory
+ * [`tgm_last_error`] message.
+ */
+typedef enum {
+  /**
+   * Encoder picks: buffered → header, streaming → footer.
+   */
+  TGM_AGGREGATE_HASH_POLICY_AUTO = 0,
+  /**
+   * Emit no aggregate hash frame.  Per-frame inline hash slots are
+   * unaffected.
+   */
+  TGM_AGGREGATE_HASH_POLICY_NONE = 1,
+  /**
+   * Emit a `TGM_FRAME_TYPE_HEADER_HASH` frame.  Buffered mode only.
+   */
+  TGM_AGGREGATE_HASH_POLICY_HEADER = 2,
+  /**
+   * Emit a `TGM_FRAME_TYPE_FOOTER_HASH` frame.  Valid in both modes.
+   */
+  TGM_AGGREGATE_HASH_POLICY_FOOTER = 3,
+  /**
+   * Emit both a header and a footer hash frame carrying identical hash
+   * lists.  Buffered mode only.
+   */
+  TGM_AGGREGATE_HASH_POLICY_BOTH = 4,
+} tgm_aggregate_hash_policy;
+
+/**
+ * Which codec implementation to use where both are compiled in (cbindgen:
+ * `tgm_compression_backend`, variants `TGM_COMPRESSION_BACKEND_*`).
+ *
+ * Mirrors [`tensogram::CompressionBackend`].  `AUTO` is the zero value:
+ * consult `TENSOGRAM_COMPRESSION_BACKEND`, else the platform default (FFI on
+ * native, pure-Rust on wasm32).  `FFI` and `PURE` are explicit overrides that
+ * always win over the environment.
+ */
+typedef enum {
+  /**
+   * Consult the environment, then the platform default.
+   */
+  TGM_COMPRESSION_BACKEND_AUTO = 0,
+  /**
+   * Use the C FFI codecs (libaec for szip, libzstd for zstd).
+   */
+  TGM_COMPRESSION_BACKEND_FFI = 1,
+  /**
+   * Use the pure-Rust codecs (tensogram-szip, ruzstd).
+   */
+  TGM_COMPRESSION_BACKEND_PURE = 2,
+} tgm_compression_backend;
 
 /**
  * Async file handle backed by `Arc<TensogramFile>` so the same handle
@@ -457,6 +457,9 @@ typedef struct {
  * | `*_mask_method` | NULL | the library default (`"roaring"`) |
  * | `small_mask_threshold_bytes` | negative | the library default (128) |
  *
+ * `aggregate_hash` and `compression_backend` are plain integers that take the
+ * named constants; any other value is [`TgmError::InvalidArg`].
+ *
  * `hash` is `"xxh3"` (v3's only algorithm), `"none"`, or NULL; anything else
  * is [`TgmError::InvalidArg`].  Each `*_mask_method` is one of `"none"`,
  * `"rle"`, `"roaring"`, `"lz4"`, `"zstd"`, `"blosc2"`.
@@ -470,14 +473,17 @@ typedef struct {
    */
   const char *hash;
   /**
-   * Where to write the aggregate hash frame.  Ignored when `hash` is NULL
-   * or `"none"` — there is nothing to aggregate.
+   * Where to write the aggregate hash frame: one of the
+   * `TGM_AGGREGATE_HASH_POLICY_*` constants ([`TgmAggregateHashPolicy`]).
+   * Ignored when `hash` is NULL or `"none"` — there is nothing to
+   * aggregate.
    */
-  tgm_aggregate_hash_policy aggregate_hash;
+  int32_t aggregate_hash;
   /**
-   * Which codec implementation to prefer for szip / zstd.
+   * Which codec implementation to prefer for szip / zstd: one of the
+   * `TGM_COMPRESSION_BACKEND_*` constants ([`TgmCompressionBackend`]).
    */
-  tgm_compression_backend compression_backend;
+  int32_t compression_backend;
   /**
    * Substitute NaN with `0.0` and record a bitmask companion frame.
    */
@@ -1225,10 +1231,10 @@ bool tgm_object_has_masks(const tgm_message_t *msg, size_t obj_index);
  * `obj_index`, or an unknown `kind` set the last error and also return
  * an empty buffer; a genuinely absent mask does not touch it.
  *
- * `kind` is a [`TgmMaskKind`] (`TGM_MASK_KIND_NAN` / `_POS_INF` /
- * `_NEG_INF`).
+ * `kind` is one of the `TGM_MASK_KIND_NAN` / `_POS_INF` / `_NEG_INF`
+ * constants ([`TgmMaskKind`]).
  */
-tgm_bytes_t tgm_object_mask(const tgm_message_t *msg, size_t obj_index, tgm_mask_kind kind);
+tgm_bytes_t tgm_object_mask(const tgm_message_t *msg, size_t obj_index, int32_t kind);
 
 /**
  * Free a decoded message handle.
@@ -1884,13 +1890,11 @@ bool tgm_frame_has_hash(const TgmFrame *frame);
 tgm_error tgm_message_header(const uint8_t *msg, size_t msg_len, TgmMessageHeader *out);
 
 /**
- * Convert an error code to a human-readable string.
- * Returns a static string (always valid, never NULL).
- *
- * Accepts a raw integer and matches by value so that invalid discriminants
- * from C callers do not trigger undefined behaviour in Rust.
+ * Convert an error code (a `TGM_ERROR_*` constant) to a human-readable
+ * string.  Returns a static string (always valid, never NULL); any other
+ * value gives `"unknown error"`.
  */
-const char *tgm_error_string(tgm_error err);
+const char *tgm_error_string(int32_t err);
 
 /**
  * Compute a hash of the given data.

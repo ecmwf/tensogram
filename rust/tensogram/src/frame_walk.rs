@@ -140,8 +140,13 @@ pub fn message_header(message: &[u8]) -> Result<MessageHeader> {
 /// Lazily iterate the frames of one message.
 ///
 /// `message` must start at the `TENSOGRM` preamble magic — typically a slice
-/// obtained from [`crate::scan`]. Yields `Err` once and then stops if the frame
-/// chain is malformed.
+/// obtained from [`crate::scan`].
+///
+/// Between two frames, and before the postamble, only the zero padding that
+/// reaches the next 8-byte boundary of the message is accepted (see
+/// `plans/WIRE_FORMAT.md` §2.3). Anything else, or a frame whose declared
+/// length does not fit, breaks the chain: the iterator yields `Err` once and
+/// then stops for good.
 pub fn frames(message: &[u8]) -> Result<FrameIter<'_>> {
     let p = Preamble::read_from(message)?;
     // Bound the walk to the frame region so the postamble is never mistaken
@@ -178,48 +183,49 @@ pub struct FrameIter<'a> {
     done: bool,
 }
 
-impl<'a> Iterator for FrameIter<'a> {
-    type Item = Result<FrameInfo<'a>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        // Skip inter-frame alignment padding (zero bytes after ENDF).
-        while self.pos + 2 <= self.end && &self.buf[self.pos..self.pos + 2] != b"FR" {
-            self.pos += 1;
-        }
-        if self.pos + 2 > self.end {
-            // Only padding left — a clean end of the frame region.
-            self.done = true;
-            return None;
-        }
-        // A frame starts here, but the region ends before its header does.
-        if self.pos + FRAME_HEADER_SIZE > self.end {
-            self.done = true;
-            return Some(Err(TensogramError::Framing(format!(
-                "truncated frame header at offset {}: {} bytes available, {FRAME_HEADER_SIZE} required",
-                self.pos,
-                self.end - self.pos
-            ))));
-        }
-        let fh = match FrameHeader::read_from(&self.buf[self.pos..]) {
-            Ok(fh) => fh,
-            Err(e) => {
-                self.done = true;
-                return Some(Err(e));
+impl<'a> FrameIter<'a> {
+    /// Step over the alignment padding in front of the next frame.
+    ///
+    /// A frame may start right where the previous one ended. Otherwise only
+    /// zero bytes up to the next 8-byte boundary may come first.
+    fn skip_padding(&mut self) {
+        if self.pos < self.end && self.buf[self.pos] == 0 {
+            let boundary = self.pos.next_multiple_of(8).min(self.end);
+            if self.buf[self.pos..boundary].iter().all(|&b| b == 0) {
+                self.pos = boundary;
             }
-        };
-        let footer = footer_size_for(fh.frame_type);
-        let min_total = FRAME_HEADER_SIZE + footer;
-        let total = usize::try_from(fh.total_length).unwrap_or(usize::MAX);
-        if total < min_total || self.pos + total > self.end {
-            self.done = true;
-            return Some(Err(TensogramError::Framing(format!(
-                "frame at offset {} declares total_length {} which does not fit the message",
-                self.pos, fh.total_length
-            ))));
         }
+    }
+
+    /// Read the frame that starts at `pos`, which is inside the frame region.
+    fn read_next(&mut self) -> Result<FrameInfo<'a>> {
+        let available = self.end - self.pos;
+        let rest = &self.buf[self.pos..self.end];
+        if !rest.starts_with(b"FR") {
+            return Err(TensogramError::Framing(format!(
+                "broken frame chain: expected a frame at offset {}",
+                self.pos
+            )));
+        }
+        if available < FRAME_HEADER_SIZE {
+            return Err(TensogramError::Framing(format!(
+                "truncated frame header at offset {}: {available} bytes available, {FRAME_HEADER_SIZE} required",
+                self.pos
+            )));
+        }
+        let fh = FrameHeader::read_from(rest)?;
+        let footer = footer_size_for(fh.frame_type);
+        // Compare against the bytes left: adding the declared length to the
+        // position could overflow.
+        let total = usize::try_from(fh.total_length)
+            .ok()
+            .filter(|&total| (FRAME_HEADER_SIZE + footer..=available).contains(&total))
+            .ok_or_else(|| {
+                TensogramError::Framing(format!(
+                    "frame at offset {} declares total_length {} which does not fit the message",
+                    self.pos, fh.total_length
+                ))
+            })?;
         let info = FrameInfo {
             frame_type: fh.frame_type,
             version: fh.version,
@@ -229,9 +235,29 @@ impl<'a> Iterator for FrameIter<'a> {
             payload: &self.buf[self.pos + FRAME_HEADER_SIZE..self.pos + total - footer],
         };
         self.pos += total;
-        Some(Ok(info))
+        Ok(info)
     }
 }
+
+impl<'a> Iterator for FrameIter<'a> {
+    type Item = Result<FrameInfo<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        self.skip_padding();
+        if self.pos >= self.end {
+            self.done = true;
+            return None;
+        }
+        let item = self.read_next();
+        self.done = item.is_err();
+        Some(item)
+    }
+}
+
+impl std::iter::FusedIterator for FrameIter<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -441,6 +467,154 @@ mod tests {
         assert!(message_header(b"not a tensogram message").is_err());
         assert!(frames(b"not a tensogram message").is_err());
         assert!(message_header(&[]).is_err());
+    }
+
+    /// Walk `msg`, expect `good` frames, then one framing error, then nothing.
+    fn assert_breaks_after(msg: &[u8], good: usize, case: &str) {
+        let mut it = frames(msg).expect("preamble parses");
+        for i in 0..good {
+            assert!(
+                matches!(it.next(), Some(Ok(_))),
+                "{case}: frame {i} must be yielded"
+            );
+        }
+        match it.next() {
+            Some(Err(TensogramError::Framing(_))) => {}
+            other => panic!("{case}: expected a framing error, got {other:?}"),
+        }
+        assert!(it.next().is_none(), "{case}: an error ends the walk");
+        assert!(it.next().is_none(), "{case}: and it stays ended");
+    }
+
+    #[test]
+    fn hostile_frame_lengths_are_rejected_without_overflow() {
+        let msg = buffered_message(1);
+        let first = collect(&msg)[0];
+        let just_past_end = (msg.len() - POSTAMBLE_SIZE - first.offset) as u64 + 1;
+        for length in [0, 15, 27, just_past_end, u64::MAX] {
+            let mut bad = msg.clone();
+            bad[first.offset + 8..first.offset + 16].copy_from_slice(&length.to_be_bytes());
+            assert_breaks_after(&bad, 0, &format!("total_length {length}"));
+        }
+    }
+
+    /// A buffered message and the index of a frame that ends off an 8-byte
+    /// boundary, so that padding follows it.
+    fn message_with_padding() -> (Vec<u8>, usize) {
+        for extra in 0..8 {
+            let meta = GlobalMetadata {
+                extra: BTreeMap::from([(
+                    "k".to_string(),
+                    ciborium::Value::Text("x".repeat(extra)),
+                )]),
+                ..Default::default()
+            };
+            let msg = encode(
+                &meta,
+                &[(&desc(vec![4]), &[0u8; 16][..])],
+                &EncodeOptions::default(),
+            )
+            .expect("encode");
+            let padded = collect(&msg)
+                .iter()
+                .position(|f| !(f.offset + f.length).is_multiple_of(8));
+            if let Some(i) = padded {
+                return (msg, i);
+            }
+        }
+        panic!("no frame with padding after it");
+    }
+
+    #[test]
+    fn a_non_zero_padding_byte_breaks_the_chain() {
+        let (mut msg, i) = message_with_padding();
+        let frame_end = {
+            let f = collect(&msg)[i];
+            f.offset + f.length
+        };
+        msg[frame_end] = 0x5A;
+        assert_breaks_after(&msg, i + 1, "non-zero padding");
+    }
+
+    #[test]
+    fn a_damaged_frame_magic_breaks_the_chain() {
+        let msg = buffered_message(2);
+        let fs = collect(&msg);
+        for i in [1, fs.len() - 1] {
+            let mut bad = msg.clone();
+            bad[fs[i].offset] = b'X';
+            assert_breaks_after(&bad, i, &format!("magic of frame {i}"));
+        }
+    }
+
+    #[test]
+    fn zeros_beyond_the_alignment_boundary_break_the_chain() {
+        let mut msg = buffered_message(1);
+        let second = collect(&msg)[1].offset;
+        msg.splice(second..second, [0u8; 8]);
+        let total = (msg.len() as u64).to_be_bytes();
+        msg[16..24].copy_from_slice(&total);
+        assert_breaks_after(&msg, 1, "eight extra zero bytes");
+    }
+
+    /// The walk must cover every byte of the frame region: frames, then only
+    /// alignment padding up to the postamble.
+    fn assert_walks_completely(msg: &[u8], objects: usize, case: &str) {
+        let fs = collect(msg);
+        let data = fs.iter().filter(|f| f.frame_type.is_data_object()).count();
+        assert_eq!(data, objects, "{case}: data-object frames");
+        let last = fs.last().expect("at least one frame");
+        assert_eq!(
+            (last.offset + last.length).next_multiple_of(8),
+            msg.len() - POSTAMBLE_SIZE,
+            "{case}: the walk stops at the postamble"
+        );
+    }
+
+    #[test]
+    fn every_encoder_layout_walks_completely() {
+        use crate::encode::AggregateHashPolicy;
+
+        for n in 0..9u64 {
+            let d = desc(vec![n + 1]);
+            let data = vec![0u8; 4 * (n as usize + 1)];
+            let meta = GlobalMetadata::default();
+            for (hashing, aggregate_hash) in [
+                (true, AggregateHashPolicy::Both),
+                (true, AggregateHashPolicy::Footer),
+                (false, AggregateHashPolicy::None),
+            ] {
+                let opts = EncodeOptions {
+                    hashing,
+                    aggregate_hash,
+                    ..Default::default()
+                };
+                let msg = encode(&meta, &[(&d, &data), (&d, &data)], &opts).expect("encode");
+                assert_walks_completely(&msg, 2, &format!("buffered {aggregate_hash:?} n={n}"));
+            }
+
+            for backfill in [false, true] {
+                let mut enc = StreamingEncoder::new(
+                    std::io::Cursor::new(Vec::new()),
+                    &meta,
+                    &EncodeOptions::default(),
+                )
+                .expect("streaming new");
+                enc.write_preceder(BTreeMap::from([(
+                    "k".to_string(),
+                    ciborium::Value::Text("x".repeat(n as usize)),
+                )]))
+                .expect("preceder");
+                enc.write_object(&d, &data).expect("write");
+                enc.write_object(&d, &data).expect("write");
+                let msg = if backfill {
+                    enc.finish_with_backfill().expect("finish").into_inner()
+                } else {
+                    enc.finish().expect("finish").into_inner()
+                };
+                assert_walks_completely(&msg, 2, &format!("streamed backfill={backfill} n={n}"));
+            }
+        }
     }
 
     #[test]
