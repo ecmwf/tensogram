@@ -28,6 +28,7 @@ import {
   assertValidAggregateHash,
   assertValidDescriptor,
   assertValidMetadata,
+  smallMaskThresholdForWasm,
   toUint8View,
 } from './internal/validation.js';
 import type {
@@ -59,7 +60,8 @@ const COMPRESSION_BACKENDS: Record<CompressionBackend, true> = {
  *                         or if the strict-finite check catches a NaN/Inf
  * @throws {CompressionError} if a compression codec fails
  * @throws {InvalidArgumentError} if `aggregateHash` or `compressionBackend`
- *                         names an unknown value
+ *                         names an unknown value, or `smallMaskThresholdBytes`
+ *                         is not a non-negative safe integer
  */
 export function encode(
   metadata: GlobalMetadata,
@@ -78,6 +80,7 @@ export function encode(
     COMPRESSION_BACKENDS,
     'compressionBackend',
   );
+  const smallMaskThreshold = smallMaskThresholdForWasm(options?.smallMaskThresholdBytes);
 
   const wbg = getWbg();
   const objArray = objects.map((o) => ({
@@ -97,7 +100,7 @@ export function encode(
       options?.nanMaskMethod,
       options?.posInfMaskMethod,
       options?.negInfMaskMethod,
-      options?.smallMaskThresholdBytes,
+      smallMaskThreshold,
       options?.aggregateHash,
     ),
   );

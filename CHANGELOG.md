@@ -133,6 +133,36 @@ Header-side aggregate-hash placements (`HEADER`, `BOTH`) are buffered-mode
 only: every streaming constructor rejects them, because a streaming writer
 emits its header before any data object exists.
 
+### Added — reading and checking functions in more bindings
+
+- **Scan**: the C ABI, C++, Python and Fortran have `scan_with_options`,
+  `scan_file` and `scan_file_with_options`, and TypeScript has
+  `scanWithOptions`. All of them can also read the inline hash of each object
+  (`data_object_inline_hashes`; `object_inline_hashes` in Python,
+  `dataObjectInlineHashes` in TypeScript). Fortran also gets `scan`.
+- **Validation**: C, C++, Python and Fortran have `validate_buffer`, for a
+  buffer with several messages. Fortran also gets `validate` and
+  `validate_file`.
+- **Iterators**: Python has `objects` and `objects_metadata`, and TypeScript
+  has `objects` and `objectsMetadata`.
+- **Decoding with masks**: `decode_with_masks` is now in the C ABI (with
+  `tgm_object_has_masks` and `tgm_object_mask`), C++, TypeScript
+  (`decodeWithMasks`) and Fortran. It does not verify hashes.
+- **Async streaming in Python**: `AsyncStreamingEncoder` writes a message with
+  `await`.
+- **Python** also gets `compute_common`, `decode_range_from_payload`,
+  `TensogramFile.message_layouts` and `open_mmap`, and
+  `StreamingEncoder.write_preceder`, `object_count` and `bytes_written`.
+- **C and C++** also get `compute_common` and `verify_canonical_cbor`. C++
+  gets `doctor`, `compute_simple_packing_params`, and on the async side
+  `decode_object`, `decode_range`, the path of a file or encoder, and the
+  cancel and ready checks of a task.
+- **Fortran** also gets pre-encoded encoding, the decoding of one object, of a
+  range and of the metadata, more object accessors, `compute_hash`, `doctor`,
+  `compute_common` and `verify_canonical_cbor`.
+- **TypeScript** also gets `TensogramFile.create` and the `nativeByteOrder`
+  decode option.
+
 ### Added — more options in Python and TypeScript
 
 - **Python**: every function that takes `threads` also takes
@@ -250,7 +280,11 @@ The format pages and the encoding and decoding guides now match the code (postam
 - `TensogramFile.open` and `create` refuse a URL that is not `file:` with
   `InvalidArgumentError` (`open` gave an `IoError`).
 - `scanWithOptions` takes only a non-negative safe integer as
-  `maxMessageSize`.
+  `maxMessageSize`, and `encode` and `StreamingEncoder` take only one as
+  `smallMaskThresholdBytes`.
+- `TensogramFile.append` passed only `hash` to the encoder, so it refused NaN
+  and Inf values even with `allowNan` or `allowInf`. It now passes every
+  option.
 - The `objects` iterator frees each WASM handle before it yields, so a loop
   that stops early keeps none.
 

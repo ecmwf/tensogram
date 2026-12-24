@@ -372,8 +372,7 @@ returns `NULL` for exactly the same inputs.
 
 `TgmEncodeOptions` supersedes `TgmEncodeMaskOptions` (which stays for
 source compatibility): it carries the same six mask fields **plus** the
-three knobs that previously had no C surface at all — the hash algorithm,
-the aggregate-hash placement, and the codec backend:
+hash algorithm, the aggregate-hash placement, and the codec backend:
 
 ```c
 TgmEncodeOptions opts = {0};          /* every zero IS the default */

@@ -11,7 +11,8 @@
 //
 // What happens when something throws at the boundary between the FFI and
 // the C++ async frontends: a failed allocation while a result is converted,
-// and an exception that escapes a user's completion callback.
+// and an exception that escapes a user's completion callback.  The failed
+// conversion of the synchronous range decode is here too.
 //
 // This is its own executable (and C++20, to reach the coroutine frontend)
 // because it replaces the global operator new to make one chosen
@@ -244,6 +245,30 @@ TEST_F(AsyncBoundary, CoroutineReportsFailedHandleWrapping) {
 
     failing_allocation fail(size, /*exempt_this_thread=*/true);
     EXPECT_THROW(pending.sync_run(), tensogram::io_error);
+    EXPECT_TRUE(fail.fired());
+}
+
+// ── failed allocation in the synchronous range conversion ────────────
+//
+// The exception reaches the caller.  The buffers the FFI handed over are
+// released on the way out, which a leak checker (valgrind, LeakSanitizer)
+// verifies on these two tests.
+
+TEST_F(AsyncBoundary, SyncRangeDecodeThrowsOnFailedConversion) {
+    const auto msg = tensogram::file::open(path_.string()).read_message(0);
+
+    failing_allocation fail(kElements);
+    EXPECT_THROW((void)tensogram::decode_range(msg.data(), msg.size(), 0, kWholeObject),
+                 std::bad_alloc);
+    EXPECT_TRUE(fail.fired());
+}
+
+TEST_F(AsyncBoundary, SyncJoinedRangeDecodeThrowsOnFailedConversion) {
+    const auto msg = tensogram::file::open(path_.string()).read_message(0);
+
+    failing_allocation fail(kElements);
+    EXPECT_THROW((void)tensogram::decode_range_joined(msg.data(), msg.size(), 0, kWholeObject),
+                 std::bad_alloc);
     EXPECT_TRUE(fail.fired());
 }
 

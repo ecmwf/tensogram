@@ -10,7 +10,7 @@
 //! envelope, without decoding payloads or CBOR.
 //!
 //! This is the reference implementation every binding mirrors (see
-//! `plans/INTERFACE_SYMMETRY.md` §9). Two entry points:
+//! `docs/src/guide/frame-introspection.md`). Two entry points:
 //!
 //! - [`message_header`] — the 24-byte preamble as typed values: wire
 //!   [`version`](MessageHeader::version), [`total_length`](MessageHeader::total_length),
@@ -149,8 +149,9 @@ pub fn message_header(message: &[u8]) -> Result<MessageHeader> {
 ///
 /// The walk ends without an error only if the message is all there:
 ///
-/// - with a declared `total_length`, `message` holds at least that many bytes
-///   and the frames reach the postamble that length implies;
+/// - with a declared `total_length`, `message` holds at least that many bytes,
+///   the frames reach the postamble that length implies, and that postamble
+///   ends with its end magic;
 /// - with an unknown one (`total_length == 0`), the walk arrives at a valid
 ///   postamble at a frame boundary. Bytes after it are not read.
 ///
@@ -224,7 +225,12 @@ impl<'a> FrameIter<'a> {
             total if total > available => {
                 format!("truncated message: {available} of {total} bytes")
             }
-            _ => return Ok(()),
+            // The declared length fits the buffer, so it fits a `usize`.
+            // Reading the postamble checks its end magic.
+            total => {
+                let postamble = total as usize - POSTAMBLE_SIZE;
+                return Postamble::read_from(&self.buf[postamble..]).map(drop);
+            }
         };
         Err(TensogramError::Framing(problem))
     }
@@ -754,6 +760,20 @@ mod tests {
             let mut bad = msg.clone();
             bad[at] ^= 0x55;
             assert_breaks_after(&bad, frame_count, case);
+        }
+    }
+
+    #[test]
+    fn a_message_of_declared_length_needs_the_end_magic_of_its_postamble() {
+        let msg = buffered_message(2);
+        let frame_count = collect(&msg).len();
+        for at in msg.len() - 8..msg.len() {
+            let mut bad = msg.clone();
+            bad[at] ^= 0x55;
+            assert_breaks_after(&bad, frame_count, &format!("end magic byte at {at}"));
+            // What follows the declared length does not stand in for it.
+            bad.extend_from_slice(&msg);
+            assert_breaks_after(&bad, frame_count, &format!("end magic at {at}, more bytes"));
         }
     }
 

@@ -11,7 +11,8 @@ The library compiles clean under `-std=f2008 -Wall -Wextra -Werror`; see
 > encode/decode, the multi-message file API, application metadata, the
 > encoding pipeline, the streaming encoder, the frame walker + message
 > header, synchronous remote reads, and the typed dtype / byte-order /
-> option enums. Only the async surface is deferred.
+> option enums. The async surface is not bound: Fortran has no async model.
+> Some smaller functions are not bound yet; they are listed in `plans/TODO.md`.
 
 ## The memory-order contract (read this first)
 
@@ -503,9 +504,8 @@ yields the **zero variant** (`TGM_DTYPE_FLOAT16` /
 `tensogram_num_objects`) when the index is not already known good.
 
 Three `*_with_options` procedures expose the full encode-side option set,
-including the two knobs that previously had no Fortran surface — where the
-aggregate hash frame goes, and which codec backend to use. Every argument
-after `err` is optional and defaults to the library default:
+including where the aggregate hash frame goes and which codec backend to use.
+Every argument after `err` is optional and defaults to the library default:
 
 ```fortran
 integer(c_int8_t), allocatable :: data(:)

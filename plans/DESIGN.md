@@ -118,174 +118,190 @@ byte-identical descriptors for the same options.
 
 **Goal: every language binding exposes the same user-facing capabilities, with
 the Rust core (`rust/tensogram/src/lib.rs`) as the single reference.** A user
-should be able to reach for tensogram in Rust, C, C++, Python, TypeScript, or
-Fortran and find the *same* feature set, differing only in idiom (e.g. Python
-`Mapping`, TS `Promise`, C out-params). Where a capability genuinely cannot be
-expressed in a language, the omission must be **explicit and documented here** —
-not an accident.
+should find the same features in Rust, C, C++, Python, TypeScript and Fortran,
+differing only in idiom (Python mappings, TypeScript promises, C out-params).
+Every difference must be written down here, with its class.
 
-Symmetry is a first-class requirement, not a nice-to-have: divergence is how the
-surface rots. Bindings grew organically around their primary consumers (Python
-for data science, TS for web/remote got the deepest investment; C/C++ a broad
-sync+async core; Fortran a minimal sync core), and without an enforced contract
-each binding covered only what its author needed. The 0.24.0 metadata-access
-parity work fixed *one* feature area across all six languages; this section
-extends that discipline to the *whole* surface.
+This section is the one place that records the state of the bindings. Work
+that closes a gap is listed in `plans/TODO.md`, *Cross-language interface
+symmetry*.
 
-### The C ABI is the symmetry bottleneck for the C-family
+### Why the C ABI matters
 
-Python and TypeScript bind the Rust **core** directly (PyO3 / wasm-bindgen), so
-they can expose anything the core has. C, C++, and Fortran go through the C ABI
-(`rust/tensogram-ffi`): **C++ and Fortran can only be as complete as the C
-ABI.** Consequently many C/C++/Fortran gaps are not binding bugs — they are
-capabilities that were never lowered into the FFI. Closing C-family gaps usually
-means *first* widening the C ABI, then wrapping it.
+Python and TypeScript bind the Rust **core** directly (PyO3, wasm-bindgen), so
+they can expose anything the core has. C++ and Fortran go through the C ABI
+(`rust/tensogram-ffi`), so **they can only be as complete as the C ABI**.
+Closing a gap in the C family usually means widening the C ABI first and then
+wrapping it.
 
-### Gap taxonomy
+### Classes of difference
 
-Every missing cell is classified as one of:
+- **[O] Omission.** The layer the binding uses (the core for Python and
+  TypeScript, the C ABI for C++ and Fortran) has the function. The binding does
+  not expose it. Fix it in the binding.
+- **[B] Backend gap.** That layer does not have it either. For the C family,
+  widen the C ABI first.
+- **[L] Language limit.** The language or its runtime cannot express it.
+  Accepted.
+- **[A] Architecture decision.** Possible, but we decided not to do it.
+  Accepted.
 
-- **[O] Omission** — the backend it binds (Rust core for Py/TS; the C ABI for
-  C++/Fortran) already provides it; the binding just never exposed it. **Fixable
-  in the binding.** This is the default and the largest bucket.
-- **[B] Backend gap** — the layer it binds does not provide it either (e.g. the
-  C ABI has no `scan_file`, no typed validation model, no convert, no sync
-  remote). **Fix upstream first** (usually the FFI), then wrap.
-- **[L] Language limit** — cannot be expressed idiomatically in that language.
-  **Accepted; must be listed under "Documented exceptions" below.**
+[O] and [B] are gaps to close. Only [L] and [A] are accepted differences.
 
-### Feature × language matrix (audited 0.24.0)
+### Accepted differences
 
-Legend: ● full · ◐ partial · ○ absent · — not in the core crate (sibling-crate
-or CLI-only). Feature-gated capabilities (async, remote, mmap) are still `●`
-where the reference provides them; gating is noted in prose. Reference = Rust
-core.
+| Class | Binding | Difference | Reason |
+|---|---|---|---|
+| [L] | Fortran | no async API | Fortran has no coroutines, futures or event loop. A caller could only block on a task, which is the synchronous API again. |
+| [L] | Fortran | no conversion to or from `float16`, `bfloat16` and unsigned arrays | Fortran has no half-precision type and no unsigned integers. The payloads pass as raw bytes. |
+| [L] | Fortran | the metadata builder writes only `base` entries | Fortran has no standard JSON library. Other keys are written as raw JSON. |
+| [L] | TypeScript | no thread budget or parallel threshold | The WASM build has one thread. |
+| [L] | TypeScript | `compressionBackend` is accepted and has no effect | The WASM build contains only the pure-Rust codecs. |
+| [L] | TypeScript | no memory-mapped open | JavaScript has no memory mapping. |
+| [L] | TypeScript | remote files over HTTP(S) only, not `s3://`, `gs://` or `az://` | The `fetch` of browsers and Node speaks only HTTP(S). AWS requests can be signed with `createAwsSigV4Fetch`. |
+| [A] | C, C++, TypeScript, Fortran | no GRIB or NetCDF conversion; it is in the command line and Python only | See below. |
+| [A] | Python | data types and byte order are text, not enums | Strings are the Python (and NumPy) idiom. |
+
+**GRIB and NetCDF conversion.** It lives in the crates `tensogram-grib` and
+`tensogram-netcdf`, which link the native libraries libeccodes, libnetcdf and
+libhdf5. Putting it into the C ABI would tie the self-contained C library to
+them: the C-API tarball would no longer stand alone, and every C-family build
+(`cargo-c`, `cpp`, `fortran`, `publish-ffi`) would need them. C and Fortran
+users who handle GRIB or NetCDF usually link ecCodes or netCDF already. The
+converters are behind Cargo features, so a build without them has stubs that
+report the missing feature. If a C-family user needs conversion, the way is a
+separate, optional `tensogram-convert-ffi` library (`plans/TODO.md`).
+
+Differences of idiom are not gaps. For example, C, C++ and Fortran read
+metadata through a typed value cursor, while Python and TypeScript return
+native objects.
+
+### Feature × language matrix
+
+● full · ◐ partial · ○ absent · — not in the core crate. A cell that is not
+full names the classes of what is missing. Async and remote access are Cargo
+features; a feature-gated function counts as present.
 
 | # | Capability | Rust | C | C++ | Python | TS | Fortran |
 |---|------------|:----:|:-:|:---:|:------:|:--:|:-------:|
 | 1 | Encode (buffer) | ● | ● | ● | ● | ● | ● |
-| 2 | Encode pre-encoded | ● | ● | ● | ● | ● | ○ |
-| 3 | Encode options (backend/threads/agg-hash/byte-order/SP-bits) | ● | ◐ | ◐ | ● | ◐ | ◐ |
-| 4 | Decode (full) | ● | ● | ● | ● | ● | ● |
-| 5 | Decode variants (object/range/descriptors/with-masks/metadata) | ● | ◐ | ◐ | ● | ◐ | ○ |
-| 6 | Metadata read (cursor + dot-path) | ● | ● | ● | ● | ● | ● |
-| 7 | Metadata build/write | ● | ● | ● | ● | ● | ◐ |
-| 8 | Object access (shape/dtype/strides/byte-order/hash) | ● | ● | ● | ● | ● | ◐ |
-| 9 | Dtype incl. exotic (f16/bf16/complex) | ● | ● | ◐ | ● | ● | ◐ |
-| 10 | File API | ● | ◐ | ● | ● | ● | ● |
-| 11 | Streaming encoder | ● | ● | ● | ● | ● | ◐ |
-| 12 | Streaming decode/consumer | ● | ◐ | ◐ | ● | ● | ◐ |
-| 13 | Async streaming (feat) | ● | ● | ◐ | ◐ | ● | ○ |
-| 14 | Iterators (messages/objects/objects_metadata) | ● | ◐ | ◐ | ◐ | ◐ | ○ |
-| 15 | Scan (buffer/file/options/inline-hashes) | ● | ◐ | ◐ | ◐ | ◐ | ○ |
-| 16 | Hash (compute + inline-hash read) | ● | ● | ◐ | ◐ | ◐ | ◐ |
-| 17 | Validate (message/file/buffer, typed report) | ● | ◐ | ◐ | ● | ● | ○ |
-| 18 | Doctor (diagnostics) | ● | ● | ○ | ● | ● | ○ |
-| 19 | Remote access (feat) | ● | ◐ | ◐ | ● | ● | ○ |
-| 20 | Convert GRIB/NetCDF ‡ | — | ○ | ○ | ● | ○ | ○ |
-| 21 | Masks (encode + `decode_with_masks` introspection) | ● | ◐ | ◐ | ● | ◐ | ○ |
-| 22 | Version (wire + package) | ● | ◐ | ◐ | ● | ● | ○ |
-| 23 | Error handling (typed) | ● | ◐ | ● | ● | ● | ● |
-| 24 | Wire/framing introspection (frame type/flags/layout) | ● | ◐ | ◐ | ◐ | ◐ | ○ |
+| 2 | Encode pre-encoded | ● | ● | ● | ● | ● | ● |
+| 3 | Encode options (hash, aggregate hash, backend, threads, byte order, masks, simple packing) | ● | ◐ B | ◐ B | ◐ O | ◐ L O | ◐ O B |
+| 4 | Decode (full) and its options | ● | ◐ B | ◐ B | ● | ◐ L | ◐ O B |
+| 5 | Decode variants (object, range, descriptors, masks, metadata) | ● | ◐ B | ◐ B | ● | ◐ O | ◐ O B |
+| 6 | Metadata read (value cursor, dot path) | ● | ● | ● | ● | ● | ● |
+| 7 | Metadata build and write | ● | ● | ● | ● | ● | ◐ L |
+| 8 | Object access (shape, dtype, strides, byte order, hash) | ● | ● | ● | ● | ● | ● |
+| 9 | Data types, including `float16`, `bfloat16`, complex | ● | ● | ● | ● | ● | ◐ L O |
+| 10 | File API | ● | ◐ B | ◐ B | ● | ◐ L | ◐ O B |
+| 11 | Streaming encoder | ● | ◐ B | ◐ B | ● | ◐ O | ◐ O B |
+| 12 | Reading a source message by message | ● | ● | ● | ● | ● | ◐ O |
+| 13 | Async file reading and streaming encoder | ● | ◐ B | ◐ B | ◐ O | ◐ O | ○ L |
+| 14 | Iterators (messages, objects, object descriptors) | ● | ◐ B | ◐ B | ● | ● | ○ O B |
+| 15 | Scan (buffer, file, options, inline hashes) | ● | ● | ● | ● | ◐ O | ● |
+| 16 | Hash (compute, read inline hashes) | ● | ● | ● | ● | ● | ● |
+| 17 | Validate (message, file, buffer, typed report) | ● | ◐ B | ◐ B | ● | ● | ◐ B |
+| 18 | Doctor (diagnostics) | ● | ● | ● | ● | ● | ● |
+| 19 | Remote access | ● | ● | ● | ● | ◐ L O | ◐ L |
+| 20 | Convert GRIB and NetCDF | — | ○ A | ○ A | ● | ○ A | ○ A |
+| 21 | Masks (encode, `decode_with_masks`) | ● | ● | ● | ● | ● | ● |
+| 22 | Version (wire and package) | ● | ● | ● | ● | ● | ● |
+| 23 | Typed errors, with the object index | ● | ● | ● | ● | ● | ◐ O |
+| 24 | Frame, envelope and file-layout introspection | ● | ◐ B | ◐ B | ● | ● | ◐ B |
 
-Where the bindings stand today: **Python** and **TypeScript** are the most
-complete (Python uniquely ships GRIB/NetCDF convert and `decode_with_masks`; TS
-exceeds the reference in remote, dtype view classes, and typed errors).
-**C/C++** have a broad sync+async core but are stringly-typed for options and
-inherit every C-ABI backend gap. **Fortran** is the smallest — a clean
-synchronous core that binds only ~36% of the C ABI; the overwhelming majority of
-its gaps are plain **[O]** omissions (iterators, scan, validate, doctor, hash
-utilities, masks, version, pre-encoded, decode variants, object descriptor
-accessors, the `threads` argument), not language limits.
+The package version is read through `doctor` in every language.
 
-### Backend gaps to close first (the C ABI / core is the blocker)
+### Gaps that remain
 
-These block the whole C-family (and sometimes TS) and must be fixed upstream
-before wrapping. (**Convert** is *not* here — it is a deliberate accepted
-exception; see *Documented exceptions* `[A]` below.)
+Each line has an entry in `plans/TODO.md`, *Cross-language interface symmetry*.
+The numbers are matrix rows.
 
-- **C ABI missing:** `decode_descriptors`, `decode_with_masks` (+ mask-set
-  introspection `DecodedMaskSet`/`MaskDescriptor`/`MasksMetadata`),
-  `decode_range_from_payload`; `scan_file`/`scan_with_options`/`ScanOptions`/
-  `data_object_inline_hashes`; `validate_buffer` and the **typed** validation
-  model (`ValidationReport`/`ValidationIssue`/`IssueCode`/…, currently JSON-only);
-  `compute_common`, `verify_canonical_cbor`; sync remote + `is_remote_url` +
-  `RemoteScanOptions` (only *async* remote open exists); typed wire introspection
-  (`FrameType`, `MessageFlags`, `MessageLayout`); typed `Dtype`, `ByteOrder`,
-  `AggregateHashPolicy`, `CompressionBackend` (all stringly-typed today).
+- **3, C ABI [B]:** no parallel threshold for encode or decode (C, C++,
+  Fortran). The async streaming encoder takes no mask, aggregate-hash or
+  backend options.
+- **3, pre-encoded [B for C++ and Fortran, O for Python and TypeScript]:** no
+  function lets the caller choose the aggregate hash frame.
+- **3, Fortran [O]:** no thread budget, no computation of simple-packing
+  parameters.
+- **4, Fortran [O]:** `tensogram_decode` has no thread budget and cannot turn
+  off the restoring of NaN and Inf.
+- **4 and 5, C ABI [B]:** NaN and Inf restoring cannot be turned off for one
+  object, a range, a message read from a synchronous file, or the object
+  iterator. C++ accepts `restore_non_finite = false` there and ignores it.
+- **5, C ABI [B]:** no descriptors without decoding, no range decoding from a
+  bare payload.
+- **5, TypeScript [O]:** no range decoding from a bare payload; `decodeRange`
+  has no byte-order or restore option.
+- **9, Fortran [O]:** the array generics cover 32-bit and 64-bit reals and
+  integers, not `int8`, `int16` or complex.
+- **10, C ABI [B]:** the synchronous file cannot decode the metadata,
+  descriptors, one object or a range; no batch decoding, message layouts or
+  memory-mapped open.
+- **10, Fortran [O]:** no file path, no raw append.
+- **11:** C, C++ and Fortran cannot back-fill the length, reuse the encoder or
+  read the byte count [B]. TypeScript cannot back-fill or reuse [O]. Fortran
+  has no preceder or pre-encoded writes [O].
+- **12 and 14, Fortran [O, B for descriptors]:** no message, file or object
+  iterators.
+- **13:** the async file of the C ABI has no descriptors, message layouts,
+  batch or prefetch [B]. Python's `AsyncTensogramFile` has no
+  `message_layouts` [O]. TypeScript has no async streaming encoder [O].
+- **14, C ABI [B]:** no iterator over object descriptors.
+- **15, TypeScript [O]:** a file cannot be scanned without reading it whole.
+- **17, C ABI [B]:** the report is JSON text, not a typed structure (C, C++,
+  Fortran).
+- **19, TypeScript [O]:** no `isRemoteUrl`.
+- **23, Fortran [O]:** the index of the object that failed a hash check is not
+  available.
+- **24, C ABI [B]:** no message layouts of a file (`scan_file` gives offsets
+  and lengths).
+- **Small helpers [O]:** Python and TypeScript have no
+  `verify_canonical_cbor` (`validate` with the canonical check covers whole
+  messages).
 
-### Documented exceptions (accepted asymmetries — [L] language limit, [A] architectural)
+One limit is the same in every language: `decode_with_masks` does not verify
+hashes, although the C, C++ and Fortran calls accept a `verify_hash` argument.
+It also has a `plans/TODO.md` entry.
 
-These are the *only* sanctioned gaps. Everything else is a bug to fix.
+### How to compare the bindings
 
-- **[A] Convert GRIB/NetCDF (cat 20 ‡) — C, C++, TypeScript, Fortran.** Convert
-  lives in the sibling crates `tensogram-grib` / `tensogram-netcdf`, which link
-  the heavy native C libraries **libeccodes**, **libnetcdf**, and **libhdf5**.
-  Lowering it into the C ABI would tie tensogram's lean, self-contained C
-  library — today Rust-only, with *no* system-C dependency — to those libraries,
-  breaking the self-contained C-API tarball and forcing native-lib linkage into
-  every C-family build (`cargo-c`, `cpp`, `fortran`, `publish-ffi`). C/C++/
-  Fortran users who process GRIB/NetCDF already link ecCodes/netCDF directly, so
-  the incremental value is low. Convert therefore stays **CLI + Python** (both
-  feature-gated at build; the published PyPI wheel ships *runtime stubs* unless
-  built with the `grib`/`netcdf` features + native libs). **Escalation path** if
-  a concrete C-family convert consumer appears: a *separate*, opt-in
-  `tensogram-convert-ffi` cdylib that isolates the native deps and leaves the
-  core C ABI lean — tracked in `plans/TODO.md`, not scheduled.
-- **[L] Fortran — async (cat 13, 19):** no coroutines/futures/closures/event loop in
-  Fortran 2008. The C ABI async *joins* are blocking and technically bindable,
-  but a Fortran caller can only immediately block-join, which collapses to the
-  sync API it already has. Accepted omission.
-- **Fortran — `float16`/`bfloat16` dtypes (cat 9):** no native half-precision
-  type; would require raw `int16` bit-manipulation with no arithmetic. Accepted.
-- **Fortran — unsigned dtypes `uint8/16/32/64` (cat 9):** Fortran has no unsigned
-  integer kind; round-tripping unsigned *tensors* is semantically lossy.
-  Accepted (scalar bit-pattern smuggling via `as_uint`→i64 is provided where it
-  makes sense).
-- **Fortran — metadata build beyond `base` (cat 7):** no stdlib JSON; the native
-  builder is a zero-dependency escaper limited to `base` entries. MARS/`_extra_`
-  must be authored as raw JSON. Accepted convenience-layer limit.
-- **TypeScript / WASM — `threads` (cat 3/4):** WASM is single-threaded; the
-  `threads`/`parallel_threshold` knobs are inert. The *option surface* should
-  still be accepted (and ignored) for source symmetry, but true parallelism is a
-  platform limit.
-- **C / C++ — typed value cursor vs Python/TS native:** Python returns native
-  `dict`/`list`; TS returns plain objects. This is idiomatic divergence, not a
-  gap — the *capability* (existence, typed read, nesting) is symmetric.
+Read the interface code, not documents or docstrings.
 
-### Interface defects found in the 0.24.0 audit (bugs, not by-design)
+| Binding | What it exposes |
+|---|---|
+| Rust (reference) | the exports in `rust/tensogram/src/lib.rs`; the public methods of `TensogramFile`, `StreamingEncoder` and `AsyncStreamingEncoder` |
+| C | `rust/tensogram-ffi/tensogram.h` |
+| C++ | `cpp/include/` |
+| Python | the functions and classes registered at the end of `python/bindings/src/lib.rs` |
+| TypeScript | `typescript/src/index.ts`, the classes it exports, and `rust/tensogram-wasm/src/` below them |
+| Fortran | the `public ::` lists in `fortran/src/tensogram.F90` |
 
-Track and fix (see `plans/TODO.md`):
+- Compare options as well as functions. Every field of `EncodeOptions` and
+  `DecodeOptions` must reach every entry point that takes options. An option
+  that is accepted and has no effect is a defect, unless it is listed above.
+- A `tgm_*` function of the header that C++ or Fortran never names is a
+  candidate gap.
+- Compare the matrix again at each release.
 
-- **C ABI:** the header documents `tgm_last_error_object_index()` (in the
-  `TGM_ERROR_MISSING_HASH` note) but the function **does not exist** — the
-  offending-object index is unreachable from C. Either add it or fix the doc.
-- **Python:** `DataObjectDescriptor.hash` is a permanent `None` stub whose
-  docstring points to `Message.object_inline_hashes()`/`Message.object_hash(i)`,
-  but `Message` is a bare 2-field `namedtuple` with **no such methods** — reading
-  v3 inline hashes is impossible from Python (dangling docs → dead end).
-- **Python:** `AsyncStreamingEncoder` (async streaming *encoder*) is entirely
-  absent, though the async *decode* surface is rich — a surprising [O] gap.
-- **TypeScript:** `TensogramFile.append` declares `allowNan`/`allowInf`/
-  `*MaskMethod`/`smallMaskThresholdBytes` in `AppendOptions` but `file.ts`
-  forwards **only `hash`** to `encode()` — the mask options are silently dropped.
-- **C ABI:** `tgm_doctor_to_json` exists but has **no C++ wrapper** (whole
-  `doctor` category missing from C++), and is unused by any C++ test/example.
+### How to add a function to all the bindings
 
-### Symmetry discipline (enforced going forward)
+1. Rust core: implement it, test it and export it from `lib.rs`.
+2. C ABI: add it to `rust/tensogram-ffi/src/lib.rs`. The build writes
+   `tensogram.h`; commit it (`make cargo-c-header-check` finds drift). A new C
+   enum needs a guard script like those in `fortran/test/check_*_enum.sh`.
+3. C++: wrap it in `cpp/include/`, with a test in `cpp/tests/`.
+4. Fortran: wrap it in `fortran/src/tensogram.F90`, with a test in
+   `fortran/test/`. C++ and Fortran both build the C library, so build them
+   one after the other.
+5. Python: bind it in `python/bindings/src/lib.rs` and register it in the
+   module.
+6. TypeScript: export it from `rust/tensogram-wasm`, wrap it in
+   `typescript/src/` and export it from `index.ts`.
+7. Add an example in `examples/<lang>/` for each language, a guide section in
+   `docs/`, a `CHANGELOG.md` entry, and update the matrix.
 
-- When you **add or change a user-facing capability**, mirror it across **all**
-  bindings in the same PR, or file follow-up gaps with the [O]/[B]/[L]
-  classification. The Rust core is the reference for names and semantics.
-- Prefer **widening the C ABI** for any capability the C-family lacks — that
-  unblocks C, C++, and Fortran at once.
-- Every capability must have a **runnable example in every language that
-  supports it** (`examples/<lang>/`), and the per-language example set should
-  cover the full public surface (see `# Examples` in AGENTS.md). The audit found
-  large example-coverage holes (e.g. the entire precise metadata cursor is
-  exercised by *no* C++/Python/Rust example; exotic dtypes by none).
-- This matrix is re-audited each release; the accepted-exceptions list above is
-  the sole source of truth for "intended" asymmetry.
+If a binding cannot follow in the same change, add it to *Gaps that remain*
+and to `plans/TODO.md` with its class.
 
 ## Key Design Decisions
 

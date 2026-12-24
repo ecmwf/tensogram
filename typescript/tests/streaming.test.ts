@@ -372,8 +372,7 @@ base: [
   });
 
   it('accepts a DecodeStreamOptions-typed options bag re-exported from the index', async () => {
-    // Regression for the minor gap in `plans/INTERFACE_SYMMETRY.md`
-    // §5.4: `DecodeStreamOptions` must be nameable by consumers.  It is
+    // `DecodeStreamOptions` must be nameable by consumers.  It is
     // imported (as a type) from the package index at the top of this
     // file and used here to annotate a real options bag.
     await init();

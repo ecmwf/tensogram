@@ -610,7 +610,8 @@ export interface EncodeOptions {
   /**
    * Uncompressed byte-count threshold below which mask blobs are
    * written with method `"none"` regardless of the requested method.
-   * Default `128`.  Set to `0` to disable the auto-fallback.
+   * Default `128`.  Set to `0` to disable the auto-fallback.  A
+   * non-negative safe integer.
    */
   smallMaskThresholdBytes?: number;
   /**

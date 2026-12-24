@@ -67,14 +67,28 @@ export function assertValidAggregateHash(policy: string | undefined): void {
   assertKnownName(policy, AGGREGATE_HASH_POLICIES, 'aggregateHash');
 }
 
-/** Assert that the byte count in `opts` is a non-negative safe integer. */
-export function assertValidScanOptions(opts: ScanOptions | undefined): void {
-  const size = opts?.maxMessageSize;
-  if (size !== undefined && !(Number.isSafeInteger(size) && size >= 0)) {
+/** Assert that a byte count, when supplied, is a non-negative safe integer. */
+function assertByteCount(value: number | undefined, option: string): void {
+  if (value !== undefined && !(Number.isSafeInteger(value) && value >= 0)) {
     throw new InvalidArgumentError(
-      `maxMessageSize must be a non-negative safe integer, got ${String(size)}`,
+      `${option} must be a non-negative safe integer, got ${String(value)}`,
     );
   }
+}
+
+/** Assert that the byte count in `opts` is a non-negative safe integer. */
+export function assertValidScanOptions(opts: ScanOptions | undefined): void {
+  assertByteCount(opts?.maxMessageSize, 'maxMessageSize');
+}
+
+/**
+ * Validate `smallMaskThresholdBytes` and give it the width of the WASM
+ * `usize`, 32 bits, which would otherwise keep only the low bits.  No
+ * mask reaches that size, so capping changes no result.
+ */
+export function smallMaskThresholdForWasm(bytes: number | undefined): number | undefined {
+  assertByteCount(bytes, 'smallMaskThresholdBytes');
+  return bytes === undefined ? undefined : Math.min(bytes, 0xffff_ffff);
 }
 
 /**

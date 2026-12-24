@@ -198,7 +198,7 @@ exactly between two frames or inside the postamble.
 
 | `total_length` | The walk is complete when |
 |---|---|
-| declared (not `0`) | the buffer holds at least `total_length` bytes, and the frames reach the postamble that this length implies |
+| declared (not `0`) | the buffer holds at least `total_length` bytes, the frames reach the postamble that this length implies, and that postamble has the end magic |
 | unknown (`0`) | it arrives at a valid postamble at a frame boundary |
 
 A valid postamble has the end magic, the same `total_length` as the preamble

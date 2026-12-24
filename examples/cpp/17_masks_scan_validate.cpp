@@ -10,7 +10,7 @@
 /// @brief Example 17 — reader helpers: mask-aware decode, whole-buffer
 ///        validation, and file/buffer scanning (C++ wrapper).
 ///
-/// Demonstrates three of the widened C-ABI reader entry points:
+/// Demonstrates three reader entry points:
 ///   * `tensogram::decode_with_masks()` + `decoded_object::has_masks()` /
 ///     `mask()` — decode without restoring NaN / ±Inf in place and recover
 ///     the per-element masks instead.

@@ -440,8 +440,7 @@ typedef struct {
  * The full encode-side option set (cbindgen: `TgmEncodeOptions`).
  *
  * Supersedes [`TgmEncodeMaskOptions`], which stays for source compatibility:
- * it carries the same six mask fields **plus** the three knobs that
- * previously had no C surface at all — the hash algorithm, where the
+ * it carries the same six mask fields **plus** the hash algorithm, where the
  * aggregate hash frame goes, and which codec backend to use.
  *
  * Pass `NULL` to any `*_with_encode_options` entry point for the library

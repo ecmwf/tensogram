@@ -459,8 +459,7 @@ impl From<TgmCompressionBackend> for tensogram::CompressionBackend {
 /// The full encode-side option set (cbindgen: `TgmEncodeOptions`).
 ///
 /// Supersedes [`TgmEncodeMaskOptions`], which stays for source compatibility:
-/// it carries the same six mask fields **plus** the three knobs that
-/// previously had no C surface at all — the hash algorithm, where the
+/// it carries the same six mask fields **plus** the hash algorithm, where the
 /// aggregate hash frame goes, and which codec backend to use.
 ///
 /// Pass `NULL` to any `*_with_encode_options` entry point for the library
@@ -6491,7 +6490,7 @@ mod tests {
         concat.extend_from_slice(&msg2);
 
         let dir = std::env::temp_dir();
-        let path = dir.join("ffi_wave_b_scan_file.tgm");
+        let path = dir.join("ffi_scan_file_two_messages.tgm");
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, &concat).unwrap();
         let c_path = CString::new(path.to_str().unwrap()).unwrap();
@@ -6520,7 +6519,7 @@ mod tests {
 
     #[test]
     fn tgm_scan_file_nonexistent() {
-        let path = CString::new("/nonexistent/path/wave_b.tgm").unwrap();
+        let path = CString::new("/nonexistent/path/missing.tgm").unwrap();
         let mut result: *mut super::TgmScanResult = ptr::null_mut();
         let err = super::tgm_scan_file(path.as_ptr(), &mut result);
         assert!(matches!(err, super::TgmError::Io));

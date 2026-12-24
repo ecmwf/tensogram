@@ -132,13 +132,10 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
     consistency check. `fortran/fpm.toml` is on the VERSION-sync list. See
     the `CHANGELOG` for the delivered scope.
     Remaining, demand-driven follow-ups:
-    - **Async surface** — the C async path uses completion callbacks (the
-      hardest part to bind and the least in demand for blocking NWP codes).
-      Bind the blocking `tgm_async_task_join_*` variants before callbacks;
-      do not start without a real consumer.
-    - **Extra dtypes** — `int8`/`int16`/`complex`/`float16`. Fortran has no
-      native unsigned or half/complex-as-pair scalar mapping, so each needs a
-      deliberate representation decision.
+    - **Extra dtypes** — `int8`/`int16`/`complex` in the encode and decode
+      generics. Each needs a deliberate representation decision. (The async API,
+      half precision and unsigned integers are accepted language limits, see
+      `plans/DESIGN.md`.)
     - **Zero-copy non-contiguous input** via `CFI_cdesc_t` / TS 29113 — only
       worth it if a concrete need appears; the contiguous-gather path (a
       caller-side contiguous copy before the FFI call) covers today's usage.
@@ -167,13 +164,6 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
       `encode`, `decode`, and `decodeStream` so allocation regressions
       can be spotted without running full load-test scenarios.
 
-  - [ ] **typescript-wrapper — range decoding from a bare payload**
-    Rust (`decode_range_from_payload`) and Python can decode ranges from
-    an encoded payload and its descriptor, without a message around them.
-    TypeScript cannot: it has `decodeRange` for a whole message and the
-    frame-based path inside `TensogramFile`. Add the WASM export and the
-    wrapper when a consumer that stores payloads on their own appears.
-
   - [ ] **typescript-wrapper (Scope C.4) — Zarr.js integration**
     JavaScript mirror of the `tensogram-zarr` package. Lets downstream
     JS tooling (browser-based data explorers, notebook viewers)
@@ -190,9 +180,8 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
       pipeline.
 
   - [ ] **`tensogram-convert-ffi` — opt-in C ABI for GRIB/NetCDF convert**
-    (escalation path from the accepted convert asymmetry — see
-    `plans/INTERFACE_SYMMETRY.md` and `plans/DESIGN.md` § *Documented
-    exceptions* `[A]`). Rationale: the core C ABI (`tensogram-ffi`) is
+    (the way forward if the accepted convert difference has to end — see
+    `plans/DESIGN.md` § *Cross-Language Interface Symmetry*). Rationale: the core C ABI (`tensogram-ffi`) is
     deliberately **lean — it links no system C libraries** — and lowering
     `libeccodes` / `libnetcdf` / `libhdf5` into it would break the
     self-contained C-API tarball and force native-lib linkage on every
@@ -212,7 +201,56 @@ streaming encoder.  See the *Asynchronous C++ API* entry in
       `libeccodes`/`libnetcdf`/`libhdf5` runtime requirement; the lean
       `tensogram-ffi` tarball stays unchanged.
     - **Trigger:** build this only if a concrete C/C++/Fortran convert consumer
-      appears; until then convert stays CLI + Python (option 1, accepted).
+      appears; until then conversion stays in the command line and Python only,
+      which is an accepted difference.
+
+## Cross-language interface symmetry
+
+The matrix, the classes [O], [B], [L] and [A], and the way to add a function to
+all bindings are in `plans/DESIGN.md` § *Cross-Language Interface Symmetry*.
+Remove an entry here and update the matrix when a gap is closed.
+
+- [ ] **C ABI: decode functions and options** — descriptors without decoding
+  (`decode_descriptors`), range decoding from a bare payload
+  (`decode_range_from_payload`), and `restore_non_finite` for one object, a
+  range, a message of a synchronous file and the object iterator. C++ accepts
+  the field there today and ignores it. Then wrap them in C++ and Fortran.
+- [ ] **C ABI: parallel threshold** — `parallel_threshold_bytes` for encode and
+  decode.
+- [ ] **C ABI: object descriptor iterator** — the counterpart of
+  `objects_metadata`, then in C++ and Fortran.
+- [ ] **C ABI: file functions** — on the synchronous file, decoding of the
+  metadata, descriptors, one object and a range, and batch decoding; message
+  layouts; memory-mapped open. On the async file, descriptors, message layouts,
+  batch and prefetch.
+- [ ] **Streaming encoder** — in the C ABI, and so in C++ and Fortran: finish
+  with back-fill, finish and reset, bytes written. In TypeScript: finish with
+  back-fill, finish and reset. In the C async streaming encoder: the mask,
+  aggregate-hash and backend options.
+- [ ] **Aggregate hash choice for pre-encoded encoding** — in C, C++, Python,
+  TypeScript and Fortran.
+- [ ] **Typed validation report** in C, C++ and Fortran, which return JSON text.
+- [ ] **Fortran: bind what the C ABI has** — the thread budget;
+  `restore_non_finite` (`tgm_decode_with_options`); message, file and object
+  iterators; file path and raw append; preceder and pre-encoded writes of the
+  streaming encoder; the object index of a hash error
+  (`tgm_last_error_object_index`); computation of simple-packing parameters.
+- [ ] **TypeScript gaps** — an async streaming encoder (`onBytes` is
+  synchronous); scanning a file without reading it whole; range decoding from a
+  bare payload; byte-order and restore options of `decodeRange`;
+  `verifyCanonicalCbor`; `isRemoteUrl`.
+- [ ] **Python gaps** — `verify_canonical_cbor`;
+  `AsyncTensogramFile.message_layouts`.
+- [ ] **`decode_with_masks` and `verify_hash`** — the core never verifies on
+  this path, while the C function takes a `verify_hash` argument and C++ and
+  Fortran have the option. Either verify, or remove the argument.
+- [ ] **Examples for what is already there** — Rust: doctor, `float16`,
+  `bfloat16` and complex data, masks, scan options and files, metadata access by
+  path, `compute_common`. C++: `float16`, `bfloat16` and complex data,
+  `compute_common`. Python: doctor, `decode_with_masks`, metadata access by
+  path. TypeScript: doctor, `float16`, `bfloat16` and complex data,
+  `simplePackingComputeParams`. Fortran: doctor, the metadata value cursor,
+  remote open, range decoding.
 
 ## Integration with other software
 

@@ -39,6 +39,7 @@ import {
   assertValidAggregateHash,
   assertValidDescriptor,
   assertValidMetadata,
+  smallMaskThresholdForWasm,
   toUint8View,
 } from './internal/validation.js';
 import type {
@@ -95,8 +96,9 @@ export class StreamingEncoder {
    * @param metadata - Global metadata (free-form CBOR; only `base`, `_reserved_`, and `_extra_` are library-interpreted).
    * @param opts     - Encode options and the optional `onBytes` sink.
    * @throws {InvalidArgumentError} when `metadata` is malformed,
-   *   when `opts.onBytes` is supplied but is not a function, or when
-   *   `opts.aggregateHash` is not a known policy.
+   *   when `opts.onBytes` is supplied but is not a function, when
+   *   `opts.aggregateHash` is not a known policy, or when
+   *   `opts.smallMaskThresholdBytes` is not a non-negative safe integer.
    * @throws {EncodingError} when `opts.aggregateHash` asks for a hash
    *   frame in the header (`"header"` or `"both"`).
    */
@@ -108,6 +110,7 @@ export class StreamingEncoder {
       );
     }
     assertValidAggregateHash(opts?.aggregateHash);
+    const smallMaskThreshold = smallMaskThresholdForWasm(opts?.smallMaskThresholdBytes);
     const wbg = getWbg();
     const hash = opts?.hash !== false;
     const sink = opts?.onBytes;
@@ -123,7 +126,7 @@ export class StreamingEncoder {
           opts?.nanMaskMethod,
           opts?.posInfMaskMethod,
           opts?.negInfMaskMethod,
-          opts?.smallMaskThresholdBytes,
+          smallMaskThreshold,
           opts?.aggregateHash,
         ) as unknown as WbgStreamingEncoder,
     );

@@ -327,8 +327,8 @@ module tensogram
    ! ---- Interoperable POD struct: TgmEncodeOptions -------------------------
    !  The FULL encode-side option set (mirror of the C `TgmEncodeOptions`
    !  POD), which supersedes tgm_encode_mask_options_t: the same six mask
-   !  fields plus the three knobs that previously had no C surface — the hash
-   !  algorithm, the aggregate-hash placement and the codec backend.
+   !  fields plus the hash algorithm, the aggregate-hash placement and the
+   !  codec backend.
    !  Populated internally by the tensogram_*_with_options wrappers from their
    !  optional arguments; not part of the public surface (the string fields
    !  are C pointers). EVERY field's default below IS the library default, so
@@ -2329,8 +2329,9 @@ contains
    !> tensogram_decode, with one deliberate difference: restoration is NOT
    !> applied, so each payload holds the canonical 0.0 at every position that was
    !> non-finite at encode time. The original positions are recoverable through
-   !> tensogram_object_has_masks / tensogram_object_mask. `verify_hash` (default
-   !> .false.) and `native_byte_order` (default .true.) mirror tensogram_decode.
+   !> tensogram_object_has_masks / tensogram_object_mask. `native_byte_order`
+   !> (default .true.) mirrors tensogram_decode. `verify_hash` has no effect:
+   !> this path does not verify hashes.
    subroutine tensogram_decode_with_masks(wire, msg, err, verify_hash, native_byte_order)
       integer(c_int8_t), target, contiguous, intent(in)  :: wire(:)
       type(tensogram_message),               intent(out) :: msg

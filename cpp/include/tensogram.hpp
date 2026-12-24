@@ -268,6 +268,29 @@ inline void check(tgm_error err) {
     throw_for_code(err, message, object_index);
 }
 
+/// Releases the FFI byte buffer it holds.
+struct owned_bytes {
+    tgm_bytes_t raw{};
+    owned_bytes() = default;
+    owned_bytes(const owned_bytes&) = delete;
+    owned_bytes& operator=(const owned_bytes&) = delete;
+    ~owned_bytes() { tgm_bytes_free(raw); }
+};
+
+/// Releases the FFI byte buffers written into the slots it holds, the
+/// caller-allocated output array of a C function.
+struct owned_byte_slots {
+    std::vector<tgm_bytes_t> slots;
+    explicit owned_byte_slots(std::size_t count) : slots(count) {}
+    owned_byte_slots(const owned_byte_slots&) = delete;
+    owned_byte_slots& operator=(const owned_byte_slots&) = delete;
+    ~owned_byte_slots() {
+        for (const auto& slot : slots) {
+            tgm_bytes_free(slot);
+        }
+    }
+};
+
 /// Adapter that splits a vector of (pointer, length) pairs into parallel
 /// pointer and length arrays for the C API scatter-gather calling convention.
 ///
@@ -2600,7 +2623,8 @@ private:
 ///
 /// @note `decode_options::restore_non_finite` is ignored here — this
 ///       entry point always retains masks without restoring in place.
-///       `native_byte_order`, `threads`, and `verify_hash` are honoured.
+///       `native_byte_order` and `threads` are honoured.  `verify_hash`
+///       has no effect: this path does not verify hashes.
 [[nodiscard]] inline message decode_with_masks(const std::uint8_t* buf, std::size_t len,
                              const decode_options& opts)
 {
@@ -2642,25 +2666,21 @@ private:
     }
     // The C function refuses a NULL output array even when there is no
     // range to write into it.
-    std::vector<tgm_bytes_t> bufs(ranges.empty() ? 1 : ranges.size());
+    detail::owned_byte_slots bufs(ranges.empty() ? 1 : ranges.size());
     std::size_t out_count = 0;
     detail::check(tgm_decode_range(buf, len, object_index,
                                     offsets.data(), counts.data(), ranges.size(),
-                                    
                                     opts.native_byte_order ? 1 : 0,
                                     opts.threads, 0,
-                                    bufs.data(), &out_count));
+                                    bufs.slots.data(), &out_count));
     if (out_count > ranges.size()) {
-        for (std::size_t i = 0; i < ranges.size(); ++i) {
-            tgm_bytes_free(bufs[i]);
-        }
         throw std::runtime_error("tgm_decode_range returned out_count > ranges.size()");
     }
     std::vector<std::vector<std::uint8_t>> result;
     result.reserve(out_count);
     for (std::size_t i = 0; i < out_count; ++i) {
-        result.emplace_back(bufs[i].data, bufs[i].data + bufs[i].len);
-        tgm_bytes_free(bufs[i]);
+        const tgm_bytes_t& part = bufs.slots[i];
+        result.emplace_back(part.data, part.data + part.len);
     }
     return result;
 }
@@ -2679,21 +2699,17 @@ private:
         offsets.push_back(r.first);
         counts.push_back(r.second);
     }
-    tgm_bytes_t bytes{};
+    detail::owned_bytes bytes;
     std::size_t out_count = 0;
     detail::check(tgm_decode_range(buf, len, object_index,
                                     offsets.data(), counts.data(), ranges.size(),
-                                    
                                     opts.native_byte_order ? 1 : 0,
                                     opts.threads, 1,
-                                    &bytes, &out_count));
+                                    &bytes.raw, &out_count));
     if (out_count != 1) {
-        tgm_bytes_free(bytes);
         throw std::runtime_error("tgm_decode_range returned unexpected out_count in joined mode");
     }
-    std::vector<std::uint8_t> result(bytes.data, bytes.data + bytes.len);
-    tgm_bytes_free(bytes);
-    return result;
+    return std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len);
 }
 
 namespace detail {

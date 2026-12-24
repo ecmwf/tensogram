@@ -336,15 +336,6 @@ namespace detail {
 // failed conversion releases it; callers run them inside
 // `guarded_result`.
 
-/// Releases the FFI byte buffer it holds.
-struct owned_bytes {
-    tgm_bytes_t raw{};
-    owned_bytes() = default;
-    owned_bytes(const owned_bytes&) = delete;
-    owned_bytes& operator=(const owned_bytes&) = delete;
-    ~owned_bytes() { tgm_bytes_free(raw); }
-};
-
 /// Releases the FFI array of byte buffers it holds.
 struct owned_byte_array {
     tgm_bytes_t* data = nullptr;
@@ -387,7 +378,7 @@ inline result<tensogram::metadata> join_metadata_result(tgm_async_task_t* task) 
 }
 
 inline result<std::vector<std::uint8_t>> join_bytes_result(tgm_async_task_t* task) {
-    owned_bytes bytes;
+    tensogram::detail::owned_bytes bytes;
     const tgm_error e = tgm_async_task_join_bytes(task, &bytes.raw);
     if (e == TGM_ERROR_OK) {
         return result<std::vector<std::uint8_t>>::ok_value(
