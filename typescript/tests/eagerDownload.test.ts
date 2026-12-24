@@ -146,7 +146,10 @@ describe('downloading the complete file', () => {
       },
     ],
     ['head-status-405', { head: head(405, {}) }],
-    ['no-accept-ranges', { head: head(200, { 'content-length': '1000' }) }],
+    [
+      'no-accept-ranges',
+      { head: () => head(200, { 'content-length': String(sampleFile().byteLength) })() },
+    ],
     ['unusable-content-length', { head: head(200, { 'accept-ranges': 'bytes' }) }],
     ['range-ignored', { range: () => new Response(sampleFile().slice(), { status: 200 }) }],
   ])('reports %s', async (reason, behaviour) => {

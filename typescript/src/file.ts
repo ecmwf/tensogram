@@ -44,7 +44,14 @@ import {
 } from './errors.js';
 import { getWbg } from './init.js';
 import { resolveFetch } from './internal/fetch.js';
-import { fetchRange, RangeIgnoredError, type FetchRangeContext } from './internal/httpRange.js';
+import {
+  contentCoding,
+  fetchRange,
+  RangeIgnoredError,
+  readBody,
+  urlInMessages,
+  type FetchRangeContext,
+} from './internal/httpRange.js';
 import { errorMessage, withCause } from './internal/io.js';
 import {
   cacheLayout,
@@ -291,12 +298,14 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
    *   reject HEAD);
    * - the `HEAD` response has no `Accept-Ranges: bytes` (in a browser,
    *   also when CORS does not expose that header) or no usable
-   *   `Content-Length`;
+   *   `Content-Length` (one of a coded `HEAD` response is not);
    * - a Range request of the open is answered with `200`;
    * - the file cannot be walked by Range requests (a streaming-mode
    *   message, or no message at its start).
    *
-   * Any other failure of a Range request rejects with `IoError`.
+   * Any other failure of a Range request, a wrong answer included,
+   * rejects with `IoError`, as does an abort.  So does a complete download
+   * that declares no `Content-Length` and runs past the one `HEAD` gave.
    *
    * The API is the same either way.  With `debug: true`, a
    * `tensogram:scan:eager-download` event gives the reason for a
@@ -331,26 +340,21 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
       probe = undefined; // Some servers and proxies refuse HEAD but serve GET.
     }
 
-    const eager = (reason: string): Promise<TensogramFile> =>
-      TensogramFile.#eagerFromUrl(url, options, fetchFn, reason);
+    const eager = (reason: string, fileLength?: number): Promise<TensogramFile> =>
+      TensogramFile.#eagerFromUrl(url, options, fetchFn, reason, fileLength);
 
     if (probe === undefined) return await eager('head-request-failed');
     if (!probe.ok) return await eager(`head-status-${probe.status}`);
+    const contentLength = fileLengthFromHead(probe);
     if (!probe.headers.get('accept-ranges')?.toLowerCase().includes('bytes')) {
-      return await eager('no-accept-ranges');
+      return await eager('no-accept-ranges', contentLength);
     }
-    const contentLengthStr = probe.headers.get('content-length');
-    const contentLength = contentLengthStr === null ? NaN : parseInt(contentLengthStr, 10);
-    // Cap at `MAX_SAFE_INTEGER` — our cursor arithmetic uses JS
-    // numbers, so anything beyond 2^53 - 1 can't be tracked without
-    // loss.  Anything that size belongs on the eager path anyway.
-    if (!(contentLength > 0 && contentLength <= Number.MAX_SAFE_INTEGER)) {
-      return await eager('unusable-content-length');
-    }
+    if (contentLength === undefined) return await eager('unusable-content-length');
 
     const ctx: FetchRangeContext = {
       url,
       fetchFn,
+      fileLength: contentLength,
       ...(options.headers !== undefined ? { baseHeaders: options.headers } : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     };
@@ -366,7 +370,7 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
       if (!(err instanceof RangeIgnoredError)) throw err;
       scanResult = 'range-ignored';
     }
-    if (typeof scanResult === 'string') return await eager(scanResult);
+    if (typeof scanResult === 'string') return await eager(scanResult, contentLength);
 
     const backend: LazyHttpBackend = {
       kind: 'remote-lazy',
@@ -387,15 +391,18 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
 
   /**
    * Download the complete file, for the `reason` that rules out Range
-   * access.  Kept as a private static so it has access to the private
-   * constructor without an `as any` cast.
+   * access.  `fileLength`, when `HEAD` gave it, bounds a download that
+   * declares no length.  Kept as a private static so it has access to the
+   * private constructor without an `as any` cast.
    */
   static async #eagerFromUrl(
     url: string | URL,
     options: FromUrlOptions,
     fetchFn: typeof globalThis.fetch,
     reason: string,
+    fileLength: number | undefined,
   ): Promise<TensogramFile> {
+    throwIfAborted(options);
     if (options.debug) console.debug('tensogram:scan:eager-download', reason);
     const init: RequestInit = {};
     if (options.headers !== undefined) init.headers = options.headers;
@@ -414,8 +421,24 @@ export class TensogramFile implements AsyncIterable<DecodedMessage> {
       const status = `${response.status} ${response.statusText || ''}`.trim();
       throw new IoError(`TensogramFile.fromUrl: HTTP ${status}`);
     }
-    const buf = await response.arrayBuffer();
-    const bytes = new Uint8Array(buf);
+    // A GET that declares its length is bounded by that one: a length past
+    // HEAD's means that the file has grown.  HEAD's length bounds a GET that
+    // declares none, unless it is coded.
+    const unbounded =
+      response.headers.has('content-length') || contentCoding(response.headers) !== undefined;
+    const limit = unbounded ? Infinity : (fileLength ?? Infinity);
+    let bytes: Uint8Array | null;
+    try {
+      bytes = await readBody(response, limit);
+    } catch (err) {
+      throw withCause(new IoError(`TensogramFile.fromUrl: ${errorMessage(err)}`), err);
+    }
+    if (bytes === null) {
+      throw new IoError(
+        `TensogramFile.fromUrl: ${urlInMessages(url)}: HEAD gave a file of ${limit} bytes, ` +
+          `GET declared no length and returned more than ${limit} bytes`,
+      );
+    }
     const positions = rethrowTyped(() => scan(bytes));
     return new TensogramFile({
       kind: 'remote-eager',
@@ -1290,9 +1313,21 @@ async function parentDir(path: string | URL): Promise<string | undefined> {
 
 // ── Lazy HTTP helpers ─────────────────────────────────────────────────────
 
+/**
+ * The length of the file from the `HEAD` response: `undefined` when it has no
+ * usable `Content-Length`.  That of a coded representation is not the file's.
+ * Positions are JS numbers, so a length past `MAX_SAFE_INTEGER` is not usable.
+ */
+function fileLengthFromHead(head: Response): number | undefined {
+  const length = parseInt(head.headers.get('content-length') ?? '', 10);
+  const usable =
+    contentCoding(head.headers) === undefined && length > 0 && length <= Number.MAX_SAFE_INTEGER;
+  return usable ? length : undefined;
+}
+
 /** Build a FetchRangeContext from a LazyHttpBackend. */
 function lazyFetchContext(b: LazyHttpBackend): FetchRangeContext {
-  const ctx: FetchRangeContext = { url: b.url, fetchFn: b.fetchFn };
+  const ctx: FetchRangeContext = { url: b.url, fetchFn: b.fetchFn, fileLength: b.byteLength };
   if (b.baseHeaders !== undefined) ctx.baseHeaders = b.baseHeaders;
   if (b.signal !== undefined) ctx.signal = b.signal;
   return ctx;
@@ -1359,11 +1394,11 @@ interface ScanState {
 
 type PreambleInfo = MessageLayout['preamble'];
 
-/** Rejects with `IoError` once the caller has aborted. */
-function throwIfAborted({ signal }: FetchRangeContext): void {
+/** Rejects with `IoError` once the caller has aborted the open. */
+function throwIfAborted({ signal }: { signal?: AbortSignal }): void {
   if (!signal?.aborted) return;
   throw withCause(
-    new IoError(`Range fetch failed: ${errorMessage(signal.reason)}`),
+    new IoError(`TensogramFile.fromUrl: ${errorMessage(signal.reason)}`),
     signal.reason,
   );
 }
@@ -1497,16 +1532,12 @@ async function runPipelinedBidirectional(
       const footerStart = p.msgStart + p.firstFooterOffset;
       const footerEnd = p.msgStart + p.length - POSTAMBLE_BYTES;
       if (footerStart < footerEnd) {
-        try {
-          const candidateFooterBytes = await options.limit(() =>
-            fetchRange(ctx, footerStart, footerEnd, true, overrideSignal),
-          );
-          tryApplyEagerFooter(layout, candidateFooterBytes, options);
-        } catch {
-          throwIfAborted(ctx);
-          // Best-effort: layout still commits; lazy populate path
-          // handles footer discovery on first metadata access.
-        }
+        // A failed request fails the open like any other; only the parse
+        // of the footer is best-effort.
+        const candidateFooterBytes = await options.limit(() =>
+          fetchRange(ctx, footerStart, footerEnd, true, overrideSignal),
+        );
+        tryApplyEagerFooter(layout, candidateFooterBytes, options);
       }
     }
     localBwd.push(layout);

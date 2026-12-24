@@ -18,6 +18,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   longer starts a download of the complete file. That download remains for a
   server without Range support and for a file that cannot be walked by ranges;
   `debug: true` now logs the reason as `tensogram:scan:eager-download`.
+- A wrong answer to a Range request is now an `IoError` instead of being used:
+  a `206` of the wrong length, with a `Content-Range` that names other bytes or
+  another file length, multipart or content-coded, or a `200` to a payload read
+  that does not have the file's length. A server on another origin should
+  expose `Content-Range` (`Access-Control-Expose-Headers`), so that browsers
+  can check it too.
+- A response that is longer than expected is no longer read to its end. This
+  holds for a range and for a complete download that declares no
+  `Content-Length`, which the length from `HEAD` then bounds. A file that has
+  grown since `HEAD` still opens when the download declares its length.
+- A server that advertises ranges and ignores them no longer has the file
+  transferred twice: the unused answer is cancelled. An open that was aborted
+  during `HEAD` no longer goes on to the complete download.
 
 ### Changed — tensogram
 
