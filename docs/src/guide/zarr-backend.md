@@ -140,14 +140,12 @@ from tensogram_zarr import TensogramStore
 store = TensogramStore("output.tgm", mode="w")
 root = zarr.open_group(store=store, mode="w")
 
-# Create arrays — data is buffered in memory.
-# One chunk per array, and no Zarr compressor: the store does not decompress.
+# Create arrays — data is buffered in memory. One chunk per array.
 temperature = np.random.rand(100, 200).astype(np.float32)
 root.create_array(
     "temperature",
     data=temperature,
     chunks=temperature.shape,
-    compressors=None,
     attributes={"name": "temperature"},
 )
 pressure = np.array([1000, 925, 850, 700], dtype=np.float64)
@@ -155,15 +153,56 @@ root.create_array(
     "pressure",
     data=pressure,
     chunks=pressure.shape,
-    compressors=None,
-    attributes={"name": "pressure"},
+    attributes={"name": "pressure", "_tensogram_compression": "zstd"},
 )
 
 # Close flushes to .tgm
 store.close()
 ```
 
-The write path assembles all arrays into a single TGM message when the store is closed.
+The write path assembles all arrays into a single TGM message when the store is
+closed. **Close the store**, or use it in a `with` block: a store that is never
+closed writes nothing, and can only log an error.
+
+- **Zarr's codecs** (compressors, filters, sharding) are undone before the values
+  are written, so Zarr's defaults work, and they have no effect on the file. To
+  compress in the file, set the array attribute `_tensogram_compression`, for
+  example `"zstd"` or `"lz4"`.
+- **One chunk per array**: pass `chunks=shape` (or one shard, `shards=shape`).
+  Zarr's default chunking splits large arrays.
+- **Names**: give each array a `name` attribute. Without one it is read back as
+  `object_<index>`.
+- **`dimension_names`** are written as the object's `dim_names`, which
+  `tensogram-xarray` reads, so `xarray.Dataset.to_zarr` keeps its dimensions.
+
+### Modes
+
+| Store mode | What it does | What raises |
+|------------|--------------|-------------|
+| `"r"` (default) | Reads one message | Any write. `zarr.open_group(..., mode="r")` works; `"r+"`, `"a"` and `"w"` do not |
+| `"w"` | Writes a new file, replacing an existing one when the store closes | What the file cannot hold (below) |
+| `"a"` | Adds one message to the file | Changing what the file holds: writing values into, resizing, deleting or replacing its arrays |
+
+The store has no mode `"r+"` of its own. Zarr's `"r+"` on a store in mode `"a"`
+follows the rules of `"a"`.
+
+In mode `"a"` the added message holds the arrays created in the session, and
+those of the file whose attributes were changed (with their values). Group
+attributes are written too, also without arrays. Read it with its
+`message_index`. To change values, write a new file.
+
+### What raises
+
+What the file cannot hold is refused, so that no write is lost without an error:
+
+- an array at the root of the store (`zarr.save(store, x)`, or
+  `zarr.create_array` without a name);
+- attributes of a nested group (the file has one group), and the attribute names
+  `base`, `extra`, `_extra_`, `_reserved_` and other `_tensogram_` names;
+- a write after `close()`;
+- pickling a writable store: write from one process (threads are fine);
+- chunks smaller than the array, `float16`, `complex` and `bool` arrays, and
+  Zarr format 2.
 
 ### Arrays without a chunk
 
@@ -178,7 +217,7 @@ NaN and infinities are written like other values, and read back as such (a NaN
 as the standard NaN).
 
 `float16`, `complex64` and `complex128` arrays can be read but not written, and
-`bool` arrays neither: closing the store raises `ValueError`.
+`bool` arrays can be neither: closing the store raises `ValueError`.
 
 Only Zarr format 3, the default, can be written. Creating a group or an array
 with `zarr_format=2` raises `ValueError`, and no file is written.
@@ -264,15 +303,15 @@ If `message_index` exceeds the number of messages in the file, an `IndexError` i
 
 ### Byte order handling
 
-The read path normalises all chunk data to little-endian (matching the Zarr `bytes` codec default). The write path respects `byte_order` from the Zarr codecs metadata — if a big-endian bytes codec is specified, the data is byte-swapped before encoding to TGM. The write path does not run other codecs: `transpose` codecs that together change the order of a chunk's values are refused with a `ValueError`. Transposes that cancel each other, or that only move axes of length 1, are accepted. The memory order of the Zarr array (`order="F"`) does not matter, because Zarr writes chunk bytes in C order.
+The read path normalises all chunk data to little-endian (matching the Zarr `bytes` codec default). On writing, Zarr's codecs turn each chunk back into values, so the byte order, transposes and memory order of a Zarr array do not matter.
 
 ### JSON serialization (RFC 8259)
 
 `serialize_zarr_json()` converts non-finite float values to their Zarr v3 string sentinels (`"NaN"`, `"Infinity"`, `"-Infinity"`) so the output is valid RFC 8259 JSON.
 
-### Write path byte-count validation
+### Write path validation
 
-When flushing to `.tgm`, the store validates that chunk byte count matches `product(shape) * dtype_size`. A mismatch raises `ValueError` with the expected and actual counts.
+A chunk that does not give `product(chunk_shape)` values of the array's dtype raises `ValueError`: the byte count of an uncompressed chunk, or Zarr's error when its codecs cannot decode it.
 
 ### close() exception safety
 
@@ -294,10 +333,13 @@ All errors surface with enough context for debugging:
 | Invalid mode | `ValueError` | The invalid mode string |
 | Empty path | `ValueError` | The value passed |
 | Chunk byte-count mismatch | `ValueError` | Variable name + expected vs actual byte count |
+| Chunk that cannot be decoded | `ValueError` | Variable name + Zarr's error |
+| A write that the file cannot hold | `ValueError` | The key, attribute or array, and what to do |
+| Pickling a writable store | `TypeError` | File path |
 | Unsupported dtype on write | `ValueError` | Variable name + dtype |
 | Invalid JSON in zarr.json | `ValueError` | Byte count + hex preview |
 | Unknown ByteRequest type | `TypeError` | The type name |
-| Array without chunk data | `WARNING` log | Variable name (array skipped) |
-| No arrays to flush | `WARNING` log | File path |
+| No arrays and no group attributes to write | `WARNING` log | File path |
+| Store dropped with unwritten data | `ERROR` log | File path |
 
 Errors from the underlying Rust tensogram library are wrapped with Python-level context so users see which file, message, and variable caused the problem.

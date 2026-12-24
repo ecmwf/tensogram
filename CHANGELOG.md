@@ -72,6 +72,46 @@ and complex values as their float parts.
 
 Data that was left out is not in the file: write it again.
 
+### Fixed — `tensogram-zarr` stored compressed chunks as values
+
+**Affected: 0.4.0 to 0.24.0.** The store took the bytes of a chunk as its
+values, and Zarr compresses by default (zstd). Usually the size did not fit and
+`close()` failed. When a chunk compressed to exactly its raw size, the
+compressed bytes were stored as values, without an error. The store now undoes
+the array's codecs with Zarr's own (compressors, filters, transposes, byte
+order, sharding), so Zarr's defaults work.
+
+**Repair** an object that holds a compressed chunk (its bytes start with
+`28 b5 2f fd` for zstd):
+`np.frombuffer(numcodecs.Zstd().decode(x.tobytes()), dtype=x.dtype).reshape(x.shape)`,
+where `x` is the decoded array.
+
+### Fixed — `tensogram-zarr` lost writes without an error
+
+**Affected: 0.4.0 to 0.24.0.** Each of these ended with a warning or nothing,
+and without the data in the file. Now it is written, or it is an error when it
+is made:
+
+- Mode `"a"`: writing into, resizing, deleting or replacing an array that the
+  file holds now raises `ValueError`. Mode `"a"` adds a message with the arrays
+  created in the session.
+- Group attributes without arrays are now written, as a message without objects.
+- An array at the root of the store (`zarr.save`, `zarr.create_array` without a
+  name, `zarr.open(..., shape=...)`) now raises `ValueError`.
+- Attributes of a nested group, and attribute names that the store uses itself
+  (`base`, `extra`, `_extra_`, `_reserved_`, other `_tensogram_` names), now
+  raise `ValueError`.
+- `dimension_names`, which `xarray.to_zarr` uses, are written as `dim_names` and
+  read back.
+- Writing after `close()` raises `ValueError`.
+- Pickling a writable store, as process-based schedulers do, raises `TypeError`.
+  Writes to such copies never reached the file.
+- A writable store that is dropped without being closed logs an error. It still
+  writes nothing.
+
+Data that was not written is not in the file: write it again. Also, an empty
+array can now be read with Zarr releases before 3.5.
+
 ### Fixed — `tensogram-zarr` wrote no file for Zarr format 2
 
 With `zarr_format=2`, the store logged "no arrays registered", wrote nothing and
@@ -164,10 +204,9 @@ Now every array is stored in the order of its shape. What else changes:
 - `encode_pre_encoded` and `write_object_pre_encoded` accept, of the NumPy
   arrays, only one-dimensional `uint8` ones. Other 1-D integer arrays were taken
   as one byte per element.
-- `tensogram-zarr`: writing an array whose `transpose` codecs together change
-  the order of its values raises a `ValueError`. The store wrote the transposed
-  values under the untransposed shape. To repair such a file, combine the orders
-  of the codecs, first to last, into one:
+- `tensogram-zarr`: an array with `transpose` codecs was stored as the codecs
+  left it, under the untransposed shape. The store now undoes them. To repair
+  such a file, combine the orders of the codecs, first to last, into one:
 
   ```python
   order = list(range(x.ndim))
