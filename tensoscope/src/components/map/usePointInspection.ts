@@ -78,6 +78,7 @@ export function buildLevelSliceIndex(
 /**
  * Decodes each animation frame at `pointIndex` and returns the value series.
  * Frames are decoded sequentially to respect remote concurrency limits.
+ * Once `signal` is aborted, no further frame is decoded.
  */
 export async function fetchTimeSeries(
   viewer: Tensoscope,
@@ -86,11 +87,13 @@ export async function fetchTimeSeries(
   frames: AnimationFrame[],
   pointIndex: number,
   selectedLevel: number | null,
+  signal?: AbortSignal,
 ): Promise<TimeSeriesEntry[]> {
   const results: TimeSeriesEntry[] = [];
   const coordLength = coordinates.lat.length;
 
   for (const frame of frames) {
+    if (signal?.aborted) break;
     const varInfo = fileIndex.variables.find(
       (v) => v.msgIndex === frame.msgIdx && v.objIndex === frame.objIdx,
     );
@@ -161,9 +164,9 @@ export function usePointInspection(params: UsePointInspectionParams): Inspection
 
   useEffect(() => {
     if (!request) return;
-    let cancelled = false;
+    const abort = new AbortController();
     const finish = (entries: TimeSeriesEntry[]) => {
-      if (!cancelled) setSeries({ request, entries });
+      if (!abort.signal.aborted) setSeries({ request, entries });
     };
     fetchTimeSeries(
       request.viewer,
@@ -172,10 +175,11 @@ export function usePointInspection(params: UsePointInspectionParams): Inspection
       request.frames,
       request.nearest.pointIndex,
       request.selectedLevel,
+      abort.signal,
     )
       .then(finish)
       .catch(() => finish([]));
-    return () => { cancelled = true; };
+    return () => { abort.abort(); };
   }, [request]);
 
   return useMemo(() => {

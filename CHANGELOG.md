@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Fixed — Tensoscope could show an outdated field
+### Fixed — Tensoscope could show an outdated or wrong field
 
 - A render that finished late could replace the field on screen: an earlier
   step or colour range came back, or the high-resolution layer reappeared after
@@ -13,6 +13,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - The point inspector no longer shows the previous point's values for a moment
   after a new click, and no longer reloads the time series when only the
   displayed field changes within one message.
+- Two different fields, or two grids, could show each other's cached picture.
+  At close zoom, so could two nearby windows.
+- A time series that is no longer wanted now stops decoding its remaining
+  steps.
 
 ### Added — structural introspection of a message in every binding
 

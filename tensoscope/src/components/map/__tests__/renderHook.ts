@@ -5,7 +5,7 @@
  * node: an object that passes its container check is all it needs.
  */
 
-import { act, createElement } from 'react';
+import { act, createElement, Fragment, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { vi } from 'vitest';
 
@@ -20,6 +20,7 @@ export interface RenderedHook<P, R> {
 export async function renderHook<P, R>(
   hook: (props: P) => R,
   initial: P,
+  { strict = false }: { strict?: boolean } = {},
 ): Promise<RenderedHook<P, R>> {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('window', { HTMLIFrameElement: class {} });
@@ -40,7 +41,10 @@ export async function renderHook<P, R>(
   }
 
   const root = createRoot(container as unknown as Element);
-  const rerender = (props: P) => act(async () => { root.render(createElement(Probe, { props })); });
+  const Wrapper = strict ? StrictMode : Fragment;
+  const rerender = (props: P) => act(async () => {
+    root.render(createElement(Wrapper, null, createElement(Probe, { props })));
+  });
   await rerender(initial);
 
   return {

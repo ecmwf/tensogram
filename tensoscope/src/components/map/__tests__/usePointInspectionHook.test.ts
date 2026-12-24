@@ -100,4 +100,35 @@ describe('usePointInspection', () => {
     expect(hook.current()?.entries.map((e) => e.value)).toEqual([11, 12]);
     await hook.unmount();
   });
+
+  /** Make the next decode wait; the returned function lets it finish. */
+  function deferNextDecode() {
+    let release = () => {};
+    decodeField.mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve({ data: new Float32Array([100, 200]) });
+    }));
+    return () => act(async () => { release(); });
+  }
+
+  it('decodes no further frame of a series once the point has moved', async () => {
+    const finishFirst = deferNextDecode();
+    const hook = await renderHook(usePointInspection, params);
+    await hook.rerender({ ...params, point: elsewhere });
+    const decoded = decodeField.mock.calls.length;
+
+    await finishFirst();
+
+    expect(decodeField).toHaveBeenCalledTimes(decoded);
+    await hook.unmount();
+  });
+
+  it('decodes no further frame of a series after unmount', async () => {
+    const finishFirst = deferNextDecode();
+    const hook = await renderHook(usePointInspection, params);
+    await hook.unmount();
+
+    await finishFirst();
+
+    expect(decodeField).toHaveBeenCalledTimes(1);
+  });
 });

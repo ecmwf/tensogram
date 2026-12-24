@@ -12,11 +12,12 @@
  * and as a background fallback on the flat map).
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { getPaletteLUT } from './colormaps';
 import type { CustomStop } from './colormaps';
 import RegridWorker from './regrid.worker?worker';
 import { getNumBands } from './contourUtils';
+import { arrayIdentity } from '../../tensogram/arrayIdentity';
 
 export interface ViewBounds {
   west: number;
@@ -122,8 +123,8 @@ function computeGridParams(
 
 // ── Image cache ──────────────────────────────────────────────────────
 //
-// Stores raw RGBA + grid params, not dataUrls. The dataUrl is regenerated
-// on every render (~5 ms for 2K×1K, negligible compared to the worker
+// Stores raw RGBA + grid params, not dataUrls. The dataUrl is encoded once
+// for each image shown (~5 ms for 2K×1K, negligible compared to the worker
 // pass) so the exclude-mask can be re-applied cheaply when excludeBounds
 // changes without re-running the worker.
 
@@ -138,18 +139,21 @@ interface CacheEntry {
 const IMAGE_CACHE_SIZE = 64;
 const imageCache: CacheEntry[] = [];
 
-function dataFingerprint(data: Float32Array): string {
-  const n = data.length;
-  if (n === 0) return '0';
-  const a = data[0];
-  const b = data[n >> 2];
-  const c = data[n >> 1];
-  const d = data[n - 1];
-  return `${n}:${a}:${b}:${c}:${d}`;
+/**
+ * Rounds a window edge so that pan jitter still finds the cached picture. The
+ * step is 0.5° and, for windows under 16°, a power of two no larger than 1/32
+ * of the window: at close zoom, another window needs another picture.
+ */
+function roundEdge(edge: number, span: number): number {
+  const step = Math.min(0.5, 2 ** Math.floor(Math.log2(Math.max(span, 1e-6) / 32)));
+  return Math.round(edge / step) * step;
 }
 
+/** Names everything that changes the picture. */
 function cacheKey(
   data: Float32Array,
+  lat: Float32Array,
+  lon: Float32Array,
   colorMin: number,
   colorMax: number,
   palette: string,
@@ -167,9 +171,14 @@ function cacheKey(
   const palKey = palette
     + (paletteReversed ? ':r' : '')
     + (palette === 'custom' && customStops ? ':' + JSON.stringify(customStops) : '');
-  // Quantise bounds to 0.5° so minor pan jitter doesn't bust the cache
-  const q = (v: number) => (Math.round(v * 2) / 2).toFixed(1);
-  return `${dataFingerprint(data)}:${colorMin}:${colorMax}:${palKey}:${gridW}x${gridH}:${q(lonMin)},${q(lonMax)},${q(latMin)},${q(latMax)}:${renderMode}:${mapProjection}`;
+  const window = [
+    roundEdge(lonMin, lonMax - lonMin), roundEdge(lonMax, lonMax - lonMin),
+    roundEdge(latMin, latMax - latMin), roundEdge(latMax, latMax - latMin),
+  ].join(',');
+  return [
+    arrayIdentity(data), arrayIdentity(lat), arrayIdentity(lon),
+    colorMin, colorMax, palKey, `${gridW}x${gridH}`, window, renderMode, mapProjection,
+  ].join('|');
 }
 
 function isCached(key: string): boolean {
@@ -382,6 +391,16 @@ async function renderInWorker(request: RenderRequest): Promise<CacheEntry> {
   return { key, rgba: result.rgba, width: result.width, height: result.height, params };
 }
 
+/** The request's RGBA, from the cache or else drawn and then cached. */
+function draw(request: RenderRequest): Promise<CacheEntry> {
+  const cached = getCached(request.key);
+  if (cached) return Promise.resolve(cached);
+  return renderInWorker(request).then((raw) => {
+    putCache(raw);
+    return raw;
+  });
+}
+
 /**
  * The overlay covers the window the RGBA was rendered for. A cached image may
  * come from slightly different bounds (the cache key quantises to 0.5°), so the
@@ -432,7 +451,7 @@ export function useFieldImage(props: FieldOverlayProps | null): { image: FieldIm
     );
     const params = computeGridParams(data.length, mapProjection, lonMin, lonMax, latMin, latMax, vw, vh);
     const key = cacheKey(
-      data, colorMin, colorMax, palette,
+      data, lat, lon, colorMin, colorMax, palette,
       params.width, params.height,
       lonMin, lonMax, latMin, latMax,
       paletteReversed, customStops, renderMode, mapProjection,
@@ -447,39 +466,37 @@ export function useFieldImage(props: FieldOverlayProps | null): { image: FieldIm
     viewportWidth, viewportHeight, west, east, south, north,
   ]);
 
-  // The last finished render. It stays on screen while the next one runs
+  // The last finished image. It stays on screen while the next one renders
   // (double-buffer: no blank frame on bounds/zoom change).
-  const [done, setDone] = useState<{ request: RenderRequest; raw: CacheEntry } | null>(null);
+  const [shown, setShown] = useState<{ request: RenderRequest; image: FieldImage } | null>(null);
   // A removed layer must not show its old image when it comes back.
-  if (!request && done) setDone(null);
+  if (!request && shown) setShown(null);
+
+  // The draw of the latest request, kept so that a change of the exclude
+  // bounds masks and encodes it again without another draw.
+  const drawing = useRef<{ request: RenderRequest; raw: Promise<CacheEntry> } | null>(null);
 
   useEffect(() => {
     if (!request) return;
-    // Set once a newer request, or none, replaces this one: a late result must
-    // not overwrite what is shown by then.
-    let superseded = false;
-    const cached = getCached(request.key);
-    const pending = cached ? Promise.resolve(cached) : renderInWorker(request);
-    void pending.then((raw) => {
-      if (superseded) return;
-      if (!cached) putCache(raw);
-      setDone({ request, raw });
-    });
-    return () => { superseded = true; };
-  }, [request]);
-
-  const raw = request ? done?.raw : undefined;
-  // Masking is cheap, so a change of the exclude bounds does not re-run the worker.
-  const image = useMemo(() => {
-    if (!raw) return null;
+    if (drawing.current?.request !== request) {
+      drawing.current = { request, raw: draw(request) };
+    }
     const excl = exclWest === undefined || exclEast === undefined
       || exclSouth === undefined || exclNorth === undefined
       ? null
       : { west: exclWest, east: exclEast, south: exclSouth, north: exclNorth };
-    return toFieldImage(raw, excl);
-  }, [raw, exclWest, exclEast, exclSouth, exclNorth]);
+    // Set once a newer run of this effect replaces this one, or none is left:
+    // a late result must not overwrite what is shown by then.
+    let superseded = false;
+    void drawing.current.raw.then((raw) => {
+      // Encoded here and not while rendering, which React may repeat.
+      if (!superseded) setShown({ request, image: toFieldImage(raw, excl) });
+    });
+    return () => { superseded = true; };
+  }, [request, exclWest, exclEast, exclSouth, exclNorth]);
 
-  const isRendering = request !== null && done?.request !== request && !isCached(request.key);
+  const image = request && shown ? shown.image : null;
+  const isRendering = request !== null && shown?.request !== request && !isCached(request.key);
 
   return { image, isRendering };
 }
