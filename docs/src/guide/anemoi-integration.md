@@ -130,7 +130,11 @@ fld_desc, fld_arr = objects[2]   # first field
 The coordinate names `"grid_latitude"` and `"grid_longitude"` are intentionally
 distinct from the standard `"latitude"` / `"longitude"` names so that all objects
 in a message share a single flat grid dimension rather than each coordinate
-spawning its own dimension.
+spawning its own dimension.  Their `dim_names` hint is `["values"]`, the grid
+dimension of the fields, so xarray shows latitude, longitude and fields along
+one dimension (`ds.set_coords(["grid_latitude", "grid_longitude"])` makes them
+coordinates).  In files written by 0.24.0 they are labelled `latitude` and
+`longitude` instead, and open along two dimensions of their own.
 
 ### `base[i]` — per-object metadata
 
