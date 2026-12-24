@@ -35,7 +35,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   view.
 - The point inspector on the flat map could stop the viewer in an endless
   update loop.
-- At most 32 decoded fields are kept in memory.
+- The cache of decoded fields holds 32 at most. Fields picked by hand were
+  added to it without a limit.
 
 ### Added — structural introspection of a message in every binding
 

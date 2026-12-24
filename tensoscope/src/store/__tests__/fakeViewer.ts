@@ -1,6 +1,6 @@
 /**
- * An opened file for tests that put it into the store themselves: one parameter
- * on a 4-point grid. Every decoded value is `message * 100 + slice index`.
+ * An opened file for tests that put it into the store themselves: fields on a
+ * 4-point grid, `t` on pressure levels unless `surface` names another one. Every decoded value is `message * 100 + slice index`.
  */
 
 import type { FileIndex, Tensoscope } from '../../tensogram';
@@ -29,13 +29,15 @@ export interface FakeMessage {
   shape?: number[];
   levelist?: number;
   levels?: number[];
+  /** Name of a surface field. */
+  surface?: string;
 }
 
 export function openFake(messages: FakeMessage[]): void {
-  const variables = messages.map(({ step, shape = [4], levelist, levels }, msgIndex) => ({
-    msgIndex, objIndex: 0, name: 't', shape, dtype: 'float32', encoding: '', compression: '',
+  const variables = messages.map(({ step, shape = [4], levelist, levels, surface }, msgIndex) => ({
+    msgIndex, objIndex: 0, name: surface ?? 't', shape, dtype: 'float32', encoding: '', compression: '',
     metadata: {
-      mars: { param: 't', levtype: 'pl', step, ...(levelist === undefined ? {} : { levelist }) },
+      mars: { param: surface ?? 't', levtype: surface ? 'sfc' : 'pl', step, ...(levelist === undefined ? {} : { levelist }) },
       ...(levels ? { anemoi: { levels } } : {}),
     },
   }));

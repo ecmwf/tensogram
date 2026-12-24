@@ -75,9 +75,9 @@ export function FieldSelector() {
     setExpandedLevel(expandedLevel === level ? null : level);
   };
 
-  /** A step listed under a level selects that level too. */
+  /** A step selects the level it is listed under, or none for a surface field. */
   const handleClickStep = (entry: ParamEntry, level: number | null) => {
-    if (level !== null) setSelectedLevel(level);
+    setSelectedLevel(level);
     selectField(entry.variable.msgIndex, entry.variable.objIndex);
   };
 
@@ -90,7 +90,7 @@ export function FieldSelector() {
     } else {
       // No levels -- select first step
       const entry = group.entries[0];
-      if (entry) selectField(entry.variable.msgIndex, entry.variable.objIndex);
+      if (entry) handleClickStep(entry, null);
     }
   };
 
