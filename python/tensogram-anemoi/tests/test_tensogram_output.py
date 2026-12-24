@@ -5,13 +5,11 @@
 
 """Tests for TensogramOutput."""
 
-from datetime import datetime
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-
 from tensogram_anemoi import output as output_module
 from tensogram_anemoi.output import TensogramOutput
 
@@ -206,7 +204,7 @@ def test_simple_packing_encoding(tmp_path):
     output.close()
 
     tgm_file = tensogram.TensogramFile.open(str(path))
-    meta, objects = tgm_file[0]
+    _, objects = tgm_file[0]
     _, decoded = objects[2]
 
     expected = np.float32 if output_module._packs_float32() else np.float64
@@ -348,9 +346,9 @@ def test_remote_write_via_memory_fs():
     messages = tensogram.scan(raw)
     assert len(messages) == 2
 
-    for i, (offset, length) in enumerate(messages):
+    for offset, length in messages:
         msg_bytes = raw[offset : offset + length]
-        meta, objects = tensogram.decode(msg_bytes)
+        _, objects = tensogram.decode(msg_bytes)
         assert len(objects) == 5
 
 
@@ -366,7 +364,7 @@ def test_dtype_float64(tmp_path):
     output.close()
 
     tgm_file = tensogram.TensogramFile.open(str(path))
-    meta, objects = tgm_file[0]
+    _, objects = tgm_file[0]
     desc, arr = objects[2]
     assert desc.dtype == "float64"
     assert arr.dtype == np.float64
@@ -536,7 +534,7 @@ def test_stack_object_count(tmp_path):
     output.close()
 
     tgm_file = tensogram.TensogramFile.open(str(path))
-    meta, objects = tgm_file[0]
+    _, objects = tgm_file[0]
 
     assert len(objects) == 2 + len(PL_PARAMS)
 
@@ -553,10 +551,10 @@ def test_stack_shape(tmp_path):
     output.close()
 
     tgm_file = tensogram.TensogramFile.open(str(path))
-    meta, objects = tgm_file[0]
+    _, objects = tgm_file[0]
 
     for obj_idx in range(2, 2 + len(PL_PARAMS)):
-        desc, arr = objects[obj_idx]
+        _, arr = objects[obj_idx]
         assert arr.shape == (N_GRID, len(PL_LEVELS)), (
             f"expected ({N_GRID}, {len(PL_LEVELS)}), got {arr.shape}"
         )
