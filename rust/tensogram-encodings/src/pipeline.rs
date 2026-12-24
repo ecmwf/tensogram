@@ -668,6 +668,40 @@ fn refused_szip_input(
     })
 }
 
+/// The number of reference sample intervals of the szip stream that `config`
+/// compresses to, and so of its block offsets: 0 when there is nothing to
+/// compress and the stream is empty.
+///
+/// `None` without szip, and for intervals of no samples, which szip refuses.
+#[cfg(any(feature = "szip", feature = "szip-pure"))]
+pub fn szip_intervals(config: &PipelineConfig) -> Option<u128> {
+    let CompressionType::Szip {
+        rsi,
+        block_size,
+        bits_per_sample,
+        ..
+    } = config.compression
+    else {
+        return None;
+    };
+    // Each sample takes whole bytes, 3 of them for 17 to 24 bits.
+    let samples = match bits_per_sample.div_ceil(8) {
+        0 => 0,
+        bytes => exact_decoded_bytes(config) / u128::from(bytes),
+    };
+    if samples == 0 {
+        return Some(0);
+    }
+    let interval = u128::from(rsi) * u128::from(block_size);
+    (interval > 0).then(|| samples.div_ceil(interval))
+}
+
+/// Without szip built in there is no szip stream.
+#[cfg(not(any(feature = "szip", feature = "szip-pure")))]
+pub fn szip_intervals(_: &PipelineConfig) -> Option<u128> {
+    None
+}
+
 /// Why ZFP and SZ3 cannot take what `config` would hand them, or `None` when
 /// they can.
 ///

@@ -210,6 +210,22 @@ def test_pipeline_simple_packing_and_zstd() -> None:
 
 
 @requires_grib
+def test_pipeline_szip_at_12_bits() -> None:
+    path = str(_testdata("2t.grib2"))
+    _, plain = tensogram.decode(tensogram.convert_grib(path)[0])
+    messages = tensogram.convert_grib(path, encoding="simple_packing", bits=12, compression="szip")
+
+    _, packed = tensogram.decode(messages[0])
+
+    (desc, values), (_, expected) = packed[0], plain[0]
+    assert (desc.encoding, desc.compression) == ("simple_packing_aligned", "szip")
+    assert desc.params["sp_bits_per_value"] == 12
+    assert (values.dtype, values.shape) == (expected.dtype, expected.shape)
+    step = 2.0 ** desc.params["sp_binary_scale_factor"]
+    np.testing.assert_allclose(values, expected, rtol=0, atol=step / 2 + 1e-9)
+
+
+@requires_grib
 def test_pipeline_bits_default_is_16() -> None:
     """``encoding='simple_packing'`` + ``bits=None`` defaults to 16 bits.
 
@@ -425,7 +441,14 @@ def non_finite_grib(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]
     directory = tmp_path_factory.mktemp("grib_non_finite")
     ieee = directory / "ieee.grib2"
     subprocess.run(
-        ["grib_set", "-r", "-s", "packingType=grid_ieee", str(_testdata("lsm.grib2")), str(ieee)],
+        [
+            "grib_set",
+            "-r",
+            "-s",
+            "packingType=grid_ieee",
+            str(_testdata("lsm.grib2")),
+            str(ieee),
+        ],
         check=True,
     )
     message = ieee.read_bytes()

@@ -5,6 +5,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — `simple_packing` with szip at every bit count from 0 to 32
+
+- `compression: "szip"` with `simple_packing` works at any `sp_bits_per_value`
+  from 0 to 32, also in `convert-grib` and `convert-netcdf`
+  (`--bits 12 --compression szip`). 8, 16, 24 and 32 bits are stored as before,
+  byte for byte.
+- Other bit counts are stored under a new encoding name,
+  `simple_packing_aligned`, with each packed integer in 1 to 4 whole bytes. The
+  encoders write the name themselves (WIRE_FORMAT §6.5.6).
+- **Releases up to 0.24.0 cannot read these objects**: they refuse the unknown
+  encoding, so they cannot read them as wrong values. Files that 0.24.0 damaged
+  are still refused.
+- `szip_block_offsets`, where present, are now checked by every read, by
+  `validate` and by `encode_pre_encoded`: one for each reference sample
+  interval, the first 0, strictly increasing, all inside the payload. Before, a
+  range read trusted them and could return the values of another part of the
+  array. An object with nothing to compress (no elements, or 0 bits) must have an
+  empty payload and empty or no offsets.
+- `encode_pre_encoded` accepts the empty `szip_block_offsets` that `encode`
+  writes for an empty array.
+- Fixed: `decode_range` could panic (in debug builds) on several ranges whose
+  sizes add up to more than the address space.
+- tensogram-anemoi: `compression="szip"` failed for want of the szip parameters;
+  it now passes them.
+- Rust (`tensogram-encodings`): `EncodingType::SimplePackingAligned` and
+  `SimplePackingAlignedFloat32`, `EncodingType::packing_params`,
+  `pipeline::{SIMPLE_PACKING_ALIGNED, refused_aligned_packing,
+  refused_aligned_szip_flags, szip_intervals}`, `PipelineError::PackingLayout`,
+  `PackingError::BitsAboveWidth`. TypeScript: `Encoding` names the new encoding.
+
 ### Added — `float32` in `simple_packing`
 
 `simple_packing` accepts `float32` data and decodes it as `float32`, in every
@@ -432,7 +462,7 @@ without libaec, or `TENSOGRAM_COMPRESSION_BACKEND=pure`).
 **Damaged files: encode them again from the source.**
 
 - `simple_packing` with `szip` stored wrong values, without an error, for most
-  bit counts. Only 8, 16, 24 and 32 bits round-trip. The values of other files
+  bit counts. Only 8, 16, 24 and 32 bits round-tripped. The values of other files
   cannot be recovered.
 - The pure-Rust writer stored wrong values for 32-bit samples that do not
   compress (packed, `int32`, `uint32` or `float32`). The file does not show it:
@@ -446,8 +476,11 @@ container are now sign-extended, as by libaec.
 
 **Now refused**, when writing, reading and validating:
 
-- `simple_packing` at another bit count than 8, 16, 24 or 32; unencoded,
-  unshuffled elements of more than 4 bytes, or bitmasks.
+- `simple_packing` of more than 32 bits, or after the `shuffle` filter at a bit
+  count other than 8, 16, 24 or 32; reading a `simple_packing` object of another
+  bit count that 0.24.0 wrote (new ones are stored as
+  `simple_packing_aligned`, see above); unencoded, unshuffled elements of more
+  than 4 bytes, or bitmasks.
 - `szip_flags` containing 16 (`AEC_RESTRICTED`) or 32. The pure-Rust writer
   ignored 16. Such a file can hold the other errors listed here: encode it again
   from the source. If you no longer have the source, read the file with 0.24.0
@@ -472,7 +505,7 @@ container are now sign-extended, as by libaec.
   is gone; 128 has no effect, as in libaec. A stream of 1 to 4 bit samples
   that the former version wrote with 128 uses the restricted options: read it
   with 16, or it can give wrong values without an error. `tensogram` wrote such
-  samples only for `simple_packing` with 1 to 4 bits, which it refuses now
+  samples only for `simple_packing` with 1 to 4 bits, which it refuses to read
   because those values are damaged anyway.
 
 ### Fixed — constant fields

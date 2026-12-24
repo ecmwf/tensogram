@@ -480,6 +480,30 @@ def test_py_api_packs_float32_and_keeps_coordinates(tmp_path: Path) -> None:
 
 
 @requires_netcdf
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_py_api_szip_at_12_bits(tmp_path: Path, dtype: type) -> None:
+    nc_path = tmp_path / "szip12_api.nc"
+    values = (273.15 + 20.0 * np.sin(np.arange(240) / 7.0)).astype(dtype).reshape(6, 40)
+    with nc4.Dataset(nc_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("y", 6)
+        ds.createDimension("x", 40)
+        ds.createVariable("temperature", values.dtype, ("y", "x"))[:] = values
+
+    messages = tensogram.convert_netcdf(
+        str(nc_path), encoding="simple_packing", bits=12, compression="szip"
+    )
+
+    _, [(desc, decoded)] = tensogram.decode(messages[0])
+    assert (desc.encoding, desc.compression) == ("simple_packing_aligned", "szip")
+    assert desc.params["sp_bits_per_value"] == 12
+    assert (decoded.dtype, decoded.shape) == (values.dtype, values.shape)
+    # The values span 40, so a 12-bit step is at most 2**-6.
+    np.testing.assert_allclose(decoded, values, rtol=0, atol=2.0**-7 + 2.0**-16)
+    part = tensogram.decode_range(messages[0], 0, [(100, 5)], join=True)
+    np.testing.assert_array_equal(part, decoded.ravel()[100:105])
+
+
+@requires_netcdf
 def test_py_api_cf_flag(tmp_path: Path) -> None:
     """cf=True populates base[i]['cf']."""
     nc_path = tmp_path / "cf_api.nc"

@@ -17,6 +17,7 @@ set(TENSOGRAM_TEST_SOURCES
     test_edge_cases.cpp
     test_simple_packing.cpp
     test_float32_packing.cpp
+    test_szip_simple_packing.cpp
     test_streaming.cpp
     test_multi_dtype.cpp
     test_encode_pre_encoded.cpp

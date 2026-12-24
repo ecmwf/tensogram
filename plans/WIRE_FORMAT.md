@@ -814,6 +814,9 @@ given.
 
 #### 6.5.6 `simple_packing` with `szip` — `simple_packing_aligned`
 
+The parameters and offsets of `szip` streams of every kind are
+described under "szip parameters and block offsets" in §6.5.7.
+
 `szip` (CCSDS 121.0-B-3) codes samples, and takes each one from a
 whole number of bytes.  The bit stream of §6.5.5 has no gaps, so
 `szip` can read it only when every value fills its bytes.  What is
@@ -848,10 +851,10 @@ For example, with `B = 12` the integers 5 and 4095 are the bytes
 `00 05 0f ff` (without gaps, as `simple_packing`, they would be
 `00 5f ff`).
 
-**szip parameters.**
+**szip parameters.**  `bits_per_sample` is `B`; `szip_block_size` and
+`szip_rsi` are as for other data (see "szip parameters and block
+offsets" below).
 
-- `bits_per_sample` is `B`; `szip_block_size` and `szip_rsi` are as for
-  other data.
 - Samples are unsigned: `AEC_DATA_SIGNED` (1) is not set.
 - The most significant byte comes first (`AEC_DATA_MSB`) and samples of
   17 to 24 bits take 3 bytes (`AEC_DATA_3BYTE`), whatever `szip_flags`
@@ -860,11 +863,8 @@ For example, with `B = 12` the integers 5 and 4095 are the bytes
   (`AEC_NOT_ENFORCE`), and 2, 4 and 128, which change nothing.  1, 16,
   32 and any other bit are refused.
 
-**Block offsets.**  `szip_block_offsets` holds, for each reference
-sample interval, the bit position in the compressed stream where it
-starts.  An interval has `szip_rsi * szip_block_size` samples; the last
-one may be shorter.  The elements `a` up to `b` are the bytes `a * w`
-up to `b * w` of the decompressed stream, and decoding them starts at
+**Partial reads.**  The elements `a` up to `b` are the bytes `a * w` up
+to `b * w` of the decompressed stream, and decoding them starts at
 `szip_block_offsets[floor(a / (szip_rsi * szip_block_size))]`.  The
 same holds for `simple_packing` at 8, 16, 24 and 32 bits, with
 `w = B / 8`.
@@ -873,11 +873,8 @@ same holds for `simple_packing` at 8, 16, 24 and 32 bits, with
 bytes.  A `q` with a bit set above its `B` bits means damaged data and
 is an error.
 
-**Constant and empty fields.**  With `B = 0` the encoding is
-`simple_packing`, the encoded values are empty, no szip stream is made,
-and `szip_block_offsets` is empty or absent (encoders write an empty
-array).  A field without elements (`N = 0`) has an empty payload and
-empty offsets too.
+**Constant fields.**  With `B = 0` the encoding is `simple_packing` and
+there is nothing to compress (see below).
 
 **Releases up to 0.24.0** refuse the name `simple_packing_aligned` as
 an unknown encoding.  They accepted `simple_packing` with `szip` at any
@@ -885,6 +882,46 @@ an unknown encoding.  They accepted `simple_packing` with `szip` at any
 divisible by 8.  Such an object is refused.  Other damage that 0.24.0
 could cause (some 32-bit data written by the Rust szip library) cannot
 be recognised from a file.
+
+#### 6.5.7 szip parameters and block offsets
+
+These hold for every object with `compression = "szip"`.
+
+| Key | Allowed values |
+|---|---|
+| `szip_rsi` | blocks in a reference sample interval: 1 to 4096 |
+| `szip_block_size` | samples in a block: 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in `szip_flags`, any even number from 2 to 64 |
+| `szip_flags` | without 16 (`AEC_RESTRICTED`) and 32 (`AEC_PAD_RSI`); §6.5.6 allows less |
+| `szip_block_offsets` | array of unsigned integers, see below |
+
+**Samples.**  Of a `simple_packing` object, filtered or not, szip is
+given the packed values (§6.5.6).  Of an unencoded object it is given
+the elements, or single bytes after the `shuffle` filter.  Each sample
+takes whole bytes.
+
+**Block offsets.**  `szip_block_offsets` holds, for each reference
+sample interval, the bit position in the compressed stream where it
+starts.  An interval has `szip_rsi * szip_block_size` samples; the last
+one may be shorter.  Encoders always write the array.  It is **required
+for partial reads** and not needed to read a whole object.
+
+Where the array is present, a reader, a validator and a writer of
+already encoded bytes check, without decompressing anything, that
+
+- it holds `ceil(S / (szip_rsi * szip_block_size))` offsets for `S`
+  samples,
+- the first is 0,
+- each is larger than the one before, and
+- the last is inside the encoded bytes: below 8 times their number
+  (masks follow those bytes and do not count).
+
+A reader need not check that an offset is exactly where its interval
+starts: only decompressing the whole stream could tell.
+
+**Nothing to compress.**  An object without elements, and a
+`simple_packing` object of 0 bits, has no szip stream: its encoded
+values are empty, and `szip_block_offsets` is empty or absent (encoders
+write an empty array).
 
 ---
 

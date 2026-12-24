@@ -221,17 +221,44 @@ If all values are identical (range = 0), `compute_params()` succeeds and stores 
 
 Valid range: **0 to 64**. More than 64 bits is rejected. Zero bits is accepted — `compute_params` stores the first value as the reference value (not the minimum) and `encode` produces an empty byte buffer. Decode reconstructs the reference value for every element, so this is only lossless for constant fields. Typical range for scientific floating-point data is 8–24 bits.
 
-With `szip` compression only **8, 16, 24 and 32** bits are accepted, because
-szip reads every value from a whole number of bytes (see
-[Compression](compression.md#what-szip-takes)). For any other bit count use
-`zstd`, `lz4` or `blosc2`.
-
 | bits_per_value | Packed values | Precision |
 |---|---|---|
 | 8 | 256 levels | Coarse (rough categories) |
 | 16 | 65,536 levels | Good for temperature, wind |
 | 24 | 16,777,216 levels | As fine as float32 can hold |
 | 32 | ~4 billion levels | Finer than float32; useful for float64 data only |
+
+### With szip
+
+`szip` compresses packed smooth fields well, and takes every bit count up to 32,
+so choose the bit count that your precision needs. For 100,000 values of a
+smooth field (`szip_rsi` 128, `szip_block_size` 16), in bytes:
+
+| bits_per_value | Packed | Packed, then szip |
+|---|---|---|
+| 8 | 100,000 | 16,009 |
+| 12 | 150,000 | 52,593 |
+| 16 | 200,000 | 102,374 |
+
+Noisy fields gain much less: measure on your own data.
+
+szip reads every value from a whole number of bytes. At 8, 16, 24 and 32 bits
+the packed values fill their bytes. At any other bit count from 1 to 32 each
+value is stored in 1 to 4 bytes of its own, under the encoding name
+**`simple_packing_aligned`**. The values are those of the same packing without
+compression.
+
+- You ask for `simple_packing`. The encoders and the GRIB and NetCDF importers
+  write the name.
+- You meet the name as the `encoding` of a decoded object's descriptor (also in
+  `tensogram dump`), and in the `_tensogram_encoding` attribute of a zarr array.
+- With `encode_pre_encoded`, give the name that fits the bytes you bring.
+- It needs `compression: szip` and `filter: none`.
+
+**Releases up to 0.24.0 cannot read these objects**: they refuse the name as an
+unknown encoding.
+
+szip takes at most 32 bits. For more, use `zstd`, `lz4` or `blosc2`.
 
 ## API
 

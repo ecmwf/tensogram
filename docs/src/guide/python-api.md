@@ -674,6 +674,8 @@ with open("forecast.tgm", "wb") as fh:
 
 - `bits=None` with `encoding="simple_packing"` defaults to **16 bits**.
 - With `encoding="simple_packing"`, `bits` above 64 raises `ValueError`.
+  With `compression="szip"`, `bits` above 32 raises it too. See
+  [With szip](../encodings/simple-packing.md#with-szip).
 - Unknown `compression` / `encoding` names raise `ValueError` with the
   list of valid choices in the message.
 - Unknown `grouping` / `split_by` / `hash` values raise `ValueError`.

@@ -280,6 +280,40 @@ def test_simple_packing_accepts_a_strided_field(tmp_path):
     np.testing.assert_allclose(decoded, values, atol=0.002)
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_simple_packing_with_szip_at_12_bits(tmp_path, dtype, stacked):
+    """12 bits with szip are stored as simple_packing_aligned."""
+    path = tmp_path / "szip12.tgm"
+    output = TensogramOutput(
+        _make_context(["2t"]),
+        str(path),
+        encoding="simple_packing",
+        bits=12,
+        compression="szip",
+        dtype=dtype,
+        stack_pressure_levels=stacked,
+    )
+    state = _make_state(field_names=["2t"])
+    values = (np.random.default_rng(7).random(N_GRID) * 50 + 250).astype(dtype)
+    state["fields"]["2t"] = values
+    output.open(state)
+    output.write_step(state)
+    output.close()
+
+    file = tensogram.TensogramFile.open(str(path))
+    _, objects = file[0]
+    desc, decoded = objects[2]
+    assert (desc.encoding, desc.compression) == ("simple_packing_aligned", "szip")
+    assert desc.params["sp_bits_per_value"] == 12
+    assert (desc.dtype, desc.shape) == (dtype, [N_GRID])
+    assert decoded.dtype == np.dtype(dtype)
+    # The values span 50, so a 12-bit step is at most 2**-6.
+    np.testing.assert_allclose(decoded, values, rtol=0, atol=2.0**-7 + 2.0**-16)
+    part = file.file_decode_range(0, 2, [(10, 4)], join=True)
+    np.testing.assert_array_equal(part, decoded[10:14])
+
+
 def test_simple_packing_requires_bits(tmp_path):
     """encoding='simple_packing' without bits raises ValueError immediately."""
     context = _make_context(["2t"])

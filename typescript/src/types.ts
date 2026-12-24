@@ -45,8 +45,12 @@ export type Dtype =
 /** Endianness of payload bytes on the wire. */
 export type ByteOrder = 'big' | 'little';
 
-/** Stage 1 of the encoding pipeline. */
-export type Encoding = 'none' | 'simple_packing' | (string & {});
+/**
+ * Stage 1 of the encoding pipeline.  `simple_packing_aligned` is what
+ * `simple_packing` with `szip` is stored as at bit counts that do not fill
+ * whole bytes: ask for `simple_packing`, and read either name.
+ */
+export type Encoding = 'none' | 'simple_packing' | 'simple_packing_aligned' | (string & {});
 
 /** Stage 2 of the encoding pipeline. */
 export type Filter = 'none' | 'shuffle' | (string & {});

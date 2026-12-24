@@ -4428,7 +4428,9 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
 /// - `bits`: bits-per-value for `simple_packing` (1..=64). Defaults to
 ///   16 when `encoding="simple_packing"` and `bits=None`; ignored for
 ///   `encoding="none"`. With `simple_packing`, values above 64 raise
-///   `ValueError`.
+///   `ValueError`. With `compression="szip"`, at most 32; other counts than
+///   8, 16, 24 and 32 are stored as encoding `"simple_packing_aligned"`,
+///   which releases up to 0.24.0 cannot read.
 /// - `filter`: `"none"` (default) or `"shuffle"`.
 /// - `compression`: `"none"` (default), `"zstd"`, `"lz4"`, `"blosc2"`,
 ///   `"szip"`.

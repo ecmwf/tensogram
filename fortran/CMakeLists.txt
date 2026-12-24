@@ -104,7 +104,7 @@ if(TENSOGRAM_FORTRAN_TESTS)
   enable_testing()
 
   # Positive tests: succeed (exit 0).
-  foreach(t test_roundtrip test_dtype_rank test_ranks test_file_api test_metadata test_metadata_value test_streaming test_edge_cases test_errors test_symmetry test_reader_helpers test_frames test_remote test_typed_enums test_encode_options test_object_lengths test_c_strings test_float32_packing)
+  foreach(t test_roundtrip test_dtype_rank test_ranks test_file_api test_metadata test_metadata_value test_streaming test_edge_cases test_errors test_symmetry test_reader_helpers test_frames test_remote test_typed_enums test_encode_options test_object_lengths test_c_strings test_float32_packing test_szip_simple_packing)
     add_executable(${t} test/${t}.f90)
     target_link_libraries(${t} PRIVATE tensogram_f)
     add_test(NAME ${t} COMMAND ${t})

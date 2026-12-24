@@ -2109,7 +2109,7 @@ async fn test_remote_refuses_simple_packing_szip_that_breaks_a_rule() -> Result<
                 .err(),
         ];
         #[cfg(not(feature = "async"))]
-        let awaited = [const { None }; 0];
+        let awaited: [Option<tensogram::TensogramError>; 0] = [];
         for (reader, error) in blocking.into_iter().chain(awaited).enumerate() {
             let error = error
                 .unwrap_or_else(|| panic!("reader {reader} returned values"))

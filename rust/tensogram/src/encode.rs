@@ -472,7 +472,7 @@ fn encode_one_object(
             // for defence-in-depth validation of the declared
             // encoding/compression params.
             validate_no_szip_offsets_for_non_szip(desc)?;
-            validate_pre_encoded_szip(desc, data.len())?;
+            check_szip_stream(desc, &config, encoded_values_len(desc, data.len()))?;
             (data.to_vec(), None)
         }
     };
@@ -1180,9 +1180,7 @@ fn unsupported_szip_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<S
 /// [`unsupported_codec_input`] for an object that already exists, saying what
 /// became of its values when an earlier version wrote it.
 pub(crate) fn unreadable_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) -> Option<String> {
-    let Some(reason) = unsupported_codec_input(desc, dtype) else {
-        return stray_szip_offsets(desc);
-    };
+    let reason = unsupported_codec_input(desc, dtype)?;
     // Versions up to 0.24.0 wrote these bit counts without complaint.  They
     // packed float64 only, so no float32 object comes from them.
     let damaged = dtype == Dtype::Float64
@@ -1199,61 +1197,91 @@ pub(crate) fn unreadable_codec_input(desc: &DataObjectDescriptor, dtype: Dtype) 
     ))
 }
 
-/// Whether `desc` is a constant field at 0 bits with szip: it has no szip
-/// stream, its encoded values are empty, and its `szip_block_offsets` are empty
-/// or absent.
-pub(crate) fn has_no_szip_stream(desc: &DataObjectDescriptor) -> bool {
-    desc.compression == "szip"
-        && desc.encoding == "simple_packing"
-        && u32_param(desc, "sp_bits_per_value") == Some(0)
-}
-
-/// Why the `szip_block_offsets` of an object without a szip stream cannot be
-/// right, or `None` when they are, or the object has a stream.
-fn stray_szip_offsets(desc: &DataObjectDescriptor) -> Option<String> {
-    let none = match desc.params.get("szip_block_offsets") {
-        None => true,
-        Some(ciborium::Value::Array(offsets)) => offsets.is_empty(),
-        Some(_) => false,
-    };
-    (has_no_szip_stream(desc) && !none).then(|| {
-        "szip_block_offsets must be empty or absent for simple_packing values of 0 bits, \
-         which have no szip stream"
-            .to_string()
-    })
-}
-
-/// Check what an already encoded szip payload of `payload_len` bytes comes
-/// with.
-pub(crate) fn validate_pre_encoded_szip(
+/// Check what can be checked of an szip object without decompressing it: used
+/// by every read, complete or partial, by validation, and by the writers of
+/// bytes that are already encoded.  `encoded_len` is the number of bytes of
+/// the encoded values, without masks.
+///
+/// `szip_block_offsets`, when present, holds one bit position for each
+/// reference sample interval: the first 0, each further than the one before,
+/// all inside the encoded bytes.  Only partial reads need them.  An object with
+/// nothing to compress has no stream: no bytes, and no offsets.
+///
+/// That an offset is exactly where its interval starts only decompression
+/// could tell, and is not checked.
+pub(crate) fn check_szip_stream(
     desc: &DataObjectDescriptor,
-    payload_len: usize,
+    config: &PipelineConfig,
+    encoded_len: usize,
 ) -> Result<()> {
-    if desc.compression != "szip" {
+    let Some(intervals) = pipeline::szip_intervals(config) else {
         return Ok(());
-    }
-    if has_no_szip_stream(desc) {
-        if payload_len != 0 {
+    };
+    let offsets = desc.params.get("szip_block_offsets");
+    if intervals == 0 {
+        if encoded_len != 0 {
             return Err(TensogramError::Encoding(format!(
-                "simple_packing values of 0 bits have no szip stream, so there must be no \
-                 encoded bytes, got {payload_len}"
+                "there is nothing to compress and so no szip stream: there must be no encoded \
+                 bytes, got {encoded_len}"
             )));
         }
-        return match stray_szip_offsets(desc) {
-            Some(reason) => Err(TensogramError::Metadata(reason)),
+        return match offsets {
             None => Ok(()),
+            Some(ciborium::Value::Array(offsets)) if offsets.is_empty() => Ok(()),
+            Some(_) => Err(TensogramError::Metadata(
+                "szip_block_offsets must be empty or absent: there is nothing to compress \
+                 and so no szip stream"
+                    .to_string(),
+            )),
         };
     }
-    match desc.params.get("szip_block_offsets") {
-        None => Ok(()),
-        // An array without elements compresses to no bytes and no intervals.
-        Some(ciborium::Value::Array(offsets))
-            if offsets.is_empty() && payload_len == 0 && desc.num_elements()? == 0 =>
-        {
-            Ok(())
-        }
-        Some(_) => validate_szip_block_offsets(&desc.params, payload_len),
+    if offsets.is_none() {
+        return Ok(());
     }
+    let offsets = validate_szip_block_offsets(&desc.params, encoded_len)?;
+    if offsets.len() as u128 != intervals {
+        return Err(TensogramError::Metadata(format!(
+            "szip_block_offsets holds {} offsets, but the data has {intervals} reference sample \
+             intervals",
+            offsets.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The number of bytes of the encoded values in a payload that the caller gives
+/// already encoded: masks, where `desc` has them, follow the values.
+pub(crate) fn encoded_values_len(desc: &DataObjectDescriptor, payload_len: usize) -> usize {
+    desc.masks
+        .iter()
+        .flat_map(|masks| [&masks.nan, &masks.pos_inf, &masks.neg_inf])
+        .flatten()
+        .map(|mask| usize::try_from(mask.offset).unwrap_or(usize::MAX))
+        .fold(payload_len, usize::min)
+}
+
+/// [`build_pipeline_config_with_backend`] for decoding an existing object whose
+/// encoded values take `encoded_len` bytes.
+pub(crate) fn build_decode_pipeline_config(
+    desc: &DataObjectDescriptor,
+    num_values: usize,
+    dtype: Dtype,
+    compression_backend: pipeline::CompressionBackend,
+    intra_codec_threads: u32,
+    encoded_len: usize,
+) -> Result<PipelineConfig> {
+    if let Some(reason) = unreadable_codec_input(desc, dtype) {
+        return Err(TensogramError::Encoding(reason));
+    }
+    let config = build_pipeline_config_with_backend(
+        desc,
+        num_values,
+        dtype,
+        compression_backend,
+        intra_codec_threads,
+    )?;
+    check_szip_stream(desc, &config, encoded_len)?;
+    Ok(config)
 }
 
 /// With szip and no filter, values whose bit count does not fill whole bytes
@@ -1272,26 +1300,6 @@ pub(crate) fn name_packing_for_compression(desc: &mut DataObjectDescriptor) {
     if aligned {
         desc.encoding = SIMPLE_PACKING_ALIGNED.to_string();
     }
-}
-
-/// [`build_pipeline_config_with_backend`] for decoding an existing object.
-pub(crate) fn build_decode_pipeline_config(
-    desc: &DataObjectDescriptor,
-    num_values: usize,
-    dtype: Dtype,
-    compression_backend: pipeline::CompressionBackend,
-    intra_codec_threads: u32,
-) -> Result<PipelineConfig> {
-    if let Some(reason) = unreadable_codec_input(desc, dtype) {
-        return Err(TensogramError::Encoding(reason));
-    }
-    build_pipeline_config_with_backend(
-        desc,
-        num_values,
-        dtype,
-        compression_backend,
-        intra_codec_threads,
-    )
 }
 
 /// Build a pipeline config with an explicit compression backend override
@@ -1688,7 +1696,7 @@ pub(crate) fn get_text_param_or_default<'a>(
 pub(crate) fn validate_szip_block_offsets(
     params: &BTreeMap<String, ciborium::Value>,
     encoded_bytes_len: usize,
-) -> Result<()> {
+) -> Result<Vec<u64>> {
     let value = params.get("szip_block_offsets").ok_or_else(|| {
         TensogramError::Metadata(
             "missing required parameter: szip_block_offsets for szip compression".to_string(),
@@ -1739,7 +1747,8 @@ pub(crate) fn validate_szip_block_offsets(
             }
         };
 
-        if offset > bit_bound_u64 {
+        // An interval starts inside the encoded bytes, never at their end.
+        if offset >= bit_bound_u64 {
             return Err(TensogramError::Metadata(format!(
                 "szip_block_offsets[{idx}] = {offset} exceeds bit bound {bit_bound_u64} (encoded_bytes_len = {encoded_bytes_len} bytes, {bit_bound_u64} bits)"
             )));
@@ -1765,7 +1774,7 @@ pub(crate) fn validate_szip_block_offsets(
         parsed_offsets.push(offset);
     }
 
-    Ok(())
+    Ok(parsed_offsets)
 }
 
 pub(crate) fn validate_no_szip_offsets_for_non_szip(desc: &DataObjectDescriptor) -> Result<()> {

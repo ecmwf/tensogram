@@ -49,7 +49,7 @@ All options after `path` must be supplied as keyword arguments.
 | `path` | `str` | — | Destination file path or remote URL |
 | `encoding` | `str` | `"none"` | `"none"` or `"simple_packing"` |
 | `bits` | `int` | `None` | Bits per value (required when `encoding="simple_packing"`) |
-| `compression` | `str` | `"zstd"` | `"none"`, `"zstd"`, `"lz4"`, `"szip"`, `"blosc2"` |
+| `compression` | `str` | `"zstd"` | `"none"`, `"zstd"`, `"lz4"`, `"szip"`, `"blosc2"`. `"szip"` uses `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`, and takes `float64` fields only when packed ([With szip](../encodings/simple-packing.md#with-szip)) |
 | `dtype` | `str` | `"float32"` | Field array dtype: `"float32"` or `"float64"` |
 | `storage_options` | `dict` | `{}` | Forwarded to fsspec for remote paths |
 | `stack_pressure_levels` | `bool` | `False` | Stack pressure-level fields into 2-D objects |

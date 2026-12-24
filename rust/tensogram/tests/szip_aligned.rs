@@ -181,7 +181,8 @@ fn assert_two_codecs() {
         &data,
         CompressionBackend::Ffi,
     );
-    let (desc, payload) = stored(&message);
+    let (mut desc, payload) = stored(&message);
+    desc.params.remove("szip_block_offsets");
     let truncated = message_of(&desc, &payload[..payload.len() / 2]);
     let error = |backend| {
         decode(&truncated, &read_options(backend))
@@ -754,17 +755,6 @@ fn broken_objects() -> Vec<Broken> {
         },
     ));
 
-    let (constant, empty) = object_at(0);
-    assert!(empty.is_empty());
-    let mut stray = constant.clone();
-    set(&mut stray, "szip_block_offsets", Value::Array(vec![int(0)]));
-    cases.push(Broken {
-        name: "0 bits with offsets".to_string(),
-        desc: stray,
-        payload: empty,
-        expected: "szip_block_offsets",
-        encode_refuses: false,
-    });
     cases
 }
 
@@ -936,30 +926,10 @@ async fn async_streaming_refuses_objects_that_break_a_rule() {
 }
 
 #[test]
-fn a_constant_field_with_a_payload_is_refused() {
-    let (desc, _) = object_at(0);
-    let payload = [0u8; 4];
-    let message = message_of(&desc, &payload);
-    assert_unreadable(
-        "0 bits with a payload",
-        &message,
-        &frame_of(&desc, &payload),
-        &["no szip stream"],
-    );
-    assert_invalid(
-        "0 bits with a payload",
-        &message,
-        &PAYLOAD_LEVELS,
-        &["no szip stream"],
-    );
-    let error = encode_pre_encoded(
-        &GlobalMetadata::default(),
-        &[(&desc, &payload)],
-        &EncodeOptions::default(),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("no szip stream"), "{error}");
+fn a_constant_field_has_no_szip_stream() {
+    let (desc, empty) = object_at(0);
+    assert!(empty.is_empty());
+    assert_no_stream("0 bits", &desc, &empty);
 }
 
 /// A stream whose first sample is 4096, which 12 bits cannot hold.  Without
@@ -1043,6 +1013,368 @@ fn files_damaged_by_0_24_0_are_refused() {
             .unwrap_err()
             .to_string();
             assert!(error.contains("values of 12 bits"), "{name}: {error}");
+        }
+    }
+}
+
+// ── What is checked of a stream without decompressing it ─────────────────────
+
+/// Objects of every kind that szip takes, holding `values` or as many bytes,
+/// in reference sample intervals of 16 samples.
+fn szip_objects(values: &[f64]) -> Vec<(String, DataObjectDescriptor, Vec<u8>)> {
+    let n = values.len();
+    let mut objects = Vec::new();
+    for dtype in FLOATS {
+        for bits in [8, 12, 16, 24, 32] {
+            objects.push((
+                format!("{dtype} packed at {bits} bits"),
+                request(n, dtype, bits, (2, 8)),
+                element_bytes(dtype, values),
+            ));
+        }
+    }
+    let unpacked = |dtype: Dtype, filter: &str| {
+        let mut desc = request(n, dtype, 16, (2, 8));
+        desc.encoding = "none".to_string();
+        desc.params.remove("sp_bits_per_value");
+        if filter == "shuffle" {
+            desc.filter = filter.to_string();
+            desc.params.insert(
+                "shuffle_element_size".to_string(),
+                int(dtype.byte_width().max(1) as u64),
+            );
+        }
+        let len = match dtype.byte_width() {
+            0 => n.div_ceil(8),
+            width => n * width,
+        };
+        let data = noise(len)
+            .iter()
+            .map(|v| (v.to_bits() >> 8) as u8 & 0x3f)
+            .collect();
+        (format!("{dtype}, filter {filter}"), desc, data)
+    };
+    for dtype in [Dtype::Uint8, Dtype::Int16, Dtype::Uint32, Dtype::Float32] {
+        objects.push(unpacked(dtype, "none"));
+    }
+    for dtype in [Dtype::Float64, Dtype::Int16, Dtype::Bitmask] {
+        objects.push(unpacked(dtype, "shuffle"));
+    }
+    objects
+}
+
+/// Whether parts of the object can be read.
+fn has_ranges(desc: &DataObjectDescriptor) -> bool {
+    desc.filter == "none" && desc.dtype != Dtype::Bitmask
+}
+
+fn offsets(desc: &DataObjectDescriptor) -> Vec<u64> {
+    match &desc.params["szip_block_offsets"] {
+        Value::Array(offsets) => offsets
+            .iter()
+            .map(|offset| u64::try_from(offset.as_integer().unwrap()).unwrap())
+            .collect(),
+        other => panic!("szip_block_offsets: {other:?}"),
+    }
+}
+
+fn with_offsets(desc: &DataObjectDescriptor, offsets: &[u64]) -> DataObjectDescriptor {
+    let mut desc = desc.clone();
+    desc.params.insert(
+        "szip_block_offsets".to_string(),
+        Value::Array(offsets.iter().map(|&offset| int(offset)).collect()),
+    );
+    desc
+}
+
+/// Whether `encode_pre_encoded` takes `len` encoded bytes for `desc` at all: of
+/// an object without an encoding it takes only as many as the array holds.
+fn pre_encodable(desc: &DataObjectDescriptor, len: usize) -> bool {
+    let n = desc.shape[0] as usize;
+    let array = match desc.dtype.byte_width() {
+        0 => n.div_ceil(8),
+        width => n * width,
+    };
+    desc.encoding != "none" || len == array
+}
+
+/// Reading `desc` over `payload`, validating it and writing it again with the
+/// bytes already encoded all fail, saying `expected`.
+fn assert_refused(what: &str, desc: &DataObjectDescriptor, payload: &[u8], expected: &str) {
+    let message = message_of(desc, payload);
+    if has_ranges(desc) {
+        assert_unreadable(what, &message, &frame_of(desc, payload), &[expected]);
+    } else {
+        let error = decode(&message, &DecodeOptions::default())
+            .expect_err(what)
+            .to_string();
+        assert!(error.contains(expected), "{what}: {error}");
+    }
+    assert_invalid(what, &message, &PAYLOAD_LEVELS, &[expected]);
+    if !pre_encodable(desc, payload.len()) {
+        return;
+    }
+
+    let meta = GlobalMetadata::default();
+    let options = EncodeOptions::default();
+    let mut stream = StreamingEncoder::new(Vec::new(), &meta, &options).unwrap();
+    for result in [
+        encode_pre_encoded(&meta, &[(desc, payload)], &options).map(|_| ()),
+        stream.write_object_pre_encoded(desc, payload),
+    ] {
+        let error = result.expect_err(what).to_string();
+        assert!(error.contains(expected), "{what}: {error}");
+    }
+}
+
+/// Every object that the encoders write passes the checks, and can be written
+/// again with its bytes already encoded.
+#[test]
+fn intact_szip_objects_pass_the_checks() {
+    for n in [0, 1, 7, 16, 17, 40] {
+        for values in [noise(n), vec![273.15; n]] {
+            for (name, desc, data) in szip_objects(&values) {
+                for &backend in backends() {
+                    let context = format!("{name}, {n} values, {backend:?}");
+                    let message = write(&desc, &data, backend);
+                    let report = validate_message(&message, &ValidateOptions::default());
+                    assert!(report.issues.is_empty(), "{context}: {:?}", report.issues);
+                    let full = read(&message, backend);
+                    let (written, payload) = stored(&message);
+                    if pre_encodable(&written, payload.len()) {
+                        let again = encode_pre_encoded(
+                            &GlobalMetadata::default(),
+                            &[(&written, &payload)],
+                            &write_options(backend),
+                        )
+                        .unwrap_or_else(|e| panic!("{context}: {e}"));
+                        assert!(read(&again, backend) == full, "{context}");
+                    }
+                    if has_ranges(&written) {
+                        let all = [(0, n as u64)];
+                        let (_, parts) =
+                            decode_range(&message, 0, &all, &read_options(backend)).unwrap();
+                        assert!(parts[0] == full, "{context}: range");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn offsets_that_cannot_be_right_are_refused() {
+    // Three intervals of 16 values, the last one short.
+    for (name, desc, data) in szip_objects(&noise(40)) {
+        for &backend in backends() {
+            let (desc, payload) = stored(&write(&desc, &data, backend));
+            let right = offsets(&desc);
+            let last = *right.last().unwrap();
+            let mut broken: Vec<(&str, Vec<u64>)> = vec![
+                ("one too few", right[..right.len() - 1].to_vec()),
+                ("one too many", [&right[..], &[last + 1]].concat()),
+            ];
+            if right.len() >= 2 {
+                let changed = |index: usize, offset: u64| {
+                    let mut offsets = right.clone();
+                    offsets[index] = offset;
+                    offsets
+                };
+                broken.extend([
+                    ("the first is not 0", changed(0, 1)),
+                    ("the second is 0", changed(1, 0)),
+                    (
+                        "the last is past the payload",
+                        changed(right.len() - 1, payload.len() as u64 * 8),
+                    ),
+                ]);
+            }
+            for (how, offsets) in broken {
+                assert_refused(
+                    &format!("{name}, {how}"),
+                    &with_offsets(&desc, &offsets),
+                    &payload,
+                    "szip_block_offsets",
+                );
+            }
+        }
+    }
+}
+
+/// Complete reads do not use the offsets; reading a part needs them.
+#[test]
+fn only_partial_reads_need_the_offsets() {
+    let values = noise(40);
+    for (name, desc, data) in szip_objects(&values) {
+        let message = write(&desc, &data, CompressionBackend::Auto);
+        let full = read(&message, CompressionBackend::Auto);
+        let (mut desc, payload) = stored(&message);
+        desc.params.remove("szip_block_offsets");
+        let without = message_of(&desc, &payload);
+        assert!(read(&without, CompressionBackend::Auto) == full, "{name}");
+        let report = validate_message(&without, &ValidateOptions::default());
+        assert!(report.issues.is_empty(), "{name}: {:?}", report.issues);
+        if has_ranges(&desc) {
+            let error = decode_range(&without, 0, &[(0, 1)], &DecodeOptions::default())
+                .expect_err("no offsets")
+                .to_string();
+            assert!(error.contains("szip_block_offsets"), "{name}: {error}");
+        }
+    }
+}
+
+/// `desc` has nothing to compress: its payload is empty, and its offsets are
+/// empty or absent.
+fn assert_no_stream(what: &str, desc: &DataObjectDescriptor, empty: &[u8]) {
+    let mut absent = desc.clone();
+    absent.params.remove("szip_block_offsets");
+    for desc in [desc, &absent] {
+        let message = encode_pre_encoded(
+            &GlobalMetadata::default(),
+            &[(desc, empty)],
+            &EncodeOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        for &backend in backends() {
+            let full = read(&message, backend);
+            if has_ranges(desc) {
+                let options = read_options(backend);
+                let (_, parts) =
+                    decode_range(&message, 0, &[(0, desc.shape[0])], &options).unwrap();
+                assert!(parts[0] == full, "{what}");
+            }
+        }
+        let report = validate_message(&message, &ValidateOptions::default());
+        assert!(report.issues.is_empty(), "{what}: {:?}", report.issues);
+
+        assert_refused(what, desc, &[0; 4], "no szip stream");
+    }
+    assert_refused(what, &with_offsets(desc, &[0]), empty, "szip_block_offsets");
+}
+
+#[test]
+fn an_empty_array_has_no_szip_stream() {
+    for (name, desc, data) in szip_objects(&[]) {
+        assert!(data.is_empty());
+        let (desc, payload) = stored(&write(&desc, &data, CompressionBackend::Auto));
+        assert!(payload.is_empty(), "{name}");
+        assert_no_stream(&name, &desc, &payload);
+    }
+}
+
+/// Masks follow the encoded values in the same region of the frame: the two
+/// given back as one are checked as the values alone.
+#[test]
+fn a_masked_object_can_be_written_again() {
+    let mut values = vec![273.15; 40];
+    values[3] = f64::NAN;
+    for bits in [0, 16] {
+        let mut desc = request(40, Dtype::Float64, bits, (2, 8));
+        desc.params.extend(
+            [
+                ("sp_reference_value", Value::Float(273.15)),
+                ("sp_binary_scale_factor", int(0)),
+            ]
+            .map(|(key, value)| (key.to_string(), value)),
+        );
+        let options = EncodeOptions {
+            allow_nan: true,
+            ..Default::default()
+        };
+        let meta = GlobalMetadata::default();
+        let data = element_bytes(Dtype::Float64, &values);
+        let message = encode(&meta, &[(&desc, &data)], &options).unwrap();
+        let decoded = framing::decode_message(&message).unwrap();
+        let (written, payload, masks, _) = &decoded.objects[0];
+        assert!(!masks.is_empty());
+        let region = [*payload, *masks].concat();
+        let again = encode_pre_encoded(&meta, &[(written, &region)], &options)
+            .unwrap_or_else(|e| panic!("{bits} bits: {e}"));
+        assert!(
+            read(&again, CompressionBackend::Auto) == read(&message, CompressionBackend::Auto),
+            "{bits} bits"
+        );
+    }
+}
+
+/// The sizes of several ranges are added up before any of them is looked at.
+#[test]
+fn oversized_ranges_are_refused() {
+    let values = noise(40);
+    let data = element_bytes(Dtype::Float64, &values);
+    let mut plain = request(40, Dtype::Float64, 16, (2, 8));
+    plain.encoding = "none".to_string();
+    plain.compression = "none".to_string();
+    plain.params.clear();
+    let ranges = [
+        (0, u64::MAX),
+        (0, u64::MAX),
+        (u64::MAX, u64::MAX),
+        (1, u64::MAX / 8),
+    ];
+    for desc in [
+        request(40, Dtype::Float64, 12, (2, 8)),
+        request(40, Dtype::Float64, 16, (2, 8)),
+        plain,
+    ] {
+        let message = write(&desc, &data, CompressionBackend::Auto);
+        let (written, payload) = stored(&message);
+        let frame = frame_of(&written, &payload);
+        for threads in [0, 4] {
+            let options = DecodeOptions {
+                threads,
+                parallel_threshold_bytes: Some(0),
+                ..Default::default()
+            };
+            for result in [
+                decode_range(&message, 0, &ranges, &options),
+                decode_range_from_frame(&frame, &ranges, &options),
+            ] {
+                let error = result.expect_err("oversized").to_string();
+                assert!(error.contains("exceeds"), "{error}");
+            }
+        }
+    }
+}
+
+// ── Intact files of 0.24.0 ───────────────────────────────────────────────────
+
+/// Whole and short last intervals, constant, tiny and empty fields, from the
+/// buffered and the streaming encoder of 0.24.0.  Each message holds the hash
+/// of the values that 0.24.0 read back.
+#[test]
+fn intact_files_of_0_24_0_are_read() {
+    let file: &[u8] = include_bytes!("intact_0_24_0/szip.tgm");
+    let messages: Vec<&[u8]> = tensogram::messages(file).collect();
+    assert_eq!(messages.len(), 2);
+    for message in messages {
+        let report = validate_message(message, &ValidateOptions::default());
+        assert!(
+            report
+                .issues
+                .iter()
+                .all(|issue| issue.severity != IssueSeverity::Error),
+            "{:?}",
+            report.issues
+        );
+        let (meta, objects) = decode(message, &DecodeOptions::default()).unwrap();
+        let Value::Text(expected) = &meta.extra["decoded_xxh3"] else {
+            panic!("no hashes");
+        };
+        let hashes: Vec<String> = objects
+            .iter()
+            .map(|(_, values)| tensogram::compute_hash(values))
+            .collect();
+        assert_eq!(hashes.join(","), *expected);
+        for (index, (desc, values)) in objects.iter().enumerate() {
+            let n = desc.shape[0];
+            if has_ranges(desc) && n > 0 {
+                let width = desc.dtype.byte_width();
+                let last = [(n - 1, 1)];
+                let (_, parts) =
+                    decode_range(message, index, &last, &DecodeOptions::default()).unwrap();
+                assert!(parts[0] == values[values.len() - width..], "object {index}");
+            }
         }
     }
 }

@@ -605,14 +605,19 @@ immediately, before any data is read from disk.
 
 ### Importers — `szip` and bit widths
 
-szip takes samples of 8, 16, 24 or 32 bits. `convert-netcdf` uses the
-`shuffle` filter by itself for 8-byte variables that are not packed, such as
-raw `f64`. `--encoding simple_packing` with `--compression szip` and another
-bit count than these four is refused and nothing is written, by both
-importers. `convert-grib` also refuses `--compression szip` on unencoded f64.
+szip takes samples of whole bytes, at most 32 bits. With
+`--encoding simple_packing`, `--compression szip` takes any `--bits` up to 32
+(see [With szip](../encodings/simple-packing.md#with-szip)). `convert-netcdf`
+uses the `shuffle` filter by itself for 8-byte variables that are not packed,
+such as raw `f64`. Both importers refuse, and write nothing for:
+
+- `--bits` above 32 with `--compression szip`;
+- `--filter shuffle` with a `--bits` other than 8, 16, 24 or 32;
+- `convert-grib` only: `--compression szip` on unencoded `f64`.
+
 Fix:
 
-- Combine with `--encoding simple_packing --bits N` (N = 8, 16, 24 or 32), or
+- Combine with `--encoding simple_packing --bits N` (N up to 32), or
 - Combine with `--filter shuffle` (which makes the element size 8 bits), or
 - Use `zstd`, `lz4` or `blosc2`.
 

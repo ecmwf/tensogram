@@ -343,6 +343,8 @@ Each data object specifies an independent pipeline: **encode → filter → comp
 - `none` — raw bytes in the logical dtype
 - `simple_packing` — GRIB-style lossy quantization: `value = reference_value + 2^E * 10^(-D) * packed_integer`. Supports 0-64 bits per value. Takes `float32` and `float64` objects: a `float32` value is widened to `float64` (exact) before packing and rounded to the nearest `float32` after decoding, so the packed integers and `sp_*` parameters are those of the same values as `float64`, the object decodes to `float32`, and every size rule counts 4 bytes per element. Parameters that no reader accepts are refused on encode. NaN / Inf inputs rejected with EncodingError. Descriptor params use the `sp_*` prefix (`sp_bits_per_value`, `sp_reference_value`, `sp_binary_scale_factor`, `sp_decimal_scale_factor`); supplying only `sp_bits_per_value` makes the encoder auto-compute the reference value and scale factors and stamp the full set, so the encoded message stays self-describing.
 
+- `simple_packing_aligned` — the layout of `simple_packing` for szip, which reads each sample from whole bytes: at 1 to 32 bits other than 8, 16, 24 and 32 each packed integer takes its own `ceil(B / 8)` bytes, as GRIB 2 CCSDS packing hands integers to libaec. Users ask for `simple_packing`; the writers choose the name. It is a new **encoding name** rather than a parameter because every release refuses an unknown encoding, while an unknown parameter is ignored: 0.24.0 would return wrong values. Whole-byte bit counts keep `simple_packing`, so their files are unchanged and older releases still read them.
+
 **Filters:**
 - `none` — no pre-processing
 - `shuffle` — byte-level shuffle (HDF5-style). Groups first byte of every element together, etc. Dramatically improves compressibility for float types.
@@ -357,6 +359,8 @@ Each data object specifies an independent pipeline: **encode → filter → comp
 | `blosc2` | Lossless | Yes (SChunk random access) | Multi-codec meta-compressor |
 | `zfp` | Lossy | Yes (fixed-rate mode) | Purpose-built for floating-point; `float64` only |
 | `sz3` | Lossy | No (stream) | Error-bounded scientific compression; `float64` only |
+
+**szip offsets** are checked wherever an object is read, validated or written from already encoded bytes, as far as that is possible without decompressing: their number, the first at 0, strictly increasing, the last inside the payload. A wrong offset at an interval boundary cannot be told apart from a right one that way, so it is not checked (see `plans/WIRE_FORMAT.md` §6.5.7).
 
 **Important limitation:** Shuffle and partial range decode do not compose. Byte rearrangement means RSI/chunk block boundaries don't correspond to contiguous sample ranges. Partial range decode works for: `simple_packing+szip`, `blosc2`, `zfp` (fixed-rate), and uncompressed data.
 

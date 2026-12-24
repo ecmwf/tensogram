@@ -102,6 +102,16 @@ compression-only payloads (e.g., zstd-compressed raw bytes) with
 `encoding="none"` because the compressed size will not match the expected raw
 size. Wrap such payloads in at least `simple_packing` or another encoding.
 
+### szip offsets
+
+`szip_block_offsets` holds the bit position, in the compressed bytes, of each
+reference sample interval of `szip_rsi * szip_block_size` values. It is needed
+for `decode_range` only. When you give it, it must have one offset for each
+interval, start at 0, increase, and stay inside your bytes; otherwise the object
+is refused. With `simple_packing` at a bit count other than 8, 16, 24 or 32,
+pack each value into `ceil(bits / 8)` bytes before szip and give the encoding
+`simple_packing_aligned` (see [With szip](../encodings/simple-packing.md#with-szip)).
+
 ## Worked example: simple_packing + szip with decode_range
 
 ```rust
