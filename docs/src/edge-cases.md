@@ -685,6 +685,8 @@ error: framing error: buffer too short ...
 | As above, but their number fills the grid | `ValueError` naming a missing combination |
 | `chunk_offset` blocks that overlap or leave a gap, or name their dimensions differently | `ValueError("... do not tile one array ...")` |
 | Several objects of one name in one message | The first is used; a warning names the others |
+| Stacked objects, or blocks, that name their dimensions differently | `ValueError` naming them |
+| A stacked dimension with the name of another axis or variable | It gets the variable's name as a suffix |
 | A coordinate with other `dim_names` in another message | `ValueError("coordinate ... lies along ...")` |
 | A coordinate name on an object of several dimensions without `dim_names` | `ValueError("... is taken as a coordinate ...")` |
 | `chunk_offset` blocks with the last one missing | Not detected: the size is taken from the blocks |

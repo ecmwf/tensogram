@@ -23,7 +23,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
-from tensogram_xarray.mapping import STRUCTURAL_META_KEYS
+from tensogram_xarray.mapping import strip_structural_keys
 
 # The ``_reserved_`` key in base entries is populated by the encoder
 # with tensor info (ndim, shape, strides, dtype).  It must be excluded
@@ -56,8 +56,7 @@ class ObjectInfo:
 
         This is what says which array, and which part of it, an object is.
         """
-        skip = self.storage_keys | STRUCTURAL_META_KEYS
-        return {k: v for k, v in self.flat_meta.items() if k not in skip}
+        return {k: v for k, v in self.flat_meta.items() if k not in self.storage_keys}
 
     @property
     def merged_meta(self) -> dict[str, Any]:
@@ -71,8 +70,12 @@ class ObjectInfo:
 
     @property
     def flat_meta(self) -> dict[str, Any]:
-        """:attr:`merged_meta` with nested maps flattened to dotted keys (``mars.step``)."""
-        return flatten_meta(self.merged_meta)
+        """:attr:`merged_meta` with nested maps flattened to dotted keys (``mars.step``).
+
+        Structural hints are left out first: a ``{size: name}``
+        ``dim_names`` map is a hint, not metadata keys ``dim_names.<size>``.
+        """
+        return flatten_meta(strip_structural_keys(self.merged_meta))
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

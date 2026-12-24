@@ -1746,7 +1746,7 @@ class TestMergePathDimResolution:
         """Disagreeing ``_extra_["dim_names"]`` across messages must emit the
         ``_extra_`` warning only — *not* a spurious per-object warning.
 
-        Regression test for a bug where ``_consistent_hint_meta`` read
+        Regression test for a bug where the merge path read
         ``obj.merged_meta`` (which folded in ``common_meta`` carrying
         ``_extra_["dim_names"]``) and mis-classified the list as a
         per-object hint."""

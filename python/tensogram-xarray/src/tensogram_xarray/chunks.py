@@ -36,7 +36,6 @@ from tensogram_xarray.coords import KNOWN_COORD_NAMES
 from tensogram_xarray.mapping import (
     CHUNK_OFFSET_KEY,
     EXTRA_DIM_NAMES_KEY,
-    STRUCTURAL_META_KEYS,
     hinted_dim_names,
 )
 from tensogram_xarray.outer import _make_hashable
@@ -88,7 +87,7 @@ class _Array:
         Storage parameters (a reference value, say) may differ from block to
         block; only those that all blocks share describe the array.
         """
-        flat = {k: v for k, v in self.first.flat_meta.items() if k not in STRUCTURAL_META_KEYS}
+        flat = self.first.flat_meta
         for _, obj in self.parts[1:]:
             other = obj.flat_meta
             flat = {
@@ -130,6 +129,29 @@ def _dim_hint(obj: ObjectInfo) -> tuple[str | None, ...]:
     return hinted_dim_names(
         obj.shape, obj.per_object_meta, obj.common_meta.get(EXTRA_DIM_NAMES_KEY)
     )
+
+
+def _check_whole_axis_names(
+    parts: Sequence[tuple[tuple[int, ...], ObjectInfo]], shape: tuple[int, ...]
+) -> None:
+    """Refuse blocks whose hints name an axis of the joined array differently.
+
+    A ``{size: name}`` message hint for the joined size does not show on the
+    blocks' own shapes, so it can only be compared here.
+    """
+    hints = [
+        hinted_dim_names(shape, o.per_object_meta, o.common_meta.get(EXTRA_DIM_NAMES_KEY))
+        for _, o in parts
+    ]
+    for names in zip(*hints):
+        if len(set(names) - {None}) > 1:
+            first = parts[0][1]
+            msg = (
+                f"blocks of {first.per_object_meta.get('name', '')!r} name their dimensions "
+                f"differently ({sorted(set(names) - {None})}; first at "
+                f"msg_index={first.msg_index}, obj_index={first.obj_index})"
+            )
+            raise ValueError(msg)
 
 
 def _join_chunks(
@@ -190,6 +212,7 @@ def _join_chunks(
             max(off[d] + obj.shape[d] for off, obj in parts) for d in range(len(parts[0][1].shape))
         )
         if _tiles(parts, shape):
+            _check_whole_axis_names(parts, shape)
             result.append(_Array(parts, shape))
         else:
             first = parts[0][1]

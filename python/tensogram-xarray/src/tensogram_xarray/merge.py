@@ -23,6 +23,7 @@ import re
 import threading
 from collections import defaultdict
 from collections.abc import Mapping, Sequence, Set
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -44,9 +45,12 @@ from tensogram_xarray.coords import detect_coords
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
     STRUCTURAL_META_KEYS,
+    bind_hint,
     coord_axes,
     coord_dims,
+    describe_objects,
     dim_sizes,
+    hinted_dim_names,
     parse_per_object_dim_names,
     resolve_dims_for_axes,
     resolve_variable_name,
@@ -136,14 +140,20 @@ def open_datasets(
 
     coord_vars: dict[str, xr.Variable] = {}
     coord_values: dict[str, np.ndarray] = {}
-    shapes = [a.shape for a in arrays]
+    shapes: dict[int, list[tuple[int, ...]]] = defaultdict(list)  # per message
+    for a in arrays:
+        shapes[a.first.msg_index].append(a.shape)
     for ci in coord_indices:
         arr = arrays[ci]
         name = coord_dim_map[ci]
         first = arr.parts[0][1]
         where = f"(msg_index={first.msg_index}, obj_index={first.obj_index})"
         dims = coord_dims(
-            name, arr.shape, arr.per_object_meta, arr.common_meta.get(EXTRA_DIM_NAMES_KEY), shapes
+            name,
+            arr.shape,
+            arr.per_object_meta,
+            arr.common_meta.get(EXTRA_DIM_NAMES_KEY),
+            shapes[first.msg_index],
         )
         if name in coord_vars:
             existing = coord_vars[name]
@@ -183,8 +193,22 @@ def open_datasets(
     # Group data arrays by structural compatibility.
     groups = _group_by_structure([arrays[i] for i in var_indices])
 
+    # The variables of every group are settled before any outer dimension is
+    # named, so that none takes the name of another variable or of its axes.
+    planned = [
+        _plan_group(
+            group,
+            file_path=path,
+            coord_vars=coord_vars,
+            dim_names=dim_names,
+            variable_key=variable_key,
+        )
+        for group in groups
+    ]
+    reserved = _reserved_names([v for variables in planned for v in variables], coord_vars)
+
     datasets: list[xr.Dataset] = []
-    for group in groups:
+    for group, variables in zip(groups, planned):
         ds = _build_dataset_from_group(
             group,
             file_path=path,
@@ -197,6 +221,8 @@ def open_datasets(
             storage_options=storage_options,
             shared_file=shared_file,
             backend_arrays=all_backend_arrays,
+            variables=variables,
+            reserved=reserved,
         )
         if ds is not None:
             datasets.append(ds)
@@ -397,6 +423,67 @@ def _split_by_key(
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _Variable:
+    """A variable to be: the arrays shown, how they stack, and its inner dims."""
+
+    name: str
+    arrays: list[_Array]
+    plan: _OuterPlan
+    inner_dims: tuple[str, ...]
+
+
+def _plan_group(
+    group: Sequence[_Array],
+    *,
+    file_path: str,
+    coord_vars: Mapping[str, xr.Variable],
+    dim_names: Sequence[str] | None,
+    variable_key: str | None,
+) -> list[_Variable]:
+    """Split a group into variables, and settle each one's stacking and inner dims."""
+    by_var: dict[str, list[_Array]] = defaultdict(list)
+    for arr in group:
+        by_var[resolve_variable_name(arr.obj_index, arr.meta, variable_key)].append(arr)
+
+    variables = []
+    for var_name, arrs in by_var.items():
+        # Storage parameters never tell objects apart: they are not stacked on.
+        identities = [a.identity_meta for a in arrs]
+        plan = _plan_outer(identities)
+        shown = arrs
+        if plan is None:
+            left_out = [obj for a in arrs[1:] for _, obj in a.parts]
+            _no_hypercube(var_name, identities, file_path, left_out)
+            shown = arrs[:1]
+            plan = _OuterPlan([], [()])
+        inner_dims = _resolve_inner_dims(
+            var_name,
+            arrs,
+            stacked=bool(plan.dims),
+            user_dim_names=dim_names,
+            coord_vars=coord_vars,
+            file_path=file_path,
+        )
+        variables.append(_Variable(var_name, shown, plan, inner_dims))
+    return variables
+
+
+def _reserved_names(
+    variables: Sequence[_Variable], coord_vars: Mapping[str, xr.Variable]
+) -> set[str]:
+    """The names that no outer dimension, and no label on one, may take.
+
+    Every variable's name and inner dimensions, and the dimensions of the
+    coordinates.  A dimension coordinate (named like its dimension) is not
+    reserved for itself: an outer dimension with its very labels is it.
+    """
+    names = {v.name for v in variables}
+    names.update(dim for v in variables for dim in v.inner_dims)
+    names.update(dim for name, var in coord_vars.items() for dim in var.dims if dim != name)
+    return names
+
+
 def _build_dataset_from_group(
     group: list,
     file_path: str,
@@ -410,18 +497,32 @@ def _build_dataset_from_group(
     *,
     shared_file: Any = None,
     backend_arrays: list | None = None,
+    variables: list[_Variable] | None = None,
+    reserved: Set[str] | None = None,
 ) -> xr.Dataset | None:
     """Build a Dataset from a group of structurally compatible arrays.
 
     Arrays are split into variables by name (``variable_key`` first, then
     the usual naming chain); the arrays of each variable are stacked along
-    the outer dimensions chosen by :func:`_plan_outer`.
+    the outer dimensions chosen by :func:`_plan_outer`.  *variables* and
+    *reserved* come from :func:`_plan_group` and :func:`_reserved_names`
+    over all groups of a file; without them the group stands alone.
     """
     if not group:
         return None
     group = [
         a if isinstance(a, _Array) else _Array([((0,) * len(a.shape), a)], a.shape) for a in group
     ]
+    if variables is None:
+        variables = _plan_group(
+            group,
+            file_path=file_path,
+            coord_vars=coord_vars,
+            dim_names=dim_names,
+            variable_key=variable_key,
+        )
+    if reserved is None:
+        reserved = _reserved_names(variables, coord_vars)
     backend_kw = {
         "file_path": file_path,
         "lock": lock,
@@ -436,27 +537,11 @@ def _build_dataset_from_group(
     inner_shape = group[0].shape
     np_dtype = _to_numpy_dtype(group[0].dtype)
 
-    by_var: dict[str, list[_Array]] = defaultdict(list)
-    for arr in group:
-        by_var[resolve_variable_name(arr.obj_index, arr.meta, variable_key)].append(arr)
-
     data_vars: dict[str, xr.Variable] = {}
     coords: dict[str, xr.Variable] = dict(coord_vars)
-    for var_name, arrs in by_var.items():
-        inner_dims = _resolve_inner_dims(
-            [a.first for a in arrs],
-            inner_shape,
-            user_dim_names=dim_names,
-            coord_vars=coord_vars,
-        )
-        # Storage parameters never tell objects apart: they are not stacked on.
-        identities = [a.identity_meta for a in arrs]
-        plan = _plan_outer(identities)
-        if plan is None:
-            left_out = [obj for a in arrs[1:] for _, obj in a.parts]
-            _no_hypercube(var_name, identities, file_path, left_out)
-            arrs = arrs[:1]
-            plan = _OuterPlan([], [()])
+    for variable in variables:
+        var_name, arrs, plan = variable.name, variable.arrays, variable.plan
+        inner_dims = variable.inner_dims
         attrs, _ = _partition_keys(_extract_meta_keys(arrs))
         if not plan.dims:
             backing = _backend_array(arrs[0], **backend_kw)
@@ -466,9 +551,8 @@ def _build_dataset_from_group(
             continue
 
         renames = {}
-        taken = {*by_var, *inner_dims}
         for name, values in plan.dims:
-            renames[name] = _free_dim_name(name, var_name, values, coords, taken)
+            renames[name] = _free_dim_name(name, var_name, values, coords, reserved)
             coords[renames[name]] = xr.Variable((renames[name],), _coord_array(values))
         outer_shape = tuple(len(values) for _, values in plan.dims)
         slots: list[Any] = [None] * math.prod(outer_shape)
@@ -481,8 +565,8 @@ def _build_dataset_from_group(
         )
         for key, (dims, vals) in plan.coords.items():
             on = tuple(renames[d] for d in dims)
-            cname = _free_coord_name(key, var_name, on, vals, coords, by_var.keys())
-            coords[cname] = xr.Variable(tuple(renames[d] for d in dims), vals)
+            cname = _free_coord_name(key, var_name, on, vals, coords, reserved)
+            coords[cname] = xr.Variable(on, vals)
 
     return xr.Dataset(data_vars, coords=coords, attrs=constant)
 
@@ -494,15 +578,20 @@ def _free_dim_name(
     coords: Mapping[str, xr.Variable],
     taken: Set[str],
 ) -> str:
-    """*name*, unless *taken* or another variable uses it with other values."""
-    if name in taken:
-        return f"{name}_{var_name}"
-    existing = coords.get(name)
-    if existing is None:
-        return name
-    if existing.dims == (name,) and list(existing.values) == list(_coord_array(values)):
-        return name
-    return f"{name}_{var_name}"
+    """*name*, with the variable's name appended until it is free.
+
+    Free means not in *taken* and not labelling something else: a dimension
+    that another variable is stacked along, or that a dimension coordinate
+    labels, is shared when the labels are the same.
+    """
+    labels = list(_coord_array(values))
+    while True:
+        existing = coords.get(name)
+        if name not in taken and (
+            existing is None or (existing.dims == (name,) and list(existing.values) == labels)
+        ):
+            return name
+        name = f"{name}_{var_name}"
 
 
 def _free_coord_name(
@@ -513,17 +602,24 @@ def _free_coord_name(
     coords: Mapping[str, xr.Variable],
     taken: Set[str],
 ) -> str:
-    """*key*, unless *taken* or another coordinate uses it differently."""
-    if key in taken:
-        return f"{key}_{var_name}"
-    existing = coords.get(key)
-    if existing is None:
-        return key
-    if existing.dims == dims and np.array_equal(
-        np.asarray(existing.values, dtype=object), np.asarray(vals, dtype=object)
-    ):
-        return key
-    return f"{key}_{var_name}"
+    """*key*, with the variable's name appended until it is free.
+
+    Free means not in *taken*, and no coordinate of that name with other
+    dimensions or values.
+    """
+    while True:
+        existing = coords.get(key)
+        if key not in taken and (
+            existing is None
+            or (
+                existing.dims == dims
+                and np.array_equal(
+                    np.asarray(existing.values, dtype=object), np.asarray(vals, dtype=object)
+                )
+            )
+        ):
+            return key
+        key = f"{key}_{var_name}"
 
 
 # ---------------------------------------------------------------------------
@@ -531,111 +627,94 @@ def _free_coord_name(
 # ---------------------------------------------------------------------------
 
 
-def _consistent_hint_meta(
-    objects: Sequence[ObjectInfo],
-    ndim: int,
-) -> Mapping[str, Any] | None:
-    """Return a representative per-object meta if all hints agree, else ``None``.
-
-    Inspects ``obj.per_object_meta`` (from ``meta.base[i]``) exclusively —
-    not ``merged_meta``, which also folds in ``common_meta`` and would
-    mis-classify a message-level ``_extra_["dim_names"]`` list as a
-    per-object hint.
-
-    Objects without a valid per-object ``dim_names`` hint are skipped.
-    If every object with a hint supplies the *same* list, that object's
-    ``per_object_meta`` is returned (its ``dim_names`` drives the resolver).
-    If two objects supply *different* valid hints, a warning is logged
-    and ``None`` is returned so the resolver falls through to
-    ``_extra_["dim_names"]`` and the generic fallback.
-    """
-    seen: list[tuple[str, ...]] = []
-    representative: Mapping[str, Any] | None = None
-    for obj in objects:
-        parsed = parse_per_object_dim_names(ndim, obj.per_object_meta)
-        if parsed is None:
-            continue
-        parsed_tuple = tuple(parsed)
-        if not seen:
-            seen.append(parsed_tuple)
-            representative = obj.per_object_meta
-        elif parsed_tuple not in seen:
-            seen.append(parsed_tuple)
-    if len(seen) > 1:
-        logger.warning(
-            "group has inconsistent per-object dim_names hints %s; "
-            "falling back to coord/_extra_/generic resolution",
-            [list(t) for t in seen],
-        )
-        return None
-    return representative
-
-
-def _consistent_extra_hint(objects: Sequence[ObjectInfo]) -> Any:
-    """Return a representative ``_extra_["dim_names"]`` if all agree, else ``None``.
-
-    Each :class:`ObjectInfo.common_meta` carries the per-message
-    ``_extra_`` dict.  When messages disagree on the hint, the resolver
-    cannot safely apply any single value across the group, so the hint
-    is discarded with a warning.
-    """
-    seen: list[Any] = []
-    seen_hashable: set[Any] = set()
-    for obj in objects:
-        raw = obj.common_meta.get(EXTRA_DIM_NAMES_KEY)
-        if raw is None:
-            continue
-        frozen = _make_hashable(raw)
-        if frozen not in seen_hashable:
-            seen_hashable.add(frozen)
-            seen.append(raw)
-    if len(seen) > 1:
-        logger.warning(
-            "group has inconsistent _extra_ %s hints across messages "
-            "(%d distinct); ignoring this hint and falling back to coord "
-            "matches, consistent per-object hints, or generic dim names",
-            EXTRA_DIM_NAMES_KEY,
-            len(seen),
-        )
-        return None
-    return seen[0] if seen else None
-
-
 def _resolve_inner_dims(
-    objects: Sequence[ObjectInfo],
-    inner_shape: tuple[int, ...],
+    var_name: str,
+    arrays: Sequence[_Array],
     *,
+    stacked: bool,
     user_dim_names: Sequence[str] | None,
     coord_vars: Mapping[str, xr.Variable],
+    file_path: str,
 ) -> tuple[str, ...]:
-    """Resolve dimension names for a group of structurally compatible objects.
+    """Dimension names of the inner axes of one variable.
 
-    Uses the same priority chain as :func:`TensogramDataStore.build_dataset`
-    (via :func:`resolve_dims_for_axes`).  Per-object and message-level
-    ``dim_names`` hints must agree across the group; disagreement triggers
-    a warning and falls back to lower-priority sources.
+    The hints that apply to each array (its own, else its message's) are
+    settled first.  Arrays that are *stacked* must not name an axis
+    differently (``ValueError``); one without a name for an axis takes the
+    others'.  Else only the first array is shown: its hints name the axes,
+    and where another disagrees, nothing does (a warning says so).
 
-    A final pass drops any hint name that would collide with an existing
-    coord dim at a different size — those axes are renamed to
-    ``obj_{i}_dim_{axis}`` to prevent ``xr.Dataset`` assembly from raising
-    ``conflicting sizes for dimension ...``.  Within-group fallback
-    collisions cannot occur because structurally compatible objects share
-    their inner shape.
+    The names then go through :func:`resolve_dims_for_axes`.  A final pass
+    drops any name that would collide with an existing coord dim of another
+    size — those axes are renamed to ``obj_{i}_dim_{axis}`` to prevent
+    ``xr.Dataset`` assembly from raising ``conflicting sizes for
+    dimension ...``.
     """
-    ndim = len(inner_shape)
+    inner_shape = arrays[0].shape
     coord_dim_sizes = dim_sizes(coord_vars)
-    per_object_meta = _consistent_hint_meta(objects, ndim)
-    extra_hint = _consistent_extra_hint(objects)
+    axes = coord_axes(coord_vars)
+
+    by_hint: dict[tuple[str | None, ...], list[_Array]] = defaultdict(list)
+    sources: set[str] = set()
+    for arr in arrays:
+        obj = arr.first
+        hints = hinted_dim_names(
+            inner_shape, obj.per_object_meta, obj.common_meta.get(EXTRA_DIM_NAMES_KEY)
+        )
+        if any(hints):
+            own = parse_per_object_dim_names(len(inner_shape), obj.per_object_meta)
+            sources.add("per-object" if own is not None else "_extra_")
+        bound = tuple(
+            None if hint is None else bind_hint(hint, size, coord_dim_sizes, axes)
+            for hint, size in zip(hints, inner_shape)
+        )
+        by_hint[bound].append(arr)
+
+    found = [{hints[axis] for hints in by_hint} - {None} for axis in range(len(inner_shape))]
+    agreed = [min(names) if names else None for names in found]
+    disagreeing = {axis for axis, names in enumerate(found) if len(names) > 1}
+    if len(by_hint) > 1:  # one name for two different axes is a disagreement too
+        disagreeing |= {
+            axis for axis, name in enumerate(agreed) if name is not None and agreed.count(name) > 1
+        }
+
+    if user_dim_names is None and disagreeing:
+        listed = "; ".join(
+            f"{hints} in "
+            + describe_objects((o.msg_index, o.obj_index) for a in same for _, o in a.parts)
+            for hints, same in by_hint.items()
+        )
+        if stacked:
+            msg = (
+                f"variable {var_name!r}: its objects name their dimensions differently "
+                f"({listed}) in {file_path}, so they cannot be stacked; "
+                "open one message with message_index="
+            )
+            raise ValueError(msg)
+        logger.warning(
+            "group has inconsistent %s dim_names hints for variable %r (%s); "
+            "using generic names for those axes",
+            " and ".join(sorted(sources, reverse=True)),
+            var_name,
+            listed,
+        )
+
+    if not stacked:  # only the first array is shown: nothing else names its axes
+        agreed = list(next(iter(by_hint)))
     dims_with_provenance = resolve_dims_for_axes(
         inner_shape,
         user_dim_names=user_dim_names,
         coord_dim_sizes=coord_dim_sizes,
-        per_object_meta=per_object_meta,
-        extra_dim_names_hint=extra_hint,
-        coord_axes=coord_axes(coord_vars),
+        per_object_meta=None,
+        extra_dim_names_hint=None,
+        coord_axes=axes,
+        hints=agreed,
     )
+    if user_dim_names is None:
+        for axis in disagreeing:
+            dims_with_provenance[axis] = (f"dim_{axis}", True)
 
-    representative_obj_index = objects[0].obj_index if objects else 0
+    representative_obj_index = arrays[0].obj_index
     warned: set[str] = set()
     result: list[str] = []
     for axis, (dim_name, is_generic) in enumerate(dims_with_provenance):

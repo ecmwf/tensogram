@@ -41,6 +41,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - Selecting one value on a stacked dimension kept the axis.
 - Of several objects of one name in a message only the last was shown,
   silently; the first is now used and a warning names the others.
+- Stacked objects must name their dimensions alike (own `dim_names`, else
+  the message's); other names raise `ValueError` instead of one silently
+  winning.
+- A dimension made by stacking never takes the name of a variable, of any
+  variable's own dimension or of a coordinate's dimension; it gets the
+  variable's name as a suffix (`step_t`).
+- `open_datasets()` and `merge_objects=True` failed on `tensogram-anemoi`
+  files of several steps ("hypercube has a missing entry").
 - A scalar object with a coordinate name (`time`) failed to open; it is a
   scalar coordinate now.  A coordinate of several dimensions without
   `dim_names` still raises, with an error that says why.
@@ -53,6 +61,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - Opening a local file read every message, and every lazy read opened the
   file again (scanning all messages).  Opening now reads only metadata and
   descriptors, and one file handle is shared.
+
+### Changed — tensogram-anemoi
+
+- `grid_latitude` and `grid_longitude` are labelled with the grid dimension
+  of the fields (`values`), no longer `latitude` and `longitude`, so that
+  they and the fields open along one dimension in xarray.
 
 ### Fixed — tensogram-earthkit
 

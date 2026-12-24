@@ -620,6 +620,138 @@ class TestCoordinateNames:
         assert ds["pressure"].dims == ("y", "x")
 
 
+class TestStackedObjectsAgreeOnDims:
+    """Objects are stacked only when the hints that apply to each one agree."""
+
+    VALUES = np.arange(3.0)
+
+    def _two_steps(self, tmp_path: Path, first: tuple, second: tuple) -> str:
+        """One ``t`` per step, each with its ``(base entry hint, message hint)``."""
+        msgs = [
+            _message([({"name": "t", "step": step, **own}, self.VALUES + step)], extra=extra)
+            for step, (own, extra) in zip((0, 6), (first, second))
+        ]
+        return _write(tmp_path / "f.tgm", *msgs)
+
+    @pytest.mark.parametrize("open_", [open_datasets, _merged])
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            (({"dim_names": ["point"]}, {}), ({}, {"dim_names": ["station"]})),
+            (({}, {"dim_names": ["point"]}), ({"dim_names": ["station"]}, {})),
+            (({"dim_names": ["point"]}, {}), ({"dim_names": ["station"]}, {})),
+            (({}, {"dim_names": ["point"]}), ({}, {"dim_names": {"3": "station"}})),
+        ],
+    )
+    def test_other_names_are_refused(self, tmp_path: Path, open_, first, second):
+        path = self._two_steps(tmp_path, first, second)
+        with pytest.raises(ValueError, match=r"'station',\) in message 1, object 0"):
+            open_(path)
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            (({"dim_names": ["point"]}, {}), ({}, {"dim_names": ["point"]})),
+            (({"dim_names": ["point"]}, {}), ({}, {})),
+            (({}, {}), ({}, {"dim_names": {"3": "point"}})),
+        ],
+    )
+    def test_agreeing_or_missing_hints_are_stacked(self, tmp_path: Path, first, second):
+        ds = _one(self._two_steps(tmp_path, first, second))
+        assert ds["t"].dims == ("step", "point")
+
+    def test_two_names_for_one_coordinate_agree(self, tmp_path: Path):
+        msgs = [
+            _message(
+                [
+                    ({"name": "latitude"}, self.VALUES),
+                    ({"name": "t", "step": step, "dim_names": [dim]}, self.VALUES + step),
+                ]
+            )
+            for step, dim in ((0, "lat"), (6, "latitude"))
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["t"].dims == ("step", "latitude")
+
+    def test_an_object_left_out_does_not_name_the_one_shown(self, tmp_path: Path):
+        msgs = [
+            _message([({"name": "t"}, self.VALUES)]),
+            _message([({"name": "t", "dim_names": ["station"]}, self.VALUES)]),
+        ]
+        ds = _one(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["t"].dims == ("dim_0",)
+
+
+def test_a_size_to_name_hint_is_not_metadata(tmp_path: Path):
+    """``{size: name}`` is a map, and must not be flattened into ``dim_names.3``."""
+    msgs = [
+        _message([({"name": "t"}, np.ones(3))], extra={"dim_names": {"3": "cell"}, "step": step})
+        for step in (0, 6)
+    ]
+    ds = _one(_write(tmp_path / "f.tgm", *msgs))
+    assert ds["t"].dims == ("step", "cell")
+    assert not [key for key in [*ds.attrs, *ds["t"].attrs] if key.startswith("dim_names")]
+
+
+def test_blocks_naming_the_whole_axis_differently_are_refused(tmp_path: Path):
+    """``{size: name}`` hints for the joined size only show once the blocks are joined."""
+    msgs = [
+        _message(
+            [({"name": "v", "chunk_offset": [start]}, np.ones(3))],
+            extra={"dim_names": {"6": name}},
+        )
+        for start, name in ((0, "point"), (3, "station"))
+    ]
+    with pytest.raises(ValueError, match=r"dimensions differently.*'station'"):
+        open_datasets(_write(tmp_path / "f.tgm", *msgs))
+
+
+class TestOuterDimsAreTheirOwn:
+    """A dimension made by stacking never takes the name of another axis."""
+
+    STEPS = (0, 6, 12)
+
+    def _stacked(self, extra_object, key: str = "step") -> list[bytes]:
+        msgs = [
+            _message([({"name": "t", key: value}, np.full(5, float(value)))])
+            for value in self.STEPS
+        ]
+        return [*msgs, _message([extra_object])]
+
+    @pytest.mark.parametrize("dtype", ["float64", "int32"])  # same group, another group
+    def test_another_variables_inner_dim(self, tmp_path: Path, dtype):
+        shape = 5 if dtype == "float64" else 3
+        other = ({"name": "u", "dim_names": ["step"]}, np.arange(shape, dtype=dtype))
+        path = _write(tmp_path / "f.tgm", *self._stacked(other))
+        ds = _merged(path)
+        assert ds["t"].dims == ("step_t", "dim_0")
+        assert ds["u"].dims == ("step",)
+        assert "step" not in ds.coords
+        assert list(ds["step_t"].values) == list(self.STEPS)
+        for part in open_datasets(path):
+            assert "step" not in part.coords
+
+    def test_a_coordinates_dim(self, tmp_path: Path):
+        latitude = ({"name": "latitude", "dim_names": ["point"]}, np.arange(3.0))
+        path = _write(tmp_path / "f.tgm", *self._stacked(latitude, key="point"))
+        ds = _one(path)
+        assert ds["t"].dims == ("point_t", "dim_0")
+        assert ds["latitude"].dims == ("point",)
+        assert "point" not in ds.coords
+
+
+def test_a_message_hint_places_coords_whatever_other_messages_hold(tmp_path: Path):
+    hint = {"dim_names": ["values"]}
+    msgs = [
+        _message(
+            [({"name": "latitude"}, np.arange(3.0)), ({"name": "f"}, np.ones(3))], extra=hint
+        ),
+        _message([({"name": "g"}, np.ones(5))], extra={"dim_names": ["cell"]}),
+    ]
+    for ds in open_datasets(_write(tmp_path / "f.tgm", *msgs)):
+        assert ds["latitude"].dims == ("values",)
+
+
 class TestFeatureExtractionLayout:
     """Files shaped like polytope-mars' ``format: tensogram`` output."""
 

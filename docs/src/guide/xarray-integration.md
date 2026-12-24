@@ -398,8 +398,13 @@ For the objects of one variable:
    warning that names the objects left out; if their number fills the grid
    but a combination is missing, `ValueError` is raised.
 
-A dimension or coordinate whose name is already a variable's or an inner
-dimension's takes the variable's name as a suffix (`point_t`).
+A dimension made this way, and a label on it, never takes a name that is
+already in use: a variable's, any variable's own (inner) dimension, or a
+coordinate's dimension.  It gets the variable's name as a suffix (`point_t`).
+
+Stacked objects must name their own dimensions alike: each object's
+`dim_names`, else its message's, else nothing (which agrees with any name).
+Other names raise `ValueError`.
 
 Selecting a single value on an outer dimension drops that dimension, as in
 numpy.
