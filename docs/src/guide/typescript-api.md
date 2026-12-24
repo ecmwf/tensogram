@@ -95,7 +95,7 @@ Returns: `Uint8Array` containing the complete wire-format message.
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `buf` | `Uint8Array` | Raw message bytes |
-| `opts.verifyHash` | `boolean` | Default `false`. If `true`, throws `HashMismatchError` on corruption. |
+| `opts.verifyHash` | `boolean` | Default `false`. If `true`, throws `HashMismatchError` when a stored hash differs from the data, and `MissingHashError` when an object has no hash. |
 
 Returns: `{ metadata: GlobalMetadata, objects: DecodedObject[], close() }`.
 
@@ -112,6 +112,41 @@ O(1) seek to object `index`, decoding only that object.
 Returns `Array<{ offset: number; length: number }>` for each
 Tensogram message found in a (potentially multi-message) buffer.
 Garbage between messages is silently skipped.
+
+### Large integers
+
+An integer in metadata or in a descriptor parameter (such as your own keys) is
+a `number` while it is within `±Number.MAX_SAFE_INTEGER` (2<sup>53</sup> − 1),
+and a `bigint` with the exact value beyond that. The same key can therefore
+have either type in different messages. `getMetaInt` returns
+`number | bigint | undefined`. It returns `undefined` when the key is
+missing (a `_reserved_` path counts as missing) or when the value is not an
+integer: a string, boolean, `null`, array, map, or a number with a
+fractional part, `NaN` or `±Infinity`.
+
+The descriptor fields `ndim`, `shape` and `strides` are always `number`. An
+empty tensor can have a dimension beyond 2<sup>53</sup> − 1; reading its
+descriptor (with `decode`, `decodeObject`, `decodeRange`, `decodeStream` or
+`TensogramFile`) throws a `MetadataError` that names the field and the value.
+`decodeMetadata` still reads the message, with the dimension as a `bigint` in
+`base[i]._reserved_.tensor.shape`.
+
+```ts
+const id = 2n ** 63n + 1n;
+const msg = encode({ run_id: id }, []);
+decodeMetadata(msg)._extra_?.run_id === id;   // true
+```
+
+- To write such an integer, pass a `bigint`. A `number` that large has
+  already been rounded by JavaScript and is written as a float.
+- Metadata integers go from -2<sup>63</sup> to 2<sup>64</sup> − 1. A `bigint`
+  outside this range throws a `MetadataError` that names the key, such as
+  `base[0].mars.id`.
+- `JSON.stringify` throws on a `bigint`. Pass it a replacer:
+
+  ```ts
+  JSON.stringify(meta, (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+  ```
 
 ### `DecodedObject` / `DecodedFrame`
 
@@ -174,9 +209,10 @@ operations.
 ## Error classes
 
 All errors thrown from this package are instances of the abstract
-`TensogramError` class. Eight concrete subclasses match the Rust
-`TensogramError` variants plus the TS-layer `InvalidArgumentError`
-and `StreamingLimitError`:
+`TensogramError` class. Nine concrete subclasses match the Rust
+`TensogramError` variants, and two more come from the TS layer:
+`InvalidArgumentError` and `StreamingLimitError`. `HashMismatchError`
+and `MissingHashError` share the abstract base `IntegrityError`:
 
 ```ts
 import {
@@ -188,18 +224,22 @@ import {
   ObjectError,
   IoError,
   RemoteError,
+  IntegrityError,
   HashMismatchError,
+  MissingHashError,
   InvalidArgumentError,
   StreamingLimitError,
 } from '@ecmwf.int/tensogram';
 
 try {
-  decode(corruptBuffer);
+  decode(corruptBuffer, { verifyHash: true });
 } catch (err) {
   if (err instanceof FramingError) {
     console.error('bad wire format:', err.message);
   } else if (err instanceof HashMismatchError) {
     console.error('integrity failure:', err.expected, err.actual);
+  } else if (err instanceof MissingHashError) {
+    console.error('no hash on object', err.objectIndex);
   } else {
     throw err;
   }
@@ -394,6 +434,10 @@ backend**:
   256 KB footer suffix for footer-indexed messages) and caches
   the decoded `GlobalMetadata` in a per-message `MessageLayout`
   entry.  Subsequent metadata reads are free.
+- As in a full decode, the metadata has one `base` entry per object;
+  a message with more entries than objects throws `MetadataError`.
+- The index comes from the server, so it is checked before a frame is
+  requested: a frame outside the message body throws `FramingError`.
 - `messageDescriptors(i)` uses the cached index frame and the
   descriptor-prefix optimisation (header + footer + CBOR region for
   large frames, full frame for small ones) so a 10-object message

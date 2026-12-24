@@ -2,6 +2,7 @@
 
 import { useState, useMemo } from 'react';
 import { useAppStore } from '../../store/useAppStore';
+import { formatMetadata } from './formatMetadata';
 import {
   getEntriesForLevel,
   getLevels,
@@ -34,7 +35,7 @@ export function FieldSelector() {
       const term = filter.toLowerCase();
       return (
         v.name.toLowerCase().includes(term) ||
-        JSON.stringify(v.metadata).toLowerCase().includes(term)
+        formatMetadata(v.metadata).toLowerCase().includes(term)
       );
     });
   }, [fileIndex, filter]);

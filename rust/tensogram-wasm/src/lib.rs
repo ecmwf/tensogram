@@ -210,7 +210,7 @@ impl DecodedMessage {
     pub fn object_descriptor(&self, index: usize) -> Result<JsValue, JsValue> {
         // Reuse payload() for the bounds check so the error message is consistent.
         let _ = self.payload(index)?;
-        to_js(&self.objects[index].0)
+        descriptor_to_js(&self.objects[index].0)
     }
 
     // ── Zero-copy TypedArray views ───────────────────────────────────────
