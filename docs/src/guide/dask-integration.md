@@ -324,8 +324,9 @@ This is expected for stream compressors and is not an error.
 | `open_dataset()` | `message_index` out of range | `ValueError` with index and count |
 | `open_dataset()` | `dim_names` length mismatch | `ValueError` with actual vs expected |
 | `open_dataset()` | Unsupported dtype | `TypeError` with dtype name |
-| `.compute()` | Decode failure | `ValueError` or `RuntimeError` from tensogram |
-| `.compute()` | Hash mismatch (with `verify_hash=True`) | `ValueError` with object index |
+| `.compute()` | Decode failure | `ValueError` or `OSError` from tensogram |
+| `.compute()` | Hash mismatch (with `verify_hash=True`) | `tensogram.HashMismatchError` with object index |
+| `.compute()` | Object without a hash (with `verify_hash=True`) | `tensogram.MissingHashError` with object index |
 | `.compute()` | File moved/deleted after open | `OSError` from OS |
 
 **Key design point:** errors in metadata (file not found, bad index, wrong

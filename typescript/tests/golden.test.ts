@@ -152,12 +152,11 @@ describe('Cross-language golden-file parity', () => {
   });
 
   it('hash_xxh3.tgm tamper in tail region may or may not throw on decode in v3', async () => {
-    // v3: decode is a pure deserialisation; the legacy `verifyHash`
-    // option has been removed (Wave 2.3).  A byte flip in the tail
-    // region may still throw FramingError (structural corruption)
-    // but is not guaranteed to — hash-only tamper slips through
-    // decode silently.  The TS-side integrity check lives in the
-    // validate suite.
+    // Without `verifyHash` (the default), decode does not check
+    // hashes.  A byte flip in the tail region may still throw
+    // FramingError (structural corruption) but is not guaranteed to:
+    // a change that only affects the hash goes unnoticed.  Use
+    // `verifyHash: true` or `validate` to detect it.
     await init();
     const bytes = loadGolden('hash_xxh3.tgm');
     const tampered = new Uint8Array(bytes);

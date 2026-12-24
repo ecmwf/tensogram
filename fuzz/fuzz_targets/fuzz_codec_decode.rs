@@ -60,14 +60,18 @@ fuzz_target!(|data: &[u8]| {
         _ => CompressionType::None,
     };
 
+    // zfp and sz3 take float64 elements only; any other width is refused
+    // before their decoders run.
+    let width = if matches!(codec_sel % 8, 5 | 6) { 8 } else { 4 };
+
     let config = PipelineConfig {
         encoding: EncodingType::None,
         filter: FilterType::None,
         compression,
         num_values,
         byte_order: ByteOrder::Little,
-        dtype_byte_width: 4,
-        swap_unit_size: 4,
+        dtype_byte_width: width,
+        swap_unit_size: width,
         compression_backend: pipeline::CompressionBackend::default(),
         intra_codec_threads: 0,
         compute_hash: false,

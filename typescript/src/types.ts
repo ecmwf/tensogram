@@ -65,9 +65,15 @@ export type Compression =
 /**
  * Recursive CBOR value type.
  *
- * Matches `ciborium::Value` serialised via `Serializer::json_compatible()`.
- * Safe-range `u64` values come across as `number`; values that exceed
- * `Number.MAX_SAFE_INTEGER` come across as `bigint`.
+ * Matches `ciborium::Value`, with maps as plain objects. A decoded integer
+ * within `±Number.MAX_SAFE_INTEGER` is a `number`; one beyond that range is
+ * a `bigint` with the exact value (CBOR reaches from -2^64 to 2^64 − 1).
+ * `JSON.stringify` throws on a `bigint`, so pass it a replacer when the
+ * value may hold one.
+ *
+ * On encode, a `bigint` from -2^63 to 2^64 − 1 is written as an integer and
+ * any other is a `MetadataError`. A `number` beyond the safe range has
+ * already been rounded by JavaScript and is written as a float.
  */
 export type CborValue =
   | string
@@ -97,7 +103,14 @@ export interface HashDescriptor {
 export interface DataObjectDescriptor {
   /** Object type, `"ntensor"` today. */
   type: string;
-  /** Number of dimensions. `0` for a scalar. */
+  /**
+   * Number of dimensions. `0` for a scalar.
+   *
+   * `ndim`, `shape` and `strides` are always `number`: reading a descriptor
+   * with one beyond `Number.MAX_SAFE_INTEGER` (possible only in an empty
+   * tensor) throws a `MetadataError`. The same shape in
+   * `_reserved_.tensor` metadata stays readable, as a `bigint`.
+   */
   ndim: number;
   /** Size of each dimension. `[]` for a scalar. */
   shape: readonly number[];

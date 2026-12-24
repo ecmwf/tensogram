@@ -2984,3 +2984,315 @@ fn streaming_encoder_rejects_non_function_callback() {
     );
     assert!(enc.is_ok());
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Large integers in metadata — `BigInt` beyond the safe range, `number` within
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const MAX_SAFE: i128 = (1 << 53) - 1;
+
+/// Integers around every boundary of the safe, `i64`, `u64` and CBOR ranges.
+const BOUNDARY_INTEGERS: [i128; 13] = [
+    0,
+    MAX_SAFE,
+    MAX_SAFE + 1,
+    MAX_SAFE + 2,
+    i64::MAX as i128,
+    i64::MAX as i128 + 1,
+    u64::MAX as i128,
+    -MAX_SAFE,
+    -MAX_SAFE - 1,
+    -MAX_SAFE - 2,
+    i64::MIN as i128,
+    i64::MIN as i128 - 1,
+    -(1 << 64),
+];
+
+fn cbor_integer(value: i128) -> ciborium::Value {
+    ciborium::Value::Integer(ciborium::value::Integer::try_from(value).unwrap())
+}
+
+/// Assert that `value` is exactly `expected`, typed by whether it is safe.
+fn assert_js_integer(value: &wasm_bindgen::JsValue, expected: i128) {
+    if expected.unsigned_abs() <= MAX_SAFE as u128 {
+        assert_eq!(value.as_f64(), Some(expected as f64), "{expected}");
+    } else {
+        assert!(value.is_bigint(), "{expected} should be a BigInt");
+        let digits = js_sys::BigInt::from(value.clone()).to_string(10).unwrap();
+        assert_eq!(digits.as_string().unwrap(), expected.to_string());
+    }
+}
+
+fn get(value: &wasm_bindgen::JsValue, key: &str) -> wasm_bindgen::JsValue {
+    js_sys::Reflect::get(value, &key.into()).unwrap()
+}
+
+#[wasm_bindgen_test]
+fn metadata_integers_decode_exactly_over_the_cbor_range() {
+    let values =
+        ciborium::Value::Array(BOUNDARY_INTEGERS.iter().map(|&v| cbor_integer(v)).collect());
+    let nested = ciborium::Value::Map(vec![(ciborium::Value::Text("values".into()), values)]);
+    let meta = GlobalMetadata {
+        base: vec![BTreeMap::from([("nested".to_string(), nested.clone())])],
+        extra: BTreeMap::from([("nested".to_string(), nested)]),
+        ..Default::default()
+    };
+    let mut desc = make_descriptor(vec![1], Dtype::Float32);
+    desc.params
+        .insert("big".to_string(), cbor_integer(u64::MAX as i128));
+    let msg = encode_native(&meta, &[(&desc, &f32_payload(&[1.0]))]);
+
+    let meta_js = tensogram_wasm::decode_metadata(&msg).unwrap();
+    let entry = js_sys::Array::from(&get(&meta_js, "base")).get(0);
+    for section in [entry, get(&meta_js, "_extra_")] {
+        let values = js_sys::Array::from(&get(&get(&section, "nested"), "values"));
+        for (i, &expected) in BOUNDARY_INTEGERS.iter().enumerate() {
+            assert_js_integer(&values.get(i as u32), expected);
+        }
+    }
+
+    let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+    let desc_js = decoded.object_descriptor(0).unwrap();
+    assert_js_integer(&get(&desc_js, "big"), u64::MAX as i128);
+    assert_js_integer(&get(&desc_js, "ndim"), 1);
+}
+
+/// A JS metadata object `{ base: [{ id: <value> }] }`.
+fn metadata_with_bigint(value: &str) -> wasm_bindgen::JsValue {
+    let entry = js_sys::Object::new();
+    let big = js_sys::BigInt::new(&value.into()).unwrap();
+    js_sys::Reflect::set(&entry, &"id".into(), &big).unwrap();
+    let meta = js_sys::Object::new();
+    js_sys::Reflect::set(&meta, &"base".into(), &js_sys::Array::of1(&entry)).unwrap();
+    meta.into()
+}
+
+fn streaming_encoder_new(
+    meta: wasm_bindgen::JsValue,
+) -> Result<tensogram_wasm::StreamingEncoder, wasm_bindgen::JsValue> {
+    tensogram_wasm::StreamingEncoder::new(meta, None, None, None, None, None, None, None, None)
+}
+
+#[wasm_bindgen_test]
+fn bigint_metadata_is_written_exactly() {
+    for value in [u64::MAX as i128, i64::MIN as i128, MAX_SAFE + 2] {
+        let mut encoder = streaming_encoder_new(metadata_with_bigint(&value.to_string())).unwrap();
+        let desc = make_descriptor(vec![1], Dtype::Float32);
+        let desc_js = serde_wasm_bindgen::to_value(&desc).unwrap();
+        let data = js_sys::Float32Array::from(&[1.0f32][..]);
+        encoder.write_object(desc_js, data.into()).unwrap();
+        let msg = encoder.finish().unwrap().to_vec();
+
+        let meta = tensogram::decode_metadata(&msg).unwrap();
+        assert_eq!(meta.base[0]["id"], cbor_integer(value));
+    }
+}
+
+#[wasm_bindgen_test]
+fn bigint_outside_the_writable_range_names_its_key() {
+    for value in [u64::MAX as i128 + 1, i64::MIN as i128 - 1] {
+        let err = streaming_encoder_new(metadata_with_bigint(&value.to_string()))
+            .err()
+            .expect("the integer must be rejected");
+        let message = String::from(js_sys::Error::from(err).message());
+        assert!(
+            message.contains(&format!(
+                "integer at key 'base[0].id' is out of range: {value}."
+            )),
+            "{message}"
+        );
+    }
+}
+
+/// Whether two JS values have the same types and values, telling `-0` from
+/// `0` and matching `NaN` with `NaN`.
+fn same_js(a: &wasm_bindgen::JsValue, b: &wasm_bindgen::JsValue) -> bool {
+    if !a.is_object() || !b.is_object() {
+        return js_sys::Object::is(a, b);
+    }
+    let keys = |v: &wasm_bindgen::JsValue| js_sys::Object::keys(&v.clone().into());
+    let (a_keys, b_keys) = (keys(a), keys(b));
+    js_sys::Array::is_array(a) == js_sys::Array::is_array(b)
+        && a_keys.length() == b_keys.length()
+        && a_keys.iter().all(|key| {
+            let get = |v| js_sys::Reflect::get(v, &key).unwrap();
+            same_js(&get(a), &get(b))
+        })
+}
+
+#[wasm_bindgen_test]
+fn a_large_integer_changes_no_other_value() {
+    use ciborium::Value;
+    let text = |s: &str| Value::Text(s.to_string());
+    let values = Value::Map(vec![
+        (text("one"), Value::Float(1.0)),
+        (text("negative_zero"), Value::Float(-0.0)),
+        (text("nan"), Value::Float(f64::NAN)),
+        (text("none"), Value::Null),
+        (text("bytes"), Value::Bytes(vec![0, 1, 255])),
+        (text("small"), cbor_integer(-5)),
+        (
+            text("nested"),
+            Value::Map(vec![(text("list"), Value::Array(vec![Value::Float(2.0)]))]),
+        ),
+    ]);
+    let read = |large: Option<i128>| {
+        let mut extra = BTreeMap::from([("values".to_string(), values.clone())]);
+        let mut desc = make_descriptor(vec![1], Dtype::Float32);
+        desc.params.insert("values".to_string(), values.clone());
+        if let Some(large) = large {
+            extra.insert("large".to_string(), cbor_integer(large));
+            desc.params.insert("large".to_string(), cbor_integer(large));
+        }
+        let meta = GlobalMetadata {
+            extra,
+            ..Default::default()
+        };
+        let msg = encode_native(&meta, &[(&desc, &f32_payload(&[1.0]))]);
+        let meta_js = tensogram_wasm::decode_metadata(&msg).unwrap();
+        let decoded = tensogram_wasm::decode(&msg, None, None).unwrap();
+        [
+            get(&get(&meta_js, "_extra_"), "values"),
+            get(&decoded.object_descriptor(0).unwrap(), "values"),
+        ]
+    };
+
+    let plain = read(None);
+    let with_large = read(Some(u64::MAX as i128));
+    for (plain, with_large) in plain.iter().zip(&with_large) {
+        assert!(js_sys::Object::is(&get(plain, "one"), &1.0.into()));
+        assert!(js_sys::Object::is(
+            &get(plain, "negative_zero"),
+            &(-0.0).into()
+        ));
+        assert!(same_js(plain, with_large));
+    }
+}
+
+#[wasm_bindgen_test]
+fn descriptor_structural_integers_must_be_safe() {
+    let unsafe_integer = 1u64 << 53;
+    for (field, edit) in [("ndim", 0), ("shape[0]", 1), ("strides[0]", 2)] {
+        let mut desc = make_descriptor(vec![0], Dtype::Float32);
+        match edit {
+            0 => desc.ndim = unsafe_integer,
+            1 => desc.shape[0] = unsafe_integer,
+            _ => desc.strides[0] = unsafe_integer,
+        }
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&desc, &mut cbor).unwrap();
+
+        let err = tensogram_wasm::parse_descriptor_cbor(&cbor).unwrap_err();
+        let message = String::from(js_sys::Error::from(err).message());
+        assert!(
+            message.contains(&format!("descriptor field '{field}' is {unsafe_integer},")),
+            "{message}"
+        );
+    }
+}
+
+/// The `cborIncomplete` mark of the error from parsing `cbor` as a
+/// descriptor.
+fn descriptor_error_is_incomplete(cbor: &[u8]) -> bool {
+    let err = tensogram_wasm::parse_descriptor_cbor(cbor).expect_err("must be rejected");
+    js_sys::Reflect::get(&err, &"cborIncomplete".into())
+        .unwrap()
+        .as_bool()
+        .unwrap_or(false)
+}
+
+#[wasm_bindgen_test]
+fn a_cut_off_descriptor_is_marked_incomplete() {
+    use ciborium::Value;
+    let mut desc = make_descriptor(vec![3, 4], Dtype::Float32);
+    desc.params.insert(
+        "nested".to_string(),
+        Value::Map(vec![(
+            Value::Text("text".to_string()),
+            Value::Array(vec![
+                Value::Text("é€𝄞".repeat(2000)),
+                Value::Bytes(vec![7; 5000]),
+                Value::Float(0.1),
+                Value::Null,
+                cbor_integer(u64::MAX as i128),
+            ]),
+        )]),
+    );
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&desc, &mut cbor).unwrap();
+    tensogram_wasm::parse_descriptor_cbor(&cbor).expect("the whole descriptor parses");
+
+    for length in 0..cbor.len() {
+        assert!(
+            descriptor_error_is_incomplete(&cbor[..length]),
+            "{length} of {} bytes",
+            cbor.len()
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn other_descriptor_errors_are_not_marked_incomplete() {
+    // A reserved length, a break at the top level, a value that is no
+    // descriptor and a descriptor that cannot be represented.
+    assert!(!descriptor_error_is_incomplete(&[0xa1, 0x1c]));
+    assert!(!descriptor_error_is_incomplete(&[0xff]));
+    assert!(!descriptor_error_is_incomplete(&[0xa0]));
+
+    let mut desc = make_descriptor(vec![0], Dtype::Float32);
+    desc.shape[0] = 1 << 53;
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&desc, &mut cbor).unwrap();
+    assert!(!descriptor_error_is_incomplete(&cbor));
+}
+
+/// A hash frame that declares `total_length` bytes and ends in `ENDF` where
+/// that length says it does.
+fn frame_of_length(frame_type: u16, total_length: usize) -> Vec<u8> {
+    let mut frame = b"FR".to_vec();
+    frame.extend_from_slice(&frame_type.to_be_bytes());
+    frame.extend_from_slice(&[0, 1, 0, 0]);
+    frame.extend_from_slice(&(total_length as u64).to_be_bytes());
+    frame.resize(32, 0);
+    if total_length >= 20 {
+        frame[total_length - 4..total_length].copy_from_slice(b"ENDF");
+    }
+    frame
+}
+
+/// Frame lengths too short to hold the 16-byte header and 12-byte footer.
+const SHORT_FRAME_LENGTHS: [usize; 5] = [0, 15, 16, 20, 27];
+
+fn assert_framing_error(result: Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>, len: usize) {
+    let message = match result {
+        Ok(_) => panic!("{len} bytes: accepted"),
+        Err(err) => String::from(js_sys::Error::from(err).message()),
+    };
+    assert!(
+        message.starts_with("framing error: "),
+        "{len} bytes: {message}"
+    );
+}
+
+#[wasm_bindgen_test]
+fn header_chunk_rejects_frames_shorter_than_header_and_footer() {
+    let parse = |len: usize| {
+        let mut chunk = b"TENSOGRM".to_vec();
+        chunk.resize(24, 0);
+        chunk.extend_from_slice(&frame_of_length(3, len));
+        tensogram_wasm::parse_header_chunk(&chunk)
+    };
+    for len in SHORT_FRAME_LENGTHS {
+        assert_framing_error(parse(len), len);
+    }
+    parse(28).expect("a minimal frame is passed over");
+}
+
+#[wasm_bindgen_test]
+fn footer_chunk_rejects_frames_shorter_than_header_and_footer() {
+    let parse = |len: usize| tensogram_wasm::parse_footer_chunk(&frame_of_length(5, len));
+    for len in SHORT_FRAME_LENGTHS {
+        assert_framing_error(parse(len), len);
+    }
+    parse(28).expect("a minimal frame is passed over");
+}

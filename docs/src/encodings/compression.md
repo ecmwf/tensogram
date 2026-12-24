@@ -85,6 +85,34 @@ A meta-compressor that splits data into independently-compressed chunks, then st
 
 ## Lossy Compressors
 
+ZFP and SZ3 work on numbers, not on bytes. They accept **`float64` only**, with
+`encoding: "none"` and `filter: "none"`. Anything else would be stored as wrong
+values, so it is refused:
+
+- `encode`, `encode_pre_encoded` and the streaming encoders return an encoding
+  error and write nothing for that object.
+- Decoding a message whose descriptor has such a combination returns an error.
+  Its descriptor can still be read.
+- `validate` reports it as `unsupported_codec_input` at the metadata level.
+
+For `float32` and other types use `zstd`, `lz4`, `blosc2`, or `szip` after the
+`shuffle` filter. To use ZFP or SZ3 on `float32` data, convert it to `float64`
+yourself first; the library never converts it for you.
+
+Both codecs read the descriptor's `byte_order`:
+
+- **Encoding**: the input is read as `float64` elements in `byte_order`,
+  which must be the order of the bytes you pass in.
+- **Decoding**: values come back in the machine's native byte order, or in
+  `byte_order` when `native_byte_order` is off. This also holds for
+  `decode_range`.
+- **Payload**: the compressed stream does not record the input order. The
+  same values given as big-endian and as little-endian input produce the same
+  payload.
+
+Lossless compressors return the bytes they were given, so byte order does not
+change what they store.
+
 ### ZFP
 
 Purpose-built compression for floating-point arrays. ZFP compresses data in blocks of 4 elements (1D) and supports three modes:
@@ -104,7 +132,7 @@ Purpose-built compression for floating-point arrays. ZFP compresses data in bloc
 | `zfp_precision` | uint | Bit planes to keep (only for `fixed_precision`) |
 | `zfp_tolerance` | float | Max absolute error (only for `fixed_accuracy`) |
 
-> **Important**: ZFP operates directly on floating-point data. Use `encoding: "none"` and `filter: "none"` — ZFP replaces both encoding and compression.
+> **Important**: ZFP operates directly on `float64` values. Use `encoding: "none"` and `filter: "none"` — ZFP replaces both encoding and compression.
 
 ### SZ3
 
@@ -122,7 +150,7 @@ Error bound modes:
 
 No random access — `decode_range` is not supported with SZ3.
 
-> **Important**: Like ZFP, SZ3 operates on floating-point data. Use `encoding: "none"` and `filter: "none"`.
+> **Important**: Like ZFP, SZ3 operates on `float64` values. Use `encoding: "none"` and `filter: "none"`.
 
 ## Choosing a Compressor
 
@@ -130,7 +158,7 @@ No random access — `decode_range` is not supported with SZ3.
 flowchart TD
     A{"Data type?"}
     A -->|"Integer / packed"| B{"Need random access?"}
-    A -->|"Float, lossy OK"| C{"Need random access?"}
+    A -->|"float64, lossy OK"| C{"Need random access?"}
     A -->|"Float, lossless"| D{"Speed priority?"}
 
     B -->|Yes| E["szip"]
@@ -158,8 +186,8 @@ flowchart TD
 | Real-time streaming | `lz4` | Fastest decompression, low latency |
 | Archival storage | `zstd` (level 9-15) | Best lossless ratio |
 | ML model weights | `blosc2` | Chunk random access, good for large tensors |
-| Float fields, lossy OK | `zfp` (fixed_rate) | Best lossy ratio with random access |
-| Error-bounded science | `sz3` (abs) | Guaranteed error bounds per element |
+| `float64` fields, lossy OK | `zfp` (fixed_rate) | Best lossy ratio with random access |
+| Error-bounded science (`float64`) | `sz3` (abs) | Guaranteed error bounds per element |
 | Exact integers | `none` or `lz4` | No information loss |
 
 ## Invalid Combinations
@@ -168,6 +196,7 @@ Some pipeline combinations are rejected at configuration time:
 
 | Combination | Rejected? | Reason |
 |---|---|---|
+| `zfp`/`sz3` + a dtype other than `float64` | Yes | Both read their input as `float64` values |
 | `zfp` + `shuffle` | Yes | ZFP operates on typed floats; shuffle rearranges bytes |
 | `zfp` + `simple_packing` | Yes | ZFP IS the encoding for floats |
 | `sz3` + `shuffle` | Yes | SZ3 operates on typed data |

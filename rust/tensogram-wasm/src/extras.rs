@@ -62,8 +62,12 @@ pub fn decode_range(
         core::decode_range(buf, object_index, &range_pairs, &options).map_err(js_err)?;
 
     let result = js_sys::Object::new();
-    js_sys::Reflect::set(&result, &"descriptor".into(), &to_js(&descriptor)?)
-        .map_err(|_| JsValue::from(js_sys::Error::new("failed to set descriptor")))?;
+    js_sys::Reflect::set(
+        &result,
+        &"descriptor".into(),
+        &descriptor_to_js(&descriptor)?,
+    )
+    .map_err(|_| JsValue::from(js_sys::Error::new("failed to set descriptor")))?;
     // `js_sys::Array::new_with_length` is defined in terms of `u32`; a
     // Rust-side Vec of 2^32 entries would already have failed the
     // earlier `to_vec()` from the input `BigUint64Array` (WASM linear

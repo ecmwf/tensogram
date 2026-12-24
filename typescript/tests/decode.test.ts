@@ -72,13 +72,12 @@ describe('Phase 1 — decode wrapper', () => {
     expect(() => decode(garbage)).toThrow(FramingError);
   });
 
-  it('decode never throws HashMismatchError in v3 (integrity moved to validate)', async () => {
-    // v3 contract: decode is a pure deserialisation.  Per-frame
-    // integrity verification lives in the validate API
-    // (plans/WIRE_FORMAT.md §11).  The legacy `verifyHash` option
-    // has been removed (Wave 2.3).  Corruption may still surface
-    // as a FramingError when the tamper lands on a structural byte;
-    // otherwise decode succeeds and `validate` flags the mismatch.
+  it('decode without verifyHash never throws HashMismatchError', async () => {
+    // Hash verification is opt-in (`verifyHash: true`, covered in
+    // decodeVerifyHash.test.ts).  Without it, corruption may still
+    // surface as a FramingError when the tamper lands on a structural
+    // byte; otherwise decode succeeds and `validate` flags the
+    // mismatch.
     await init();
     const data = new Float32Array(1000);
     for (let i = 0; i < data.length; i++) data[i] = i;

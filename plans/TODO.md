@@ -339,6 +339,15 @@ Next (needs a design call — see below):
       survivors get a test, equivalent/cosmetic ones get an `exclude_re`
       entry with a one-line rationale (no mass suppression).
 
+## Compression codecs
+
+- [ ] **Native float32 support for ZFP and SZ3**:
+    Both codecs accept `float64` only; other dtypes are refused on encode and
+    decode. libzfp and SZ3 both compress `float32` natively. Add the typed
+    paths, keyed on the descriptor's `dtype`, for both byte orders and for
+    partial decoding, and define how a `float32` stream is told apart from the
+    refused data that older releases wrote with a `float32` descriptor.
+
 ## Viewer
 
 - [ ] Wire LevelSelector into the UI for 3D pressure-level fields

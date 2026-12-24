@@ -20,7 +20,7 @@
  * [`ensureLayoutForMessage`] (implemented in `file.ts`).
  */
 
-import { InvalidArgumentError } from '../errors.js';
+import { FramingError, InvalidArgumentError, MetadataError } from '../errors.js';
 import type { DataObjectDescriptor, GlobalMetadata } from '../types.js';
 
 /** Flags from the message preamble. */
@@ -57,6 +57,60 @@ export interface MessageLayout {
   metadata?: GlobalMetadata;
   index?: FrameIndex;
   descriptors?: DataObjectDescriptor[];
+}
+
+/** Bytes in the preamble and in the postamble. */
+const PREAMBLE_SIZE = 24;
+const POSTAMBLE_SIZE = 24;
+/** The shortest data-object frame: a 16-byte header and a 20-byte footer. */
+const MIN_DATA_FRAME_SIZE = 36;
+
+/**
+ * Cache a message's metadata and index, giving the metadata one `base` entry
+ * per indexed object, as a full decode does.  Nothing is cached when it has
+ * more entries than that.
+ */
+export function cacheLayout(
+  layout: MessageLayout,
+  metadata: GlobalMetadata,
+  index: FrameIndex,
+): void {
+  const count = index.offsets.length;
+  const base = metadata.base ?? [];
+  if (base.length > count) {
+    throw new MetadataError(
+      `metadata base has ${base.length} entries but message contains ${count} objects`,
+    );
+  }
+  while (base.length < count) base.push({});
+  if (count > 0) metadata.base = base;
+  layout.metadata = metadata;
+  layout.index = index;
+}
+
+/**
+ * The file bytes `[start, end)` of an indexed data-object frame.  The index
+ * comes from the server, so this is checked before the range is requested:
+ * the frame must lie between the preamble and the postamble of its message.
+ */
+export function indexedFrameRange(
+  layout: MessageLayout,
+  index: FrameIndex,
+  objectIndex: number,
+): { start: number; end: number } {
+  const offset = index.offsets[objectIndex];
+  const length = index.lengths[objectIndex];
+  const bodyEnd = layout.length - POSTAMBLE_SIZE;
+  // Subtracting from the end of the body, so that no sum can leave the safe
+  // integer range.
+  if (offset < PREAMBLE_SIZE || length < MIN_DATA_FRAME_SIZE || length > bodyEnd - offset) {
+    throw new FramingError(
+      `index entry ${objectIndex}: a frame of ${length} bytes at offset ${offset} does not lie ` +
+        `within the message body (bytes ${PREAMBLE_SIZE} to ${bodyEnd})`,
+    );
+  }
+  const start = layout.offset + offset;
+  return { start, end: start + length };
 }
 
 /**

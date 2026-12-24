@@ -1523,7 +1523,7 @@ mod tests {
     fn structure_preceder_not_followed_by_object() {
         // Build a message with a PrecederMetadata frame followed by
         // another metadata frame instead of a DataObject frame.
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         let meta = GlobalMetadata {
             base: vec![BTreeMap::new()],
@@ -1532,7 +1532,7 @@ mod tests {
         let cbor = crate::metadata::global_metadata_to_cbor(&meta).unwrap();
 
         // Build PrecederMetadata frame (type=8)
-        let total_length = (FRAME_HEADER_SIZE + cbor.len() + FRAME_END.len()) as u64;
+        let total_length = (FRAME_HEADER_SIZE + cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut preceder_frame = Vec::new();
         preceder_frame.extend_from_slice(FRAME_MAGIC);
         preceder_frame.extend_from_slice(&8u16.to_be_bytes()); // PrecederMetadata
@@ -1540,6 +1540,7 @@ mod tests {
         preceder_frame.extend_from_slice(&0u16.to_be_bytes()); // flags
         preceder_frame.extend_from_slice(&total_length.to_be_bytes());
         preceder_frame.extend_from_slice(&cbor);
+        preceder_frame.extend_from_slice(&[0u8; 8]); // hash slot
         preceder_frame.extend_from_slice(FRAME_END);
 
         let header_meta_frame = build_metadata_frame();
@@ -1554,13 +1555,14 @@ mod tests {
         let mut footer_meta_frame = Vec::new();
         let footer_cbor =
             crate::metadata::global_metadata_to_cbor(&GlobalMetadata::default()).unwrap();
-        let ftl = (FRAME_HEADER_SIZE + footer_cbor.len() + FRAME_END.len()) as u64;
+        let ftl = (FRAME_HEADER_SIZE + footer_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         footer_meta_frame.extend_from_slice(FRAME_MAGIC);
         footer_meta_frame.extend_from_slice(&7u16.to_be_bytes()); // FooterMetadata
         footer_meta_frame.extend_from_slice(&1u16.to_be_bytes());
         footer_meta_frame.extend_from_slice(&0u16.to_be_bytes());
         footer_meta_frame.extend_from_slice(&ftl.to_be_bytes());
         footer_meta_frame.extend_from_slice(&footer_cbor);
+        footer_meta_frame.extend_from_slice(&[0u8; 8]); // hash slot
         footer_meta_frame.extend_from_slice(FRAME_END);
 
         let flags = (1u16) | (1u16 << 1) | (1u16 << 6); // HEADER_METADATA | FOOTER_METADATA | PRECEDER
@@ -1587,7 +1589,7 @@ mod tests {
     #[test]
     fn structure_dangling_preceder() {
         // Build a message where a PrecederMetadata is the last frame — no DataObject follows.
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         let meta = GlobalMetadata {
             base: vec![BTreeMap::new()],
@@ -1595,7 +1597,7 @@ mod tests {
         };
         let cbor = crate::metadata::global_metadata_to_cbor(&meta).unwrap();
 
-        let total_length = (FRAME_HEADER_SIZE + cbor.len() + FRAME_END.len()) as u64;
+        let total_length = (FRAME_HEADER_SIZE + cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut preceder_frame = Vec::new();
         preceder_frame.extend_from_slice(FRAME_MAGIC);
         preceder_frame.extend_from_slice(&8u16.to_be_bytes());
@@ -1603,6 +1605,7 @@ mod tests {
         preceder_frame.extend_from_slice(&0u16.to_be_bytes());
         preceder_frame.extend_from_slice(&total_length.to_be_bytes());
         preceder_frame.extend_from_slice(&cbor);
+        preceder_frame.extend_from_slice(&[0u8; 8]); // hash slot
         preceder_frame.extend_from_slice(FRAME_END);
 
         let header_meta_frame = build_metadata_frame();
@@ -1842,7 +1845,7 @@ mod tests {
     fn metadata_index_count_mismatch() {
         // Build a message with an index frame that claims 5 objects
         // but the message has only 1 data object.
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         let desc = default_desc();
         let payload = vec![0u8; 32];
@@ -1855,7 +1858,7 @@ mod tests {
             lengths: vec![50, 50, 50, 50, 50],
         };
         let idx_cbor = crate::metadata::index_to_cbor(&idx).unwrap();
-        let idx_total = (FRAME_HEADER_SIZE + idx_cbor.len() + FRAME_END.len()) as u64;
+        let idx_total = (FRAME_HEADER_SIZE + idx_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut idx_frame = Vec::new();
         idx_frame.extend_from_slice(FRAME_MAGIC);
         idx_frame.extend_from_slice(&2u16.to_be_bytes()); // HeaderIndex
@@ -1863,6 +1866,7 @@ mod tests {
         idx_frame.extend_from_slice(&0u16.to_be_bytes());
         idx_frame.extend_from_slice(&idx_total.to_be_bytes());
         idx_frame.extend_from_slice(&idx_cbor);
+        idx_frame.extend_from_slice(&[0u8; 8]); // hash slot
         idx_frame.extend_from_slice(FRAME_END);
 
         let flags = 1u16 | (1u16 << 2); // HEADER_METADATA | HEADER_INDEX
@@ -1884,7 +1888,7 @@ mod tests {
     #[test]
     fn metadata_index_offset_mismatch() {
         // Build a message where the index has 1 entry but the offset is wrong.
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         let desc = default_desc();
         let payload = vec![0u8; 32];
@@ -1896,7 +1900,7 @@ mod tests {
             lengths: vec![50],
         };
         let idx_cbor = crate::metadata::index_to_cbor(&idx).unwrap();
-        let idx_total = (FRAME_HEADER_SIZE + idx_cbor.len() + FRAME_END.len()) as u64;
+        let idx_total = (FRAME_HEADER_SIZE + idx_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut idx_frame = Vec::new();
         idx_frame.extend_from_slice(FRAME_MAGIC);
         idx_frame.extend_from_slice(&2u16.to_be_bytes()); // HeaderIndex
@@ -1904,6 +1908,7 @@ mod tests {
         idx_frame.extend_from_slice(&0u16.to_be_bytes());
         idx_frame.extend_from_slice(&idx_total.to_be_bytes());
         idx_frame.extend_from_slice(&idx_cbor);
+        idx_frame.extend_from_slice(&[0u8; 8]); // hash slot
         idx_frame.extend_from_slice(FRAME_END);
 
         let flags = 1u16 | (1u16 << 2); // HEADER_METADATA | HEADER_INDEX
@@ -2090,7 +2095,7 @@ mod tests {
         // Build a message where a base entry's _reserved_ is a string instead of a map.
         // We need to craft the metadata CBOR to have base[0]._reserved_ = "bad".
         // The encoder auto-populates _reserved_, so we need to patch the encoded bytes.
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         // Build custom metadata with _reserved_ as a string
         let mut base_entry = BTreeMap::new();
@@ -2103,7 +2108,7 @@ mod tests {
             ..GlobalMetadata::default()
         };
         let meta_cbor = crate::metadata::global_metadata_to_cbor(&meta).unwrap();
-        let total_length = (FRAME_HEADER_SIZE + meta_cbor.len() + FRAME_END.len()) as u64;
+        let total_length = (FRAME_HEADER_SIZE + meta_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut meta_frame = Vec::new();
         meta_frame.extend_from_slice(FRAME_MAGIC);
         meta_frame.extend_from_slice(&1u16.to_be_bytes()); // HeaderMetadata
@@ -2111,6 +2116,7 @@ mod tests {
         meta_frame.extend_from_slice(&0u16.to_be_bytes());
         meta_frame.extend_from_slice(&total_length.to_be_bytes());
         meta_frame.extend_from_slice(&meta_cbor);
+        meta_frame.extend_from_slice(&[0u8; 8]); // hash slot
         meta_frame.extend_from_slice(FRAME_END);
 
         let desc = default_desc();
@@ -2135,7 +2141,7 @@ mod tests {
     #[test]
     fn metadata_hash_frame_cbor_parse_failed() {
         // Build a message with a corrupt hash frame.
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         let meta_frame = build_metadata_frame();
         let desc = default_desc();
@@ -2144,7 +2150,7 @@ mod tests {
 
         // Build a hash frame with garbage CBOR
         let garbage_cbor = vec![0xFF, 0xFF, 0xFF, 0xFF];
-        let hash_total = (FRAME_HEADER_SIZE + garbage_cbor.len() + FRAME_END.len()) as u64;
+        let hash_total = (FRAME_HEADER_SIZE + garbage_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut hash_frame = Vec::new();
         hash_frame.extend_from_slice(FRAME_MAGIC);
         hash_frame.extend_from_slice(&3u16.to_be_bytes()); // HeaderHash
@@ -2152,6 +2158,7 @@ mod tests {
         hash_frame.extend_from_slice(&0u16.to_be_bytes());
         hash_frame.extend_from_slice(&hash_total.to_be_bytes());
         hash_frame.extend_from_slice(&garbage_cbor);
+        hash_frame.extend_from_slice(&[0u8; 8]); // hash slot
         hash_frame.extend_from_slice(FRAME_END);
 
         let flags = 1u16 | (1u16 << 4); // HEADER_METADATA | HEADER_HASHES
@@ -2174,14 +2181,14 @@ mod tests {
     fn metadata_preceder_base_count_wrong() {
         // Build a message with a PrecederMetadata whose base has 2 entries
         // instead of exactly 1.
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         let prec_meta = GlobalMetadata {
             base: vec![BTreeMap::new(), BTreeMap::new()], // 2 entries, must be 1
             ..GlobalMetadata::default()
         };
         let prec_cbor = crate::metadata::global_metadata_to_cbor(&prec_meta).unwrap();
-        let prec_total = (FRAME_HEADER_SIZE + prec_cbor.len() + FRAME_END.len()) as u64;
+        let prec_total = (FRAME_HEADER_SIZE + prec_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut preceder_frame = Vec::new();
         preceder_frame.extend_from_slice(FRAME_MAGIC);
         preceder_frame.extend_from_slice(&8u16.to_be_bytes()); // PrecederMetadata
@@ -2189,6 +2196,7 @@ mod tests {
         preceder_frame.extend_from_slice(&0u16.to_be_bytes());
         preceder_frame.extend_from_slice(&prec_total.to_be_bytes());
         preceder_frame.extend_from_slice(&prec_cbor);
+        preceder_frame.extend_from_slice(&[0u8; 8]); // hash slot
         preceder_frame.extend_from_slice(FRAME_END);
 
         let meta_frame = build_metadata_frame();
@@ -2553,7 +2561,7 @@ mod tests {
     #[test]
     fn metadata_hash_frame_count_mismatch() {
         // Build a message with a hash frame that has 3 hashes but only 1 data object.
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         let meta_frame = build_metadata_frame();
         let desc = default_desc();
@@ -2565,7 +2573,7 @@ mod tests {
             hashes: vec!["aaa".to_string(), "bbb".to_string(), "ccc".to_string()],
         };
         let hash_cbor = crate::metadata::hash_frame_to_cbor(&hash_frame_data).unwrap();
-        let hash_total = (FRAME_HEADER_SIZE + hash_cbor.len() + FRAME_END.len()) as u64;
+        let hash_total = (FRAME_HEADER_SIZE + hash_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut hash_frame = Vec::new();
         hash_frame.extend_from_slice(FRAME_MAGIC);
         hash_frame.extend_from_slice(&3u16.to_be_bytes()); // HeaderHash
@@ -2573,6 +2581,7 @@ mod tests {
         hash_frame.extend_from_slice(&0u16.to_be_bytes());
         hash_frame.extend_from_slice(&hash_total.to_be_bytes());
         hash_frame.extend_from_slice(&hash_cbor);
+        hash_frame.extend_from_slice(&[0u8; 8]); // hash slot
         hash_frame.extend_from_slice(FRAME_END);
 
         let flags = 1u16 | (1u16 << 4); // HEADER_METADATA | HEADER_HASHES
@@ -2631,10 +2640,10 @@ mod tests {
 
     #[test]
     fn structure_double_preceder() {
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
         let meta_cbor =
             crate::metadata::global_metadata_to_cbor(&GlobalMetadata::default()).unwrap();
-        let total_length = (FRAME_HEADER_SIZE + meta_cbor.len() + FRAME_END.len()) as u64;
+        let total_length = (FRAME_HEADER_SIZE + meta_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut pf = Vec::new();
         pf.extend_from_slice(FRAME_MAGIC);
         pf.extend_from_slice(&8u16.to_be_bytes());
@@ -2642,6 +2651,7 @@ mod tests {
         pf.extend_from_slice(&0u16.to_be_bytes());
         pf.extend_from_slice(&total_length.to_be_bytes());
         pf.extend_from_slice(&meta_cbor);
+        pf.extend_from_slice(&[0u8; 8]); // hash slot
         pf.extend_from_slice(FRAME_END);
         let pf2 = pf.clone();
         let desc = default_desc();
@@ -2662,10 +2672,10 @@ mod tests {
 
     #[test]
     fn structure_trailing_preceder() {
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
         let meta_cbor =
             crate::metadata::global_metadata_to_cbor(&GlobalMetadata::default()).unwrap();
-        let tl = (FRAME_HEADER_SIZE + meta_cbor.len() + FRAME_END.len()) as u64;
+        let tl = (FRAME_HEADER_SIZE + meta_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut pf = Vec::new();
         pf.extend_from_slice(FRAME_MAGIC);
         pf.extend_from_slice(&8u16.to_be_bytes());
@@ -2673,6 +2683,7 @@ mod tests {
         pf.extend_from_slice(&0u16.to_be_bytes());
         pf.extend_from_slice(&tl.to_be_bytes());
         pf.extend_from_slice(&meta_cbor);
+        pf.extend_from_slice(&[0u8; 8]); // hash slot
         pf.extend_from_slice(FRAME_END);
         let hm = build_metadata_frame();
         let desc = default_desc();
@@ -3327,8 +3338,110 @@ mod tests {
         );
     }
 
+    /// The CBOR of a non-data frame ends before the hash slot.  A cut-off map
+    /// must not take its missing value from the slot's zero bytes.
+    #[test]
+    fn metadata_truncated_cbor_is_not_completed_by_the_hash_slot() {
+        use crate::wire::FrameType;
+
+        // A map of one entry, its key "x" and no value.
+        let truncated = [0xA1, 0x61, 0x78];
+        let frame = |frame_type: FrameType| {
+            let total = FRAME_HEADER_SIZE + truncated.len() + crate::wire::FRAME_COMMON_FOOTER_SIZE;
+            let mut frame = Vec::new();
+            frame.extend_from_slice(crate::wire::FRAME_MAGIC);
+            frame.extend_from_slice(&(frame_type as u16).to_be_bytes());
+            frame.extend_from_slice(&1u16.to_be_bytes()); // version
+            frame.extend_from_slice(&0u16.to_be_bytes()); // flags
+            frame.extend_from_slice(&(total as u64).to_be_bytes());
+            frame.extend_from_slice(&truncated);
+            frame.extend_from_slice(&[0u8; 8]); // hash slot
+            frame.extend_from_slice(crate::wire::FRAME_END);
+            frame
+        };
+        let desc = DataObjectDescriptor {
+            obj_type: "ntensor".to_string(),
+            ndim: 1,
+            shape: vec![4],
+            strides: vec![1],
+            dtype: Dtype::Float64,
+            byte_order: ByteOrder::Big,
+            encoding: "none".to_string(),
+            filter: "none".to_string(),
+            compression: "none".to_string(),
+            params: BTreeMap::new(),
+            masks: None,
+        };
+        let data = build_data_object_frame(&desc, &[0u8; 32]);
+        let meta = build_metadata_frame();
+
+        use FrameType::*;
+        use IssueCode as Code;
+        for (frame_type, code) in [
+            (HeaderMetadata, Code::MetadataCborParseFailed),
+            (HeaderIndex, Code::IndexCborParseFailed),
+            (HeaderHash, Code::HashFrameCborParseFailed),
+            (PrecederMetadata, Code::PrecederCborParseFailed),
+            (FooterHash, Code::HashFrameCborParseFailed),
+            (FooterIndex, Code::IndexCborParseFailed),
+            (FooterMetadata, Code::MetadataCborParseFailed),
+        ] {
+            let bad = frame(frame_type);
+            let frames = match frame_type {
+                HeaderMetadata => vec![bad, data.clone()],
+                HeaderIndex | HeaderHash | PrecederMetadata => {
+                    vec![meta.clone(), bad, data.clone()]
+                }
+                _ => vec![meta.clone(), data.clone(), bad],
+            };
+            let msg = build_raw_message(0, &frames, None, false);
+            let report = validate_message(&msg, &ValidateOptions::default());
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|i| i.code == code && i.severity == IssueSeverity::Error),
+                "{frame_type:?}: expected {code:?}, got {:?}",
+                report.issues
+            );
+            assert!(
+                crate::decode::decode(&msg, &Default::default()).is_err(),
+                "{frame_type:?}: decode accepted it"
+            );
+        }
+    }
+
+    /// A non-data frame holds at least its header and the common footer (hash
+    /// slot and `ENDF`): shorter ones are refused, as `decode` refuses them.
+    #[test]
+    fn structure_non_data_frame_minimum_is_header_plus_common_footer() {
+        let msg = make_test_message();
+        let minimum = FRAME_HEADER_SIZE + crate::wire::FRAME_COMMON_FOOTER_SIZE;
+        assert_eq!(minimum, 28);
+        for total in [20, 27, minimum] {
+            // Give the first frame, a metadata frame, this length, with its
+            // end marker where that length puts it.
+            let mut patched = msg.clone();
+            let length_at = PREAMBLE_SIZE + 8;
+            patched[length_at..length_at + 8].copy_from_slice(&(total as u64).to_be_bytes());
+            let end = PREAMBLE_SIZE + total;
+            patched[end - crate::wire::FRAME_END.len()..end]
+                .copy_from_slice(crate::wire::FRAME_END);
+
+            let report = validate_message(&patched, &ValidateOptions::default());
+            let too_small = report
+                .issues
+                .iter()
+                .any(|i| i.code == IssueCode::FrameTooSmall && i.severity == IssueSeverity::Error);
+            assert_eq!(too_small, total < minimum, "{total}: {:?}", report.issues);
+            if total < minimum {
+                assert!(crate::decode::decode(&patched, &Default::default()).is_err());
+            }
+        }
+    }
+
     /// FrameTooSmall: a non-DataObject frame with total_length below the
-    /// minimum (FRAME_HEADER_SIZE + FRAME_END.len()).
+    /// minimum (FRAME_HEADER_SIZE + FRAME_COMMON_FOOTER_SIZE).
     #[test]
     fn structure_frame_too_small_nonzero_total() {
         let msg = make_test_message();
@@ -3339,7 +3452,7 @@ mod tests {
         if first_type == 4 {
             return; // skip this config
         }
-        // Set total_length to 18 (below FRAME_HEADER_SIZE + 4 = 20)
+        // Set total_length to 18, below the 28-byte minimum.
         let tl_pos = PREAMBLE_SIZE + 8;
         patched[tl_pos..tl_pos + 8].copy_from_slice(&18u64.to_be_bytes());
         let report = validate_message(&patched, &ValidateOptions::default());
@@ -4419,7 +4532,8 @@ mod tests {
     #[test]
     fn structure_footer_offset_mismatch_warning() {
         use crate::wire::{
-            END_MAGIC, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC, MAGIC, WIRE_VERSION,
+            END_MAGIC, FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC, MAGIC,
+            WIRE_VERSION,
         };
 
         let meta_frame = build_metadata_frame();
@@ -4429,7 +4543,7 @@ mod tests {
         // A real FooterMetadata frame (type 7).
         let footer_cbor =
             crate::metadata::global_metadata_to_cbor(&GlobalMetadata::default()).unwrap();
-        let ftl = (FRAME_HEADER_SIZE + footer_cbor.len() + FRAME_END.len()) as u64;
+        let ftl = (FRAME_HEADER_SIZE + footer_cbor.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut footer = Vec::new();
         footer.extend_from_slice(FRAME_MAGIC);
         footer.extend_from_slice(&7u16.to_be_bytes());
@@ -4437,6 +4551,7 @@ mod tests {
         footer.extend_from_slice(&0u16.to_be_bytes());
         footer.extend_from_slice(&ftl.to_be_bytes());
         footer.extend_from_slice(&footer_cbor);
+        footer.extend_from_slice(&[0u8; 8]); // hash slot
         footer.extend_from_slice(FRAME_END);
 
         let flags = 1u16 | (1u16 << 1); // HEADER_METADATA | FOOTER_METADATA
@@ -4503,14 +4618,14 @@ mod tests {
     /// `IndexCborParseFailed`.
     #[test]
     fn metadata_index_cbor_parse_failed() {
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         let meta_frame = build_metadata_frame();
         let desc = default_desc();
         let data_frame = build_data_object_frame(&desc, &[0u8; 32]);
 
         let garbage = vec![0xFFu8, 0xFF, 0xFF, 0xFF];
-        let idx_total = (FRAME_HEADER_SIZE + garbage.len() + FRAME_END.len()) as u64;
+        let idx_total = (FRAME_HEADER_SIZE + garbage.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut idx_frame = Vec::new();
         idx_frame.extend_from_slice(FRAME_MAGIC);
         idx_frame.extend_from_slice(&2u16.to_be_bytes()); // HeaderIndex
@@ -4518,6 +4633,7 @@ mod tests {
         idx_frame.extend_from_slice(&0u16.to_be_bytes());
         idx_frame.extend_from_slice(&idx_total.to_be_bytes());
         idx_frame.extend_from_slice(&garbage);
+        idx_frame.extend_from_slice(&[0u8; 8]); // hash slot
         idx_frame.extend_from_slice(FRAME_END);
 
         let flags = 1u16 | (1u16 << 2); // HEADER_METADATA | HEADER_INDEX
@@ -4537,7 +4653,7 @@ mod tests {
     /// metadata CBOR map with `PrecederCborNonCanonical` (a warning).
     #[test]
     fn metadata_preceder_cbor_non_canonical_warns() {
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         // Preceder base must have exactly one entry to stay error-free;
         // an extra top-level key gives the reversal something to reorder.
@@ -4552,7 +4668,7 @@ mod tests {
         };
         let prec_cbor = crate::metadata::global_metadata_to_cbor(&prec_meta).unwrap();
         let noncanon = make_noncanonical_cbor(&prec_cbor);
-        let prec_total = (FRAME_HEADER_SIZE + noncanon.len() + FRAME_END.len()) as u64;
+        let prec_total = (FRAME_HEADER_SIZE + noncanon.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut preceder = Vec::new();
         preceder.extend_from_slice(FRAME_MAGIC);
         preceder.extend_from_slice(&8u16.to_be_bytes()); // PrecederMetadata
@@ -4560,6 +4676,7 @@ mod tests {
         preceder.extend_from_slice(&0u16.to_be_bytes());
         preceder.extend_from_slice(&prec_total.to_be_bytes());
         preceder.extend_from_slice(&noncanon);
+        preceder.extend_from_slice(&[0u8; 8]); // hash slot
         preceder.extend_from_slice(FRAME_END);
 
         let meta_frame = build_metadata_frame();
@@ -4587,10 +4704,10 @@ mod tests {
     /// triggers `PrecederCborParseFailed`.
     #[test]
     fn metadata_preceder_cbor_parse_failed() {
-        use crate::wire::{FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
+        use crate::wire::{FRAME_COMMON_FOOTER_SIZE, FRAME_END, FRAME_HEADER_SIZE, FRAME_MAGIC};
 
         let garbage = vec![0xFFu8, 0xFF, 0xFF, 0xFF];
-        let prec_total = (FRAME_HEADER_SIZE + garbage.len() + FRAME_END.len()) as u64;
+        let prec_total = (FRAME_HEADER_SIZE + garbage.len() + FRAME_COMMON_FOOTER_SIZE) as u64;
         let mut preceder = Vec::new();
         preceder.extend_from_slice(FRAME_MAGIC);
         preceder.extend_from_slice(&8u16.to_be_bytes()); // PrecederMetadata
@@ -4598,6 +4715,7 @@ mod tests {
         preceder.extend_from_slice(&0u16.to_be_bytes());
         preceder.extend_from_slice(&prec_total.to_be_bytes());
         preceder.extend_from_slice(&garbage);
+        preceder.extend_from_slice(&[0u8; 8]); // hash slot
         preceder.extend_from_slice(FRAME_END);
 
         let meta_frame = build_metadata_frame();

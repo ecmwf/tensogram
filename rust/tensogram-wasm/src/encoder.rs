@@ -243,8 +243,9 @@ impl StreamingEncoder {
     /// `write_preceder` or `finish`.
     pub fn write_preceder(&mut self, metadata_js: JsValue) -> Result<(), JsValue> {
         let inner = self.inner.as_mut().ok_or_else(already_finished)?;
-        let map: BTreeMap<String, ciborium::Value> =
-            serde_wasm_bindgen::from_value(metadata_js).map_err(js_err_display)?;
+        // The entry is merged into `base` at the next object's index.
+        let path = format!("base[{}]", inner.object_count());
+        let map: BTreeMap<String, ciborium::Value> = from_js(metadata_js, &path)?;
         inner.write_preceder(map).map_err(js_err)
     }
 
@@ -347,8 +348,7 @@ impl StreamingEncoder {
         ) -> Result<(), TensogramError>,
     ) -> Result<(), JsValue> {
         let inner = self.inner.as_mut().ok_or_else(already_finished)?;
-        let desc: core::DataObjectDescriptor =
-            serde_wasm_bindgen::from_value(descriptor_js).map_err(js_err_display)?;
+        let desc: core::DataObjectDescriptor = from_js(descriptor_js, "")?;
         let bytes = typed_array_or_u8_to_bytes(&data).ok_or_else(|| {
             JsValue::from(js_sys::Error::new(
                 "data must be a TypedArray or Uint8Array",

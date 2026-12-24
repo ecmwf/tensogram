@@ -52,8 +52,9 @@ streaming.
 > the footer frames in the order hash, index, metadata, and asks for
 > exactly one metadata frame. A streamed message from the Rust library
 > has them in the order metadata, hash, index, and has two metadata
-> frames, one in the header and one in the footer. A full decode uses
-> the footer one, but `decode_metadata()` returns the header one.
+> frames, one in the header and one in the footer. Readers use the
+> footer one, both for a full decode and for `decode_metadata()`. The
+> header one is used only while the footer one has not been written yet.
 
 **Frame ordering:** The decoder enforces that frames appear in
 order: header frames, then data object frames, then footer frames.

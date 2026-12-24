@@ -61,7 +61,7 @@ tensogram
 ├── decode(buf, verify_hash=False) -> Message
 ├── decode_metadata(buf) -> Metadata
 ├── decode_object(buf, index, verify_hash=False) -> (Metadata, DataObjectDescriptor, ndarray)
-├── decode_range(buf, object_index, ranges, join=False, verify_hash=False) -> list[ndarray] | ndarray
+├── decode_range(buf, object_index, ranges, join=False) -> list[ndarray] | ndarray
 ├── scan(buf) -> list[tuple[int, int]]
 ├── iter_messages(buf, verify_hash=False) -> MessageIter
 ├── compute_packing_params(values, bits_per_value, decimal_scale_factor) -> dict
@@ -96,7 +96,7 @@ tensogram.DataObjectDescriptor
     .obj_type, .ndim, .shape, .strides, .dtype
     .byte_order, .encoding, .filter, .compression
     .params -> dict               # encoding parameters (e.g. reference_value, bits_per_value)
-    .hash   -> dict | None
+    .hash   -> None               # deprecated; use verify_hash=True or validate()
 ```
 
 ## NumPy Integration

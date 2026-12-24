@@ -145,6 +145,8 @@ describe('Scope C.1 — decodeRange', () => {
     ]);
     // @ts-expect-error intentional bad input
     expect(() => decodeRange(msg, 0, [[1, 2, 3]])).toThrow(InvalidArgumentError);
+    // @ts-expect-error intentional bad input
+    expect(() => decodeRange(msg, 0, [[1n, 2n, 3n]])).toThrow(InvalidArgumentError);
   });
 
   it('rejects negative offsets / counts', async () => {

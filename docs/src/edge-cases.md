@@ -58,19 +58,13 @@ Simple packing cannot represent NaN. The quantization formula maps the range `[m
 
 **Solution:** Replace NaN values with a sentinel (e.g. the minimum representable value, or a separate bitmask object) before encoding.
 
-## Inf in Simple Packing — Silent Corruption
+## Inf in Simple Packing
 
-**Subtle gotcha** — simple_packing's `compute_params` scans for NaN but **not** for Inf. Passing `[1.0, +Inf, 3.0]`:
+Simple packing cannot represent `+Inf` or `-Inf` either.
 
-- `range = max - min = +Inf`, which produces `binary_scale_factor = i32::MAX` (saturating cast from `Inf as i32`).
-- Encoding yields all-zero packed integers.
-- Decoding reconstructs `NaN` at every position (because `Inf × 0 = NaN` in IEEE 754).
+**What happens:** `compute_params()` returns `PackingError::InfiniteValue(index)`. `encode()` rejects the input with `TensogramError::Encoding`. `allow_inf: true` does not change this when the library computes the packing parameters from the data.
 
-**Net effect:** every decoded value silently becomes NaN.
-
-**Mitigation:** turn on strict-finite encoding (see docs). It catches Inf upstream of the simple_packing encoder and fails with a clean `EncodingError` before the corruption path runs.
-
-**Also:** `extract_simple_packing_params` catches a non-finite `sp_reference_value` in the descriptor, so callers going through the high-level `encode()` API are protected when the computed reference happens to be `±Inf` (e.g. data like `[1.0, -Inf]`). But for data like `[1.0, +Inf, 3.0]` the reference is `1.0` (finite) and only `sp_binary_scale_factor` overflows — that's not caught without the strict flag.
+**Solution:** to keep the positions of the Inf values, use `encoding: "none"` with `allow_inf: true`. See [NaN / Inf Handling](guide/nan-inf-handling.md).
 
 ## Decode Range on Compressed Data
 
@@ -97,9 +91,9 @@ let payload_bytes = if descriptor.dtype == Dtype::Bitmask {
 
 ## verify_hash on Messages Without Hashes
 
-If a message was encoded with `hash_algorithm: None` (no hash), and you decode it with `verify_hash: true`, the decoder silently skips hash verification for that object. No error is returned.
+If a message was encoded without hashing (`hashing: false` in Rust, `hash=None` in Python) and you decode it with `verify_hash: true`, decoding fails with `TensogramError::MissingHash { object_index }` (Python: `tensogram.MissingHashError`). The check is not skipped.
 
-**Rationale:** The absence of a hash is not an error. The decoder cannot verify what was never stored. If you need to enforce that all messages have hashes, check `descriptor.hash.is_some()` after decoding.
+**Rationale:** You asked for verification, and an object without a hash cannot be verified. To read such a message, decode without `verify_hash`.
 
 ## Constant-Value Fields with simple_packing
 
@@ -200,7 +194,7 @@ Duplicate keys at the same level in a CBOR map are never accepted. The library u
 
 ## Unknown Hash Algorithm on Decode
 
-If a message contains a hash with an algorithm the decoder doesn't recognize (e.g. `"sha256"` when only `xxh3` is implemented), `verify_hash: true` issues a warning and skips verification rather than returning an error. This ensures forward compatibility when new hash algorithms are added.
+The decoder does not read a hash algorithm name. With `verify_hash: true` it always checks the inline slot of each data object as xxh3-64. An unknown algorithm name in an aggregate `HashFrame` is reported only by the validator, as an `UnknownHashAlgorithm` warning.
 
 ## decode_range with Empty Ranges
 
@@ -536,7 +530,7 @@ This section documents all error types, how they propagate across languages, and
 
 ### TensogramError Variants (Rust)
 
-The core library defines seven error variants in `TensogramError`:
+The core library defines nine error variants in `TensogramError`:
 
 | Variant | When it occurs | Example message |
 |---------|---------------|-----------------|
@@ -546,7 +540,9 @@ The core library defines seven error variants in `TensogramError`:
 | `Compression(String)` | Compression/decompression failures — codec errors, range access | `"RangeNotSupported: zstd does not support partial decode"` |
 | `Object(String)` | Per-object errors — index out of range, shape overflow | `"object index 99 out of range (num_objects=2)"` |
 | `Io(io::Error)` | File system errors — open, read, write, seek | `"data.tgm: No such file or directory"` |
-| `HashMismatch { expected, actual }` | Integrity check failure | `"hash mismatch: expected=abc123, actual=def456"` |
+| `HashMismatch { object_index, expected, actual }` | Hash verification: the stored hash differs from the data | `"hash mismatch on object 0: expected <hex>, got <hex>"` |
+| `MissingHash { object_index }` | Hash verification: the object has no hash | `"hash verification requested but object 0 has no inline hash recorded ..."` |
+| `Remote(String)` | Object-store failure — HTTP, URL, credentials | `"remote error: ..."` |
 
 ### Python Exception Mapping
 
@@ -560,7 +556,12 @@ The Python bindings convert `TensogramError` to Python exceptions:
 | `Compression` | `ValueError` | `CompressionError:` |
 | `Object` | `ValueError` | `ObjectError:` |
 | `Io` | `IOError` | *(raw io message)* |
-| `HashMismatch` | `RuntimeError` | `HashMismatch:` |
+| `HashMismatch` | `tensogram.HashMismatchError` | `HashMismatch:` |
+| `MissingHash` | `tensogram.MissingHashError` | `MissingHash:` |
+| `Remote` | `OSError` | `RemoteError:` |
+
+`HashMismatchError` and `MissingHashError` are subclasses of
+`tensogram.IntegrityError`, which derives directly from `Exception`.
 
 Additional Python-side exceptions:
 
@@ -573,7 +574,7 @@ Additional Python-side exceptions:
 | `TensogramFile.__getitem__()` | `IndexError` | Message index out of range |
 | `TensogramFile.__getitem__()` | `TypeError` | Non-integer, non-slice index |
 | `compute_packing_params()` | `ValueError` | NaN in input array |
-| `encode(hash="sha256")` | `ValueError` | `"unknown hash: sha256"` |
+| `encode(hash="sha256")` | `ValueError` | `"... unknown hash type: sha256; expected \"xxh3\" or \"none\""` |
 
 **Example: handling errors in Python:**
 
@@ -598,9 +599,11 @@ except ValueError as e:
 # Hash verification failure
 try:
     meta, objects = tensogram.decode(buf, verify_hash=True)
-except RuntimeError as e:
+except tensogram.HashMismatchError as e:
     print(f"Integrity error: {e}")
-    # → "Integrity error: HashMismatch: expected=..., actual=..."
+    # → "Integrity error: HashMismatch: object_index=0, expected=..., actual=..."
+except tensogram.MissingHashError as e:
+    print(f"Object {e.object_index} has no hash")
 
 # Missing metadata key
 meta, objects = tensogram.decode(buf)

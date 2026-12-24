@@ -8,6 +8,7 @@
 
 //! Level 2: Metadata validation — CBOR parsing and consistency checks.
 
+use crate::encode::unsupported_codec_input;
 use crate::metadata;
 use crate::types::GlobalMetadata;
 use crate::wire::FrameType;
@@ -300,7 +301,7 @@ pub(crate) fn validate_metadata(
         let known_compressions = [
             "none", "szip", "zstd", "lz4", "blosc2", "zfp", "sz3",
             // Bitmask-only codecs (v3 §8).  Validation doesn't check
-            // the dtype guard here; that's enforced by encode.rs.
+            // their dtype guard here; that's enforced by encode.rs.
             "rle", "roaring",
         ];
         if !known_compressions.contains(&desc.compression.as_str()) {
@@ -310,6 +311,15 @@ pub(crate) fn validate_metadata(
                 Some(i),
                 None,
                 format!("unknown compression '{}'", desc.compression),
+            ));
+        }
+        if let Some(reason) = unsupported_codec_input(&desc, desc.dtype) {
+            issues.push(err(
+                IssueCode::UnsupportedCodecInput,
+                ValidationLevel::Metadata,
+                Some(i),
+                Some(obj.frame_offset),
+                reason,
             ));
         }
 
