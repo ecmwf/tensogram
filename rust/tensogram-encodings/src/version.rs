@@ -13,8 +13,8 @@
 //! Version sources:
 //! - **FFI codecs**: runtime C function calls (`ZSTD_versionString`, etc.)
 //!   so the version reflects the *linked* library, not just the crate pin.
-//! - **libaec**: compile-time C shim reading `AEC_VERSION_STR` from the
-//!   libaec header built by `libaec-sys`.
+//! - **libaec**: the `AEC_VERSION_STR` macro of the libaec header that
+//!   `libaec-sys` built, as its generated bindings export it.
 //! - **Pure-Rust crates**: `built.rs` dependency table captured at compile
 //!   time from `Cargo.lock`.
 
@@ -109,38 +109,32 @@ fn dep_version(crate_name: &str) -> Option<String> {
 /// `ptr` must either be null, or point to a NUL-terminated C string that
 /// remains valid (immutable, properly aligned) for the duration of this
 /// call.  Every C library version function used here returns a pointer to
-/// static, immutable, NUL-terminated string literal storage; libaec /
-/// libzstd / libblosc2 / libzfp all document this contract explicitly.
+/// static, immutable, NUL-terminated string literal storage; libzstd /
+/// libblosc2 / libzfp all document this contract explicitly.
 pub unsafe fn cstr_ptr_to_owned(ptr: *const std::ffi::c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
     // SAFETY: caller guarantees `ptr` points to a valid NUL-terminated
     // C string that lives at least until this function returns.
-    let s = unsafe { std::ffi::CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned();
+    cstr_to_owned(unsafe { std::ffi::CStr::from_ptr(ptr) })
+}
+
+/// Convert a C string into an owned [`String`], or `None` if it is empty or
+/// contains only whitespace.
+fn cstr_to_owned(s: &std::ffi::CStr) -> Option<String> {
+    let s = s.to_string_lossy().into_owned();
     if s.trim().is_empty() { None } else { Some(s) }
 }
 
 // ── szip (libaec FFI) ────────────────────────────────────────────────────────
 
-#[cfg(feature = "szip")]
-unsafe extern "C" {
-    /// Provided by `build_shim/libaec_version.c`, compiled in `build.rs`.
-    /// Returns a pointer to libaec's `AEC_VERSION_STR` macro expansion —
-    /// always a non-null static string literal owned by libaec itself.
-    fn tensogram_libaec_version() -> *const std::ffi::c_char;
-}
-
 /// Version of the libaec library used for szip compression (FFI backend).
 #[cfg(feature = "szip")]
 pub fn szip_ffi_version() -> BackendVersion {
-    // SAFETY: `tensogram_libaec_version` is provided by our compile-time
-    // C shim and returns a pointer to libaec's static `AEC_VERSION_STR`
-    // string literal.  The pointer is always non-null and points to
-    // immutable static storage; reading it via CStr is sound.
-    let version = unsafe { cstr_ptr_to_owned(tensogram_libaec_version()) };
+    let version = std::ffi::CStr::from_bytes_with_nul(libaec_sys::AEC_VERSION_STR)
+        .ok()
+        .and_then(cstr_to_owned);
     BackendVersion::ffi("libaec", version)
 }
 
@@ -247,7 +241,6 @@ mod tests {
 
     // Used by the version tests of the optional backends.
     #[cfg(any(
-        feature = "szip",
         feature = "zstd",
         feature = "lz4",
         feature = "blosc2",
@@ -322,8 +315,11 @@ mod tests {
     fn szip_ffi_version_non_empty() {
         let v = szip_ffi_version();
         let ver = v.version.expect("libaec version should be present");
-        assert!(!ver.is_empty(), "libaec version string is empty");
-        assert!(has_digit(&ver), "libaec version has no digit: {ver}");
+        let parts: Vec<&str> = ver.split('.').collect();
+        assert!(
+            parts.len() == 3 && parts.iter().all(|p| p.parse::<u32>().is_ok()),
+            "libaec version is not MAJOR.MINOR.PATCH: {ver:?}"
+        );
     }
 
     #[test]
