@@ -8,7 +8,7 @@
 
 !> examples/fortran/masks.f90
 !>
-!> Wave-C reader/writer helpers (the widened C ABI):
+!> Reader and writer helpers:
 !>   * encode_with_masks + decode_with_masks + object_has_masks / object_mask —
 !>     encode a NaN / ±Inf tensor with bitmask companion frames, then decode
 !>     WITHOUT restoring the non-finite values in place and recover the

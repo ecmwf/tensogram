@@ -10,7 +10,7 @@
 // Copyright 2026 ECMWF
 
 /// @file tensogram/async/std_future.hpp
-/// @brief std::future<T> frontend (PR 5 of the cpp-async plan).
+/// @brief std::future<T> frontend.
 ///
 /// C++17 wrapper that returns `std::future<T>` from every async
 /// operation.  Internally backed by a `std::promise<T>` set inside a
@@ -88,13 +88,10 @@ public:
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
         return detail::launch_future<async_file>([path, token, timeout](auto cb) {
             tac::async_file::open(path,
-                [cb = std::move(cb)](tac::result<tac::async_file> r) mutable {
-                    if (r.ok()) {
-                        cb(tac::result<async_file>::ok_value(async_file(r.take())));
-                    } else {
-                        cb(tac::result<async_file>::err(r.code(), r.message()));
-                    }
-                }, token, timeout);
+                tac::detail::adapt_callback<async_file, tac::async_file>(
+                    std::move(cb),
+                    [](tac::async_file f) { return async_file(std::move(f)); }),
+                token, timeout);
         });
     }
 
@@ -113,13 +110,10 @@ public:
         return detail::launch_future<async_file>(
             [url, storage_options, bidirectional, token, timeout](auto cb) {
                 tac::async_file::open_remote(url, storage_options, bidirectional,
-                    [cb = std::move(cb)](tac::result<tac::async_file> r) mutable {
-                        if (r.ok()) {
-                            cb(tac::result<async_file>::ok_value(async_file(r.take())));
-                        } else {
-                            cb(tac::result<async_file>::err(r.code(), r.message()));
-                        }
-                    }, token, timeout);
+                    tac::detail::adapt_callback<async_file, tac::async_file>(
+                        std::move(cb),
+                        [](tac::async_file f) { return async_file(std::move(f)); }),
+                    token, timeout);
             });
     }
 
@@ -223,14 +217,13 @@ public:
         return detail::launch_future<async_streaming_encoder>(
             [path, metadata_json, hash_algo, threads, token, timeout](auto cb) {
                 tac::async_streaming_encoder::create(path, metadata_json,
-                    [cb = std::move(cb)](tac::result<tac::async_streaming_encoder> r) mutable {
-                        if (r.ok()) {
-                            cb(tac::result<async_streaming_encoder>::ok_value(
-                                async_streaming_encoder(r.take())));
-                        } else {
-                            cb(tac::result<async_streaming_encoder>::err(r.code(), r.message()));
-                        }
-                    }, hash_algo, threads, token, timeout);
+                    tac::detail::adapt_callback<async_streaming_encoder,
+                                                tac::async_streaming_encoder>(
+                        std::move(cb),
+                        [](tac::async_streaming_encoder e) {
+                            return async_streaming_encoder(std::move(e));
+                        }),
+                    hash_algo, threads, token, timeout);
             });
     }
 

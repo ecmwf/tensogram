@@ -10,7 +10,7 @@
 // Copyright 2026 ECMWF
 
 /// @file tensogram/async/coro.hpp
-/// @brief C++20 coroutine frontend (PR 5 of the cpp-async plan).
+/// @brief C++20 coroutine frontend.
 ///
 /// Two types are provided:
 ///
@@ -156,7 +156,7 @@ inline awaiter<T> launch_awaiter(Launcher&& launch) {
                 state_capture->value = r.take();
             } else {
                 state_capture->code = r.code();
-                state_capture->error_message = r.message();
+                state_capture->error_message = r.take_message();
             }
             state_capture->ready = true;
             h_to_resume = state_capture->awaiter_handle;
@@ -177,7 +177,7 @@ inline awaiter<void> launch_void_awaiter(Launcher&& launch) {
             std::lock_guard lock(state_capture->mtx);
             if (!r.ok()) {
                 state_capture->code = r.code();
-                state_capture->error_message = r.message();
+                state_capture->error_message = r.take_message();
             }
             state_capture->ready = true;
             h_to_resume = state_capture->awaiter_handle;
@@ -371,13 +371,10 @@ public:
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
         return detail::launch_awaiter<async_file>([path, token, timeout](auto cb) {
             tac::async_file::open(path,
-                [cb = std::move(cb)](tac::result<tac::async_file> r) mutable {
-                    if (r.ok()) {
-                        cb(tac::result<async_file>::ok_value(async_file(r.take())));
-                    } else {
-                        cb(tac::result<async_file>::err(r.code(), r.message()));
-                    }
-                }, token, timeout);
+                tac::detail::adapt_callback<async_file, tac::async_file>(
+                    std::move(cb),
+                    [](tac::async_file f) { return async_file(std::move(f)); }),
+                token, timeout);
         });
     }
 
@@ -394,13 +391,10 @@ public:
         return detail::launch_awaiter<async_file>(
             [url, storage_options, bidirectional, token, timeout](auto cb) {
                 tac::async_file::open_remote(url, storage_options, bidirectional,
-                    [cb = std::move(cb)](tac::result<tac::async_file> r) mutable {
-                        if (r.ok()) {
-                            cb(tac::result<async_file>::ok_value(async_file(r.take())));
-                        } else {
-                            cb(tac::result<async_file>::err(r.code(), r.message()));
-                        }
-                    }, token, timeout);
+                    tac::detail::adapt_callback<async_file, tac::async_file>(
+                        std::move(cb),
+                        [](tac::async_file f) { return async_file(std::move(f)); }),
+                    token, timeout);
             });
     }
 
@@ -514,14 +508,13 @@ public:
         return detail::launch_awaiter<async_streaming_encoder>(
             [path, metadata_json, hash_algo, threads, token, timeout](auto cb) {
                 tac::async_streaming_encoder::create(path, metadata_json,
-                    [cb = std::move(cb)](tac::result<tac::async_streaming_encoder> r) mutable {
-                        if (r.ok()) {
-                            cb(tac::result<async_streaming_encoder>::ok_value(
-                                async_streaming_encoder(r.take())));
-                        } else {
-                            cb(tac::result<async_streaming_encoder>::err(r.code(), r.message()));
-                        }
-                    }, hash_algo, threads, token, timeout);
+                    tac::detail::adapt_callback<async_streaming_encoder,
+                                                tac::async_streaming_encoder>(
+                        std::move(cb),
+                        [](tac::async_streaming_encoder e) {
+                            return async_streaming_encoder(std::move(e));
+                        }),
+                    hash_algo, threads, token, timeout);
             });
     }
 
@@ -604,7 +597,7 @@ private:
 
 /// Apply `fn` to every decoded message in `file`.  `fn` is called with
 /// each `tensogram::message` in sequence; if `fn` returns `bool`,
-/// iteration stops on `false`.  See plan Q9.
+/// iteration stops on `false`.
 template <typename Fn>
 [[nodiscard]] inline task<void> async_for_each(async_file& file, Fn fn) {
     std::size_t n = co_await file.message_count();

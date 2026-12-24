@@ -150,6 +150,6 @@ TEST(DecodeWithMasksTest, HonoursDecodeOptions) {
 
 TEST(DecodeWithMasksTest, NullBufferThrows) {
     EXPECT_THROW(
-        tensogram::decode_with_masks(nullptr, 0),
+        (void)tensogram::decode_with_masks(nullptr, 0),
         tensogram::invalid_arg_error);
 }

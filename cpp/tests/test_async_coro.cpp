@@ -203,6 +203,17 @@ TEST(AsyncCoro, DecodeRange) {
     std::filesystem::remove(path);
 }
 
+TEST(AsyncCoro, DecodeRangeWithNoRangesYieldsNoBuffers) {
+    auto path = make_uint8_file();
+    auto run = [&path]() -> tco::task<std::vector<std::vector<std::uint8_t>>> {
+        auto file = co_await tco::async_file::open(path.string());
+        const std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        co_return co_await file.decode_range(0, 0, ranges);
+    };
+    EXPECT_TRUE(tco::block_on(run()).empty());
+    std::filesystem::remove(path);
+}
+
 TEST(AsyncCoro, FilePathAccessor) {
     auto path = make_uint8_file();
     auto run = [&path]() -> tco::task<std::string> {

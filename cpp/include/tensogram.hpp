@@ -1590,7 +1590,8 @@ inline void require_nul_free(std::string_view value, const char* what) {
 /// Wraps `tgm_is_remote_url`, binding `tensogram::is_remote_url`.  The
 /// recognised schemes are `s3`, `s3a`, `gs`, `az`, `azure`, `http` and
 /// `https`, compared case-insensitively.  Plain paths and `file://` URLs are
-/// **not** remote — they belong to the local backend (file::open()).
+/// **not** remote.  file::open() takes plain paths only: remove the `file://`
+/// prefix before calling it.
 ///
 /// Returns false for **every** input when the C API was built without the
 /// `remote` Cargo feature: such a build genuinely cannot open any remote
@@ -2639,7 +2640,9 @@ private:
         offsets.push_back(r.first);
         counts.push_back(r.second);
     }
-    std::vector<tgm_bytes_t> bufs(ranges.size());
+    // The C function refuses a NULL output array even when there is no
+    // range to write into it.
+    std::vector<tgm_bytes_t> bufs(ranges.empty() ? 1 : ranges.size());
     std::size_t out_count = 0;
     detail::check(tgm_decode_range(buf, len, object_index,
                                     offsets.data(), counts.data(), ranges.size(),
@@ -2888,10 +2891,18 @@ parse_inline_hashes_json(std::string_view json) {
 /// @param bits_per_value       Target bit width per packed value.
 /// @param decimal_scale_factor Base-10 pre-scale (usually 0).
 /// @return The computed simple_packing_params.
+/// @throws tensogram::invalid_arg_error If @p bits_per_value is negative.
 /// @throws tensogram::encoding_error If the samples contain NaN.
 [[nodiscard]] inline simple_packing_params compute_simple_packing_params(
     const double* values, std::size_t num_values,
     int bits_per_value, int decimal_scale_factor = 0) {
+    // The C function takes an unsigned width: a negative one would wrap
+    // around to a huge number.
+    if (bits_per_value < 0) {
+        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
+                                "compute_simple_packing_params: bits_per_value "
+                                "must not be negative");
+    }
     simple_packing_params params{};
     params.decimal_scale_factor = static_cast<std::int32_t>(decimal_scale_factor);
     detail::check(tgm_simple_packing_compute_params(

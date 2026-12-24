@@ -10,11 +10,21 @@
 // Copyright 2026 ECMWF
 
 /// @file tensogram/async/callback.hpp
-/// @brief Callback-based asynchronous frontend (PR 4 of the cpp-async plan).
+/// @brief Callback-based asynchronous frontend.
 ///
 /// Header-only, C++17, always available wherever the FFI ships
 /// `--features async`.  The minimum-viable async surface that all
 /// other frontends (`coro.hpp`, `std_future.hpp`) layer on top of.
+///
+/// Exceptions never cross the FFI boundary:
+///   - If an operation succeeds but its result cannot be turned into C++
+///     values (in practice, a failed allocation), the callback, or
+///     `task<T>::join()`, receives an error result with `TGM_ERROR_IO`.
+///   - An exception that escapes a completion callback on a dispatcher
+///     thread is caught, written to `stderr` and discarded.
+///   - A launch that is refused outright calls the callback on the calling
+///     thread, before the launching method returns; an exception thrown
+///     there reaches the caller.
 
 #ifndef TENSOGRAM_ASYNC_CALLBACK_HPP
 #define TENSOGRAM_ASYNC_CALLBACK_HPP
@@ -34,8 +44,11 @@
 #include "../../tensogram.hpp"
 
 #include <chrono>
+#include <cstdio>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -69,6 +82,8 @@ public:
     [[nodiscard]] bool ok() const noexcept { return ok_; }
     [[nodiscard]] tgm_error code() const noexcept { return code_; }
     [[nodiscard]] const std::string& message() const noexcept { return message_; }
+    /// Move-out the error message, without the allocation a copy makes.
+    std::string take_message() noexcept { return std::move(message_); }
 
     /// Access the success value.  Caller must check `.ok()` first;
     /// calling `.value()` on a failed result is undefined behaviour.
@@ -103,6 +118,8 @@ public:
     [[nodiscard]] bool ok() const noexcept { return ok_; }
     [[nodiscard]] tgm_error code() const noexcept { return code_; }
     [[nodiscard]] const std::string& message() const noexcept { return message_; }
+    /// Move-out the error message, without the allocation a copy makes.
+    std::string take_message() noexcept { return std::move(message_); }
 private:
     bool ok_ = false;
     tgm_error code_ = TGM_ERROR_OK;
@@ -156,102 +173,151 @@ inline std::string error_message_from_last() {
     return m ? std::string(m) : std::string();
 }
 
-/// State held alive across the FFI completion callback.  When
-/// `tgm_async_task_set_completion` fires, the dispatcher worker
-/// invokes `trampoline(state)` which joins the task, packages the
-/// typed result, and hands it to the user's `cb`.  The state then
-/// frees the task handle and itself.
+struct task_deleter {
+    void operator()(tgm_async_task_t* t) const noexcept { tgm_async_task_free(t); }
+};
+using task_handle = std::unique_ptr<tgm_async_task_t, task_deleter>;
+
+/// Waits for a task and turns its outcome into C++ values.
+template <typename T>
+using joiner = result<T> (*)(tgm_async_task_t*);
+
+/// The result reported when an exception (in practice a failed allocation)
+/// stops the outcome of an operation from being turned into C++ values.
+template <typename T>
+inline result<T> conversion_failure(const char* what) noexcept {
+    std::string message;
+    try {
+        message = std::string("could not convert the result of an async operation: ") + what;
+    } catch (const std::bad_alloc&) {
+        // No memory for the text either: the code alone reports the failure.
+    }
+    return result<T>::err(TGM_ERROR_IO, std::move(message));
+}
+
+/// Run `produce`, which returns a `result<T>`, turning anything it throws
+/// into an error result.
+template <typename T, typename Produce>
+inline result<T> guarded_result(Produce&& produce) noexcept {
+    try {
+        return produce();
+    } catch (const std::exception& e) {
+        return conversion_failure<T>(e.what());
+    } catch (...) {
+        return conversion_failure<T>("unknown exception");
+    }
+}
+
+inline void report_discarded_exception(const char* what) noexcept {
+    std::fprintf(stderr,
+                 "tensogram: a completion callback threw and the exception was "
+                 "discarded: %s\n",
+                 what);
+}
+
+/// Hand `outcome` to the user's callback on a dispatcher thread.  Nothing
+/// is there to catch what the callback throws, so it stops here.
+template <typename T>
+inline void deliver(const std::function<void(result<T>)>& cb, result<T> outcome) noexcept {
+    try {
+        cb(std::move(outcome));
+    } catch (const std::exception& e) {
+        report_discarded_exception(e.what());
+    } catch (...) {
+        report_discarded_exception("not derived from std::exception");
+    }
+}
+
+/// State held alive across the FFI completion callback.
 template <typename T>
 struct completion_state {
     std::function<void(result<T>)> cb;
-    tgm_async_task_t* task;
+    task_handle task;
+    joiner<T> join;
 };
 
-/// Trampoline: invoked by the FFI dispatcher pool when the task
-/// completes.  Templated on the result type and the typed-join
-/// function so we share the framing across every async entry point.
-template <typename T,
-          tgm_error (*JoinFn)(tgm_async_task_t*, T*)>
-inline void trampoline_join_value(void* userdata) noexcept {
-    auto* state = static_cast<completion_state<T>*>(userdata);
-    T raw{};
-    tgm_error e = JoinFn(state->task, &raw);
-    if (e == TGM_ERROR_OK) {
-        state->cb(result<T>::ok_value(std::move(raw)));
-    } else {
-        state->cb(result<T>::err(e, error_message_from_last()));
-    }
-    tgm_async_task_free(state->task);
-    delete state;
+/// Invoked once by the FFI dispatcher pool when the task completes.
+template <typename T>
+inline void complete(void* userdata) noexcept {
+    const std::unique_ptr<completion_state<T>> state(
+        static_cast<completion_state<T>*>(userdata));
+    deliver<T>(state->cb,
+               guarded_result<T>([&] { return state->join(state->task.get()); }));
 }
 
-/// Trampoline for the void-result case (writes / finishes).
-inline void trampoline_join_void(void* userdata) noexcept {
-    auto* state = static_cast<completion_state<void>*>(userdata);
-    tgm_error e = tgm_async_task_join_void(state->task);
-    if (e == TGM_ERROR_OK) {
-        state->cb(result<void>::ok_value());
-    } else {
-        state->cb(result<void>::err(e, error_message_from_last()));
-    }
-    tgm_async_task_free(state->task);
-    delete state;
+/// Join `task` with `join` once it completes and hand the result to `cb`.
+template <typename T>
+inline void complete_when_ready(task_handle task, std::function<void(result<T>)> cb,
+                                joiner<T> join) {
+    auto* state = new completion_state<T>{std::move(cb), std::move(task), join};
+    tgm_async_task_set_completion(state->task.get(), &complete<T>, state);
 }
 
-/// Register a completion callback on `task` that joins via `JoinFn`,
-/// converts the raw result via `Convert`, and invokes the user `cb`.
-/// Used for results that need post-join transformation
-/// (`tgm_async_file_t*` → `async_file`, `tgm_bytes_t` → vector).
-template <typename UserT, typename RawT,
-          tgm_error (*JoinFn)(tgm_async_task_t*, RawT*),
-          UserT (*Convert)(RawT&&)>
-inline void trampoline_join_convert(void* userdata) noexcept {
-    auto* state = static_cast<completion_state<UserT>*>(userdata);
-    RawT raw{};
-    tgm_error e = JoinFn(state->task, &raw);
-    if (e == TGM_ERROR_OK) {
-        state->cb(result<UserT>::ok_value(Convert(std::move(raw))));
-    } else {
-        state->cb(result<UserT>::err(e, error_message_from_last()));
+/// What a launch with a negative timeout is refused with.  The C ABI takes
+/// an unsigned count, which would turn one into an enormous timeout.
+inline constexpr const char* negative_timeout_message = "timeout must not be negative";
+
+/// Make the C call `start(timeout_ms, out_task)` and hand the outcome of the
+/// task it launches to `cb`.  A refused launch is reported to `cb` at once.
+template <typename T, typename Start>
+inline void launch_with_callback(std::chrono::milliseconds timeout,
+                                 std::function<void(result<T>)> cb, joiner<T> join,
+                                 Start start) {
+    if (timeout.count() < 0) {
+        cb(result<T>::err(TGM_ERROR_INVALID_ARG, negative_timeout_message));
+        return;
     }
-    tgm_async_task_free(state->task);
-    delete state;
+    tgm_async_task_t* task = nullptr;
+    const tgm_error err = start(static_cast<std::uint64_t>(timeout.count()), &task);
+    if (err != TGM_ERROR_OK) {
+        cb(result<T>::err(err, error_message_from_last()));
+        return;
+    }
+    complete_when_ready<T>(task_handle(task), std::move(cb), join);
+}
+
+/// As launch_with_callback(), for the pull model: returns the task, and
+/// throws if the launch is refused.
+template <typename Start>
+inline task_handle launch_task(std::chrono::milliseconds timeout, Start start) {
+    if (timeout.count() < 0) {
+        throw tensogram::invalid_arg_error(TGM_ERROR_INVALID_ARG, negative_timeout_message);
+    }
+    tgm_async_task_t* task = nullptr;
+    tensogram::detail::check(start(static_cast<std::uint64_t>(timeout.count()), &task));
+    return task_handle(task);
 }
 
 /// Owned array of byte buffers returned by an async range decode.
 using range_buffers = std::vector<std::vector<std::uint8_t>>;
 
-/// Transfer an FFI `tgm_bytes_t[count]` array into owned vectors and
-/// release the array via `tgm_multi_bytes_free`.  Shared by the
-/// callback trampoline and the pull-model blocking joiner.
-inline range_buffers multi_bytes_to_vectors(tgm_bytes_t* array, std::size_t count) {
-    range_buffers out;
-    out.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        out.emplace_back(array[i].data, array[i].data + array[i].len);
+/// A list of `(element_offset, element_count)` ranges as the parallel arrays
+/// the C ABI takes.  It refuses a NULL array even for no ranges, so an empty
+/// list points at a spare element.
+class range_arrays {
+public:
+    explicit range_arrays(
+        const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+        offsets_.reserve(ranges.size());
+        counts_.reserve(ranges.size());
+        for (const auto& r : ranges) {
+            offsets_.push_back(r.first);
+            counts_.push_back(r.second);
+        }
     }
-    tgm_multi_bytes_free(array, count);
-    return out;
-}
+    [[nodiscard]] const std::uint64_t* offsets() const noexcept {
+        return offsets_.empty() ? &spare_ : offsets_.data();
+    }
+    [[nodiscard]] const std::uint64_t* counts() const noexcept {
+        return counts_.empty() ? &spare_ : counts_.data();
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return offsets_.size(); }
 
-/// Trampoline for the multi-byte-buffer join (`decode_range`).  The FFI
-/// hands back an owned array of `tgm_bytes_t` plus a count; we copy each
-/// into an owned vector and release the array with `tgm_multi_bytes_free`.
-/// This join has two out-params, so it cannot reuse the single-out
-/// `trampoline_join_convert`.
-inline void trampoline_join_multi_bytes(void* userdata) noexcept {
-    auto* state = static_cast<completion_state<range_buffers>*>(userdata);
-    tgm_bytes_t* array = nullptr;
-    std::size_t count = 0;
-    tgm_error e = tgm_async_task_join_multi_bytes(state->task, &array, &count);
-    if (e == TGM_ERROR_OK) {
-        state->cb(result<range_buffers>::ok_value(multi_bytes_to_vectors(array, count)));
-    } else {
-        state->cb(result<range_buffers>::err(e, error_message_from_last()));
-    }
-    tgm_async_task_free(state->task);
-    delete state;
-}
+private:
+    static constexpr std::uint64_t spare_ = 0;
+    std::vector<std::uint64_t> offsets_;
+    std::vector<std::uint64_t> counts_;
+};
 
 }  // namespace detail
 
@@ -261,34 +327,39 @@ inline void trampoline_join_multi_bytes(void* userdata) noexcept {
 
 namespace detail {
 
-/// Trivial conversion helpers used by `trampoline_join_convert` so each
-/// async entry point can route raw FFI types into the user-facing C++
-/// types without bespoke trampolines.
-inline tensogram::message message_from_raw_handle(tgm_message_t*&& raw) {
-    return tensogram::detail::message_from_raw(raw);
-}
-
-inline tensogram::metadata metadata_from_raw_handle(tgm_metadata_t*&& raw) {
-    return tensogram::detail::metadata_from_raw(raw);
-}
-
-inline std::vector<std::uint8_t> bytes_to_vector(tgm_bytes_t&& b) {
-    std::vector<std::uint8_t> v(b.data, b.data + b.len);
-    tgm_bytes_free(b);
-    return v;
-}
-
-inline std::size_t size_to_size_t(std::uint64_t&& n) {
-    return static_cast<std::size_t>(n);
-}
-
-// -- pull-model blocking joiners --------------------------------------
+// -- typed joiners ----------------------------------------------------
 //
-// The completion (push) trampolines above are paired with blocking
-// joiners here so the same typed-join + convert logic backs both the
-// callback frontend and the pull-model `task<T>` handle.  Each returns a
-// `result<T>` (never throws), snapshotting the FFI last-error message on
-// the joining thread before it can be clobbered.
+// The same joiner serves the completion (push) model and the `task<T>`
+// (pull) model.  Each returns a `result<T>`, snapshotting the FFI
+// last-error message on the joining thread before it can be clobbered.
+// Each owns what the FFI hands over before it allocates anything, so a
+// failed conversion releases it; callers run them inside
+// `guarded_result`.
+
+/// Releases the FFI byte buffer it holds.
+struct owned_bytes {
+    tgm_bytes_t raw{};
+    owned_bytes() = default;
+    owned_bytes(const owned_bytes&) = delete;
+    owned_bytes& operator=(const owned_bytes&) = delete;
+    ~owned_bytes() { tgm_bytes_free(raw); }
+};
+
+/// Releases the FFI array of byte buffers it holds.
+struct owned_byte_array {
+    tgm_bytes_t* data = nullptr;
+    std::size_t count = 0;
+    owned_byte_array() = default;
+    owned_byte_array(const owned_byte_array&) = delete;
+    owned_byte_array& operator=(const owned_byte_array&) = delete;
+    ~owned_byte_array() { tgm_multi_bytes_free(data, count); }
+};
+
+inline result<void> join_void_result(tgm_async_task_t* task) {
+    const tgm_error e = tgm_async_task_join_void(task);
+    if (e == TGM_ERROR_OK) return result<void>::ok_value();
+    return result<void>::err(e, error_message_from_last());
+}
 
 inline result<std::size_t> join_size_result(tgm_async_task_t* task) {
     std::uint64_t n = 0;
@@ -306,12 +377,49 @@ inline result<tensogram::message> join_message_result(tgm_async_task_t* task) {
     return result<tensogram::message>::err(e, error_message_from_last());
 }
 
+inline result<tensogram::metadata> join_metadata_result(tgm_async_task_t* task) {
+    tgm_metadata_t* raw = nullptr;
+    tgm_error e = tgm_async_task_join_metadata(task, &raw);
+    if (e == TGM_ERROR_OK) {
+        return result<tensogram::metadata>::ok_value(tensogram::detail::metadata_from_raw(raw));
+    }
+    return result<tensogram::metadata>::err(e, error_message_from_last());
+}
+
+inline result<std::vector<std::uint8_t>> join_bytes_result(tgm_async_task_t* task) {
+    owned_bytes bytes;
+    const tgm_error e = tgm_async_task_join_bytes(task, &bytes.raw);
+    if (e == TGM_ERROR_OK) {
+        return result<std::vector<std::uint8_t>>::ok_value(
+            std::vector<std::uint8_t>(bytes.raw.data, bytes.raw.data + bytes.raw.len));
+    }
+    return result<std::vector<std::uint8_t>>::err(e, error_message_from_last());
+}
+
 inline result<range_buffers> join_multi_bytes_result(tgm_async_task_t* task) {
-    tgm_bytes_t* array = nullptr;
-    std::size_t count = 0;
-    tgm_error e = tgm_async_task_join_multi_bytes(task, &array, &count);
-    if (e == TGM_ERROR_OK) return result<range_buffers>::ok_value(multi_bytes_to_vectors(array, count));
-    return result<range_buffers>::err(e, error_message_from_last());
+    owned_byte_array array;
+    const tgm_error e = tgm_async_task_join_multi_bytes(task, &array.data, &array.count);
+    if (e != TGM_ERROR_OK) {
+        return result<range_buffers>::err(e, error_message_from_last());
+    }
+    range_buffers out;
+    out.reserve(array.count);
+    for (std::size_t i = 0; i < array.count; ++i) {
+        out.emplace_back(array.data[i].data, array.data[i].data + array.data[i].len);
+    }
+    return result<range_buffers>::ok_value(std::move(out));
+}
+
+/// For the frontends that wrap a handle of this one in their own: a callback
+/// taking `result<From>` which hands `cb` a `result<To>` built by `wrap`.
+template <typename To, typename From, typename Callback, typename Wrap>
+inline std::function<void(result<From>)> adapt_callback(Callback cb, Wrap wrap) {
+    return [cb = std::move(cb), wrap = std::move(wrap)](result<From> r) mutable {
+        cb(guarded_result<To>([&] {
+            if (r.ok()) return result<To>::ok_value(wrap(r.take()));
+            return result<To>::err(r.code(), r.take_message());
+        }));
+    };
 }
 
 }  // namespace detail
@@ -355,25 +463,24 @@ public:
 
     /// Block until ready, then consume the typed result exactly once.
     /// A second join() returns an `invalid_arg` result rather than
-    /// double-joining the underlying task.
+    /// double-joining the underlying task.  Does not throw for a result
+    /// that cannot be converted: that is an error result too.
     result<T> join() {
         if (joined_) {
             return result<T>::err(TGM_ERROR_INVALID_ARG, "task result already consumed");
         }
         joined_ = true;
-        return joiner_(handle_.get());
+        return detail::guarded_result<T>([&] { return joiner_(handle_.get()); });
     }
 
 private:
     friend class async_file;
-    using deleter_t = void (*)(tgm_async_task_t*);
-    using joiner_t = result<T> (*)(tgm_async_task_t*);
 
-    task(tgm_async_task_t* raw, joiner_t joiner)
-        : handle_(raw, &tgm_async_task_free), joiner_(joiner) {}
+    task(detail::task_handle handle, detail::joiner<T> joiner)
+        : handle_(std::move(handle)), joiner_(joiner) {}
 
-    std::unique_ptr<tgm_async_task_t, deleter_t> handle_;
-    joiner_t joiner_;
+    detail::task_handle handle_;
+    detail::joiner<T> joiner_;
     bool joined_ = false;
 };
 
@@ -392,17 +499,12 @@ public:
                      std::function<void(result<async_file>)> cb,
                      cancellation_token* token = nullptr,
                      std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_file_open(
-            path.c_str(),
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        if (err != TGM_ERROR_OK) {
-            cb(result<async_file>::err(err, detail::error_message_from_last()));
-            return;
-        }
-        register_async_file_completion(task, std::move(cb));
+        detail::launch_with_callback<async_file>(
+            timeout, std::move(cb), &async_file::join_result,
+            [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                return tgm_async_file_open(path.c_str(), token ? token->raw() : nullptr,
+                                           timeout_ms, task);
+            });
     }
 
     /// Open a remote `.tgm` over S3 / GCS / Azure / HTTP asynchronously.
@@ -438,43 +540,31 @@ public:
             keys.push_back(k.c_str());
             values.push_back(v.c_str());
         }
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_file_open_remote(
-            url.c_str(),
-            keys.empty() ? nullptr : keys.data(),
-            values.empty() ? nullptr : values.data(),
-            storage_options.size(),
-            bidirectional,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        if (err != TGM_ERROR_OK) {
-            cb(result<async_file>::err(err, detail::error_message_from_last()));
-            return;
-        }
-        register_async_file_completion(task, std::move(cb));
+        detail::launch_with_callback<async_file>(
+            timeout, std::move(cb), &async_file::join_result,
+            [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                return tgm_async_file_open_remote(
+                    url.c_str(),
+                    keys.empty() ? nullptr : keys.data(),
+                    values.empty() ? nullptr : values.data(),
+                    storage_options.size(),
+                    bidirectional,
+                    token ? token->raw() : nullptr,
+                    timeout_ms,
+                    task);
+            });
     }
 
     /// Async message-count.
     void message_count(std::function<void(result<std::size_t>)> cb,
                        cancellation_token* token = nullptr,
                        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_file_message_count(
-            handle_.get(),
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        if (err != TGM_ERROR_OK) {
-            cb(result<std::size_t>::err(err, detail::error_message_from_last()));
-            return;
-        }
-        auto* state = new detail::completion_state<std::size_t>{std::move(cb), task};
-        tgm_async_task_set_completion(
-            task,
-            &detail::trampoline_join_convert<std::size_t, std::uint64_t,
-                &tgm_async_task_join_size, &detail::size_to_size_t>,
-            state);
+        detail::launch_with_callback<std::size_t>(
+            timeout, std::move(cb), &detail::join_size_result,
+            [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                return tgm_async_file_message_count(
+                    handle_.get(), token ? token->raw() : nullptr, timeout_ms, task);
+            });
     }
 
     /// Async decode of message at `index`, returning a `tensogram::message`.
@@ -482,26 +572,17 @@ public:
                         std::function<void(result<tensogram::message>)> cb,
                         cancellation_token* token = nullptr,
                         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_file_decode_message(
-            handle_.get(), index,
-            true,   // native_byte_order
-            0,      // threads
-            true,   // restore_non_finite
-            false,  // verify_hash
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        if (err != TGM_ERROR_OK) {
-            cb(result<tensogram::message>::err(err, detail::error_message_from_last()));
-            return;
-        }
-        auto* state = new detail::completion_state<tensogram::message>{std::move(cb), task};
-        tgm_async_task_set_completion(
-            task,
-            &detail::trampoline_join_convert<tensogram::message, tgm_message_t*,
-                &tgm_async_task_join_message, &detail::message_from_raw_handle>,
-            state);
+        detail::launch_with_callback<tensogram::message>(
+            timeout, std::move(cb), &detail::join_message_result,
+            [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                return tgm_async_file_decode_message(
+                    handle_.get(), index,
+                    true,   // native_byte_order
+                    0,      // threads
+                    true,   // restore_non_finite
+                    false,  // verify_hash
+                    token ? token->raw() : nullptr, timeout_ms, task);
+            });
     }
 
     /// Async decode of metadata only.
@@ -509,22 +590,12 @@ public:
                          std::function<void(result<tensogram::metadata>)> cb,
                          cancellation_token* token = nullptr,
                          std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_file_decode_metadata(
-            handle_.get(), index,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        if (err != TGM_ERROR_OK) {
-            cb(result<tensogram::metadata>::err(err, detail::error_message_from_last()));
-            return;
-        }
-        auto* state = new detail::completion_state<tensogram::metadata>{std::move(cb), task};
-        tgm_async_task_set_completion(
-            task,
-            &detail::trampoline_join_convert<tensogram::metadata, tgm_metadata_t*,
-                &tgm_async_task_join_metadata, &detail::metadata_from_raw_handle>,
-            state);
+        detail::launch_with_callback<tensogram::metadata>(
+            timeout, std::move(cb), &detail::join_metadata_result,
+            [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                return tgm_async_file_decode_metadata(
+                    handle_.get(), index, token ? token->raw() : nullptr, timeout_ms, task);
+            });
     }
 
     /// Async raw read of message bytes.
@@ -532,23 +603,12 @@ public:
                       std::function<void(result<std::vector<std::uint8_t>>)> cb,
                       cancellation_token* token = nullptr,
                       std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_file_read_message(
-            handle_.get(), index,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        if (err != TGM_ERROR_OK) {
-            cb(result<std::vector<std::uint8_t>>::err(err, detail::error_message_from_last()));
-            return;
-        }
-        auto* state = new detail::completion_state<std::vector<std::uint8_t>>{
-            std::move(cb), task};
-        tgm_async_task_set_completion(
-            task,
-            &detail::trampoline_join_convert<std::vector<std::uint8_t>, tgm_bytes_t,
-                &tgm_async_task_join_bytes, &detail::bytes_to_vector>,
-            state);
+        detail::launch_with_callback<std::vector<std::uint8_t>>(
+            timeout, std::move(cb), &detail::join_bytes_result,
+            [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                return tgm_async_file_read_message(
+                    handle_.get(), index, token ? token->raw() : nullptr, timeout_ms, task);
+            });
     }
 
     /// Async decode of a single object `obj_index` from message
@@ -558,26 +618,17 @@ public:
                        std::function<void(result<tensogram::message>)> cb,
                        cancellation_token* token = nullptr,
                        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_file_decode_object(
-            handle_.get(), msg_index, obj_index,
-            true,   // native_byte_order
-            0,      // threads
-            true,   // restore_non_finite
-            false,  // verify_hash
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        if (err != TGM_ERROR_OK) {
-            cb(result<tensogram::message>::err(err, detail::error_message_from_last()));
-            return;
-        }
-        auto* state = new detail::completion_state<tensogram::message>{std::move(cb), task};
-        tgm_async_task_set_completion(
-            task,
-            &detail::trampoline_join_convert<tensogram::message, tgm_message_t*,
-                &tgm_async_task_join_message, &detail::message_from_raw_handle>,
-            state);
+        detail::launch_with_callback<tensogram::message>(
+            timeout, std::move(cb), &detail::join_message_result,
+            [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                return tgm_async_file_decode_object(
+                    handle_.get(), msg_index, obj_index,
+                    true,   // native_byte_order
+                    0,      // threads
+                    true,   // restore_non_finite
+                    false,  // verify_hash
+                    token ? token->raw() : nullptr, timeout_ms, task);
+            });
     }
 
     /// Async decode of partial ranges from object `obj_index` in message
@@ -589,32 +640,18 @@ public:
                       cancellation_token* token = nullptr,
                       std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
         // The FFI copies the offset/count arrays before returning, so
-        // these locals only need to outlive the synchronous launch call.
-        std::vector<std::uint64_t> offsets;
-        std::vector<std::uint64_t> counts;
-        offsets.reserve(ranges.size());
-        counts.reserve(ranges.size());
-        for (const auto& r : ranges) {
-            offsets.push_back(r.first);
-            counts.push_back(r.second);
-        }
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_file_decode_range(
-            handle_.get(), msg_index, obj_index,
-            offsets.empty() ? nullptr : offsets.data(),
-            counts.empty() ? nullptr : counts.data(),
-            ranges.size(),
-            true,   // native_byte_order
-            0,      // threads
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        if (err != TGM_ERROR_OK) {
-            cb(result<detail::range_buffers>::err(err, detail::error_message_from_last()));
-            return;
-        }
-        auto* state = new detail::completion_state<detail::range_buffers>{std::move(cb), task};
-        tgm_async_task_set_completion(task, &detail::trampoline_join_multi_bytes, state);
+        // they only need to outlive the synchronous launch call.
+        const detail::range_arrays arrays(ranges);
+        detail::launch_with_callback<detail::range_buffers>(
+            timeout, std::move(cb), &detail::join_multi_bytes_result,
+            [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                return tgm_async_file_decode_range(
+                    handle_.get(), msg_index, obj_index,
+                    arrays.offsets(), arrays.counts(), arrays.size(),
+                    true,   // native_byte_order
+                    0,      // threads
+                    token ? token->raw() : nullptr, timeout_ms, task);
+            });
     }
 
     /// Borrowed file path (`tgm_async_file_path`).  Valid until this
@@ -636,23 +673,29 @@ public:
     [[nodiscard]] task<std::size_t> message_count_task(
         cancellation_token* token = nullptr,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
-        tgm_async_task_t* raw = nullptr;
-        tensogram::detail::check(tgm_async_file_message_count(
-            handle_.get(), token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()), &raw));
-        return task<std::size_t>(raw, &detail::join_size_result);
+        return task<std::size_t>(
+            detail::launch_task(
+                timeout,
+                [&](std::uint64_t timeout_ms, tgm_async_task_t** out) {
+                    return tgm_async_file_message_count(
+                        handle_.get(), token ? token->raw() : nullptr, timeout_ms, out);
+                }),
+            &detail::join_size_result);
     }
 
     /// Pull-model decode of message `index`.  Join yields a message.
     [[nodiscard]] task<tensogram::message> decode_message_task(
         std::size_t index, cancellation_token* token = nullptr,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
-        tgm_async_task_t* raw = nullptr;
-        tensogram::detail::check(tgm_async_file_decode_message(
-            handle_.get(), index, true, 0, true, false,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()), &raw));
-        return task<tensogram::message>(raw, &detail::join_message_result);
+        return task<tensogram::message>(
+            detail::launch_task(
+                timeout,
+                [&](std::uint64_t timeout_ms, tgm_async_task_t** out) {
+                    return tgm_async_file_decode_message(
+                        handle_.get(), index, true, 0, true, false,
+                        token ? token->raw() : nullptr, timeout_ms, out);
+                }),
+            &detail::join_message_result);
     }
 
     /// Pull-model decode of object `obj_index` from message `msg_index`.
@@ -661,12 +704,15 @@ public:
         std::size_t msg_index, std::size_t obj_index,
         cancellation_token* token = nullptr,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
-        tgm_async_task_t* raw = nullptr;
-        tensogram::detail::check(tgm_async_file_decode_object(
-            handle_.get(), msg_index, obj_index, true, 0, true, false,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()), &raw));
-        return task<tensogram::message>(raw, &detail::join_message_result);
+        return task<tensogram::message>(
+            detail::launch_task(
+                timeout,
+                [&](std::uint64_t timeout_ms, tgm_async_task_t** out) {
+                    return tgm_async_file_decode_object(
+                        handle_.get(), msg_index, obj_index, true, 0, true, false,
+                        token ? token->raw() : nullptr, timeout_ms, out);
+                }),
+            &detail::join_message_result);
     }
 
     /// Pull-model partial-range decode.  Join yields one byte buffer per
@@ -676,23 +722,17 @@ public:
         const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges,
         cancellation_token* token = nullptr,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) const {
-        std::vector<std::uint64_t> offsets;
-        std::vector<std::uint64_t> counts;
-        offsets.reserve(ranges.size());
-        counts.reserve(ranges.size());
-        for (const auto& r : ranges) {
-            offsets.push_back(r.first);
-            counts.push_back(r.second);
-        }
-        tgm_async_task_t* raw = nullptr;
-        tensogram::detail::check(tgm_async_file_decode_range(
-            handle_.get(), msg_index, obj_index,
-            offsets.empty() ? nullptr : offsets.data(),
-            counts.empty() ? nullptr : counts.data(),
-            ranges.size(), true, 0,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()), &raw));
-        return task<detail::range_buffers>(raw, &detail::join_multi_bytes_result);
+        const detail::range_arrays arrays(ranges);
+        return task<detail::range_buffers>(
+            detail::launch_task(
+                timeout,
+                [&](std::uint64_t timeout_ms, tgm_async_task_t** out) {
+                    return tgm_async_file_decode_range(
+                        handle_.get(), msg_index, obj_index,
+                        arrays.offsets(), arrays.counts(), arrays.size(), true, 0,
+                        token ? token->raw() : nullptr, timeout_ms, out);
+                }),
+            &detail::join_multi_bytes_result);
     }
 
     /// Internal helper: raw FFI handle.  Reserved for the
@@ -706,32 +746,12 @@ private:
     explicit async_file(tgm_async_file_t* raw)
         : handle_(raw, &tgm_async_file_close) {}
 
-    /// Inline-defined here so the trampoline can construct an
-    /// `async_file` from a raw FFI handle without exposing the
-    /// constructor publicly.
-    static void register_async_file_completion(
-        tgm_async_task_t* task,
-        std::function<void(result<async_file>)> cb) {
-        struct State {
-            std::function<void(result<async_file>)> cb;
-            tgm_async_task_t* task;
-        };
-        auto* state = new State{std::move(cb), task};
-        tgm_async_task_set_completion(
-            task,
-            [](void* userdata) noexcept {
-                auto* s = static_cast<State*>(userdata);
-                tgm_async_file_t* raw = nullptr;
-                tgm_error e = tgm_async_task_join_async_file(s->task, &raw);
-                if (e == TGM_ERROR_OK) {
-                    s->cb(result<async_file>::ok_value(async_file(raw)));
-                } else {
-                    s->cb(result<async_file>::err(e, detail::error_message_from_last()));
-                }
-                tgm_async_task_free(s->task);
-                delete s;
-            },
-            state);
+    /// The joiner of an open.  A member, to reach the private constructor.
+    static result<async_file> join_result(tgm_async_task_t* task) {
+        tgm_async_file_t* raw = nullptr;
+        const tgm_error e = tgm_async_task_join_async_file(task, &raw);
+        if (e == TGM_ERROR_OK) return result<async_file>::ok_value(async_file(raw));
+        return result<async_file>::err(e, detail::error_message_from_last());
     }
 };
 
@@ -756,41 +776,14 @@ public:
                        std::uint32_t threads = 0,
                        cancellation_token* token = nullptr,
                        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_streaming_encoder_create(
-            path.c_str(),
-            metadata_json.c_str(),
-            hash_algo.empty() ? nullptr : hash_algo.c_str(),
-            threads,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        if (err != TGM_ERROR_OK) {
-            cb(result<async_streaming_encoder>::err(err, detail::error_message_from_last()));
-            return;
-        }
-        struct State {
-            std::function<void(result<async_streaming_encoder>)> cb;
-            tgm_async_task_t* task;
-        };
-        auto* state = new State{std::move(cb), task};
-        tgm_async_task_set_completion(
-            task,
-            [](void* userdata) noexcept {
-                auto* s = static_cast<State*>(userdata);
-                tgm_async_streaming_encoder_t* raw = nullptr;
-                tgm_error e = tgm_async_task_join_async_streaming_encoder(s->task, &raw);
-                if (e == TGM_ERROR_OK) {
-                    s->cb(result<async_streaming_encoder>::ok_value(
-                        async_streaming_encoder(raw)));
-                } else {
-                    s->cb(result<async_streaming_encoder>::err(
-                        e, detail::error_message_from_last()));
-                }
-                tgm_async_task_free(s->task);
-                delete s;
-            },
-            state);
+        detail::launch_with_callback<async_streaming_encoder>(
+            timeout, std::move(cb), &async_streaming_encoder::join_result,
+            [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                return tgm_async_streaming_encoder_create(
+                    path.c_str(), metadata_json.c_str(),
+                    hash_algo.empty() ? nullptr : hash_algo.c_str(), threads,
+                    token ? token->raw() : nullptr, timeout_ms, task);
+            });
     }
 
     /// Async write of an encoded data object.  `cb` fires with void
@@ -800,15 +793,12 @@ public:
                       std::function<void(result<void>)> cb,
                       cancellation_token* token = nullptr,
                       std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_streaming_encoder_write_object(
-            handle_.get(),
-            descriptor_json.c_str(),
-            data, len,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        launch_void_completion(task, err, std::move(cb));
+        launch_void(timeout, std::move(cb),
+                    [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                        return tgm_async_streaming_encoder_write_object(
+                            handle_.get(), descriptor_json.c_str(), data, len,
+                            token ? token->raw() : nullptr, timeout_ms, task);
+                    });
     }
 
     /// Async write of a pre-encoded data object (descriptor must
@@ -818,15 +808,12 @@ public:
                            std::function<void(result<void>)> cb,
                            cancellation_token* token = nullptr,
                            std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_streaming_encoder_write_pre_encoded(
-            handle_.get(),
-            descriptor_json.c_str(),
-            data, len,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        launch_void_completion(task, err, std::move(cb));
+        launch_void(timeout, std::move(cb),
+                    [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                        return tgm_async_streaming_encoder_write_pre_encoded(
+                            handle_.get(), descriptor_json.c_str(), data, len,
+                            token ? token->raw() : nullptr, timeout_ms, task);
+                    });
     }
 
     /// Async write of a `PrecederMetadata` frame.
@@ -834,14 +821,12 @@ public:
                         std::function<void(result<void>)> cb,
                         cancellation_token* token = nullptr,
                         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_streaming_encoder_write_preceder(
-            handle_.get(),
-            metadata_json.c_str(),
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        launch_void_completion(task, err, std::move(cb));
+        launch_void(timeout, std::move(cb),
+                    [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                        return tgm_async_streaming_encoder_write_preceder(
+                            handle_.get(), metadata_json.c_str(),
+                            token ? token->raw() : nullptr, timeout_ms, task);
+                    });
     }
 
     /// Async finish — writes footer frames + postamble.  When
@@ -852,14 +837,12 @@ public:
                 bool backfill = true,
                 cancellation_token* token = nullptr,
                 std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_streaming_encoder_finish(
-            handle_.get(),
-            backfill,
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        launch_void_completion(task, err, std::move(cb));
+        launch_void(timeout, std::move(cb),
+                    [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                        return tgm_async_streaming_encoder_finish(
+                            handle_.get(), backfill, token ? token->raw() : nullptr,
+                            timeout_ms, task);
+                    });
     }
 
     /// Outcome of `try_object_count`.  Distinguishes the four cases
@@ -914,14 +897,21 @@ private:
     explicit async_streaming_encoder(tgm_async_streaming_encoder_t* raw)
         : handle_(raw, &tgm_async_streaming_encoder_free) {}
 
-    static void launch_void_completion(tgm_async_task_t* task, tgm_error err,
-                                       std::function<void(result<void>)> cb) {
-        if (err != TGM_ERROR_OK) {
-            cb(result<void>::err(err, detail::error_message_from_last()));
-            return;
+    template <typename Start>
+    static void launch_void(std::chrono::milliseconds timeout,
+                            std::function<void(result<void>)> cb, Start start) {
+        detail::launch_with_callback<void>(timeout, std::move(cb),
+                                           &detail::join_void_result, start);
+    }
+
+    /// The joiner of a create.  A member, to reach the private constructor.
+    static result<async_streaming_encoder> join_result(tgm_async_task_t* task) {
+        tgm_async_streaming_encoder_t* raw = nullptr;
+        const tgm_error e = tgm_async_task_join_async_streaming_encoder(task, &raw);
+        if (e == TGM_ERROR_OK) {
+            return result<async_streaming_encoder>::ok_value(async_streaming_encoder(raw));
         }
-        auto* state = new detail::completion_state<void>{std::move(cb), task};
-        tgm_async_task_set_completion(task, &detail::trampoline_join_void, state);
+        return result<async_streaming_encoder>::err(e, detail::error_message_from_last());
     }
 };
 

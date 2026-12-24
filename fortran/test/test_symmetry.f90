@@ -6,7 +6,7 @@
 ! granted to it by virtue of its status as an intergovernmental organisation nor
 ! does it submit to any jurisdiction.
 
-!> Wave-A symmetry surface: wire-version accessors + TGM_WIRE_VERSION, the
+!> Wire-version accessors + TGM_WIRE_VERSION, the
 !> environment doctor, message/file validate, buffer scan, standalone
 !> compute_hash and the inline object-hash accessors, the object descriptor
 !> accessors (type / byte_order / filter / compression / encoding / strides),
@@ -35,7 +35,7 @@ program test_symmetry
 
 contains
 
-   ! ---- Task 1: wire version ----------------------------------------------
+   ! ---- wire version ------------------------------------------------------
    subroutine version_and_wire_constant()
       real(c_float)                  :: a(3)
       integer(c_int8_t), allocatable :: wire(:)
@@ -55,7 +55,7 @@ contains
       call meta%free()
    end subroutine version_and_wire_constant
 
-   ! ---- Task 2: doctor -----------------------------------------------------
+   ! ---- doctor -------------------------------------------------------------
    subroutine doctor_report()
       character(len=:), allocatable :: json
       integer(c_int) :: err
@@ -70,7 +70,7 @@ contains
       call assert(len(json) > 0, 'doctor(): non-empty (no err arg)')
    end subroutine doctor_report
 
-   ! ---- Task 3: validate + validate_file -----------------------------------
+   ! ---- validate + validate_file -------------------------------------------
    subroutine validate_buffer_and_file()
       character(len=*), parameter :: path = 'test_symmetry_validate.tgm'
       real(c_float)                  :: a(4)
@@ -122,7 +122,7 @@ contains
       if (err == 0) close(ios, status='delete')
    end subroutine validate_buffer_and_file
 
-   ! ---- Task 4: scan -------------------------------------------------------
+   ! ---- scan ---------------------------------------------------------------
    subroutine scan_multi_message()
       real(c_float)      :: a(3)
       integer(c_int32_t) :: b(5)
@@ -164,7 +164,7 @@ contains
       call assert(all(ob == b), 'scan: message 2 values')
    end subroutine scan_multi_message
 
-   ! ---- Task 5: compute_hash + inline object-hash accessors ----------------
+   ! ---- compute_hash + inline object-hash accessors ------------------------
    subroutine hash_and_object_hash()
       real(c_float)                  :: a(4)
       integer(c_int8_t), allocatable :: data(:), wire(:)
@@ -197,7 +197,7 @@ contains
       call assert(len(tensogram_object_hash_type(msg, 1)) == 0, 'no-hash: hash_type empty')
    end subroutine hash_and_object_hash
 
-   ! ---- Task 6: object descriptor accessors --------------------------------
+   ! ---- object descriptor accessors ----------------------------------------
    subroutine object_descriptor_accessors()
       integer, parameter :: NI = 4, NJ = 3
       real(c_float)                  :: field(NI, NJ)
@@ -232,7 +232,7 @@ contains
       call assert(size(tensogram_object_strides(msg, 9)) == 0, 'oor strides -> empty')
    end subroutine object_descriptor_accessors
 
-   ! ---- Task 7: encode_pre_encoded -----------------------------------------
+   ! ---- encode_pre_encoded -------------------------------------------------
    subroutine pre_encoded_roundtrip()
       real(c_float)                  :: a(5)
       real(c_float), allocatable     :: oa(:)
@@ -281,7 +281,7 @@ contains
       end block
    end subroutine pre_encoded_roundtrip
 
-   ! ---- Task 8: decode_object / decode_metadata / decode_range -------------
+   ! ---- decode_object / decode_metadata / decode_range ---------------------
    subroutine decode_variants()
       real(c_float)                  :: c3(3), d2(2)
       real(c_float), allocatable     :: oc(:), od(:)

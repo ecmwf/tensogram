@@ -200,11 +200,31 @@ for the full taxonomy):
 | `TGM_ERROR_OBJECT` | `tensogram_to_array` with a wrong dtype, wrong rank, or out-of-range object index |
 | `TGM_ERROR_IO` | opening / reading a file that does not exist or cannot be read |
 | `TGM_ERROR_HASH_MISMATCH` / `TGM_ERROR_MISSING_HASH` | `verify_hash = .true.` and the recorded digest disagrees / is absent |
+| `TGM_ERROR_INVALID_ARG` | an unknown option value, `lens` that do not fit `data`, or a NUL inside a string |
+
+Some arguments are checked by the Fortran layer before the C library is
+called (`lens`, NUL characters, parallel arrays of different lengths, an
+out-of-range object index). Such a refusal sets `err` only:
+`tensogram_last_error()` still holds the message of an earlier failure,
+if there was one.
 
 The binding never aborts on these (only the deliberate non-copyable
 handle guard and `tensogram_check` use `error stop`). The metadata
 getters do not raise: a missing key returns the supplied default (or an
 empty string).
+
+### Strings
+
+A Fortran string is passed to the C library as a NUL-terminated string, so
+a NUL inside one would cut it short without a word. The binding refuses it
+instead, for every string that goes to C: paths, remote sources and storage
+options, metadata JSON, and the names of hashes, codecs, mask methods and
+validation levels. You get `TGM_ERROR_INVALID_ARG`; `tensogram_is_remote_url`
+answers `.false.`; a metadata lookup, which has no error code, finds
+nothing.
+
+One closing `c_null_char` is allowed, so `path // c_null_char` works as
+`path` does. Trailing blanks after it are ignored.
 
 ## Decoding options
 
@@ -432,15 +452,19 @@ if (tensogram_is_remote_url(source)) then
    call tensogram_file_open_remote(source, ['aws_region'], ['eu-west-1'], &
                                    f, err, bidirectional = .true.)
 else
-   call tensogram_file_open(source, f, err)
+   call tensogram_file_open(source, f, err)     ! a path, not a URL
 end if
 call tensogram_check(err, 'open')
 ```
 
 `tensogram_is_remote_url` recognises `s3`, `s3a`, `gs`, `az`, `azure`,
 `http` and `https` (case-insensitively); plain paths and `file://` URLs
-belong to `tensogram_file_open`. `bidirectional` (default `.true.`)
-selects the meet-in-the-middle remote scan.
+are not remote. `tensogram_file_open` takes **paths only**, not URLs: if
+your `source` may be a `file://` URL, remove the prefix first, as in
+`source(len('file://') + 1:)`. (A library built with the `remote` feature
+also opens `file://` URLs through `tensogram_file_open_remote`.)
+`bidirectional` (default `.true.`) selects the meet-in-the-middle remote
+scan.
 
 `err` is `TGM_ERROR_INVALID_ARG` when `keys` and `values` have different
 lengths (the C ABI takes one option count for both), and
@@ -506,13 +530,19 @@ call tensogram_encode_with_options(descriptors_json, data, lens, buf, err, &
 These take raw bytes rather than a typed array: `metadata_json` is the
 full `{"descriptors":[…]}` envelope, `data` is every object's element
 bytes **concatenated**, and `lens(k)` is object *k*'s byte length (so
-`num_objects == size(lens)` and `sum(lens) == size(data)`). The generic
+`num_objects == size(lens)` and `sum(lens) == size(data)`). A negative
+length, one longer than what is left of `data`, or lengths that do not add
+up to `size(data)` give `TGM_ERROR_INVALID_ARG`, and nothing is encoded or
+appended. The same holds for `tensogram_encode_pre_encoded` and
+`tensogram_encode_with_masks`. The generic
 `tensogram_encode` / `tensogram_file_append` remain the convenient path
 when you do not need these knobs.
 
 `TGM_AGGREGATE_HASH_POLICY_HEADER` and `..._BOTH` are **buffered-mode
 only**: the streaming constructor rejects them with `TGM_ERROR_ENCODING`,
 because a streaming writer emits its header before any data object exists.
+A value that is none of the `TGM_AGGREGATE_HASH_POLICY_*` or
+`TGM_COMPRESSION_BACKEND_*` constants gives `TGM_ERROR_INVALID_ARG`.
 Verify where the frame actually landed with the frame walker above.
 
 ## Edge cases

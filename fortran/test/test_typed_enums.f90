@@ -6,7 +6,7 @@
 ! granted to it by virtue of its status as an intergovernmental organisation nor
 ! does it submit to any jurisdiction.
 
-!> Deferred Wave-B, component C — the typed enum surface:
+!> The typed enum surface:
 !>   * TGM_DTYPE_* / TGM_BYTE_ORDER_*                  (tgm_dtype/tgm_byte_order)
 !>   * TGM_AGGREGATE_HASH_POLICY_* / TGM_COMPRESSION_BACKEND_*
 !>   * tensogram_object_dtype_enum                     (tgm_object_dtype_enum)

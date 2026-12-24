@@ -146,7 +146,7 @@ TEST(ScanFileTest, WithOptionsForwardOnly) {
 
 TEST(ScanFileTest, NonexistentThrows) {
     EXPECT_THROW(
-        tensogram::scan_file("/nonexistent/path/wave_c_scan.tgm"),
+        (void)tensogram::scan_file("/nonexistent/path/scan_family.tgm"),
         tensogram::io_error);
 }
 
@@ -201,7 +201,7 @@ TEST(InlineHashesTest, MultiObjectAllHashed) {
 TEST(InlineHashesTest, GarbageThrows) {
     std::vector<std::uint8_t> garbage(20, 0x00);
     EXPECT_THROW(
-        tensogram::data_object_inline_hashes(garbage.data(), garbage.size()),
+        (void)tensogram::data_object_inline_hashes(garbage.data(), garbage.size()),
         tensogram::error);
 }
 

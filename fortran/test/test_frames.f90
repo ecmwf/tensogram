@@ -6,7 +6,7 @@
 ! granted to it by virtue of its status as an intergovernmental organisation nor
 ! does it submit to any jurisdiction.
 
-!> Deferred Wave-B, component A3 — the lazy frame walker and the typed message
+!> The lazy frame walker and the typed message
 !> header:
 !>   * TGM_FRAME_TYPE_*            (tgm_frame_type, note the reserved gap at 4)
 !>   * tensogram_frame             (TgmFrame, as a copyable VALUE type)

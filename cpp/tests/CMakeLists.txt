@@ -98,3 +98,19 @@ if(TENSOGRAM_ASYNC AND TENSOGRAM_ASYNC_CORO_TESTS)
         tensogram GTest::gtest GTest::gtest_main)
     gtest_discover_tests(tensogram_async_coro_tests)
 endif()
+
+# What throws at the FFI boundary of the async frontends.  Its own
+# executable because it replaces the global operator new to fail chosen
+# allocations; C++20 to reach the coroutine frontend.
+if(TENSOGRAM_ASYNC AND TENSOGRAM_ASYNC_CORO_TESTS)
+    add_executable(tensogram_async_boundary_tests test_async_boundary.cpp)
+    set_target_properties(tensogram_async_boundary_tests PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF)
+    target_compile_options(tensogram_async_boundary_tests PRIVATE
+        -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+    target_link_libraries(tensogram_async_boundary_tests PRIVATE
+        tensogram GTest::gtest GTest::gtest_main)
+    gtest_discover_tests(tensogram_async_boundary_tests)
+endif()

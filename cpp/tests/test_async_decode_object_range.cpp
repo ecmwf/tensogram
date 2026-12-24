@@ -191,3 +191,42 @@ TEST(AsyncDecodeRange, StdFutureSplitRanges) {
 
     std::filesystem::remove(path);
 }
+
+// ── empty range lists ────────────────────────────────────────────────
+//
+// An empty range list is a valid request that yields no buffers.
+
+TEST(AsyncDecodeRange, CallbackEmptyRangesYieldNoBuffers) {
+    auto path = make_multi_object_file();
+    auto file = as_future<tac::async_file>(
+        [&](auto cb) { tac::async_file::open(path.string(), std::move(cb)); }).get().take();
+
+    auto r = as_future<range_buffers>(
+        [&](auto cb) { file.decode_range(0, 2, {}, std::move(cb)); }).get();
+    ASSERT_TRUE(r.ok()) << r.message();
+    EXPECT_TRUE(r.value().empty());
+
+    std::filesystem::remove(path);
+}
+
+TEST(AsyncDecodeRange, PullTaskEmptyRangesYieldNoBuffers) {
+    auto path = make_multi_object_file();
+    auto file = as_future<tac::async_file>(
+        [&](auto cb) { tac::async_file::open(path.string(), std::move(cb)); }).get().take();
+
+    auto task = file.decode_range_task(0, 2, {});
+    auto r = task.join();
+    ASSERT_TRUE(r.ok()) << r.message();
+    EXPECT_TRUE(r.value().empty());
+
+    std::filesystem::remove(path);
+}
+
+TEST(AsyncDecodeRange, StdFutureEmptyRangesYieldNoBuffers) {
+    auto path = make_multi_object_file();
+    auto file = tsf::async_file::open(path.string()).get();
+
+    EXPECT_TRUE(file.decode_range(0, 2, {}).get().empty());
+
+    std::filesystem::remove(path);
+}

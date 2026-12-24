@@ -190,3 +190,45 @@ TEST(AsyncTaskControl, CancelIsSafeAndJoinStillResolves) {
 
     std::filesystem::remove(path);
 }
+
+// ── negative timeouts ────────────────────────────────────────────────
+//
+// The C ABI takes an unsigned millisecond count, so a negative duration
+// must be refused rather than wrapped into an enormous timeout.
+
+TEST(AsyncTimeout, CallbackLaunchRefusesNegativeTimeout) {
+    auto path = make_test_file();
+    auto file = as_future<tac::async_file>(
+        [&](auto cb) { tac::async_file::open(path.string(), std::move(cb)); }).get().take();
+    const auto negative = std::chrono::milliseconds(-1);
+
+    auto count = as_future<std::size_t>(
+        [&](auto cb) { file.message_count(std::move(cb), nullptr, negative); }).get();
+    EXPECT_FALSE(count.ok());
+    EXPECT_EQ(count.code(), TGM_ERROR_INVALID_ARG);
+
+    auto opened = as_future<tac::async_file>([&](auto cb) {
+        tac::async_file::open(path.string(), std::move(cb), nullptr, negative);
+    }).get();
+    EXPECT_EQ(opened.code(), TGM_ERROR_INVALID_ARG);
+
+    std::filesystem::remove(path);
+}
+
+TEST(AsyncTimeout, PullLaunchRefusesNegativeTimeout) {
+    auto path = make_test_file();
+    auto file = as_future<tac::async_file>(
+        [&](auto cb) { tac::async_file::open(path.string(), std::move(cb)); }).get().take();
+    const auto negative = std::chrono::milliseconds(-1);
+
+    EXPECT_THROW((void)file.message_count_task(nullptr, negative),
+                 tensogram::invalid_arg_error);
+    EXPECT_THROW((void)file.decode_message_task(0, nullptr, negative),
+                 tensogram::invalid_arg_error);
+    EXPECT_THROW((void)file.decode_object_task(0, 0, nullptr, negative),
+                 tensogram::invalid_arg_error);
+    EXPECT_THROW((void)file.decode_range_task(0, 0, {}, nullptr, negative),
+                 tensogram::invalid_arg_error);
+
+    std::filesystem::remove(path);
+}

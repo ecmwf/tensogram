@@ -68,6 +68,24 @@ try {
 }
 ```
 
+## Asynchronous API
+
+The [async frontends](cpp-async.md) report errors through the same hierarchy.
+At the boundary with the C library they keep to these rules:
+
+- No exception crosses it. If an operation succeeds but its result cannot be
+  turned into C++ values (in practice, a failed allocation), the callback,
+  the future, the awaiter or `task<T>::join()` reports an error with
+  `TGM_ERROR_IO`.
+- An exception that escapes your completion callback on a dispatcher thread
+  is caught, written to `stderr` and discarded. The process goes on. A launch
+  that is refused outright calls the callback on the calling thread, before
+  the method returns, and an exception thrown there reaches you.
+- A negative `timeout` is refused with `TGM_ERROR_INVALID_ARG` (zero means no
+  timeout).
+- An empty list of ranges is valid for `decode_range` and yields no buffers,
+  as it does for the synchronous `tensogram::decode_range`.
+
 ## Validation
 
 Two free functions validate messages and files, returning JSON strings:

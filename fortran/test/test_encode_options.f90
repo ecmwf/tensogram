@@ -6,7 +6,7 @@
 ! granted to it by virtue of its status as an intergovernmental organisation nor
 ! does it submit to any jurisdiction.
 
-!> Deferred Wave-B, component C — the full encode-side option set
+!> The full encode-side option set
 !> (TgmEncodeOptions), which supersedes the mask-only options by also carrying
 !> the hash algorithm, the aggregate-hash PLACEMENT and the codec BACKEND:
 !>   * tensogram_encode_with_options                    (tgm_encode_with_encode_options)
@@ -15,7 +15,7 @@
 !>
 !> The aggregate-hash assertions are a CLOSED LOOP: what the option asked for
 !> is verified by walking the resulting message with this binding's own frame
-!> walker (component A3) and by reading its message header.
+!> walker and by reading its message header.
 program test_encode_options
    use, intrinsic :: iso_c_binding
    use, intrinsic :: ieee_arithmetic
@@ -35,6 +35,7 @@ program test_encode_options
    call mask_options_still_reachable()
    call file_append_with_options_cases()
    call streaming_create_with_options_cases()
+   call unknown_enum_values_are_refused()
 
    print '(a,i0,a)', 'test_encode_options: PASS (', npass, ' checks)'
 
@@ -300,6 +301,47 @@ contains
       if (ios == 0) close(unit, status='delete')
    end subroutine streaming_create_with_options_cases
 
+   ! ---- A value outside an option's enum is an argument error -------------
+   subroutine unknown_enum_values_are_refused()
+      character(len=*), parameter :: path = 'test_encode_options_enum.tgm'
+      integer(c_int), parameter :: unknown(3) = [-1_c_int, 99_c_int, huge(0_c_int)]
+      integer(c_int8_t), allocatable :: wire(:), data(:)
+      integer(c_size_t) :: lens(1)
+      type(tensogram_file) :: f
+      type(tensogram_streaming_encoder) :: enc
+      integer(c_int) :: err
+      integer :: k, n, unit, ios
+      data = transfer([1.0_c_float, 2.0_c_float], [0_c_int8_t], 8)
+      lens(1) = 8_c_size_t
+      call tensogram_file_create(path, f, err)
+      call assert(err == TGM_ERROR_OK, 'enum: create')
+
+      do k = 1, size(unknown)
+         call encode_opts(wire, err, aggregate_hash=unknown(k))
+         call assert(err == TGM_ERROR_INVALID_ARG, 'unknown aggregate_hash: encode')
+         call encode_opts(wire, err, compression_backend=unknown(k))
+         call assert(err == TGM_ERROR_INVALID_ARG, 'unknown compression_backend: encode')
+         call tensogram_file_append_with_options(f, json1(2, 'none'), data, lens, err, &
+                                                 aggregate_hash=unknown(k))
+         call assert(err == TGM_ERROR_INVALID_ARG, 'unknown aggregate_hash: append')
+         call tensogram_file_append_with_options(f, json1(2, 'none'), data, lens, err, &
+                                                 compression_backend=unknown(k))
+         call assert(err == TGM_ERROR_INVALID_ARG, 'unknown compression_backend: append')
+         call tensogram_streaming_encoder_create_with_options(path // '.stream', enc, err, &
+                                                              aggregate_hash=unknown(k))
+         call assert(err == TGM_ERROR_INVALID_ARG, 'unknown aggregate_hash: streaming')
+         call tensogram_streaming_encoder_create_with_options(path // '.stream', enc, err, &
+                                                       compression_backend=unknown(k))
+         call assert(err == TGM_ERROR_INVALID_ARG, 'unknown compression_backend: streaming')
+      end do
+      call tensogram_file_message_count(f, n, err)
+      call assert(n == 0, 'unknown enum values append nothing')
+      call f%close()
+
+      open(newunit=unit, file=path, status='old', iostat=ios)
+      if (ios == 0) close(unit, status='delete')
+   end subroutine unknown_enum_values_are_refused
+
    ! ---- helpers ------------------------------------------------------------
 
    !> Encode the fixed 4-element float32 fixture through
@@ -358,7 +400,7 @@ contains
           '","encoding":"none","filter":"none","compression":"' // cmp // '"}]}'
    end function json1
 
-   !> Walk `wire` to exhaustion, collecting the frames (component A3).
+   !> Walk `wire` to exhaustion, collecting the frames.
    subroutine walk(wire, frames, n, err)
       integer(c_int8_t),     intent(in)  :: wire(:)
       type(tensogram_frame), intent(out) :: frames(:)

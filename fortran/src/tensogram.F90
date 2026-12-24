@@ -92,7 +92,7 @@ module tensogram
    public :: tensogram_streaming_encoder_finish, tensogram_streaming_encoder_count
    public :: tensogram_num_objects, tensogram_object_ndim
    public :: tensogram_object_shape, tensogram_object_dtype
-   !> Wave-A symmetry surface — object descriptor accessors (mirror _dtype /
+   !> Object descriptor accessors (mirror _dtype /
    !> _shape), inline hash accessors, wire-version, whole-buffer utilities
    !> (doctor / validate / scan / compute_hash), pre-encoded encode and the
    !> decode-object / decode-range / decode-metadata variants.
@@ -109,7 +109,7 @@ module tensogram
    public :: tensogram_encode_pre_encoded
    public :: tensogram_decode_object, tensogram_decode_metadata
    public :: tensogram_decode_range
-   !> Wave-C symmetry surface (Wave-B C ABI): buffer-level validate,
+   !> Reader helpers: buffer-level validate,
    !> compute_common over a metadata handle, canonical-CBOR check, the
    !> scan-options / file-scan family + inline object hashes, and the
    !> mask-aware decode with its per-object non-finite mask accessors (plus
@@ -124,17 +124,17 @@ module tensogram
    public :: tensogram_decode_with_masks
    public :: tensogram_object_has_masks, tensogram_object_mask
    public :: TGM_MASK_KIND_NAN, TGM_MASK_KIND_POS_INF, TGM_MASK_KIND_NEG_INF
-   !> Deferred Wave-B, component A3 — the lazy frame walker (one value type per
+   !> The lazy frame walker (one value type per
    !> frame, with the payload bytes COPIED out of the message) and the typed
    !> message header (the preamble's structural flags as named logicals).
    public :: tensogram_frame, tensogram_frame_iterator, tensogram_frames
    public :: tensogram_message_header, tensogram_message_header_read
-   !> Deferred Wave-B, component B — the SYNCHRONOUS remote surface. The
+   !> The SYNCHRONOUS remote surface. The
    !> handle returned by tensogram_file_open_remote is an ordinary
    !> tensogram_file, so the whole existing file API works against S3 / GCS /
    !> Azure / HTTP sources unchanged.
    public :: tensogram_is_remote_url, tensogram_file_open_remote
-   !> Deferred Wave-B, component C — the typed enum surface (the `switch`able
+   !> The typed enum surface (the `switch`able
    !> companions of the dtype / byte-order STRING getters, which stay).
    public :: tensogram_object_dtype_enum, tensogram_object_byte_order_enum
    !> …and the full encode-side option set (TgmEncodeOptions): the hash
@@ -1059,7 +1059,7 @@ module tensogram
          type(c_ptr), value :: enc
       end subroutine
 
-      ! ---- Wave-A symmetry additions ---------------------------------------
+      ! ---- Object accessors, buffer utilities and decode variants ----------
       !  Plain synchronous C entry points: wire-version, environment doctor,
       !  message/file validation, buffer scan, standalone hash, object
       !  descriptor accessors, pre-encoded encode, and the decode variants.
@@ -1268,7 +1268,7 @@ module tensogram
          integer(c_int)                  :: err
       end function
 
-      ! ---- Wave-C symmetry additions (Wave-B C ABI) ------------------------
+      ! ---- Reader helpers --------------------------------------------------
       !  Buffer-level validate, compute_common (metadata handle), canonical
       !  CBOR check, the scan-options / file-scan family, inline object hashes,
       !  the mask-aware decode + per-object non-finite mask accessors, and the
@@ -1379,7 +1379,7 @@ module tensogram
          integer(c_int)                  :: err
       end function
 
-      ! ---- Deferred Wave-B, component A3: frame walker + message header ----
+      ! ---- Frame walker + message header -----------------------------------
       !  The cursor BORROWS `msg` for its whole lifetime (see
       !  tensogram_frame_iterator), and each frame's `payload` points into it.
 
@@ -1420,7 +1420,7 @@ module tensogram
          integer(c_int)                          :: err
       end function
 
-      ! ---- Deferred Wave-B, component C: the full encode option set --------
+      ! ---- The full encode option set --------------------------------------
       !  NULL options mean the library defaults; the hash algorithm now lives
       !  INSIDE the struct, so these have no separate hash_algo argument.
 
@@ -1462,7 +1462,7 @@ module tensogram
          integer(c_int)                  :: err
       end function
 
-      ! ---- Deferred Wave-B, component C: typed object accessors ------------
+      ! ---- Typed object accessors ------------------------------------------
       !  Enum returns have no spare code for failure: a NULL handle or an
       !  out-of-range index records the reason in tgm_last_error and returns
       !  the ZERO variant, so the wrappers bounds-check before calling.
@@ -1483,7 +1483,7 @@ module tensogram
          integer(c_int)           :: bo         ! tgm_byte_order
       end function
 
-      ! ---- Deferred Wave-B, component B: synchronous remote ----------------
+      ! ---- Synchronous remote ----------------------------------------------
       !  Always exported: a C library built WITHOUT the `remote` Cargo feature
       !  still links, answering .false. / TGM_ERROR_REMOTE with an
       !  explanatory tgm_last_error message.
@@ -1513,6 +1513,44 @@ contains
    ! =========================================================================
    !  String / JSON helpers
    ! =========================================================================
+
+   !> .true. when `s` cannot reach C whole, because a C string ends at its
+   !> first NUL. One closing NUL (trailing blanks after it are padding) is the
+   !> caller having terminated the string already, and is allowed.
+   elemental logical function has_embedded_nul(s)
+      character(len=*), intent(in) :: s
+      integer :: at
+      at = index(s, c_null_char)
+      has_embedded_nul = at > 0 .and. at < len_trim(s)
+   end function has_embedded_nul
+
+   !> has_embedded_nul over the arguments that are present.
+   pure logical function cut_by_nul(s1, s2, s3, s4, s5, s6)
+      character(len=*), intent(in), optional :: s1, s2, s3, s4, s5, s6
+      cut_by_nul = .false.
+      if (present(s1)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s1)
+      if (present(s2)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s2)
+      if (present(s3)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s3)
+      if (present(s4)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s4)
+      if (present(s5)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s5)
+      if (present(s6)) cut_by_nul = cut_by_nul .or. has_embedded_nul(s6)
+   end function cut_by_nul
+
+   !> `s` without its closing NUL, if it has one: for the places that look at
+   !> the text or splice it into JSON, where the terminator is not wanted.
+   pure function without_terminator(s) result(t)
+      character(len=*), intent(in)  :: s
+      character(len=:), allocatable :: t
+      integer :: n
+      n = len_trim(s)
+      if (n > 0) then
+         if (s(n:n) == c_null_char) then
+            t = s(1:n - 1)
+            return
+         end if
+      end if
+      t = s
+   end function without_terminator
 
    subroutine f_to_cstr(f, c)
       character(len=*),                    intent(in)  :: f
@@ -1631,7 +1669,7 @@ contains
       type(c_ptr),                                 intent(out) :: hash_ptr
       character(len=:), allocatable :: hash_s
       if (present(hash)) then
-         hash_s = trim(hash)            ! drop fixed-length padding
+         hash_s = trim(without_terminator(hash)) ! drop padding and terminator
       else
          hash_s = 'xxh3'
       end if
@@ -1685,8 +1723,8 @@ contains
       type(c_ptr),                                 intent(out) :: name_ptr
       name_ptr = c_null_ptr
       if (.not. present(name)) return
-      if (len_trim(name) == 0) return
-      call f_to_cstr(trim(name), name_c)
+      if (len_trim(without_terminator(name)) == 0) return
+      call f_to_cstr(trim(without_terminator(name)), name_c)
       name_ptr = c_loc(name_c)
    end subroutine resolve_method
 
@@ -1728,18 +1766,35 @@ contains
    end subroutine resolve_encode_opts
 
    !> Marshal concatenated per-object bytes into the C parallel arrays: object
-   !> k is data(off+1 : off+lens(k)), so num_objects = size(lens) and
-   !> sum(lens) == size(data). `ptrs` / `lens_c` are caller-owned targets that
-   !> must outlive the C call; `ptrs_ptr` / `lens_ptr` are NULL for the
-   !> zero-object case (never take c_loc of a zero-size array).
-   subroutine object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr)
+   !> k is data(off+1 : off+lens(k)), so num_objects = size(lens). Every
+   !> length must be non-negative and no longer than what is left of `data`,
+   !> and together they must use it up exactly; otherwise `err` is
+   !> TGM_ERROR_INVALID_ARG and no address is taken. `ptrs` / `lens_c` are
+   !> caller-owned targets that must outlive the C call; `ptrs_ptr` /
+   !> `lens_ptr` are NULL for the zero-object case (never take c_loc of a
+   !> zero-size array).
+   subroutine object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
       integer(c_int8_t), target, contiguous,  intent(in)  :: data(:)
       integer(c_size_t),                      intent(in)  :: lens(:)
       type(c_ptr),       allocatable, target, intent(out) :: ptrs(:)
       integer(c_size_t), allocatable, target, intent(out) :: lens_c(:)
       type(c_ptr),                            intent(out) :: ptrs_ptr, lens_ptr
-      integer(c_size_t) :: off
+      integer(c_int),                         intent(out) :: err
+      integer(c_size_t) :: off, left
       integer :: nobj, k
+      ptrs_ptr = c_null_ptr
+      lens_ptr = c_null_ptr
+      ! Counting down what is left cannot overflow, as a running sum could.
+      left = size(data, kind=c_size_t)
+      do k = 1, size(lens)
+         if (lens(k) < 0_c_size_t .or. lens(k) > left) exit
+         left = left - lens(k)
+      end do
+      if (k <= size(lens) .or. left /= 0_c_size_t) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      err = TGM_ERROR_OK
       nobj = size(lens)
       allocate(ptrs(max(nobj, 1)), lens_c(max(nobj, 1)))
       ptrs   = c_null_ptr
@@ -1753,9 +1808,6 @@ contains
       if (nobj > 0) then
          ptrs_ptr = c_loc(ptrs)
          lens_ptr = c_loc(lens_c)
-      else
-         ptrs_ptr = c_null_ptr
-         lens_ptr = c_null_ptr
       end if
    end subroutine object_arrays
 
@@ -1801,13 +1853,13 @@ contains
             wstrides(k) = wstrides(k + 1) * wshape(k + 1)
          end do
       end if
-      enc_s = 'none'; if (present(encoding))    enc_s = trim(encoding)
-      flt_s = 'none'; if (present(filter))      flt_s = trim(filter)
-      cmp_s = 'none'; if (present(compression)) cmp_s = trim(compression)
+      enc_s = 'none'; if (present(encoding))    enc_s = trim(without_terminator(encoding))
+      flt_s = 'none'; if (present(filter))      flt_s = trim(without_terminator(filter))
+      cmp_s = 'none'; if (present(compression)) cmp_s = trim(without_terminator(compression))
       js = '{"type":"ntensor","ndim":' // itoa(int(nd, c_int64_t)) // &
            ',"shape":['   // i64list(wshape)   // ']' //                   &
            ',"strides":[' // i64list(wstrides) // ']' //                   &
-           ',"dtype":"' // trim(dtype) // '","byte_order":"' // host_byte_order() // '"' // &
+           ',"dtype":"' // trim(without_terminator(dtype)) // '","byte_order":"' // host_byte_order() // '"' // &
            ',"encoding":"' // enc_s // '","filter":"' // flt_s // &
            '","compression":"' // cmp_s // '"}'
    end function descriptor_object_json
@@ -1828,7 +1880,7 @@ contains
          ! (`"base":[...]`, e.g. the output of tensogram_meta%base_json()).
          ! Strip the outer braces of a complete object so the result is a
          ! single valid object either way.
-         e = trim(adjustl(extra))
+         e = trim(adjustl(without_terminator(extra)))
          if (len(e) >= 2) then
             if (e(1:1) == '{' .and. e(len(e):len(e)) == '}') e = e(2:len(e) - 1)
          end if
@@ -1971,6 +2023,10 @@ contains
       integer(c_size_t), target :: lens(1)
       type(c_ptr)               :: hash_ptr
 
+      if (cut_by_nul(metadata_json, hash, encoding, filter, compression)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       meta_s = descriptor_json(fshape, dtype, metadata_json, encoding, filter, compression)
       call f_to_cstr(meta_s, meta_c)
       call resolve_hash(hash, hash_c, hash_ptr)
@@ -2043,33 +2099,17 @@ contains
       type(c_ptr),       allocatable, target :: ptrs(:)
       integer(c_size_t), allocatable, target :: lens_c(:)
       type(c_ptr)       :: hash_ptr, ptrs_ptr, lens_ptr
-      integer(c_size_t) :: off
-      integer :: nobj, k
-      nobj = size(lens)
+      if (cut_by_nul(metadata_json, hash)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
+      if (err /= TGM_ERROR_OK) return
       call f_to_cstr(metadata_json, meta_c)
       call resolve_hash(hash, hash_c, hash_ptr)
-      ! max(nobj,1): never c_loc a zero-size array (the zero-object case passes
-      ! NULL pointers with num_objects = 0, mirroring the C++ binding).
-      allocate(ptrs(max(nobj, 1)), lens_c(max(nobj, 1)))
-      off = 0_c_size_t
-      do k = 1, nobj
-         if (lens(k) > 0_c_size_t) then
-            ptrs(k) = c_loc(data(off + 1_c_size_t))
-         else
-            ptrs(k) = c_null_ptr
-         end if
-         lens_c(k) = lens(k)
-         off = off + lens(k)
-      end do
-      if (nobj > 0) then
-         ptrs_ptr = c_loc(ptrs)
-         lens_ptr = c_loc(lens_c)
-      else
-         ptrs_ptr = c_null_ptr
-         lens_ptr = c_null_ptr
-      end if
       err = c_tgm_encode_pre_encoded(c_loc(meta_c), ptrs_ptr, lens_ptr, &
-                                     int(nobj, c_size_t), hash_ptr, 0_c_int32_t, buf%raw)
+                                     size(lens, kind=c_size_t), hash_ptr, &
+                                     0_c_int32_t, buf%raw)
    end subroutine tensogram_encode_pre_encoded
 
    !> Encode a message running the full coding pipeline while opting into
@@ -2101,36 +2141,19 @@ contains
       integer(c_size_t), allocatable, target :: lens_c(:)
       type(tgm_encode_mask_options_t), target :: mopts
       type(c_ptr)       :: hash_ptr, ptrs_ptr, lens_ptr
-      integer(c_size_t) :: off
-      integer :: nobj, k
-      nobj = size(lens)
+      if (cut_by_nul(metadata_json, hash)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
+      if (err /= TGM_ERROR_OK) return
       call f_to_cstr(metadata_json, meta_c)
       call resolve_hash(hash, hash_c, hash_ptr)
       ! mopts starts at the library defaults (see the POD); flip only the flags.
       if (present(allow_nan)) mopts%allow_nan = logical(allow_nan, kind=c_bool)
       if (present(allow_inf)) mopts%allow_inf = logical(allow_inf, kind=c_bool)
-      ! max(nobj,1): never c_loc a zero-size array (the zero-object case passes
-      ! NULL pointers with num_objects = 0, mirroring tensogram_encode_pre_encoded).
-      allocate(ptrs(max(nobj, 1)), lens_c(max(nobj, 1)))
-      off = 0_c_size_t
-      do k = 1, nobj
-         if (lens(k) > 0_c_size_t) then
-            ptrs(k) = c_loc(data(off + 1_c_size_t))
-         else
-            ptrs(k) = c_null_ptr
-         end if
-         lens_c(k) = lens(k)
-         off = off + lens(k)
-      end do
-      if (nobj > 0) then
-         ptrs_ptr = c_loc(ptrs)
-         lens_ptr = c_loc(lens_c)
-      else
-         ptrs_ptr = c_null_ptr
-         lens_ptr = c_null_ptr
-      end if
       err = c_tgm_encode_with_options(c_loc(meta_c), ptrs_ptr, lens_ptr, &
-              int(nobj, c_size_t), hash_ptr, 0_c_int32_t, c_loc(mopts), buf%raw)
+              size(lens, kind=c_size_t), hash_ptr, 0_c_int32_t, c_loc(mopts), buf%raw)
    end subroutine tensogram_encode_with_masks
 
    !> Encode a message with the FULL encode-side option set (binds
@@ -2183,13 +2206,19 @@ contains
       integer(c_size_t), allocatable, target :: lens_c(:)
       type(tgm_encode_options_t), target :: opts
       type(c_ptr) :: ptrs_ptr, lens_ptr
+      if (cut_by_nul(metadata_json, hash, nan_mask_method,                   &
+                     pos_inf_mask_method, neg_inf_mask_method)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
+      if (err /= TGM_ERROR_OK) return
       call f_to_cstr(metadata_json, meta_c)
       call resolve_encode_opts(opts, hash_c, nan_c, pos_c, neg_c, hash,        &
                                aggregate_hash, compression_backend,            &
                                allow_nan, allow_inf, nan_mask_method,          &
                                pos_inf_mask_method, neg_inf_mask_method,       &
                                small_mask_threshold_bytes)
-      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr)
       err = c_tgm_encode_with_encode_options(c_loc(meta_c), ptrs_ptr, lens_ptr, &
               size(lens, kind=c_size_t), 0_c_int32_t, c_loc(opts), buf%raw)
    end subroutine tensogram_encode_with_options
@@ -2227,13 +2256,19 @@ contains
       integer(c_size_t), allocatable, target :: lens_c(:)
       type(tgm_encode_options_t), target :: opts
       type(c_ptr) :: ptrs_ptr, lens_ptr
+      if (cut_by_nul(metadata_json, hash, nan_mask_method,                   &
+                     pos_inf_mask_method, neg_inf_mask_method)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr, err)
+      if (err /= TGM_ERROR_OK) return
       call f_to_cstr(metadata_json, meta_c)
       call resolve_encode_opts(opts, hash_c, nan_c, pos_c, neg_c, hash,        &
                                aggregate_hash, compression_backend,            &
                                allow_nan, allow_inf, nan_mask_method,          &
                                pos_inf_mask_method, neg_inf_mask_method,       &
                                small_mask_threshold_bytes)
-      call object_arrays(data, lens, ptrs, lens_c, ptrs_ptr, lens_ptr)
       err = c_tgm_file_append_with_encode_options(file%ptr, c_loc(meta_c),     &
               ptrs_ptr, lens_ptr, size(lens, kind=c_size_t), 0_c_int32_t,      &
               c_loc(opts))
@@ -2745,6 +2780,10 @@ contains
       integer(c_int),        intent(out) :: err
       character(kind=c_char), allocatable, target :: path_c(:)
       type(c_ptr) :: out
+      if (has_embedded_nul(path)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       err = c_tgm_file_open(c_loc(path_c), out)
       if (err == TGM_ERROR_OK) file%ptr = out
@@ -2757,6 +2796,10 @@ contains
       integer(c_int),        intent(out) :: err
       character(kind=c_char), allocatable, target :: path_c(:)
       type(c_ptr) :: out
+      if (has_embedded_nul(path)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       err = c_tgm_file_create(c_loc(path_c), out)
       if (err == TGM_ERROR_OK) file%ptr = out
@@ -2764,14 +2807,19 @@ contains
 
    !> .true. when `source` is a URL THIS BUILD can open remotely. The
    !> recognised schemes are s3, s3a, gs, az, azure, http and https, compared
-   !> case-insensitively; plain paths and `file://` URLs are NOT remote — they
-   !> belong to tensogram_file_open. A C library built without the `remote`
+   !> case-insensitively; plain paths and `file://` URLs are NOT remote.
+   !> tensogram_file_open takes plain paths only: remove the `file://` prefix
+   !> before calling it. A C library built without the `remote`
    !> Cargo feature answers .false. for EVERY input (it genuinely cannot open
    !> any remote URL) and records why in tensogram_last_error().
    function tensogram_is_remote_url(source) result(is_remote)
       character(len=*), intent(in) :: source
       logical :: is_remote
       character(kind=c_char), allocatable, target :: source_c(:)
+      if (has_embedded_nul(source)) then
+         is_remote = .false.
+         return
+      end if
       call f_to_cstr(trim(source), source_c)
       is_remote = logical(c_tgm_is_remote_url(c_loc(source_c)))
    end function tensogram_is_remote_url
@@ -2808,6 +2856,11 @@ contains
       integer(c_size_t) :: n
       if (size(keys) /= size(values)) then
          err = TGM_ERROR_INVALID_ARG        ! parallel arrays must pair up
+         return
+      end if
+      if (has_embedded_nul(source) .or. any(has_embedded_nul(keys)) .or. &
+          any(has_embedded_nul(values))) then
+         err = TGM_ERROR_INVALID_ARG
          return
       end if
       call f_to_cstr(trim(source), source_c)
@@ -2902,6 +2955,10 @@ contains
       type(c_ptr),       target :: ptrs(1)
       integer(c_size_t), target :: lens(1)
       type(c_ptr)               :: hash_ptr
+      if (cut_by_nul(metadata_json, hash, encoding, filter, compression)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       meta_s = descriptor_json(fshape, dtype, metadata_json, encoding, filter, compression)
       call f_to_cstr(meta_s, meta_c)
       call resolve_hash(hash, hash_c, hash_ptr)
@@ -3087,6 +3144,10 @@ contains
       character(len=*),         intent(in) :: key
       character(len=:), allocatable :: val
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) then
+         val = ''
+         return
+      end if
       call f_to_cstr(trim(key), key_c)
       val = cptr_to_fstr(c_tgm_metadata_get_string(meta%ptr, c_loc(key_c)))
    end function tensogram_metadata_get_string
@@ -3102,6 +3163,10 @@ contains
       integer(c_int64_t),       intent(in) :: default_val
       integer(c_int64_t) :: v
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) then
+         v = default_val
+         return
+      end if
       call f_to_cstr(trim(key), key_c)
       v = c_tgm_metadata_get_int(meta%ptr, c_loc(key_c), default_val)
    end function tensogram_metadata_get_int
@@ -3117,6 +3182,10 @@ contains
       real(c_double),           intent(in) :: default_val
       real(c_double) :: v
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) then
+         v = default_val
+         return
+      end if
       call f_to_cstr(trim(key), key_c)
       v = c_tgm_metadata_get_float(meta%ptr, c_loc(key_c), default_val)
    end function tensogram_metadata_get_float
@@ -3286,6 +3355,7 @@ contains
       character(len=*),       intent(in) :: key
       type(tensogram_value) :: v
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) return   ! v defaults to an absent cursor
       call f_to_cstr(trim(key), key_c)
       v%ptr = c_tgm_value_map_get(self%ptr, c_loc(key_c))
    end function value_get
@@ -3315,6 +3385,10 @@ contains
       character(len=*),         intent(in)           :: key
       integer,                  intent(in), optional :: obj_index
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) then
+         tensogram_metadata_has = .false.
+         return
+      end if
       call f_to_cstr(trim(key), key_c)
       if (present(obj_index)) then
          if (obj_index < 1) then     ! out of range: absent (see value_elem)
@@ -3338,6 +3412,7 @@ contains
       integer,                  intent(in), optional :: obj_index
       type(tensogram_value) :: v
       character(kind=c_char), allocatable, target :: key_c(:)
+      if (has_embedded_nul(key)) return   ! v defaults to an absent cursor
       call f_to_cstr(trim(key), key_c)
       if (present(obj_index)) then
          if (obj_index < 1) return   ! out of range: v defaults to an absent cursor
@@ -3461,6 +3536,10 @@ contains
       character(kind=c_char), allocatable, target :: path_c(:), meta_c(:), hash_c(:)
       character(len=:),       allocatable         :: meta_s
       type(c_ptr) :: hash_ptr, out
+      if (cut_by_nul(path, metadata_json, hash)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       if (present(metadata_json)) then
          meta_s = metadata_json
@@ -3511,6 +3590,11 @@ contains
       character(len=:),       allocatable         :: meta_s
       type(tgm_encode_options_t), target :: opts
       type(c_ptr) :: out
+      if (cut_by_nul(path, metadata_json, hash, nan_mask_method,             &
+                     pos_inf_mask_method, neg_inf_mask_method)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       if (present(metadata_json)) then
          meta_s = metadata_json
@@ -3556,6 +3640,10 @@ contains
       character(len=*), intent(in), optional :: encoding, filter, compression
       character(kind=c_char), allocatable, target :: desc_c(:)
       character(len=:),       allocatable         :: desc_s
+      if (cut_by_nul(encoding, filter, compression)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       desc_s = descriptor_object_json(fshape, dtype, encoding, filter, compression)
       call f_to_cstr(desc_s, desc_c)
       err = c_tgm_streaming_encoder_write(enc_ptr, c_loc(desc_c), ptr, nbytes)
@@ -3631,6 +3719,11 @@ contains
       integer(c_int32_t) :: cc
       type(tgm_bytes_t)  :: raw
       integer(c_int)     :: e
+      if (cut_by_nul(level)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         report = ''
+         return
+      end if
       if (present(level)) then
          call f_to_cstr(trim(level), level_c)
          level_ptr = c_loc(level_c)
@@ -3668,6 +3761,11 @@ contains
       integer(c_int32_t) :: cc
       type(tgm_bytes_t)  :: raw
       integer(c_int)     :: e
+      if (cut_by_nul(level)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         report = ''
+         return
+      end if
       if (present(level)) then
          call f_to_cstr(trim(level), level_c)
          level_ptr = c_loc(level_c)
@@ -3701,6 +3799,11 @@ contains
       integer(c_int32_t) :: cc
       type(tgm_bytes_t)  :: raw
       integer(c_int)     :: e
+      if (cut_by_nul(path, level)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         report = ''
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       if (present(level)) then
          call f_to_cstr(trim(level), level_c)
@@ -3772,6 +3875,11 @@ contains
       integer(c_int),                 intent(out) :: err
       character(kind=c_char), allocatable, target :: path_c(:)
       type(c_ptr) :: res
+      if (has_embedded_nul(path)) then
+         err = TGM_ERROR_INVALID_ARG
+         allocate(offsets(0), lengths(0))
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       err = c_tgm_scan_file(c_loc(path_c), res)
       call collect_scan(err, res, offsets, lengths)
@@ -3822,6 +3930,11 @@ contains
       character(kind=c_char), allocatable, target :: path_c(:)
       type(tensogram_scan_options), target :: opts_c
       type(c_ptr) :: res, opts_ptr
+      if (has_embedded_nul(path)) then
+         err = TGM_ERROR_INVALID_ARG
+         allocate(offsets(0), lengths(0))
+         return
+      end if
       call f_to_cstr(trim(path), path_c)
       call resolve_scan_opts(opts, opts_c, opts_ptr)
       err = c_tgm_scan_file_with_options(c_loc(path_c), opts_ptr, res)
@@ -3898,8 +4011,13 @@ contains
       character(kind=c_char), allocatable, target :: algo_c(:)
       type(tgm_bytes_t) :: raw
       integer(c_int)    :: e
+      if (cut_by_nul(algo)) then
+         if (present(err)) err = TGM_ERROR_INVALID_ARG
+         hex = ''
+         return
+      end if
       if (present(algo)) then
-         algo_s = trim(algo)
+         algo_s = trim(without_terminator(algo))
       else
          algo_s = 'xxh3'
       end if
@@ -3914,7 +4032,7 @@ contains
    end function tensogram_compute_hash
 
    ! =========================================================================
-   !  Frame walker + message header (deferred Wave-B, component A3)
+   !  Frame walker + message header
    ! =========================================================================
 
    !> Widen a u16 wire field carried as its signed c_int16_t bit pattern to a

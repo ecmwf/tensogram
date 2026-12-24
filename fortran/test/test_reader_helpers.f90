@@ -6,14 +6,14 @@
 ! granted to it by virtue of its status as an intergovernmental organisation nor
 ! does it submit to any jurisdiction.
 
-!> Wave-C symmetry surface (Wave-B C ABI): buffer-level validate, compute_common
+!> The reader helpers: buffer-level validate, compute_common
 !> over a decoded metadata handle, canonical-CBOR verification, the scan-options
 !> / file-scan family (scan_file / scan_with_options / scan_file_with_options),
 !> per-message inline object hashes, and the mask-aware decode
 !> (decode_with_masks + object_has_masks + object_mask) with its mask-companion
 !> encode entry point (encode_with_masks). Each procedure is exercised for both
 !> its success path and (where it applies) a graceful error / absent path.
-program test_wave_c
+program test_reader_helpers
    use, intrinsic :: iso_c_binding
    use, intrinsic :: ieee_arithmetic
    use tensogram
@@ -31,11 +31,11 @@ program test_wave_c
    call mask_kind_constants()
    call decode_with_masks_cases()
 
-   print '(a,i0,a)', 'test_wave_c: PASS (', npass, ' checks)'
+   print '(a,i0,a)', 'test_reader_helpers: PASS (', npass, ' checks)'
 
 contains
 
-   ! ---- Task 1: validate_buffer (multi-message wire buffer) ----------------
+   ! ---- validate_buffer (multi-message wire buffer) --------------------------
    subroutine validate_buffer_cases()
       real(c_float)      :: a(3)
       integer(c_int32_t) :: b(5)
@@ -70,7 +70,7 @@ contains
       call assert(len(rep) == 0, 'validate_buffer bogus level -> empty report')
    end subroutine validate_buffer_cases
 
-   ! ---- Task 2a: compute_common (over a decoded metadata handle) -----------
+   ! ---- compute_common (over a decoded metadata handle) ----------------------
    subroutine compute_common_cases()
       real(c_float)                  :: c3(3), d2(2)
       integer(c_int8_t), allocatable :: data2(:), wire(:)
@@ -114,7 +114,7 @@ contains
       call assert(len(json) == 0, 'compute_common null handle -> empty')
    end subroutine compute_common_cases
 
-   ! ---- Task 2b: verify_canonical_cbor -------------------------------------
+   ! ---- verify_canonical_cbor ------------------------------------------------
    subroutine verify_canonical_cbor_cases()
       integer(c_int8_t) :: canon(5), noncanon(5), scalar(1), invalid(1)
       integer(c_int8_t), allocatable :: empty(:)
@@ -133,9 +133,9 @@ contains
       call assert(.not. tensogram_verify_canonical_cbor(empty), 'verify_canonical: empty -> false')
    end subroutine verify_canonical_cbor_cases
 
-   ! ---- Task 3: scan family (buffer/file, with & without options) ----------
+   ! ---- scan family (buffer/file, with & without options) --------------------
    subroutine scan_family_cases()
-      character(len=*), parameter :: path = 'test_wave_c_scan.tgm'
+      character(len=*), parameter :: path = 'test_reader_helpers_scan.tgm'
       real(c_float)      :: a(3)
       integer(c_int32_t) :: b(5)
       integer(c_int8_t), allocatable :: wa(:), wb(:), wire(:)
@@ -189,7 +189,7 @@ contains
       call assert(all(o2 == offs) .and. all(l2 == lens), 'scan_file_with_options: same boundaries')
 
       ! Error path: a missing file -> IO, empty results.
-      call tensogram_scan_file('/nonexistent/tensogram_wave_c_missing.tgm', offs, lens, err)
+      call tensogram_scan_file('/nonexistent/tensogram_reader_helpers_missing.tgm', offs, lens, err)
       call assert(err == TGM_ERROR_IO, 'scan_file missing -> IO')
       call assert(size(offs) == 0, 'scan_file missing -> empty')
 
@@ -197,7 +197,7 @@ contains
       if (err == 0) close(ios, status='delete')
    end subroutine scan_family_cases
 
-   ! ---- Task 3b: data_object_inline_hashes ---------------------------------
+   ! ---- data_object_inline_hashes --------------------------------------------
    subroutine inline_hashes_cases()
       real(c_float)                  :: a(4)
       integer(c_int8_t), allocatable :: wire(:)
@@ -228,14 +228,14 @@ contains
       call assert(has(json, 'null'), 'inline_hashes unhashed: null slot')
    end subroutine inline_hashes_cases
 
-   ! ---- Task 4a: mask-kind constants ---------------------------------------
+   ! ---- mask-kind constants --------------------------------------------------
    subroutine mask_kind_constants()
       call assert(TGM_MASK_KIND_NAN     == 0, 'TGM_MASK_KIND_NAN == 0')
       call assert(TGM_MASK_KIND_POS_INF == 1, 'TGM_MASK_KIND_POS_INF == 1')
       call assert(TGM_MASK_KIND_NEG_INF == 2, 'TGM_MASK_KIND_NEG_INF == 2')
    end subroutine mask_kind_constants
 
-   ! ---- Task 4b: decode_with_masks + has_masks + object_mask ---------------
+   ! ---- decode_with_masks + has_masks + object_mask --------------------------
    subroutine decode_with_masks_cases()
       real(c_float)                  :: vals(5), fin(3)
       real(c_float), allocatable     :: payload(:)
@@ -338,13 +338,13 @@ contains
       call assert(err == TGM_ERROR_OK .and. size(mask) == 0, 'finite: nan mask absent')
    end subroutine decode_with_masks_cases
 
-   ! ---- helpers ------------------------------------------------------------
+   ! ---- helpers --------------------------------------------------------------
 
    subroutine assert(cond, what)
       logical,          intent(in) :: cond
       character(len=*), intent(in) :: what
       if (.not. cond) then
-         print '(a,a)', 'test_wave_c: FAIL: ', what
+         print '(a,a)', 'test_reader_helpers: FAIL: ', what
          error stop 1
       end if
       npass = npass + 1
@@ -407,4 +407,4 @@ contains
           '","encoding":"none","filter":"none","compression":"none"}'
    end function desc1d
 
-end program test_wave_c
+end program test_reader_helpers

@@ -6,7 +6,7 @@
 ! granted to it by virtue of its status as an intergovernmental organisation nor
 ! does it submit to any jurisdiction.
 
-!> Deferred Wave-B, component B — the SYNCHRONOUS remote surface:
+!> The SYNCHRONOUS remote surface:
 !>   * tensogram_is_remote_url    (tgm_is_remote_url)
 !>   * tensogram_file_open_remote (tgm_file_open_remote)
 !>
@@ -121,16 +121,13 @@ contains
    !> path as `s3://` & friends, so the round-trip needs no network.
    subroutine open_remote_round_trip()
       character(len=*), parameter :: path = 'test_remote_fixture.tgm'
-      character(len=4096) :: cwd
       character(len=:), allocatable :: url
       type(tensogram_file)    :: f, remote
       type(tensogram_message) :: msg
       real(c_float), allocatable :: got(:)
       integer(c_int) :: err
       integer :: n, unit, ios
-      call get_environment_variable('PWD', cwd, status=ios)
-      if (ios /= 0 .or. len_trim(cwd) == 0) return       ! cannot build an absolute URL
-      url = 'file://' // trim(cwd) // '/' // path
+      url = 'file://' // working_directory() // '/' // path
 
       call tensogram_file_create(path, f, err); call assert(err == TGM_ERROR_OK, 'fixture: create')
       call tensogram_file_append(f, [1.0_c_float, 2.0_c_float, 3.0_c_float], err)
@@ -138,6 +135,10 @@ contains
       call tensogram_file_append(f, [5.0_c_float, 6.0_c_float], err)
       call assert(err == TGM_ERROR_OK, 'fixture: append B')
       call f%close()
+
+      ! tensogram_file_open takes paths, not URLs.
+      call tensogram_file_open(url, f, err)
+      call assert(err /= TGM_ERROR_OK, 'file_open refuses a file:// URL')
 
       ! The returned handle is an ordinary tensogram_file: the whole file API works.
       call tensogram_file_open_remote(url, remote, err)
@@ -164,6 +165,29 @@ contains
    end subroutine open_remote_round_trip
 
    ! ---- helpers ------------------------------------------------------------
+
+   !> The directory this process runs in, which is where the fixture is
+   !> written. The PWD variable is the shell's and need not be it: ctest
+   !> starts each test in its build directory.
+   function working_directory() result(dir)
+      character(len=:), allocatable :: dir
+      interface
+         function c_getcwd(buf, size) bind(c, name='getcwd') result(p)
+            import :: c_char, c_size_t, c_ptr
+            character(kind=c_char), intent(out) :: buf(*)
+            integer(c_size_t),      value       :: size
+            type(c_ptr)                         :: p
+         end function c_getcwd
+      end interface
+      character(kind=c_char) :: buf(4096)
+      integer :: k
+      call assert(c_associated(c_getcwd(buf, int(size(buf), c_size_t))), 'getcwd')
+      dir = ''
+      do k = 1, size(buf)
+         if (buf(k) == c_null_char) exit
+         dir = dir // buf(k)
+      end do
+   end function working_directory
 
    !> A blank-padded fixed-length source, as an application would pass one.
    function padded() result(s)

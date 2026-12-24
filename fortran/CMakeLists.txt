@@ -46,9 +46,9 @@ set(TENSOGRAM_FORTRAN_STD "f2018" CACHE STRING
     "Fortran standard via GNU -std= (library is f2008-clean; f2018 default builds the full tree)")
 set_property(CACHE TENSOGRAM_FORTRAN_STD PROPERTY STRINGS f2008 f2018 f2003 gnu)
 
-# Standard-conformance + warnings-as-errors on GNU (the supported compiler for
-# the initial arc). Scoped to Fortran so the optional
-# C++ cross-language harness (below) is not given Fortran flags.
+# Standard-conformance + warnings-as-errors on GNU (the supported compiler).
+# Scoped to Fortran so the optional C++ cross-language harness (below) is not
+# given Fortran flags.
 if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
   add_compile_options(
     "$<$<COMPILE_LANGUAGE:Fortran>:-std=${TENSOGRAM_FORTRAN_STD}>"
@@ -100,7 +100,7 @@ if(TENSOGRAM_FORTRAN_TESTS)
   enable_testing()
 
   # Positive tests: succeed (exit 0).
-  foreach(t test_roundtrip test_dtype_rank test_ranks test_file_api test_metadata test_metadata_value test_streaming test_edge_cases test_errors test_symmetry test_wave_c test_frames test_remote test_typed_enums test_encode_options)
+  foreach(t test_roundtrip test_dtype_rank test_ranks test_file_api test_metadata test_metadata_value test_streaming test_edge_cases test_errors test_symmetry test_reader_helpers test_frames test_remote test_typed_enums test_encode_options test_object_lengths test_c_strings)
     add_executable(${t} test/${t}.f90)
     target_link_libraries(${t} PRIVATE tensogram_f)
     add_test(NAME ${t} COMMAND ${t})
@@ -235,9 +235,8 @@ if(TENSOGRAM_FORTRAN_TESTS)
                 ${_tgm_dtype} ${_tgm_header})
     endif()
     # Same single-source-of-truth guard, one test per VALUED C enum the
-    # binding mirrors by hand (deferred Wave B: the frame walker's frame
-    # types, the typed dtype / byte-order codes, and the two encode-option
-    # policies). check_enum_mirror.sh is check_error_enum.sh generalised over
+    # binding mirrors by hand (the frame walker's frame types, the typed
+    # dtype / byte-order codes, and the two encode-option policies). check_enum_mirror.sh is check_error_enum.sh generalised over
     # the enum prefix — the extraction is identical, only the name differs.
     foreach(_enum TGM_FRAME_TYPE TGM_DTYPE TGM_BYTE_ORDER
                   TGM_AGGREGATE_HASH_POLICY TGM_COMPRESSION_BACKEND)

@@ -7,7 +7,7 @@
 // does it submit to any jurisdiction.
 
 /// @file 17_masks_scan_validate.cpp
-/// @brief Example 17 — Wave C reader helpers: mask-aware decode, whole-buffer
+/// @brief Example 17 — reader helpers: mask-aware decode, whole-buffer
 ///        validation, and file/buffer scanning (C++ wrapper).
 ///
 /// Demonstrates three of the widened C-ABI reader entry points:

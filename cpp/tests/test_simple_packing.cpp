@@ -194,8 +194,16 @@ TEST(SimplePackingTest, TypedHelperPointerOverloadEchoesDecimalScale) {
 
 TEST(SimplePackingTest, TypedHelperThrowsEncodingErrorOnNaN) {
     std::vector<double> values = {1.0, std::nan(""), 3.0};
-    EXPECT_THROW(tensogram::compute_simple_packing_params(values, 16),
+    EXPECT_THROW((void)tensogram::compute_simple_packing_params(values, 16),
                  tensogram::encoding_error);
+}
+
+TEST(SimplePackingTest, TypedHelperRefusesNegativeBitsPerValue) {
+    std::vector<double> values = {1.0, 2.0, 3.0};
+    EXPECT_THROW((void)tensogram::compute_simple_packing_params(values, -1),
+                 tensogram::invalid_arg_error);
+    EXPECT_THROW((void)tensogram::compute_simple_packing_params(values.data(), values.size(), -16),
+                 tensogram::invalid_arg_error);
 }
 
 TEST(SimplePackingTest, TypedHelperRoundTripBuildsDescriptor) {

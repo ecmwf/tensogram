@@ -99,13 +99,13 @@ TEST(ValidateBufferTest, StringViewLevelIsNulTerminatedSafely) {
 TEST(ValidateBufferTest, InvalidLevelThrows) {
     auto encoded = test_helpers::encode_simple_f32({1.0f});
     EXPECT_THROW(
-        tensogram::validate_buffer(encoded.data(), encoded.size(), "bogus"),
+        (void)tensogram::validate_buffer(encoded.data(), encoded.size(), "bogus"),
         tensogram::invalid_arg_error);
 }
 
 TEST(ValidateBufferTest, NullBufferNonZeroLenThrows) {
     EXPECT_THROW(
-        tensogram::validate_buffer(nullptr, 42),
+        (void)tensogram::validate_buffer(nullptr, 42),
         tensogram::invalid_arg_error);
 }
 
