@@ -2889,8 +2889,36 @@ parse_inline_hashes_json(std::string_view json) {
     return std::string(reinterpret_cast<const char*>(bytes.raw.data), bytes.raw.len);
 }
 
+namespace detail {
+
+/// Shared by the f64 and f32 forms of compute_simple_packing_params(); they
+/// differ only in the C function that reads the samples.
+template <typename Sample, typename Compute>
+[[nodiscard]] inline simple_packing_params packing_params_of(
+    Compute compute, const Sample* values, std::size_t num_values,
+    int bits_per_value, int decimal_scale_factor) {
+    // The C function takes an unsigned width: a negative one would wrap
+    // around to a huge number.
+    if (bits_per_value < 0) {
+        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
+                                "compute_simple_packing_params: bits_per_value "
+                                "must not be negative");
+    }
+    simple_packing_params params{};
+    params.decimal_scale_factor = static_cast<std::int32_t>(decimal_scale_factor);
+    detail::check(compute(
+        values, num_values,
+        static_cast<std::uint32_t>(bits_per_value),
+        static_cast<std::int32_t>(decimal_scale_factor),
+        &params.reference_value, &params.binary_scale_factor));
+    return params;
+}
+
+} // namespace detail
+
 /// Compute simple_packing (lossy quantisation) parameters for a set of
-/// f64 sample values.
+/// f64 sample values.  The float overloads below take f32 samples and give
+/// the parameters of the same values as f64.
 ///
 /// Wraps `tgm_simple_packing_compute_params`: given the samples, the
 /// target `bits_per_value`, and a `decimal_scale_factor`, it returns the
@@ -2909,21 +2937,21 @@ parse_inline_hashes_json(std::string_view json) {
 [[nodiscard]] inline simple_packing_params compute_simple_packing_params(
     const double* values, std::size_t num_values,
     int bits_per_value, int decimal_scale_factor = 0) {
-    // The C function takes an unsigned width: a negative one would wrap
-    // around to a huge number.
-    if (bits_per_value < 0) {
-        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
-                                "compute_simple_packing_params: bits_per_value "
-                                "must not be negative");
-    }
-    simple_packing_params params{};
-    params.decimal_scale_factor = static_cast<std::int32_t>(decimal_scale_factor);
-    detail::check(tgm_simple_packing_compute_params(
-        values, num_values,
-        static_cast<std::uint32_t>(bits_per_value),
-        static_cast<std::int32_t>(decimal_scale_factor),
-        &params.reference_value, &params.binary_scale_factor));
-    return params;
+    return detail::packing_params_of(tgm_simple_packing_compute_params, values,
+                                     num_values, bits_per_value,
+                                     decimal_scale_factor);
+}
+
+/// Compute simple_packing parameters for f32 sample values.
+///
+/// Wraps `tgm_simple_packing_compute_params_f32`; see the f64 overload for
+/// the semantics and throwing behaviour.
+[[nodiscard]] inline simple_packing_params compute_simple_packing_params(
+    const float* values, std::size_t num_values,
+    int bits_per_value, int decimal_scale_factor = 0) {
+    return detail::packing_params_of(tgm_simple_packing_compute_params_f32, values,
+                                     num_values, bits_per_value,
+                                     decimal_scale_factor);
 }
 
 /// Compute simple_packing parameters for a vector of f64 sample values.
@@ -2932,6 +2960,14 @@ parse_inline_hashes_json(std::string_view json) {
 /// std::vector; see that overload for semantics and throwing behaviour.
 [[nodiscard]] inline simple_packing_params compute_simple_packing_params(
     const std::vector<double>& values,
+    int bits_per_value, int decimal_scale_factor = 0) {
+    return compute_simple_packing_params(values.data(), values.size(),
+                                         bits_per_value, decimal_scale_factor);
+}
+
+/// Compute simple_packing parameters for a vector of f32 sample values.
+[[nodiscard]] inline simple_packing_params compute_simple_packing_params(
+    const std::vector<float>& values,
     int bits_per_value, int decimal_scale_factor = 0) {
     return compute_simple_packing_params(values.data(), values.size(),
                                          bits_per_value, decimal_scale_factor);

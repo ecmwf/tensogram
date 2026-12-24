@@ -1735,6 +1735,7 @@ tgm_error tgm_file_open_remote(const char *source,
  *
  * Returns TgmError::Ok on success, filling the out-params.
  * Returns Encoding error if data contains NaN.
+ * For f32 values use tgm_simple_packing_compute_params_f32.
  */
 tgm_error tgm_simple_packing_compute_params(const double *values,
                                             size_t num_values,
@@ -1742,6 +1743,19 @@ tgm_error tgm_simple_packing_compute_params(const double *values,
                                             int32_t decimal_scale_factor,
                                             double *out_reference_value,
                                             int32_t *out_binary_scale_factor);
+
+/**
+ * Compute simple_packing parameters for a set of f32 values.
+ *
+ * The parameters are those that tgm_simple_packing_compute_params gives for
+ * the same values as f64.  The out-params and errors are the same.
+ */
+tgm_error tgm_simple_packing_compute_params_f32(const float *values,
+                                                size_t num_values,
+                                                uint32_t bits_per_value,
+                                                int32_t decimal_scale_factor,
+                                                double *out_reference_value,
+                                                int32_t *out_binary_scale_factor);
 
 /**
  * Extract the metadata keys common to every object of a message.

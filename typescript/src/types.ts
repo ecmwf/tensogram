@@ -854,6 +854,8 @@ export interface PreEncodedInput {
  * const desc = { encoding: "simple_packing", shape: [N], dtype: "float64", ...params };
  * ```
  *
+ * `dtype` is `"float32"` or `"float64"`; the object decodes to that type.
+ *
  * The encoder also auto-computes these values when the descriptor
  * carries only `sp_bits_per_value` (and optionally
  * `sp_decimal_scale_factor`) — calling this function explicitly is

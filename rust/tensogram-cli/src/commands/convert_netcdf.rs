@@ -458,4 +458,26 @@ mod tests {
         assert_eq!(filter, "none");
         assert_eq!(compression, "none");
     }
+
+    #[test]
+    fn convert_szip_with_an_unsupported_bit_count_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.tgm");
+        for split_by in ["file", "variable"] {
+            let error = run(
+                &[testdata("simple_2d.nc"), testdata("multi_var.nc")],
+                Some(out.to_str().unwrap()),
+                split_by,
+                false,
+                &pipeline_with("simple_packing", Some(12), "none", "szip"),
+                0,
+                &super::super::MaskCliOptions::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("values of 12 bits"), "{error}");
+            assert!(error.contains("8, 16, 24 or 32 bits"), "{error}");
+            assert!(!out.exists(), "{split_by}: an output file was written");
+        }
+    }
 }

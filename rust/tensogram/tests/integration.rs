@@ -731,7 +731,7 @@ fn test_decode_range_wire_byte_order_opt_out() {
 }
 
 #[test]
-fn test_simple_packing_rejects_non_f64() {
+fn test_simple_packing_rejects_non_float() {
     let values: Vec<f64> = (0..10).map(|i| i as f64).collect();
     let params = tensogram_encodings::simple_packing::compute_params(&values, 16, 0).unwrap();
 
@@ -762,7 +762,7 @@ fn test_simple_packing_rejects_non_f64() {
         ndim: 1,
         shape: vec![10],
         strides: vec![1],
-        dtype: Dtype::Float32,
+        dtype: Dtype::Int32,
         byte_order: ByteOrder::native(),
         encoding: "simple_packing".to_string(),
         filter: "none".to_string(),
@@ -775,12 +775,12 @@ fn test_simple_packing_rejects_non_f64() {
     let result = encode(&global, &[(&desc, &data)], &EncodeOptions::default());
     assert!(
         result.is_err(),
-        "expected error for simple_packing with Float32 dtype"
+        "expected error for simple_packing with Int32 dtype"
     );
     let msg = result.unwrap_err().to_string();
     assert!(
-        msg.contains("float64") || msg.contains("f64"),
-        "expected 'float64' in error, got: {msg}"
+        msg.contains("float32") && msg.contains("float64"),
+        "expected the supported dtypes in the error, got: {msg}"
     );
 }
 

@@ -249,6 +249,7 @@ has no `verify_hash`.
 | `tensogram_encode(a, buf, err [, metadata_json, hash, encoding, filter, compression])` | Encode an array into a one-object message — **generic** over dtype and rank |
 | `tensogram_decode(wire, msg, err [, verify_hash, native_byte_order])` | Decode wire bytes into a message handle |
 | `tensogram_num_objects(msg)` | Number of decoded objects |
+| `tensogram_simple_packing_compute_params(a, bits_per_value, reference_value, binary_scale_factor, err [, decimal_scale_factor])` | Parameters of `simple_packing` for a `real32` or `real64` array — **generic** over kind and rank |
 | `tensogram_object_ndim(msg, iobj)` | Rank of object `iobj` (1-based) |
 | `tensogram_object_shape(msg, iobj)` | Extents in Fortran (column-major) order |
 | `tensogram_object_dtype(msg, iobj)` | dtype string (e.g. `"float32"`) |
@@ -309,6 +310,41 @@ call f%close()
 ```
 
 See [`examples/fortran/file_api.f90`](https://github.com/ecmwf/tensogram/blob/main/examples/fortran/file_api.f90).
+
+## Simple packing
+
+[`simple_packing`](../encodings/simple-packing.md) takes `float32` and
+`float64` objects, and a `float32` object decodes to a `real(c_float)` array
+with `tensogram_to_array`. The generic `tensogram_encode` cannot set the number
+of bits, so pass a full descriptor to `tensogram_encode_with_options` (or
+`tensogram_file_append_with_options`):
+
+```fortran
+real(c_float)             :: field(100, 10)
+integer(c_int8_t)         :: raw(4 * size(field))
+integer(c_size_t)         :: lens(1)
+
+raw = transfer(field, raw)
+lens(1) = size(raw)
+! The wire shape is row-major: [10, 100].
+call tensogram_encode_with_options(                                      &
+   '{"descriptors":[{"type":"ntensor","ndim":2,"shape":[10,100],'     // &
+   '"strides":[100,1],"dtype":"float32","encoding":"simple_packing",' // &
+   '"filter":"none","compression":"none","sp_bits_per_value":16}]}',     &
+   raw, lens, buf, err)
+```
+
+The encoder computes the other parameters. To compute them yourself:
+
+```fortran
+call tensogram_simple_packing_compute_params(field, 16, reference_value, &
+                                             binary_scale_factor, err)
+```
+
+`reference_value` is `real(c_double)` and `binary_scale_factor` is
+`integer(c_int32_t)`. `real32` and `real64` arrays with the same values give the
+same parameters. See
+[`examples/fortran/simple_packing.f90`](https://github.com/ecmwf/tensogram/blob/main/examples/fortran/simple_packing.f90).
 
 ## Application metadata and compression
 

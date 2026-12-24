@@ -104,6 +104,7 @@ module tensogram
    public :: tensogram_message_version, tensogram_metadata_version
    public :: TGM_WIRE_VERSION
    public :: tensogram_doctor, tensogram_compute_hash
+   public :: tensogram_simple_packing_compute_params !> generic: real32/64, rank 0..7
    public :: tensogram_validate, tensogram_validate_file
    public :: tensogram_scan
    public :: tensogram_encode_pre_encoded
@@ -592,6 +593,28 @@ module tensogram
 #undef TGM_BODY
 #undef FAM
    end interface tensogram_encode
+
+   !> Compute the simple_packing parameters of a real32 or real64 array of rank
+   !> 0 to 7, for `sp_reference_value` and `sp_binary_scale_factor`:
+   !>
+   !>   call tensogram_simple_packing_compute_params(a, bits_per_value, &
+   !>        reference_value, binary_scale_factor, err [, decimal_scale_factor])
+   !>
+   !> The parameters of real32 values are those of the same values as real64.
+   !> NaN or Inf in `a` gives TGM_ERROR_ENCODING; a negative bits_per_value
+   !> gives TGM_ERROR_INVALID_ARG.
+   interface tensogram_simple_packing_compute_params
+#define FAM packing_params_
+#define TGM_BODY "tgm_iface.inc"
+#define KS f32
+#include "tgm_ranks.inc"
+#undef KS
+#define KS f64
+#include "tgm_ranks.inc"
+#undef KS
+#undef TGM_BODY
+#undef FAM
+   end interface tensogram_simple_packing_compute_params
 
    interface tensogram_to_array
 #define FAM to_array_
@@ -1134,6 +1157,34 @@ module tensogram
          import :: c_ptr
          type(c_ptr), value :: res
       end subroutine
+
+      function c_tgm_simple_packing_compute_params(values, num_values, &
+            bits_per_value, decimal_scale_factor, out_reference_value,   &
+            out_binary_scale_factor) &
+            bind(C, name="tgm_simple_packing_compute_params") result(err)
+         import :: c_ptr, c_size_t, c_int, c_int32_t, c_double
+         type(c_ptr),        value       :: values
+         integer(c_size_t),  value       :: num_values
+         integer(c_int32_t), value       :: bits_per_value   ! uint32_t
+         integer(c_int32_t), value       :: decimal_scale_factor
+         real(c_double),     intent(out) :: out_reference_value
+         integer(c_int32_t), intent(out) :: out_binary_scale_factor
+         integer(c_int)                  :: err
+      end function
+
+      function c_tgm_simple_packing_compute_params_f32(values, num_values, &
+            bits_per_value, decimal_scale_factor, out_reference_value,       &
+            out_binary_scale_factor) &
+            bind(C, name="tgm_simple_packing_compute_params_f32") result(err)
+         import :: c_ptr, c_size_t, c_int, c_int32_t, c_double
+         type(c_ptr),        value       :: values
+         integer(c_size_t),  value       :: num_values
+         integer(c_int32_t), value       :: bits_per_value   ! uint32_t
+         integer(c_int32_t), value       :: decimal_scale_factor
+         real(c_double),     intent(out) :: out_reference_value
+         integer(c_int32_t), intent(out) :: out_binary_scale_factor
+         integer(c_int)                  :: err
+      end function
 
       function c_tgm_compute_hash(data, data_len, algo, out) &
             bind(C, name="tgm_compute_hash") result(err)
@@ -2076,6 +2127,86 @@ contains
 #undef KS
 #undef TGM_BODY
 #undef FAM
+
+   ! =========================================================================
+   !  Simple-packing parameters
+   ! =========================================================================
+#define FAM packing_params_
+#define TGM_BODY "tgm_packing_params.inc"
+#define KS f32
+#define DT real(c_float)
+#include "tgm_ranks.inc"
+#undef DT
+#undef KS
+#define KS f64
+#define DT real(c_double)
+#include "tgm_ranks.inc"
+#undef DT
+#undef KS
+#undef TGM_BODY
+#undef FAM
+
+   subroutine packing_params_f32(p, n, bits_per_value, reference_value, &
+                                 binary_scale_factor, err, decimal_scale_factor)
+      type(c_ptr),        intent(in)  :: p
+      integer(c_size_t),  intent(in)  :: n
+      integer,            intent(in)  :: bits_per_value
+      real(c_double),     intent(out) :: reference_value
+      integer(c_int32_t), intent(out) :: binary_scale_factor
+      integer(c_int),     intent(out) :: err
+      integer,            intent(in), optional :: decimal_scale_factor
+      real(c_float), target :: none(1)
+      type(c_ptr) :: values
+      reference_value = 0.0_c_double
+      binary_scale_factor = 0_c_int32_t
+      ! The C function takes an unsigned width: a negative one would wrap
+      ! around to a huge number.
+      if (bits_per_value < 0) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      ! An empty array has no address, and the C function refuses NULL.
+      values = p
+      if (n == 0_c_size_t) values = c_loc(none)
+      err = c_tgm_simple_packing_compute_params_f32(values, n, &
+               int(bits_per_value, c_int32_t), decimal_scale(decimal_scale_factor), &
+               reference_value, binary_scale_factor)
+   end subroutine packing_params_f32
+
+   subroutine packing_params_f64(p, n, bits_per_value, reference_value, &
+                                 binary_scale_factor, err, decimal_scale_factor)
+      type(c_ptr),        intent(in)  :: p
+      integer(c_size_t),  intent(in)  :: n
+      integer,            intent(in)  :: bits_per_value
+      real(c_double),     intent(out) :: reference_value
+      integer(c_int32_t), intent(out) :: binary_scale_factor
+      integer(c_int),     intent(out) :: err
+      integer,            intent(in), optional :: decimal_scale_factor
+      real(c_double), target :: none(1)
+      type(c_ptr) :: values
+      reference_value = 0.0_c_double
+      binary_scale_factor = 0_c_int32_t
+      ! The C function takes an unsigned width: a negative one would wrap
+      ! around to a huge number.
+      if (bits_per_value < 0) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
+      ! An empty array has no address, and the C function refuses NULL.
+      values = p
+      if (n == 0_c_size_t) values = c_loc(none)
+      err = c_tgm_simple_packing_compute_params(values, n, &
+               int(bits_per_value, c_int32_t), decimal_scale(decimal_scale_factor), &
+               reference_value, binary_scale_factor)
+   end subroutine packing_params_f64
+
+   !> The decimal scale factor of the two computations: 0 when absent.
+   pure function decimal_scale(decimal_scale_factor) result(d)
+      integer, intent(in), optional :: decimal_scale_factor
+      integer(c_int32_t) :: d
+      d = 0_c_int32_t
+      if (present(decimal_scale_factor)) d = int(decimal_scale_factor, c_int32_t)
+   end function decimal_scale
 
    ! =========================================================================
    !  Encode from pre-encoded payload bytes

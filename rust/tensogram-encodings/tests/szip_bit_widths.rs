@@ -216,3 +216,85 @@ fn range_past_the_end_of_the_array_is_refused() {
         }
     }
 }
+
+// ── float32 ──────────────────────────────────────────────────────────────────
+
+/// [`config`] with float32 elements.
+fn float32_config(bits: u32, bits_per_sample: u32, flags: u32) -> PipelineConfig {
+    let mut config = config(bits, bits_per_sample, flags);
+    let EncodingType::SimplePacking(params) = config.encoding else {
+        unreachable!("config packs float64");
+    };
+    config.encoding = EncodingType::SimplePackingFloat32(params);
+    config.dtype_byte_width = 4;
+    config.swap_unit_size = 4;
+    config
+}
+
+fn float32_bytes() -> Vec<u8> {
+    values()
+        .iter()
+        .flat_map(|&v| (v as f32).to_ne_bytes())
+        .collect()
+}
+
+fn check_float32_refused(config: &PipelineConfig, expected: &str) {
+    let errors = [
+        encode_pipeline(&float32_bytes(), config).err(),
+        encode_pipeline_f64(&values(), config).err(),
+        decode_pipeline(&[0; 64], config, true).err(),
+        decode_range_pipeline(&[0; 64], config, &[0], 0, 1, true).err(),
+    ];
+    for error in errors {
+        let error = error.expect("refused").to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn float32_packing_that_does_not_fill_whole_bytes_is_refused() {
+    for bits in [0, 1, 12, 17, 31, 40, 64] {
+        check_float32_refused(
+            &float32_config(bits, bits, 8),
+            &format!("values of {bits} bits"),
+        );
+    }
+}
+
+#[test]
+fn float32_sample_width_other_than_the_packing_width_is_refused() {
+    check_float32_refused(
+        &float32_config(16, 32, 8),
+        "bits_per_sample 32 does not match",
+    );
+}
+
+#[test]
+fn float32_whole_byte_widths_round_trip_with_both_backends() {
+    let backends = [CompressionBackend::Ffi, CompressionBackend::Pure];
+    for bits in [8, 16, 24, 32] {
+        for writer in backends {
+            let mut config = float32_config(bits, bits, 8);
+            config.compression_backend = writer;
+            let written = encode_pipeline(&float32_bytes(), &config).unwrap();
+            let offsets = written.block_offsets.unwrap();
+            for reader in backends {
+                config.compression_backend = reader;
+                let decoded = decode_pipeline(&written.encoded_bytes, &config, true).unwrap();
+                assert_eq!(decoded.len(), float32_bytes().len(), "{bits} bits");
+                for (value, bytes) in values().iter().zip(decoded.chunks_exact(4)) {
+                    let out = f32::from_ne_bytes(bytes.try_into().unwrap());
+                    let step = 17.0 / f64::from((1u32 << bits.min(16)) - 1) * 2.0;
+                    assert!(
+                        (f64::from(out) - value).abs() <= step,
+                        "{bits} bits: {value} -> {out}"
+                    );
+                }
+                let range =
+                    decode_range_pipeline(&written.encoded_bytes, &config, &offsets, 10, 20, true)
+                        .unwrap();
+                assert_eq!(range, decoded[40..120], "{bits} bits");
+            }
+        }
+    }
+}

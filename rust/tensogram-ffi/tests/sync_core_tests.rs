@@ -1576,6 +1576,183 @@ fn simple_packing_nan_is_encoding_error() {
     assert!(matches!(err, TgmError::Encoding), "{err:?}");
 }
 
+#[test]
+fn simple_packing_compute_params_f32_matches_f64() {
+    let narrow = [200.1f32, 210.7, -3.25, 230.0, 1.0e-3];
+    let wide = narrow.map(f64::from);
+    for (bits, decimal) in [(1, 0), (16, 0), (24, 2), (32, -1), (0, 0)] {
+        let (mut ref32, mut bsf32) = (0.0f64, 0i32);
+        let (mut ref64, mut bsf64) = (0.0f64, 0i32);
+        let err32 = tgm_simple_packing_compute_params_f32(
+            narrow.as_ptr(),
+            narrow.len(),
+            bits,
+            decimal,
+            &mut ref32,
+            &mut bsf32,
+        );
+        let err64 = tgm_simple_packing_compute_params(
+            wide.as_ptr(),
+            wide.len(),
+            bits,
+            decimal,
+            &mut ref64,
+            &mut bsf64,
+        );
+        assert!(matches!(err32, TgmError::Ok), "{err32:?}");
+        assert!(matches!(err64, TgmError::Ok), "{err64:?}");
+        assert_eq!(
+            (ref32, bsf32),
+            (ref64, bsf64),
+            "bits {bits}, decimal {decimal}"
+        );
+    }
+}
+
+#[test]
+fn simple_packing_f32_null_args_and_nan_are_refused() {
+    let vals = [f32::NAN, 1.0];
+    let mut refv = 0.0f64;
+    let mut bsf = 0i32;
+    assert!(matches!(
+        tgm_simple_packing_compute_params_f32(ptr::null(), 1, 16, 0, &mut refv, &mut bsf),
+        TgmError::InvalidArg
+    ));
+    assert!(matches!(
+        tgm_simple_packing_compute_params_f32(vals.as_ptr(), 2, 16, 0, ptr::null_mut(), &mut bsf),
+        TgmError::InvalidArg
+    ));
+    assert!(matches!(
+        tgm_simple_packing_compute_params_f32(vals.as_ptr(), 2, 16, 0, &mut refv, ptr::null_mut()),
+        TgmError::InvalidArg
+    ));
+    assert!(matches!(
+        tgm_simple_packing_compute_params_f32(vals.as_ptr(), 2, 16, 0, &mut refv, &mut bsf),
+        TgmError::Encoding
+    ));
+}
+
+// ── simple_packing of float32 data ─────────────────────────────────────
+
+const PACKED_F32_DESCRIPTOR: &str = concat!(
+    r#"{"type":"ntensor","ndim":2,"shape":[6,40],"strides":[40,1],"#,
+    r#""dtype":"float32","encoding":"simple_packing","filter":"none","#,
+    r#""compression":"none","sp_bits_per_value":16}"#
+);
+
+fn packed_field() -> Vec<f32> {
+    (0..240)
+        .map(|i| 273.15 + 20.0 * (i as f32 / 7.0).sin())
+        .collect()
+}
+
+/// `bytes` are native-endian float32 values within the 16-bit packing error
+/// of `expected`: the field spans less than 2^6, so the step is at most 2^-10.
+fn assert_f32_values(bytes: &[u8], expected: &[f32]) {
+    assert_eq!(bytes.len(), expected.len() * 4);
+    for (i, (chunk, want)) in bytes.chunks_exact(4).zip(expected).enumerate() {
+        let got = f32::from_ne_bytes(chunk.try_into().unwrap());
+        assert!(
+            (got - want).abs() <= 2.0f32.powi(-10),
+            "element {i}: {got} != {want}"
+        );
+    }
+}
+
+/// Check the dtype, the shape and the values of object 0, then free `msg`.
+fn assert_packed_f32_object(msg: *mut TgmMessage) {
+    let dtype = unsafe { CStr::from_ptr(tgm_object_dtype(msg, 0)) };
+    assert_eq!(dtype.to_str().unwrap(), "float32");
+    assert_eq!(tgm_object_ndim(msg, 0), 2);
+    let shape = unsafe { std::slice::from_raw_parts(tgm_object_shape(msg, 0), 2) };
+    assert_eq!(shape, [6, 40]);
+    let mut len = 0usize;
+    let data = tgm_object_data(msg, 0, &mut len);
+    assert_f32_values(
+        unsafe { std::slice::from_raw_parts(data, len) },
+        &packed_field(),
+    );
+    tgm_message_free(msg);
+}
+
+fn packed_f32_message() -> Vec<u8> {
+    let meta = cstring(&format!(r#"{{"descriptors":[{PACKED_F32_DESCRIPTOR}]}}"#));
+    encode_one(&meta, &f32_bytes(&packed_field()))
+}
+
+#[test]
+fn packed_f32_decodes_to_f32_whole_and_by_object() {
+    let wire = packed_f32_message();
+
+    let mut msg: *mut TgmMessage = ptr::null_mut();
+    let err = tgm_decode(wire.as_ptr(), wire.len(), 1, 0, 0, &mut msg);
+    assert!(matches!(err, TgmError::Ok), "{err:?}");
+    assert_packed_f32_object(msg);
+
+    let mut one: *mut TgmMessage = ptr::null_mut();
+    let err = tgm_decode_object(wire.as_ptr(), wire.len(), 0, 1, 0, 0, &mut one);
+    assert!(matches!(err, TgmError::Ok), "{err:?}");
+    assert_packed_f32_object(one);
+}
+
+#[test]
+fn packed_f32_range_decodes_to_f32() {
+    let wire = packed_f32_message();
+    let offsets = [100u64];
+    let counts = [5u64];
+    let mut out = TgmBytes {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    let mut out_count = 0usize;
+    let err = tgm_decode_range(
+        wire.as_ptr(),
+        wire.len(),
+        0,
+        offsets.as_ptr(),
+        counts.as_ptr(),
+        1,
+        1,
+        0,
+        1,
+        &mut out,
+        &mut out_count,
+    );
+    assert!(matches!(err, TgmError::Ok), "{err:?}");
+    assert_eq!(out_count, 1);
+    assert_f32_values(
+        unsafe { std::slice::from_raw_parts(out.data, out.len) },
+        &packed_field()[100..105],
+    );
+    tgm_bytes_free(out);
+}
+
+#[test]
+fn packed_f32_from_the_streaming_encoder_and_the_file_is_f32() {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    let path = cstring(f.path().to_str().unwrap());
+    let meta = cstring("{}");
+    let mut enc: *mut TgmStreamingEncoder = ptr::null_mut();
+    let err = tgm_streaming_encoder_create(path.as_ptr(), meta.as_ptr(), ptr::null(), 0, &mut enc);
+    assert!(matches!(err, TgmError::Ok), "create: {err:?}");
+    let desc = cstring(PACKED_F32_DESCRIPTOR);
+    let data = f32_bytes(&packed_field());
+    let err = tgm_streaming_encoder_write(enc, desc.as_ptr(), data.as_ptr(), data.len());
+    assert!(matches!(err, TgmError::Ok), "write: {err:?}");
+    let err = tgm_streaming_encoder_finish(enc);
+    assert!(matches!(err, TgmError::Ok), "finish: {err:?}");
+    tgm_streaming_encoder_free(enc);
+
+    let mut file: *mut TgmFile = ptr::null_mut();
+    let err = tgm_file_open(path.as_ptr(), &mut file);
+    assert!(matches!(err, TgmError::Ok), "open: {err:?}");
+    let mut msg: *mut TgmMessage = ptr::null_mut();
+    let err = tgm_file_decode_message(file, 0, 1, 0, 0, &mut msg);
+    assert!(matches!(err, TgmError::Ok), "decode: {err:?}");
+    assert_packed_f32_object(msg);
+    tgm_file_close(file);
+}
+
 // ── tgm_compute_hash ───────────────────────────────────────────────────
 
 #[test]

@@ -18,8 +18,8 @@ use tensogram::streaming::StreamingEncoder;
 use tensogram::validate::{IssueCode, ValidationLevel};
 use tensogram::{
     ByteOrder, CompressionBackend, DataObjectDescriptor, DataPipeline, DecodeOptions, Dtype,
-    EncodeOptions, GlobalMetadata, TensogramError, ValidateOptions, apply_pipeline, decode,
-    decode_object, decode_range, encode, encode_pre_encoded, objects, validate_message,
+    EncodeOptions, GlobalMetadata, PackingValues, TensogramError, ValidateOptions, apply_pipeline,
+    decode, decode_object, decode_range, encode, encode_pre_encoded, objects, validate_message,
 };
 use tensogram_encodings::simple_packing::compute_params;
 
@@ -568,7 +568,7 @@ fn converter_pipeline_refuses_what_encoding_would() {
         };
         apply_pipeline(
             &mut descriptor(values.len(), Dtype::Float64, "none"),
-            Some(&values),
+            Some(PackingValues::Float64(&values)),
             &pipeline,
             "temperature",
         )
@@ -615,6 +615,249 @@ async fn async_streaming_refuses_on_both_write_paths() {
     let values = noise(128);
     let data = bytes(&values);
     let desc = packed(&values, 12, "szip");
+    let mut encoder = tensogram::AsyncStreamingEncoder::new(
+        Vec::new(),
+        &GlobalMetadata::default(),
+        &EncodeOptions::default(),
+    )
+    .await
+    .unwrap();
+    for result in [
+        encoder.write_object(&desc, &data).await,
+        encoder.write_object_pre_encoded(&desc, &data).await,
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("values of 12 bits"), "{error}");
+    }
+}
+
+// ── float32 ──────────────────────────────────────────────────────────────────
+
+fn narrowed(values: &[f64]) -> Vec<f32> {
+    values.iter().map(|&v| v as f32).collect()
+}
+
+fn bytes32(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+}
+
+/// `simple_packing` of float32 `values` at `bits`, with every parameter
+/// present.
+fn packed32(values: &[f32], bits: u32, compression: &str) -> DataObjectDescriptor {
+    let wide: Vec<f64> = values.iter().map(|&v| f64::from(v)).collect();
+    let mut desc = packed(&wide, bits, compression);
+    desc.dtype = Dtype::Float32;
+    desc
+}
+
+#[test]
+fn float32_whole_byte_bit_counts_round_trip() {
+    for bits in WHOLE_BYTE_BITS {
+        for n in LENGTHS {
+            for values in [smooth(n), noise(n), vec![273.15; n]] {
+                let values = narrowed(&values);
+                let desc = packed32(&values, bits, "szip");
+                let data = bytes32(&values);
+                let context = format!("float32, {bits} bits, {n} values");
+                assert_same_as_uncompressed(&desc, &data, &context);
+                assert_same_as_uncompressed(
+                    &shuffled(desc, bits as usize / 8),
+                    &data,
+                    &format!("{context}, shuffled"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn float32_whole_byte_bit_counts_decode_ranges() {
+    for (bits, backend) in WHOLE_BYTE_BITS
+        .into_iter()
+        .flat_map(|bits| BACKENDS.map(|backend| (bits, backend)))
+    {
+        let options = DecodeOptions {
+            compression_backend: backend,
+            ..Default::default()
+        };
+        for n in LENGTHS {
+            let values = narrowed(&noise(n));
+            let message = write_with(&packed32(&values, bits, "szip"), &bytes32(&values), backend);
+            let full = read_with(&message, backend);
+            assert_eq!(full.len(), n * 4);
+            let n = n as u64;
+            for (offset, count) in [(0, n), (0, 1), (n - 1, 1), (n / 2, n - n / 2), (n / 3, 1)] {
+                let (_, parts) = decode_range(&message, 0, &[(offset, count)], &options).unwrap();
+                let start = offset as usize * 4;
+                assert!(
+                    parts.concat() == full[start..start + count as usize * 4],
+                    "{backend:?}, {bits} bits, {n} values: range ({offset}, {count})"
+                );
+            }
+            let past = decode_range(&message, 0, &[(n, 1)], &options).unwrap_err();
+            assert!(past.to_string().contains("exceeds"), "{past}");
+        }
+    }
+}
+
+#[test]
+fn float32_other_bit_counts_are_refused_on_writing() {
+    let values = narrowed(&noise(128));
+    let data = bytes32(&values);
+    for bits in (0..=64).filter(|bits| !WHOLE_BYTE_BITS.contains(bits)) {
+        let desc = packed32(&values, bits, "szip");
+        for desc in [shuffled(desc.clone(), 1), desc] {
+            for message in refusals(&desc, &data) {
+                for expected in [
+                    &format!("values of {bits} bits"),
+                    "8, 16, 24 or 32 bits",
+                    "zstd, lz4 or blosc2",
+                ] {
+                    assert!(message.contains(expected), "{bits} bits: {message}");
+                }
+                assert!(!message.contains("damaged"), "{bits} bits: {message}");
+            }
+        }
+    }
+    // Also when the encoder computes the other parameters.
+    let mut desc = descriptor(values.len(), Dtype::Float32, "szip");
+    desc.encoding = "simple_packing".to_string();
+    desc.params.insert("sp_bits_per_value".to_string(), int(12));
+    for message in refusals(&desc, &data) {
+        assert!(message.contains("values of 12 bits"), "{message}");
+    }
+}
+
+/// A float32 object whose descriptor says 12 bits, which no release wrote:
+/// one byte of the descriptor of a 16-bit object is changed.
+fn float32_message_of_12_bits(filter: &str) -> Vec<u8> {
+    let values = narrowed(&noise(128));
+    let mut desc = packed32(&values, 16, "szip");
+    if filter == "shuffle" {
+        desc = shuffled(desc, 2);
+    }
+    with_12_bits(write_with(
+        &desc,
+        &bytes32(&values),
+        CompressionBackend::Ffi,
+    ))
+}
+
+#[test]
+fn reading_and_validating_float32_at_12_bits_is_refused() {
+    let options = DecodeOptions::default();
+    for filter in ["none", "shuffle"] {
+        let message = float32_message_of_12_bits(filter);
+        let errors = [
+            decode(&message, &options).err(),
+            decode_object(&message, 0, &options).err(),
+            decode_range(&message, 0, &[(0, 1)], &options).err(),
+            objects(&message, options.clone())
+                .unwrap()
+                .next()
+                .unwrap()
+                .err(),
+        ];
+        for error in errors {
+            let error = error.expect("refused").to_string();
+            assert!(error.contains("values of 12 bits"), "{filter}: {error}");
+            // Releases up to 0.24.0 could not write float32 packed data.
+            assert!(!error.contains("0.24.0"), "{filter}: {error}");
+        }
+        for max_level in [
+            ValidationLevel::Metadata,
+            ValidationLevel::Integrity,
+            ValidationLevel::Fidelity,
+        ] {
+            let report = validate_message(
+                &message,
+                &ValidateOptions {
+                    max_level,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|i| i.code == IssueCode::UnsupportedCodecInput
+                        && i.description.contains("values of 12 bits")
+                        && !i.description.contains("0.24.0")),
+                "{filter} {max_level:?}: {:?}",
+                report.issues
+            );
+        }
+    }
+}
+
+#[test]
+fn converter_pipeline_refuses_float32_as_encoding_would() {
+    let values = narrowed(&smooth(16));
+    let apply = |bits, filter: &str| {
+        let pipeline = DataPipeline {
+            encoding: "simple_packing".to_string(),
+            bits,
+            filter: filter.to_string(),
+            compression: "szip".to_string(),
+            compression_level: None,
+        };
+        let mut desc = descriptor(values.len(), Dtype::Float32, "none");
+        let result = apply_pipeline(
+            &mut desc,
+            Some(PackingValues::Float32(&values)),
+            &pipeline,
+            "temperature",
+        );
+        (result, desc)
+    };
+    for bits in [0, 12, 40] {
+        for filter in ["none", "shuffle"] {
+            let (result, desc) = apply(Some(bits), filter);
+            let error = result.unwrap_err();
+            assert!(error.starts_with("temperature: "), "{error}");
+            assert!(error.contains(&format!("values of {bits} bits")), "{error}");
+            assert!(error.contains("8, 16, 24 or 32 bits"), "{error}");
+            assert_eq!(desc.encoding, "none");
+            assert_eq!(desc.compression, "none");
+        }
+    }
+    for bits in [None, Some(8), Some(24), Some(32)] {
+        apply(bits, "none").0.unwrap();
+    }
+}
+
+#[test]
+fn float32_constant_field_at_zero_bits_round_trips() {
+    let values = vec![273.15f32; 9000];
+    let data = bytes32(&values);
+    for compression in ["none", "zstd", "lz4", "blosc2"] {
+        let available = match compression {
+            "zstd" => cfg!(any(feature = "zstd", feature = "zstd-pure")),
+            "lz4" => cfg!(feature = "lz4"),
+            "blosc2" => cfg!(feature = "blosc2"),
+            _ => true,
+        };
+        if !available {
+            continue;
+        }
+        let desc = packed32(&values, 0, compression);
+        let message = write_with(&desc, &data, CompressionBackend::Ffi);
+        assert!(
+            read_with(&message, CompressionBackend::Ffi) == data,
+            "{compression}"
+        );
+    }
+    for message in refusals(&packed32(&values, 0, "szip"), &data) {
+        assert!(message.contains("values of 0 bits"), "{message}");
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_streaming_refuses_float32_on_both_write_paths() {
+    let values = narrowed(&noise(128));
+    let data = bytes32(&values);
+    let desc = packed32(&values, 12, "szip");
     let mut encoder = tensogram::AsyncStreamingEncoder::new(
         Vec::new(),
         &GlobalMetadata::default(),

@@ -127,11 +127,11 @@ class TestAutoComputeErrors:
         with pytest.raises(Exception, match=r"[Nn][Aa][Nn]"):
             tensogram.encode({}, [(desc, data)])
 
-    def test_s7_non_float64_dtype_rejected(self) -> None:
+    def test_s7_non_float_dtype_rejected(self) -> None:
         desc = _auto_desc([4])
-        desc["dtype"] = "float32"
-        data = np.array([270.0, 275.0, 280.0, 285.0], dtype=np.float32)
-        with pytest.raises(Exception, match="simple_packing only supports float64"):
+        desc["dtype"] = "int32"
+        data = np.array([270, 275, 280, 285], dtype=np.int32)
+        with pytest.raises(ValueError, match="only float32 and float64"):
             tensogram.encode({}, [(desc, data)])
 
     def test_e1_only_sp_reference_value_rejected(self) -> None:

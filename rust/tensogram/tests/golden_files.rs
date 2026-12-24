@@ -247,8 +247,36 @@ fn generate_golden_bytes() -> Vec<(&'static str, Vec<u8>)> {
         results.push(("multi_object_xxh3.tgm", msg));
     }
 
+    // 7. float32 packed with `simple_packing` (16 bits, decimal scale 1).
+    //    The values are chosen to decode to themselves once the float64
+    //    result is rounded to float32.
+    {
+        let meta = GlobalMetadata {
+            base: vec![generic_base_entry("temperature")],
+            ..Default::default()
+        };
+        let mut desc = make_descriptor(vec![2, 4], Dtype::Float32);
+        desc.encoding = "simple_packing".to_string();
+        desc.params.insert(
+            "sp_bits_per_value".to_string(),
+            ciborium::Value::Integer(16.into()),
+        );
+        desc.params.insert(
+            "sp_decimal_scale_factor".to_string(),
+            ciborium::Value::Integer(1.into()),
+        );
+        let payload: Vec<u8> = PACKED_F32_VALUES
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        let msg = encode::encode(&meta, &[(&desc, &payload)], &EncodeOptions::default()).unwrap();
+        results.push(("simple_packing_f32.tgm", msg));
+    }
+
     results
 }
+
+const PACKED_F32_VALUES: [f32; 8] = [270.0, 270.5, 271.25, 273.15, 280.0, 285.5, 290.75, 300.0];
 
 #[test]
 fn test_golden_files_are_deterministic() {
@@ -409,6 +437,32 @@ fn test_golden_multi_object() {
     assert_eq!(objects[2].0.dtype, Dtype::Uint8);
     assert_eq!(objects[2].0.shape, vec![5]);
     assert_eq!(objects[2].1, vec![10, 20, 30, 40, 50]);
+}
+
+#[test]
+fn test_golden_simple_packing_f32() {
+    let data = std::fs::read(golden_dir().join("simple_packing_f32.tgm")).unwrap();
+    let (meta, objects) = decode::decode(&data, &DecodeOptions::default()).unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_product_efi_parameter(&meta.base[0], "temperature");
+    let (desc, bytes) = &objects[0];
+    assert_eq!(desc.dtype, Dtype::Float32);
+    assert_eq!(desc.shape, vec![2, 4]);
+    assert_eq!(desc.encoding, "simple_packing");
+    let values: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(values, PACKED_F32_VALUES);
+
+    // The packed integers are round((value - 270) * 10 * 2^7), big-endian.
+    let message = framing::decode_message(&data).unwrap();
+    let packed: Vec<u16> = message.objects[0]
+        .1
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(packed, [0, 640, 1600, 4032, 12800, 19840, 26560, 38400]);
 }
 
 #[test]

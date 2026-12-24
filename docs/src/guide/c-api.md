@@ -229,6 +229,28 @@ instead of restoring NaN / Inf, pass a `TgmDecodeMaskOptions` with
 `tgm_object_iter_create_with_options` (which also takes a thread budget).
 `NULL` options mean the defaults.
 
+## Simple packing
+
+[`simple_packing`](../encodings/simple-packing.md) takes `float32` and
+`float64` objects. Give the raw `float` or `double` values and a descriptor with
+`"encoding":"simple_packing"` and `"sp_bits_per_value"`; the encoder computes
+the other parameters. A `float32` object decodes to `float` values.
+
+To compute the parameters yourself, for example to use one reference value for
+many objects:
+
+```c
+float values[4] = { 270.5f, 271.0f, 279.25f, 280.0f };
+double reference_value = 0.0;
+int32_t binary_scale_factor = 0;
+tgm_error err = tgm_simple_packing_compute_params_f32(
+    values, 4, /*bits_per_value=*/16, /*decimal_scale_factor=*/0,
+    &reference_value, &binary_scale_factor);
+```
+
+`tgm_simple_packing_compute_params` is the `double` form. The two give the same
+parameters for the same values.
+
 ## Synchronous remote access (opt-in `remote` feature)
 
 A remote `.tgm` (S3, GCS, Azure, HTTP) can be read through the ordinary

@@ -37,6 +37,102 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - The specification gives the canonical order of the mask keys: `nan`, `inf+`,
   `inf-`.
 
+### Added — `float32` in `simple_packing`
+
+`simple_packing` accepts `float32` data and decodes it as `float32`, in every
+binding. The packed integers and `sp_*` parameters are those of the same values
+as `float64`. No infinity is produced: values that would read back as one, near
+the largest `float32`, are refused. Releases up to 0.24.0 refuse such objects
+with "simple_packing only supports float64 dtype".
+
+- **Core (Rust)**: `EncodingType::SimplePackingFloat32`, `PackingValues`,
+  `compute_params_f32`, `compute_params_f32_with_threads` and
+  `simple_packing::validate_params`.
+- **Python**: `encode` and every decoding call take `float32`;
+  `compute_packing_params` takes a `float32` or `float64` array.
+- **TypeScript**: objects decode to `Float32Array`, and
+  `simplePackingComputeParams` takes a `Float32Array`.
+- **C**: `tgm_simple_packing_compute_params_f32`.
+- **C++**: `compute_simple_packing_params` for `float` samples.
+- **Fortran**: `tensogram_simple_packing_compute_params`, new, for `real32` and
+  `real64` arrays of rank 0 to 7. New example
+  `examples/fortran/simple_packing.f90`.
+- **tensogram-anemoi**: packed `float32` fields are stored as `float32`, or as
+  `float64` when the installed `tensogram` cannot pack `float32` (0.24.0).
+  Fields that are views with strides are written too.
+
+### Added — `allow_nan` and `allow_inf` in the Python converters
+
+`convert_grib`, `convert_grib_buffer` and `convert_netcdf` take `allow_nan` and
+`allow_inf`, as `--allow-nan` and `--allow-inf` on the command line. The NetCDF
+converter accepts NaN anyway; `simple_packing` of GRIB data still refuses NaN
+and Inf.
+
+### Changed — `simple_packing`
+
+- `apply_pipeline` takes `Option<PackingValues>` instead of `Option<&[f64]>`. It
+  says whether the dtype cannot be packed or no values were given, and leaves the
+  descriptor unchanged when it fails.
+- With packed bits, `sp_binary_scale_factor` may be from -1023 to 1023 (was ±256
+  when writing) and `sp_decimal_scale_factor` from -308 to 308. Their combined
+  step must be finite and not zero. Constant fields (0 bits) accept any factors.
+- `encode_pre_encoded` and `write_object_pre_encoded` refuse parameters that no
+  reader accepts.
+- `compute_params` reports an error when no accepted scale factor fits the data.
+- Data whose length does not match the shape is refused.
+- **Refused now, read by releases up to 0.24.0:** objects with packed bits whose
+  scale factors are outside these ranges or give an infinite or zero step, and
+  values that overflow `float64`. They used to read as the reference value,
+  infinity or NaN.
+
+### Fixed — `simple_packing`
+
+- Extreme scale factors such as the smallest 32-bit integer no longer cause a
+  panic or a wrapped value.
+- Damaged parameters never give infinity or NaN, and no values are written that
+  would read back as infinity.
+
+### Changed — NetCDF import with `simple_packing`
+
+- `float32` and `float64` data variables are packed. Coordinate variables are
+  never packed.
+- A data variable that cannot be packed is stored without `simple_packing`, with
+  one warning, and the conversion goes on. This covers integer variables;
+  variables with NaN (for example at missing points), or with infinity when
+  `--allow-inf` is given; float variables that contain their `_FillValue` or
+  `missing_value`; variables without `_FillValue` that contain the NetCDF default
+  fill value of their stored type; variables with an unusable packing attribute,
+  such as a text `missing_value`, whether they are scaled or not; and values that
+  no packing parameters can hold.
+- The number of bits must be 1 to 64. That, and any other setting the encoder
+  refuses, is an error even if no variable would be packed.
+
+### Changed — NetCDF import with `szip`
+
+`--compression szip` without a filter works with 8-byte variables (`float64`,
+`int64`, `uint64`) that are not packed: the importer shuffles them first.
+
+### Fixed — missing and unsigned values in NetCDF import
+
+- `_FillValue` and `missing_value` of every numeric type are recognised,
+  including several values and both attributes together. Before, `byte` and
+  unsigned fill values were scaled like data.
+- Missing points are found on the stored values, so 64-bit integers next to the
+  fill value are no longer turned into NaN.
+- `scale_factor` and `add_offset` of every numeric type are applied.
+- `_Unsigned = "true"` is applied when a variable is unpacked. Before, large
+  values came out negative.
+- A variable with a text or otherwise unusable packing attribute is stored as it
+  is in the file, with a warning, and with all the attributes the importer can
+  read. It is never packed.
+- With `--cf`, `valid_min`, `valid_max` and `valid_range` are no longer copied
+  for unpacked variables: they are in packed units.
+
+### Fixed — `to-netcdf` along the unlimited dimension
+
+`to-netcdf` no longer fails with "buffer size mismatch" when the first variable
+it writes along the unlimited dimension has two or more dimensions.
+
 ### Fixed — building with Rust 1.100 and later
 
 - The crates build with Rust 1.100 and later again. From crates.io, 0.19.0 to
@@ -509,11 +605,9 @@ a script that has not read a tensogram source must first
 ### Fixed — documentation
 
 The guides now name the Python exceptions for failed hash checks
-(`HashMismatchError` and `MissingHashError`, not `RuntimeError`), say that a
-message without hashes is an error with `verify_hash=True`, and no longer show
-`allow_nan` / `allow_inf` for the Python converters, which do not have them. The
-hash examples (Python, C++, Rust) show both errors, and the Python one runs to
-its end again.
+(`HashMismatchError` and `MissingHashError`, not `RuntimeError`), and say that a
+message without hashes is an error with `verify_hash=True`. The hash examples
+(Python, C++, Rust) show both errors, and the Python one runs to its end again.
 
 The format pages and the encoding and decoding guides now match the code (postamble size, `EncodeOptions`, `DecodeOptions`, error behaviour and other details).
 
