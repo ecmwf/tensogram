@@ -21,9 +21,9 @@ use tensogram::framing::{self, EncodedObject, HashFramePolicy};
 use tensogram::streaming::StreamingEncoder;
 use tensogram::{
     ByteOrder, CompressionBackend, DataObjectDescriptor, DataPipeline, DecodeOptions, Dtype,
-    EncodeOptions, GlobalMetadata, IssueSeverity, PackingValues, TensogramFile, ValidateOptions,
-    ValidationLevel, apply_pipeline, decode, decode_object, decode_range, decode_with_masks,
-    encode, encode_pre_encoded, objects, validate_message,
+    EncodeOptions, GlobalMetadata, IssueCode, IssueSeverity, PackingValues, TensogramFile,
+    ValidateOptions, ValidationLevel, apply_pipeline, decode, decode_object, decode_range,
+    decode_with_masks, encode, encode_pre_encoded, objects, validate_message,
 };
 use tensogram_encodings::pipeline::{
     CompressionType, EncodingType, FilterType, PipelineConfig, encode_pipeline,
@@ -1492,16 +1492,24 @@ fn intact_files_of_0_24_0_are_read() {
     let file: &[u8] = include_bytes!("intact_0_24_0/szip.tgm");
     let messages: Vec<&[u8]> = tensogram::messages(file).collect();
     assert_eq!(messages.len(), 2);
-    for message in messages {
+    // 0.24.0 set PRECEDER_METADATA on every stream and wrote no preceder, which
+    // the validator reports, though such a stream decodes.
+    let preceder_errors: [&[IssueCode]; 2] = [&[], &[IssueCode::FlagMismatch]];
+    for (message, expected) in messages.into_iter().zip(preceder_errors) {
         let report = validate_message(message, &ValidateOptions::default());
-        assert!(
-            report
-                .issues
-                .iter()
-                .all(|issue| issue.severity != IssueSeverity::Error),
-            "{:?}",
-            report.issues
-        );
+        let errors: Vec<_> = report
+            .issues
+            .iter()
+            .filter(|issue| issue.severity == IssueSeverity::Error)
+            .collect();
+        let codes: Vec<IssueCode> = errors.iter().map(|issue| issue.code).collect();
+        assert_eq!(codes, expected, "{:?}", report.issues);
+        for issue in errors {
+            assert!(
+                issue.description.starts_with("PRECEDER_METADATA"),
+                "{issue:?}"
+            );
+        }
         let (meta, objects) = decode(message, &DecodeOptions::default()).unwrap();
         let Value::Text(expected) = &meta.extra["decoded_xxh3"] else {
             panic!("no hashes");
