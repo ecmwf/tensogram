@@ -1,0 +1,23 @@
+// (C) Copyright 2026- ECMWF and individual contributors.
+//
+// This software is licensed under the terms of the Apache Licence Version 2.0
+// which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+// In applying this licence, ECMWF does not waive the privileges and immunities
+// granted to it by virtue of its status as an intergovernmental organisation nor
+// does it submit to any jurisdiction.
+
+//! What the converter does to the values of a variable: which ones
+//! `simple_packing` packs, what unpacking makes of them, and how `szip` takes
+//! them.
+
+mod inputs;
+mod missing_values;
+mod packing;
+mod szip;
+mod unpackable;
+mod unsigned;
+
+#[test]
+fn convert_in_a_child_process() {
+    inputs::child_conversion();
+}

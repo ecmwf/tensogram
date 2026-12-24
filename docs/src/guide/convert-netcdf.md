@@ -105,47 +105,80 @@ A NetCDF scalar (zero dimensions) becomes an object with `ndim = 0`,
 ## Packed data
 
 Variables with `scale_factor` or `add_offset` attributes are *unpacked* during
-conversion: the raw integer values are read, multiplied by the scale, offset
-applied, and the result stored as `Float64` regardless of the on-disk dtype.
-This matches the convention used by xarray and most netCDF tooling.
-
-In an unpacked variable, points equal to the fill value are replaced with
-`NaN`. The fill value is `missing_value` if the importer recognises it,
-otherwise `_FillValue`. Variables that are not unpacked keep their fill values
-as they are.
-
-> **Warning: not every fill value, scale or offset is recognised.** The
-> importer reads `missing_value`, `_FillValue`, `scale_factor` and
-> `add_offset` only when the attribute is a **single value** of type `double`,
-> `float`, `int`, `short` or `int64`. It does not recognise `byte`, `ubyte`,
-> `ushort`, `uint`, `uint64`, `char` or `string` attributes, or attributes
-> with more than one value.
->
-> - Points equal to an unrecognised fill value are **not** turned into `NaN`.
->   They are scaled like data, so they look like ordinary numbers.
-> - Only one fill value is used. If `missing_value` and `_FillValue` are both
->   recognised and differ, points equal to `_FillValue` are scaled like data.
-> - An unrecognised `scale_factor` or `add_offset` is not applied.
->
-> In an unpacked variable the attribute is removed even when it was not used.
-> Check such variables before you use the result.
-
-The attributes that describe the packed form are **removed** from
-`base[i]["netcdf"]`, because they do not apply to the unpacked values:
-`scale_factor`, `add_offset`, `_FillValue`, `missing_value`, `valid_min`,
-`valid_max` and `valid_range`. (With `--cf`, the `cf` map is read from the
-source variable, so it still has `valid_min`, `valid_max` and `valid_range`
-in packed units.)
+conversion: the stored values are read, multiplied by the scale, the offset is
+added, and the result is stored as `Float64`, whatever the on-disk dtype. The
+two attributes may have any numeric type. This matches the convention used by
+xarray and most netCDF tooling.
 
 **Exception:** with `--split-by record`, variables that use the unlimited
 dimension are **not** unpacked. They keep their on-disk dtype, packed values
 and all their attributes.
 
+### Missing points
+
+In an unpacked variable, a missing point becomes `NaN`. A point is missing if
+its stored value equals `_FillValue` or one of the values of `missing_value`.
+
+- The two attributes may have any numeric type. `missing_value` may hold
+  several values. If a variable has both attributes, both count.
+- The comparison is made with the stored values, **before** the scale and the
+  offset, in the variable's own type. An attribute value that this type cannot
+  hold (such as `100.5` or `356` for a `byte` variable) matches no point.
+- Nothing else marks a point as missing. The importer does not use
+  `valid_min`, `valid_max` or `valid_range` for this, nor the NetCDF default
+  fill value of a variable without `_FillValue`.
+
+### `_Unsigned`
+
+The classic NetCDF formats have no unsigned types. A `byte`, `short`, `int` or
+`int64` variable with `_Unsigned = "true"` holds unsigned values.
+
+- When such a variable is unpacked, its values are read as unsigned before the
+  scale and the offset. So are `_FillValue` and `missing_value`: for a `byte`
+  variable, both `-1` and `255` stand for the largest value.
+- When it is not unpacked, it is stored as it is in the file: with the
+  **signed** dtype and the `_Unsigned` attribute. `to-netcdf` then gives back
+  the variable as it was. If you read the tensor yourself, apply the attribute:
+  the byte `-56` stands for `200`.
+
+### Attributes that cannot be used
+
+A variable is **not** unpacked if one of these holds:
+
+- `scale_factor`, `add_offset`, `_FillValue` or `missing_value` is text, or
+  cannot be read;
+- `scale_factor` or `add_offset` is not a single finite number.
+
+The importer then stores the values as they are in the file, with the on-disk
+dtype and **all** attributes, and prints a warning that names the variable and
+the attribute:
+
+```
+warning: in.nc: variable 't' is not unpacked: its attribute 'scale_factor' is text. Its values are stored as they are in the file, with all its attributes
+```
+
+### Attributes of an unpacked variable
+
+The attributes that describe the packed form are **removed** from
+`base[i]["netcdf"]`, because they do not apply to the unpacked values:
+`scale_factor`, `add_offset`, `_FillValue`, `missing_value`, `_Unsigned`,
+`valid_min`, `valid_max` and `valid_range`. With `--cf`, the last three are also
+left out of the `cf` map, with a warning: they are limits of the packed values.
+
+### Variables that are not unpacked
+
+A variable without `scale_factor` and `add_offset` is stored as it is. Its
+fill values are **not** turned into `NaN`: they stay ordinary numbers, and the
+`_FillValue` / `missing_value` attributes are kept so that you can find them.
+
+## NaN and Inf
+
 Without `--encoding simple_packing`, the importer accepts NaN, so
 `--allow-nan` is not needed: NaN positions are stored in a bitmask and
-restored on decode. With `simple_packing`, NaN is refused. ±Inf is
-rejected unless you pass `--allow-inf`. See
-[NaN / Inf Handling](nan-inf-handling.md).
+restored on decode. ±Inf is rejected unless you pass `--allow-inf`. See
+[NaN / Inf Handling](nan-inf-handling.md). The same holds with
+`--encoding simple_packing`: a variable with NaN or Inf is
+[not packed](#variables-that-packing-would-damage).
 
 ## Time coordinates
 
@@ -214,46 +247,85 @@ wire format. They use the same names and semantics as `convert-grib`:
 
 | Stage | Flag | Notes |
 |---|---|---|
-| Encoding | `--encoding simple_packing --bits N` | Lossy quantization. **Float64 only** — the conversion fails if any variable in the file is not `f64` (after unpacking). |
+| Encoding | `--encoding simple_packing --bits N` | Lossy quantization of float32 and float64 **data** variables. See [Which variables are packed](#which-variables-are-packed). |
 | Filter | `--filter shuffle` | Byte-shuffle filter, sets `shuffle_element_size` to the post-encoding byte width. |
 | Compression | `--compression zstd --compression-level 3` | `zstd_level` defaults to 3. |
 | Compression | `--compression lz4` | No params. |
 | Compression | `--compression blosc2 --compression-level 9` | Uses `blosc2_codec=lz4` by default. |
-| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. **Requires** preceding `simple_packing` or `shuffle` because libaec szip caps at 32 bits per sample (raw `f64` is 64 bits). |
+| Compression | `--compression szip` | Sets `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`. See [`szip` and 8-byte variables](#szip-and-8-byte-variables). |
 
-Variables that contain `NaN` or `±Inf` (typically from unpacked
-`_FillValue` / `missing_value` substitution or degenerate arithmetic
-upstream) cannot be represented by `simple_packing` — the algorithm's
-range / scale-factor derivation has no slot for non-finite values.
+The filter and the compression apply to every variable.
 
-**The importer hard-fails when `--encoding simple_packing` is
-requested on data containing NaN or Inf.** The error names the
-offending variable and suggests recovery options:
+### Which variables are packed
+
+| Variable | With `--encoding simple_packing` |
+|---|---|
+| Data variable of type `float` or `double`, or one that is unpacked from `scale_factor` / `add_offset` | Packed. A `float` variable decodes as `Float32`. |
+| The same, if [packing would damage its values](#variables-that-packing-would-damage) | Stored unpacked, with one warning per variable per file. |
+| Any other data variable (integers) | Stored unpacked, with one warning per variable per file. |
+| Coordinate variable | Not packed, without a warning. |
+
+A variable that is not packed comes out exactly as in a conversion without
+`simple_packing`: the same values, fill values and attributes.
+
+A variable is a **coordinate** if one of these holds:
+
+- it has one dimension, with the same name as the variable (`lat(lat)`);
+- another variable names it in its `coordinates` or `bounds` attribute, such
+  as a two-dimensional `lat(y, x)`;
+- it has one dimension or none, and one of these:
+  - an `axis` attribute;
+  - `units` of CF latitude or longitude (`degrees_north`, `degrees_east` and
+    their variants) or of time (`... since ...`);
+  - a `formula_terms` attribute names it, such as the coefficients `a`, `b`,
+    `ap` and `p0` of a hybrid level.
+
+Everything else is data, even if it looks like a coordinate:
+
+- a variable that shares its name with a dimension but has more dimensions;
+- a variable with only a `standard_name`, such as `air_pressure`;
+- a variable in plain `degrees`, such as a wind direction;
+- a variable named in `formula_terms` that has two or more dimensions, such as
+  the surface pressure `ps(time, y, x)`.
+
+With `--split-by record`, a variable of the records that is packed in the file
+with integers is not unpacked, so it is not packed either.
+
+### Variables that packing would damage
+
+A `float` or `double` data variable is **stored unpacked** if one of these
+holds:
+
+- it contains NaN or ±Inf, for example at the missing points of an unpacked
+  variable;
+- it is not unpacked, and it contains a value equal to its `_FillValue` or to
+  one of its `missing_value`s, compared in its own type;
+- it is not unpacked, it has no `_FillValue`, and it contains the NetCDF default
+  fill value of its type (`9.96921e36`), which marks points that were never
+  written.
+
+`simple_packing` has no value for NaN or Inf. It would also change a fill value
+that is kept as a number, and a large one such as `1e20` would destroy the
+precision of all other values. Only values that are there count: a variable
+with a `_FillValue` attribute but no missing points is packed.
+
+The conversion goes on, and the warning gives the reason:
 
 ```
-error: simple_packing failed for forecast_temperature: NaN value
-encountered at index 42. The variable contains NaN or Inf which
-cannot be represented by simple_packing. Pre-process the data or
-choose a different encoding (e.g. encoding="none").
+warning: in.nc: variable 'sst' is stored unpacked: it holds 1e20, its _FillValue
 ```
 
-Recovery options, in order of effort:
+With `--split-by record`, the importer decides record by record: only the
+records that contain such values are stored unpacked. ±Inf is still rejected
+unless you pass `--allow-inf`.
 
-1. **Drop the `--encoding simple_packing` flag.** With the default
-   `encoding="none"`, NaN is accepted without any flag: the importer
-   always turns on `allow_nan`. The positions of the NaN values are
-   stored in a bitmask, and decode restores a canonical quiet-NaN at
-   each position (specific NaN payloads are not preserved — see
-   [NaN / Inf Handling](nan-inf-handling.md)). ±Inf is still rejected;
-   pass `--allow-inf` for it.
-2. **Substitute non-finite values** with an in-band sentinel before
-   conversion if you need simple_packing throughout.
+### `szip` and 8-byte variables
 
-> **Prior behaviour (pre-0.17).** The importer used to soft-downgrade
-> NaN-bearing variables to `encoding="none"` with a stderr warning.
-> That silently hid data-quality problems from automated pipelines;
-> 0.17 surfaces them as hard errors. A non-f64 variable is also a hard
-> error when `simple_packing` is requested.
+`szip` takes at most 32 bits per value. If you ask for `--compression szip`
+without a filter, the importer uses the `shuffle` filter for every `double`,
+`int64` or `uint64` variable that is not packed, such as a time coordinate.
+`shuffle` is lossless. There is no warning; the object's `filter` says
+`shuffle`.
 
 ```bash
 # Pack temperature to 24-bit + zstd
@@ -285,7 +357,7 @@ base[0]:
 ```
 
 A packed variable loses its packing attributes when it is unpacked (see
-[Packed data](#packed-data)).
+[Attributes of an unpacked variable](#attributes-of-an-unpacked-variable)).
 
 When `--cf` is set, an additional `cf` sub-map is added containing only the
 [16 CF allow-list attributes](reference/netcdf-cf-mapping.md). This duplicate
@@ -322,8 +394,8 @@ list of `bytes`, and from Rust as `tensogram_netcdf::to_netcdf` and
 - **No string or char variables.** They are skipped with a warning.
 - **No NetCDF-4 enhanced types** (`compound`, `vlen`, `enum`, `opaque`).
 - **Root group only.** Sub-groups are skipped with a warning.
-- **`simple_packing` is `f64`-only.** A file with any non-`f64` variable
-  fails to convert with `--encoding simple_packing`.
+- **`simple_packing` packs float data only.** See
+  [Which variables are packed](#which-variables-are-packed).
 
 The importer is also available from Python via
 [`tensogram.convert_netcdf()`](python-api.md#convert_netcdfpath-options-listbytes)

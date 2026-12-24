@@ -59,10 +59,21 @@ base[0]:
 
 The `netcdf` map holds the variable attributes (the `_global` sub-map
 carries the file-level attributes). When a packed variable is unpacked, its
-packing attributes are removed: see
+packing attributes (and `_Unsigned`) are removed: see
 [Packed data](../guide/convert-netcdf.md#packed-data). The `cf` map is a
-filtered slice containing only the allow-listed keys, in the order they
-appear on the variable.
+filtered slice containing only the allow-listed keys.
+
+For an unpacked variable, `valid_min`, `valid_max` and `valid_range` are
+limits of the packed values, so they are **left out** of both maps. The
+importer warns when `--cf` leaves them out. They are kept for variables that
+are not unpacked.
+
+## Attributes that decide what is packed
+
+With `--encoding simple_packing`, the importer never packs coordinate
+variables. It recognises them by `coordinates`, `bounds`, `axis`, `units` and
+`formula_terms`, with or without `--cf`: see
+[Which variables are packed](../guide/convert-netcdf.md#which-variables-are-packed).
 
 ## What is **not** extracted
 
@@ -83,7 +94,7 @@ not surfaced under `cf`:
 
 If you need these, read the raw NetCDF metadata from `base[i]["netcdf"]`
 instead — every original attribute is preserved there, except the packing
-attributes of unpacked variables.
+attributes and valid ranges of unpacked variables.
 
 ## Why a curated allow-list?
 

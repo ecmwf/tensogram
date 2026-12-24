@@ -747,19 +747,11 @@ fn unknown_filter_errors() {
 }
 
 #[test]
-fn simple_packing_on_multi_dtype_fails_on_nan_variable() {
-    // Post-0.17: simple_packing on a NetCDF that contains ANY NaN-bearing
-    // f64 variable now hard-fails (previously soft-downgraded with a
-    // warning, which hid data-quality problems).  `multi_dtype.nc` has
-    // a `f64_with_nan` variable, integer variables (i8, i16, …, u64),
-    // which cannot be packed, and an `f32` variable, whose values this
-    // converter does not hand over: each is a hard-fail trigger for
-    // simple_packing.  The conversion errors on whichever offending
-    // variable the underlying netCDF library yields first; that order
-    // is netcdf-c-version-dependent (e.g. Linux's libnetcdf-dev and
-    // macOS's Homebrew netcdf disagree), so the assertion accepts
-    // any of these failure modes rather than depending on iteration order.
+fn simple_packing_on_multi_dtype_stores_the_nan_variable_unpacked() {
+    // `multi_dtype.nc` has a NaN-bearing f64 variable, integer variables and
+    // finite float ones: only the last are packed, and nothing is lost.
     let path = testdata("multi_dtype.nc");
+    let plain = convert_netcdf_file(&path, &ConvertOptions::default()).unwrap();
     let opts = ConvertOptions {
         pipeline: DataPipeline {
             encoding: "simple_packing".to_string(),
@@ -768,66 +760,19 @@ fn simple_packing_on_multi_dtype_fails_on_nan_variable() {
         },
         ..Default::default()
     };
-    let err = convert_netcdf_file(&path, &opts).unwrap_err();
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("simple_packing"),
-        "error must name the encoding: {msg}"
-    );
-    let names_a_trigger = msg.contains("f64_with_nan")
-        || msg.contains("NaN")
-        || msg.contains("only float32 and float64 can be packed")
-        || msg.contains("no values were given");
-    assert!(
-        names_a_trigger,
-        "error must name a known simple_packing trigger \
-         (f64_with_nan / NaN / a dtype that is not packed): {msg}"
-    );
+    let msgs = convert_netcdf_file(&path, &opts).unwrap();
+    let (meta, objects) = decode_first(&msgs);
+    let (_, plain_objects) = decode_first(&plain);
 
-    // The pipeline error templates embed the variable name as
-    // `for {var_label},`, `for {var_label}:` or `pack {var_label}:` (see
-    // rust/tensogram/src/pipeline.rs).  multi_dtype.nc has a closed
-    // set of variables, so the assertion checks the message names
-    // one of them with the punctuation context — a bare substring
-    // match would false-positive on dtype substrings like `f64`
-    // appearing inside `float64`.
-    const KNOWN_VARS: &[&str] = &[
-        "f64_with_nan",
-        "i8",
-        "i16",
-        "i32",
-        "i64",
-        "u8",
-        "u16",
-        "u32",
-        "u64",
-        "f32",
-        "f64",
-    ];
-    let names_a_variable = KNOWN_VARS.iter().any(|v| {
-        [
-            format!("for {v},"),
-            format!("for {v}:"),
-            format!("pack {v}:"),
-        ]
+    let idx = meta
+        .base
         .iter()
-        .any(|named| msg.contains(named))
-    });
-    assert!(
-        names_a_variable,
-        "error must identify which variable triggered the failure \
-         using the `for <var>,` / `for <var>:` / `pack <var>:` templates: {msg}"
-    );
+        .position(|e| e.get("name") == Some(&ciborium::Value::Text("f64_with_nan".to_string())))
+        .expect("f64_with_nan variable");
+    assert_eq!(objects[idx].0.encoding, "none");
+    assert_eq!(objects[idx].1, plain_objects[idx].1);
+    assert!(objects.iter().any(|(d, _)| d.encoding == "simple_packing"));
 }
-
-// Note: the pre-0.17 test `simple_packing_skips_non_f64_variables` was
-// removed.  Its fixture (`multi_dtype.nc`) contains a `f64_with_nan`
-// variable that hard-fails simple_packing; the replacement
-// `simple_packing_on_multi_dtype_fails_on_nan_variable` covers the
-// NaN contract, and `simple_packing_on_non_f64_variable_hard_fails`
-// covers the strict-input non-f64 contract (Wave 1.8 — earlier
-// versions of the converter silently downgraded with a stderr
-// warning).
 
 #[test]
 fn pipeline_round_trip_zstd_decodes_back_to_input() {
@@ -948,13 +893,11 @@ fn record_multi_dtype_covers_all_read_native_extents_arms() {
     assert_eq!(by_name.get("v_f64"), Some(&Dtype::Float64));
 }
 
-// ── Code coverage pass: get_f64_attr non-Double arms ─────────────────
+// ── Scale and offset attributes of other types than double ───────────
 //
 // attr_type_variants.nc has scaled variables whose scale_factor /
 // add_offset attributes are stored as Float / Int / Short / Longlong
-// (instead of the usual Double). Converting the file runs each of
-// those through read_and_unpack → get_f64_attr, covering the
-// AttributeValue::Float/Int/Short/Longlong arms.
+// (instead of the usual Double). Each of them is unpacked.
 
 #[test]
 fn attr_type_variants_all_unpack_to_f64() {
@@ -987,21 +930,10 @@ fn attr_type_variants_all_unpack_to_f64() {
 
 #[test]
 fn attr_type_variants_string_scale_factor_returns_raw_data() {
-    // `string_scale` has scale_factor="non_numeric" — a Str attribute
-    // that get_f64_attr can't convert. The fallback `_ => None` arm
-    // fires and read_and_unpack still runs (because attribute "exists")
-    // but with all Option<f64>s = None, so values pass through unchanged.
+    // `string_scale` has scale_factor="non_numeric", which cannot be applied:
+    // the variable is stored as it is in the file, with its attributes.
     let path = testdata("attr_type_variants.nc");
-    // Fixture file also carries `with_missing` with NaN — allow_nan
-    // is required to encode the whole file.
-    let opts = ConvertOptions {
-        encode_options: tensogram::EncodeOptions {
-            allow_nan: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let msgs = convert_netcdf_file(&path, &opts).unwrap();
+    let msgs = convert_netcdf_file(&path, &ConvertOptions::default()).unwrap();
     let (meta, objects) = decode_first(&msgs);
 
     let idx = meta
@@ -1009,14 +941,22 @@ fn attr_type_variants_string_scale_factor_returns_raw_data() {
         .iter()
         .position(|e| e.get("name") == Some(&ciborium::Value::Text("string_scale".to_string())))
         .expect("string_scale variable");
-    let data = &objects[idx].1;
-    // read_and_unpack promotes the i16 values to f64 even though the
-    // scale_factor is string — verify the values are [1.0, 2.0, 3.0, 4.0].
-    let floats: Vec<f64> = data
-        .chunks_exact(8)
-        .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+    assert_eq!(objects[idx].0.dtype, Dtype::Int16);
+    let values: Vec<i16> = objects[idx]
+        .1
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes(b.try_into().unwrap()))
         .collect();
-    assert_eq!(floats, vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(values, vec![1, 2, 3, 4]);
+    let Some(ciborium::Value::Map(netcdf)) = meta.base[idx].get("netcdf") else {
+        panic!("netcdf metadata should be a map");
+    };
+    assert!(
+        netcdf
+            .iter()
+            .any(|(k, v)| k.as_text() == Some("scale_factor")
+                && v.as_text() == Some("non_numeric"))
+    );
 }
 
 #[test]
@@ -1149,10 +1089,8 @@ fn record_with_char_skips_char_variable() {
 
 #[test]
 fn attr_type_variants_missing_value_replaced_with_nan() {
-    // `with_missing` has `missing_value=-1`; the converter reads it as
-    // f64 -1.0, matches the fill sentinel, and writes NaN at those
-    // positions. This explicitly exercises the NaN-substitution
-    // branch in read_and_unpack.
+    // `with_missing` has `missing_value=-1`: the points stored as -1 are
+    // written as NaN.
     let path = testdata("attr_type_variants.nc");
     let opts = ConvertOptions {
         encode_options: tensogram::EncodeOptions {

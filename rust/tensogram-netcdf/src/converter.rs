@@ -6,22 +6,24 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use ciborium::Value as CborValue;
-use netcdf::AttributeValue;
 use netcdf::types::{FloatType, IntType, NcVariableType};
 
 use tensogram::pipeline::{PackingValues, apply_pipeline};
 use tensogram::types::{ByteOrder, DataObjectDescriptor, GlobalMetadata};
 use tensogram::{DataPipeline, Dtype, encode};
 
+use crate::coordinates::coordinate_names;
 use crate::error::NetcdfError;
 use crate::metadata::{
     attr_value_to_cbor, attr_value_type_tag, extract_cf_attrs, extract_var_attr_types,
     extract_var_attrs,
 };
+use crate::unpack::{Packing, damage_by_packing, elements};
 
 /// How to group NetCDF variables into Tensogram messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,6 +58,13 @@ pub struct ConvertOptions {
     pub cf: bool,
     /// Encoding/filter/compression pipeline applied to every data object.
     /// Defaults to all `"none"` (raw little-endian payload, no compression).
+    ///
+    /// The encoding `simple_packing` applies to float32 and float64 data
+    /// variables only.  Coordinate variables are never packed.  Other data
+    /// variables, and float ones that packing would damage (they hold NaN,
+    /// infinity or fill values), are stored unpacked with a warning.  Filter
+    /// and compression apply to every variable; `szip` without a filter gets
+    /// `shuffle` for 8-byte elements, which it cannot take as they are.
     pub pipeline: DataPipeline,
 }
 
@@ -66,6 +75,83 @@ struct ExtractedVar {
     shape: Vec<u64>,
     data_bytes: Vec<u8>,
     base_entry: BTreeMap<String, CborValue>,
+    /// Whether `simple_packing` applies to this variable, if asked for.
+    packable: bool,
+}
+
+/// What every variable of one file is extracted with.
+struct FileContext<'a> {
+    options: &'a ConvertOptions,
+    path: String,
+    global_attrs: BTreeMap<String, CborValue>,
+    global_attr_types: BTreeMap<String, CborValue>,
+    file_meta: CborValue,
+    coordinates: BTreeSet<String>,
+    /// What has been warned about: a record split reads each variable once
+    /// per record, and must warn about it once.
+    warnings: RefCell<BTreeSet<String>>,
+}
+
+impl<'a> FileContext<'a> {
+    fn new(file: &netcdf::File, path: &Path, options: &'a ConvertOptions) -> Self {
+        Self {
+            options,
+            path: path.to_string_lossy().into_owned(),
+            global_attrs: extract_global_attrs(file),
+            global_attr_types: extract_global_attr_types(file),
+            file_meta: build_file_meta(file),
+            coordinates: coordinate_names(file),
+            warnings: RefCell::new(BTreeSet::new()),
+        }
+    }
+
+    fn warn(&self, warning: String) {
+        self.warn_once(warning.clone(), warning);
+    }
+
+    /// Print `warning`, unless one was already printed for `subject`.
+    fn warn_once(&self, subject: String, warning: String) {
+        if self.warnings.borrow_mut().insert(subject) {
+            eprintln!("warning: {warning}");
+        }
+    }
+
+    /// Whether `simple_packing`, if asked for, applies to the values `data` of
+    /// `var`.  Warns when they are data and are not going to be packed.
+    fn packable(
+        &self,
+        var: &netcdf::Variable<'_>,
+        dtype: Dtype,
+        data: &[u8],
+        unpacked: bool,
+    ) -> bool {
+        let name = var.name();
+        if self.options.pipeline.encoding != "simple_packing" || self.coordinates.contains(&name) {
+            return false;
+        }
+        let reason = if matches!(dtype, Dtype::Float32 | Dtype::Float64) {
+            let Some(damage) = damage_by_packing(var, dtype, data, unpacked) else {
+                return true;
+            };
+            let of_the_records = self.options.split_by == SplitBy::Record
+                && var.dimensions().iter().any(|d| d.is_unlimited());
+            if of_the_records {
+                format!("{damage} (only the records that do are stored unpacked)")
+            } else {
+                damage
+            }
+        } else {
+            format!("simple_packing takes float32 and float64 values, and these are {dtype}")
+        };
+        self.warn_once(
+            format!("not packed: {name}"),
+            format!(
+                "{}: variable '{name}' is stored unpacked: {reason}",
+                self.path
+            ),
+        );
+        false
+    }
 }
 
 /// Wrap a `BTreeMap<String, CborValue>` into a `CborValue::Map` by
@@ -107,6 +193,11 @@ fn build_base_entry(
 
 /// Convert all variables from a NetCDF file into Tensogram wire bytes.
 ///
+/// Variables with `scale_factor` or `add_offset` are unpacked to float64, with
+/// NaN at the missing points (not in the records of a record split).  Warnings
+/// about single variables go to standard error.
+///
+///
 /// # Errors
 ///
 /// - [`NetcdfError::Netcdf`] if the file cannot be opened or a read fails.
@@ -117,9 +208,8 @@ fn build_base_entry(
 /// - [`NetcdfError::NoUnlimitedDimension`] if `split_by = Record` is
 ///   requested on a file without an unlimited dimension.
 /// - [`NetcdfError::InvalidData`] on unknown pipeline codec names,
-///   `simple_packing` `compute_params` failures (rare — usually
-///   all-NaN data, which is already filtered), or low-level read
-///   errors in record-split mode.
+///   `simple_packing` `compute_params` failures (such as a range of values that
+///   no scale factor fits), or low-level read errors.
 /// - [`NetcdfError::Encode`] if the underlying Tensogram encoder rejects
 ///   the configured pipeline (e.g. `szip` on >32-bit samples).
 pub fn convert_netcdf_file(
@@ -128,57 +218,51 @@ pub fn convert_netcdf_file(
 ) -> Result<Vec<Vec<u8>>, NetcdfError> {
     let file = netcdf::open(path)?;
 
-    let file_path_str = path.to_string_lossy().to_string();
-
     if let Ok(mut groups) = file.groups()
         && groups.next().is_some()
     {
         eprintln!(
-            "warning: {file_path_str}: sub-groups found; only root-group variables are converted"
+            "warning: {}: sub-groups found; only root-group variables are converted",
+            path.to_string_lossy()
         );
     }
 
-    let global_attrs = extract_global_attrs(&file);
-    let global_attr_types = extract_global_attr_types(&file);
-    let file_meta = build_file_meta(&file);
-
-    let mut extracted: Vec<ExtractedVar> = Vec::new();
-
-    for var in file.variables() {
-        let var_name = var.name();
-        let vartype = var.vartype();
-        push_extracted_or_warn(
-            extract_variable(
-                &var,
-                &var_name,
-                &vartype,
-                options,
-                &global_attrs,
-                &global_attr_types,
-                &file_meta,
-            ),
-            &mut extracted,
-        )?;
+    let ctx = FileContext::new(&file, path, options);
+    let encode_options = effective_encode_options(&options.encode_options);
+    match options.split_by {
+        SplitBy::File => encode_as_one_message(
+            &extract_all(&file, &ctx)?,
+            &encode_options,
+            &options.pipeline,
+        ),
+        SplitBy::Variable => encode_one_per_variable(
+            &extract_all(&file, &ctx)?,
+            &encode_options,
+            &options.pipeline,
+        ),
+        SplitBy::Record => encode_by_record(&file, &ctx, &encode_options),
     }
+}
 
+/// Every supported variable of the file, whole.
+fn extract_all(
+    file: &netcdf::File,
+    ctx: &FileContext<'_>,
+) -> Result<Vec<ExtractedVar>, NetcdfError> {
+    let mut extracted: Vec<ExtractedVar> = Vec::new();
+    for var in file.variables() {
+        push_extracted_or_warn(extract_variable(&var, ctx), ctx, &mut extracted)?;
+    }
     if extracted.is_empty() {
         return Err(NetcdfError::NoVariables);
     }
-
-    let encode_options = effective_encode_options(&options.encode_options);
-    match options.split_by {
-        SplitBy::File => encode_as_one_message(&extracted, &encode_options, &options.pipeline),
-        SplitBy::Variable => {
-            encode_one_per_variable(&extracted, &encode_options, &options.pipeline)
-        }
-        SplitBy::Record => encode_by_record(path, options, &file_path_str),
-    }
+    Ok(extracted)
 }
 
 /// The encode options actually used for NetCDF data.
 ///
 /// NetCDF's data model maps fill / missing values — and any genuinely stored
-/// NaNs — to `f64::NAN` (see [`read_and_unpack`]).  The Tensogram encoder
+/// NaNs — to `f64::NAN` (see [`crate::unpack`]).  The Tensogram encoder
 /// rejects non-finite values unless `allow_nan` is set, so force it on: NaNs are
 /// substituted with `0.0` and their positions recorded in a companion mask,
 /// which `decode` restores on the way back out.  Finite data is unaffected (no
@@ -189,95 +273,119 @@ fn effective_encode_options(base: &tensogram::EncodeOptions) -> tensogram::Encod
     o
 }
 
+/// CF attributes that give limits of the values in their *packed* type.
+const PACKED_RANGE_ATTRS: [&str; 3] = ["valid_min", "valid_max", "valid_range"];
+
 /// CF attributes that describe the *packed* on-disk representation.  Once a
-/// variable is unpacked to physical `f64` values by [`read_and_unpack`], these
-/// no longer apply and are dropped from the captured metadata (see
+/// variable is unpacked to physical `f64` values, these no longer apply and are
+/// dropped from the captured metadata, as are [`PACKED_RANGE_ATTRS`] (see
 /// [`extract_variable`]).
 ///
-/// Besides `scale_factor` / `add_offset` (which would double-unpack) and
-/// `_FillValue` / `missing_value` (packed-typed, and a packed `_FillValue` on an
-/// f64 variable is a write error), CF specifies that `valid_min` / `valid_max` /
-/// `valid_range` share the *packed* data type — so they are stale in physical
-/// units too and are dropped alongside the rest.
+/// `scale_factor` / `add_offset` would unpack twice, `_FillValue` /
+/// `missing_value` are packed-typed (a packed `_FillValue` on an f64 variable
+/// is a write error), and `_Unsigned` speaks of the stored integers.
 const CF_PACKING_ATTRS: &[&str] = &[
     "scale_factor",
     "add_offset",
     "_FillValue",
     "missing_value",
-    "valid_min",
-    "valid_max",
-    "valid_range",
+    "_Unsigned",
 ];
 
 fn extract_variable(
     var: &netcdf::Variable<'_>,
-    var_name: &str,
-    vartype: &NcVariableType,
-    options: &ConvertOptions,
-    global_attrs: &BTreeMap<String, CborValue>,
-    global_attr_types: &BTreeMap<String, CborValue>,
-    file_meta: &CborValue,
+    ctx: &FileContext<'_>,
 ) -> Result<ExtractedVar, NetcdfError> {
-    reject_unsupported_vartype(var_name, vartype)?;
+    let var_name = var.name();
+    let vartype = var.vartype();
+    reject_unsupported_vartype(&var_name, &vartype)?;
 
     let dims = var.dimensions();
     let shape: Vec<u64> = dims.iter().map(|d| d.len() as u64).collect();
     let dim_names: Vec<CborValue> = dims.iter().map(|d| CborValue::Text(d.name())).collect();
 
-    let has_scale = var.attribute("scale_factor").is_some();
-    let has_offset = var.attribute("add_offset").is_some();
-    let needs_unpack = has_scale || has_offset;
+    let packing = match Packing::of(var) {
+        None => None,
+        Some(Ok(packing)) => Some(packing),
+        Some(Err(unusable)) => {
+            for u in unusable {
+                ctx.warn(format!(
+                    "{}: variable '{var_name}' is not unpacked: its attribute '{}' {}. \
+                     Its values are stored as they are in the file, with all its attributes",
+                    ctx.path, u.attribute, u.reason
+                ));
+            }
+            None
+        }
+    };
 
-    let (dtype, data_bytes) = if needs_unpack {
-        read_and_unpack(var, var_name)?
-    } else {
-        // Build full-range extents so we can funnel through the same
-        // `read_native_extents` helper as the record-split path.
-        let full_extents = build_full_extents(dims);
-        read_native_extents(var, var_name, vartype, &full_extents)?
+    let (dtype, data_bytes) = match &packing {
+        Some(packing) => (Dtype::Float64, packing.unpack(var, &var_name)?),
+        None => {
+            // Build full-range extents so we can funnel through the same
+            // `read_native_extents` helper as the record-split path.
+            let full_extents = build_full_extents(dims);
+            read_native_extents(var, &var_name, &vartype, &full_extents)?
+        }
     };
 
     let mut netcdf_meta = extract_var_attrs(var);
     let mut attr_types = extract_var_attr_types(var);
+    let mut cf_meta = ctx.options.cf.then(|| extract_cf_attrs(var));
 
-    // An unpacked variable holds physical f64 values, so the CF packing
-    // attributes that described its packed integer form must not travel with it:
-    // a CF reader would otherwise re-apply the scale to already-unpacked data,
-    // and a packed-type `_FillValue` written onto the f64 variable is a NetCDF
-    // type error.  Missing values survive as NaN in the data itself.
-    if needs_unpack {
-        for key in CF_PACKING_ATTRS {
+    // An unpacked variable holds physical f64 values, so the attributes that
+    // described its packed integer form must not travel with it: a CF reader
+    // would otherwise re-apply the scale to already-unpacked data.  Missing
+    // values survive as NaN in the data itself.
+    if packing.is_some() {
+        for key in CF_PACKING_ATTRS.iter().chain(&PACKED_RANGE_ATTRS) {
             netcdf_meta.remove(*key);
             attr_types.remove(*key);
+        }
+        if let Some(cf) = &mut cf_meta {
+            let left_out: Vec<&str> = PACKED_RANGE_ATTRS
+                .into_iter()
+                .filter(|key| cf.remove(*key).is_some())
+                .collect();
+            if !left_out.is_empty() {
+                ctx.warn(format!(
+                    "{}: variable '{var_name}': left out {} of the CF attributes: they are \
+                     limits of the packed values, and the values are stored unpacked from \
+                     scale_factor / add_offset",
+                    ctx.path,
+                    left_out.join(", ")
+                ));
+            }
         }
     }
 
     netcdf_meta.insert("_dims".to_string(), CborValue::Array(dim_names));
-    netcdf_meta.insert("_file".to_string(), file_meta.clone());
+    netcdf_meta.insert("_file".to_string(), ctx.file_meta.clone());
 
     if !attr_types.is_empty() {
         netcdf_meta.insert("_attr_types".to_string(), cbor_map_from(&attr_types));
     }
 
-    if !global_attrs.is_empty() {
-        netcdf_meta.insert("_global".to_string(), cbor_map_from(global_attrs));
-        if !global_attr_types.is_empty() {
+    if !ctx.global_attrs.is_empty() {
+        netcdf_meta.insert("_global".to_string(), cbor_map_from(&ctx.global_attrs));
+        if !ctx.global_attr_types.is_empty() {
             netcdf_meta.insert(
                 "_global_types".to_string(),
-                cbor_map_from(global_attr_types),
+                cbor_map_from(&ctx.global_attr_types),
             );
         }
     }
 
-    let cf_meta = options.cf.then(|| extract_cf_attrs(var));
-    let base_entry = build_base_entry(var_name, &netcdf_meta, cf_meta.as_ref());
+    let base_entry = build_base_entry(&var_name, &netcdf_meta, cf_meta.as_ref());
+    let packable = ctx.packable(var, dtype, &data_bytes, packing.is_some());
 
     Ok(ExtractedVar {
-        name: var_name.to_string(),
+        name: var_name,
         dtype,
         shape,
         data_bytes,
         base_entry,
+        packable,
     })
 }
 
@@ -324,11 +432,11 @@ fn reject_unsupported_vartype(var_name: &str, vartype: &NcVariableType) -> Resul
 }
 
 /// Append a freshly extracted variable to the working list, or downgrade
-/// `UnsupportedType` errors to a stderr warning. Any other error type is
-/// propagated to the caller. This dedupes the three nearly-identical
-/// match blocks in `convert_netcdf_file` and `encode_by_record`.
+/// `UnsupportedType` errors to a warning. Any other error type is
+/// propagated to the caller.
 fn push_extracted_or_warn(
     result: Result<ExtractedVar, NetcdfError>,
+    ctx: &FileContext<'_>,
     extracted: &mut Vec<ExtractedVar>,
 ) -> Result<(), NetcdfError> {
     match result {
@@ -337,58 +445,10 @@ fn push_extracted_or_warn(
             Ok(())
         }
         Err(NetcdfError::UnsupportedType { name, reason }) => {
-            eprintln!("warning: skipping variable '{name}': {reason}");
+            ctx.warn(format!("skipping variable '{name}': {reason}"));
             Ok(())
         }
         Err(e) => Err(e),
-    }
-}
-
-/// Read all values as `f64`, apply CF-style unpacking
-/// (`scale_factor` / `add_offset`), and replace fill values with NaN.
-/// Output is always `Dtype::Float64` regardless of the on-disk dtype.
-fn read_and_unpack(
-    var: &netcdf::Variable<'_>,
-    var_name: &str,
-) -> Result<(Dtype, Vec<u8>), NetcdfError> {
-    let scale_factor = get_f64_attr(var, "scale_factor");
-    let add_offset = get_f64_attr(var, "add_offset");
-    let fill_value = get_f64_attr(var, "missing_value").or_else(|| get_f64_attr(var, "_FillValue"));
-
-    let mut vals: Vec<f64> = var.get_values(..).map_err(|e| {
-        NetcdfError::InvalidData(format!("reading '{var_name}' for unpacking: {e}"))
-    })?;
-
-    for v in &mut vals {
-        if let Some(fv) = fill_value
-            && (*v - fv).abs() < f64::EPSILON * fv.abs().max(1.0)
-        {
-            *v = f64::NAN;
-            continue;
-        }
-        if let Some(sf) = scale_factor {
-            *v *= sf;
-        }
-        if let Some(ao) = add_offset {
-            *v += ao;
-        }
-    }
-
-    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    Ok((Dtype::Float64, bytes))
-}
-
-/// Read a NetCDF variable attribute as an `f64`, coercing any numeric
-/// scalar type. Returns `None` if the attribute is missing or non-numeric.
-fn get_f64_attr(var: &netcdf::Variable<'_>, name: &str) -> Option<f64> {
-    let attr = var.attribute(name)?;
-    match attr.value().ok()? {
-        AttributeValue::Double(v) => Some(v),
-        AttributeValue::Float(v) => Some(v as f64),
-        AttributeValue::Int(v) => Some(v as f64),
-        AttributeValue::Short(v) => Some(v as f64),
-        AttributeValue::Longlong(v) => Some(v as f64),
-        _ => None,
     }
 }
 
@@ -491,32 +551,46 @@ fn build_descriptor(
         masks: None,
     };
 
-    // This converter packs Float64 variables only. Extract typed values from
-    // the raw data_bytes ONLY when the variable is Float64 AND the caller
-    // asked for simple_packing — otherwise skip the round-trip allocation.
-    //
-    // `chunks_exact(8)` guarantees 8-byte chunks; the `copy_from_slice`
-    // cannot fail but we avoid `.unwrap()` anyway to keep the library
-    // panic-free by construction.
-    let f64_values: Option<Vec<f64>> =
-        if ev.dtype == Dtype::Float64 && pipeline.encoding == "simple_packing" {
-            Some(
-                ev.data_bytes
-                    .chunks_exact(8)
-                    .map(|b| {
-                        let mut buf = [0u8; 8];
-                        buf.copy_from_slice(b);
-                        f64::from_le_bytes(buf)
-                    })
-                    .collect(),
-            )
-        } else {
-            None
+    let unpacked;
+    let pipeline = if pipeline.encoding == "simple_packing" && !ev.packable {
+        unpacked = DataPipeline {
+            encoding: "none".to_string(),
+            ..pipeline.clone()
         };
+        &unpacked
+    } else {
+        pipeline
+    };
+
+    // szip takes samples of 32 bits at most; shuffled elements are bytes to it.
+    let shuffled;
+    let pipeline = if pipeline.compression == "szip"
+        && pipeline.encoding == "none"
+        && pipeline.filter == "none"
+        && ev.dtype.byte_width() > 4
+    {
+        shuffled = DataPipeline {
+            filter: "shuffle".to_string(),
+            ..pipeline.clone()
+        };
+        &shuffled
+    } else {
+        pipeline
+    };
+
+    // Typed copies of the values only when they are going to be packed.
+    let packed = pipeline.encoding == "simple_packing";
+    let float32 = (packed && ev.dtype == Dtype::Float32)
+        .then(|| elements(&ev.data_bytes, f32::from_le_bytes));
+    let float64 = (packed && ev.dtype == Dtype::Float64)
+        .then(|| elements(&ev.data_bytes, f64::from_le_bytes));
 
     // Delegate to the shared helper in tensogram::pipeline; map
     // its human-readable error string into NetcdfError::InvalidData.
-    let values_to_pack = f64_values.as_deref().map(PackingValues::Float64);
+    let values_to_pack = float32
+        .as_deref()
+        .map(PackingValues::Float32)
+        .or_else(|| float64.as_deref().map(PackingValues::Float64));
     apply_pipeline(&mut desc, values_to_pack, pipeline, &ev.name)
         .map_err(NetcdfError::InvalidData)?;
 
@@ -578,11 +652,16 @@ fn encode_one_per_variable(
 }
 
 fn encode_by_record(
-    path: &Path,
-    options: &ConvertOptions,
-    file_path_str: &str,
+    file: &netcdf::File,
+    ctx: &FileContext<'_>,
+    encode_options: &tensogram::EncodeOptions,
 ) -> Result<Vec<Vec<u8>>, NetcdfError> {
-    let file = netcdf::open(path)?;
+    if !file
+        .variables()
+        .any(|var| reject_unsupported_vartype(&var.name(), &var.vartype()).is_ok())
+    {
+        return Err(NetcdfError::NoVariables);
+    }
 
     let unlimited_dim = file
         .dimensions()
@@ -591,22 +670,8 @@ fn encode_by_record(
 
     let (unlimited_name, record_count) =
         unlimited_dim.ok_or_else(|| NetcdfError::NoUnlimitedDimension {
-            file: file_path_str.to_string(),
+            file: ctx.path.clone(),
         })?;
-
-    if record_count == 0 {
-        return Ok(vec![]);
-    }
-
-    let global_attrs = extract_global_attrs(&file);
-    let global_attr_types = extract_global_attr_types(&file);
-    let file_meta = build_file_meta(&file);
-    let ctx = VarCtx {
-        options,
-        global_attrs: &global_attrs,
-        global_attr_types: &global_attr_types,
-        file_meta: &file_meta,
-    };
 
     let mut results = Vec::with_capacity(record_count);
 
@@ -614,44 +679,17 @@ fn encode_by_record(
         let mut extracted: Vec<ExtractedVar> = Vec::new();
 
         for var in file.variables() {
-            let var_name = var.name();
-            let vartype = var.vartype();
-
-            let dims = var.dimensions();
-            let has_unlimited = dims.iter().any(|d| d.name() == unlimited_name);
-
-            if !has_unlimited {
-                push_extracted_or_warn(
-                    extract_variable(
-                        &var,
-                        &var_name,
-                        &vartype,
-                        options,
-                        &global_attrs,
-                        &global_attr_types,
-                        &file_meta,
-                    ),
-                    &mut extracted,
-                )?;
-                continue;
-            }
-
-            push_extracted_or_warn(
-                extract_variable_record(
-                    &var,
-                    &var_name,
-                    &vartype,
-                    &ctx,
-                    record_idx,
-                    &unlimited_name,
-                ),
-                &mut extracted,
-            )?;
+            let has_unlimited = var.dimensions().iter().any(|d| d.name() == unlimited_name);
+            let result = if has_unlimited {
+                extract_variable_record(&var, ctx, record_idx, &unlimited_name)
+            } else {
+                extract_variable(&var, ctx)
+            };
+            push_extracted_or_warn(result, ctx, &mut extracted)?;
         }
 
         if !extracted.is_empty() {
-            let encode_options = effective_encode_options(&options.encode_options);
-            let msgs = encode_as_one_message(&extracted, &encode_options, &options.pipeline)?;
+            let msgs = encode_as_one_message(&extracted, encode_options, &ctx.options.pipeline)?;
             results.extend(msgs);
         }
     }
@@ -659,24 +697,15 @@ fn encode_by_record(
     Ok(results)
 }
 
-/// Shared per-file context threaded into the record extractor, keeping its
-/// argument list small.
-struct VarCtx<'a> {
-    options: &'a ConvertOptions,
-    global_attrs: &'a BTreeMap<String, CborValue>,
-    global_attr_types: &'a BTreeMap<String, CborValue>,
-    file_meta: &'a CborValue,
-}
-
 fn extract_variable_record(
     var: &netcdf::Variable<'_>,
-    var_name: &str,
-    vartype: &NcVariableType,
-    ctx: &VarCtx<'_>,
+    ctx: &FileContext<'_>,
     record_idx: usize,
     unlimited_name: &str,
 ) -> Result<ExtractedVar, NetcdfError> {
-    reject_unsupported_vartype(var_name, vartype)?;
+    let var_name = var.name();
+    let vartype = var.vartype();
+    reject_unsupported_vartype(&var_name, &vartype)?;
 
     let dims = var.dimensions();
     let shape: Vec<u64> = dims
@@ -707,7 +736,7 @@ fn extract_variable_record(
 
     let extents = build_record_extents(dims, unlimited_pos, record_idx);
 
-    let (dtype, data_bytes) = read_native_extents(var, var_name, vartype, &extents)?;
+    let (dtype, data_bytes) = read_native_extents(var, &var_name, &vartype, &extents)?;
 
     let mut netcdf_meta = extract_var_attrs(var);
     netcdf_meta.insert("_dims".to_string(), CborValue::Array(dim_names));
@@ -723,24 +752,26 @@ fn extract_variable_record(
     }
 
     if !ctx.global_attrs.is_empty() {
-        netcdf_meta.insert("_global".to_string(), cbor_map_from(ctx.global_attrs));
+        netcdf_meta.insert("_global".to_string(), cbor_map_from(&ctx.global_attrs));
         if !ctx.global_attr_types.is_empty() {
             netcdf_meta.insert(
                 "_global_types".to_string(),
-                cbor_map_from(ctx.global_attr_types),
+                cbor_map_from(&ctx.global_attr_types),
             );
         }
     }
 
     let cf_meta = ctx.options.cf.then(|| extract_cf_attrs(var));
-    let base_entry = build_base_entry(var_name, &netcdf_meta, cf_meta.as_ref());
+    let base_entry = build_base_entry(&var_name, &netcdf_meta, cf_meta.as_ref());
+    let packable = ctx.packable(var, dtype, &data_bytes, false);
 
     Ok(ExtractedVar {
-        name: var_name.to_string(),
+        name: var_name,
         dtype,
         shape,
         data_bytes,
         base_entry,
+        packable,
     })
 }
 
