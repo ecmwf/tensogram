@@ -24,10 +24,13 @@ use tensogram_encodings::compression::SzipCompressor;
 use tensogram_encodings::compression::SzipPureCompressor;
 use tensogram_encodings::compression::{CompressionError, Compressor};
 
-/// libaec's `AEC_DATA_SIGNED`, `AEC_DATA_MSB` and `AEC_DATA_PREPROCESS`.
+/// libaec's `AEC_DATA_SIGNED`, `AEC_DATA_MSB`, `AEC_DATA_PREPROCESS` and
+/// `AEC_PAD_RSI`.
 const SIGNED: u32 = 1;
 const MSB: u32 = 4;
 const PREPROCESS: u32 = 8;
+#[cfg(feature = "szip")]
+const PAD_RSI: u32 = 32;
 
 #[derive(Clone, Copy, Debug)]
 struct Params {
@@ -306,6 +309,53 @@ fn zero_bytes_after_a_stream_are_padding() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Other CCSDS writers may pad every interval to a whole byte (`AEC_PAD_RSI`).
+/// Our writers do not, so each interval is written here as a stream of its own,
+/// which ends at a whole byte.
+#[cfg(feature = "szip")]
+#[test]
+fn padded_intervals_are_not_taken_for_surplus() {
+    use tensogram_encodings::libaec::{AecParams, aec_compress_no_offsets, aec_decompress};
+
+    let params = |flags| AecParams {
+        bits_per_sample: 8,
+        block_size: 8,
+        rsi: 2,
+        flags,
+    };
+    let data: Vec<u8> = (0..160u32).map(|i| (i * i * 7 % 251) as u8).collect();
+    let mut stream = Vec::new();
+    let mut padded = 0;
+    for interval in data.chunks(16) {
+        let part = aec_compress_no_offsets(interval, &params(PREPROCESS)).unwrap();
+        // The last bit of a block is a 1 or part of a sample: with a 0 there,
+        // the interval may end before the whole byte.
+        padded += usize::from(part.last().is_some_and(|byte| byte & 1 == 0));
+        stream.extend(part);
+    }
+    assert!(padded > 1, "no padding to test");
+
+    let pad_rsi = params(PREPROCESS | PAD_RSI);
+    for intervals in 1..=10 {
+        let end: usize = data[..intervals * 16]
+            .chunks(16)
+            .map(|part| {
+                aec_compress_no_offsets(part, &params(PREPROCESS))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        let n = intervals * 16;
+        assert_eq!(
+            aec_decompress(&stream[..end], n, &pad_rsi).unwrap(),
+            data[..n]
+        );
+        if intervals < 10 {
+            assert!(is_surplus(aec_decompress(&stream, n, &pad_rsi)));
         }
     }
 }
