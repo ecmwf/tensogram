@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a damaged `sz3` payload could end the process
+
+- Exceptions thrown by SZ3 are now errors (`SZ3Error::Exception`; the per-type
+  functions of `tensogram-sz3-sys` report failure and take a buffer for the
+  message). Damage that makes SZ3 itself read or write memory it does not have
+  can still crash it.
+
 ### Added — `simple_packing` with szip at every bit count from 0 to 32
 
 - `compression: "szip"` with `simple_packing` works at any `sp_bits_per_value`

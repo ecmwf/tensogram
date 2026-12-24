@@ -14,8 +14,10 @@
 
 #include <SZ3/api/sz.hpp>
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <exception>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -97,33 +99,72 @@ static SZ3_Config_C config_cpp_to_c(const SZ3::Config& cfg) {
 }
 
 // ---------------------------------------------------------------------------
+// Exceptions
+// ---------------------------------------------------------------------------
+
+// Run `body`, which calls SZ3.  An exception that left an `extern "C"` function
+// would end the process, so none does: false is returned, and `error`, a buffer
+// of `error_capacity` bytes, holds what the exception says, cut to fit and
+// ended with a NUL.  Writing the message allocates nothing.
+template <class Body>
+static bool guarded(char* error, size_t error_capacity, Body body) noexcept {
+    try {
+        body();
+        return true;
+    } catch (const std::exception& e) {
+        std::snprintf(error, error_capacity, "%s", e.what());
+    } catch (...) {
+        std::snprintf(error, error_capacity, "unknown C++ exception");
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // Macro to generate the 3 per-type FFI functions
 // ---------------------------------------------------------------------------
 
+// On failure, `sz3_compress_size_bound_*` and `sz3_compress_*` return 0, which
+// is the size of no stream, and `sz3_decompress_*` returns false.
 #define SZ3_FFI_IMPL(T, suffix)                                               \
                                                                               \
-extern "C" size_t sz3_compress_size_bound_##suffix(SZ3_Config_C config) {     \
-    auto cfg = config_c_to_cpp(config);                                       \
-    using namespace SZ3;                                                      \
-    return SZ_compress_size_bound<T>(cfg);                                    \
+extern "C" size_t sz3_compress_size_bound_##suffix(                           \
+        SZ3_Config_C config,                                                  \
+        char* error,                                                          \
+        size_t error_capacity) {                                              \
+    size_t bound = 0;                                                         \
+    guarded(error, error_capacity, [&] {                                      \
+        auto cfg = config_c_to_cpp(config);                                   \
+        bound = SZ3::SZ_compress_size_bound<T>(cfg);                          \
+    });                                                                       \
+    return bound;                                                             \
 }                                                                             \
                                                                               \
 extern "C" size_t sz3_compress_##suffix(                                      \
         SZ3_Config_C config,                                                  \
         const T* data,                                                        \
         char* compressed_data,                                                \
-        size_t compressed_capacity) {                                         \
-    auto cfg = config_c_to_cpp(config);                                       \
-    return SZ_compress<T>(cfg, data, compressed_data, compressed_capacity);   \
+        size_t compressed_capacity,                                           \
+        char* error,                                                          \
+        size_t error_capacity) {                                              \
+    size_t len = 0;                                                           \
+    guarded(error, error_capacity, [&] {                                      \
+        auto cfg = config_c_to_cpp(config);                                   \
+        len = SZ_compress<T>(cfg, data, compressed_data, compressed_capacity);\
+    });                                                                       \
+    return len;                                                               \
 }                                                                             \
                                                                               \
-extern "C" void sz3_decompress_##suffix(                                      \
+extern "C" bool sz3_decompress_##suffix(                                      \
         const char* compressed_data,                                          \
         size_t compressed_len,                                                \
-        T* decompressed_data) {                                               \
-    using namespace SZ3;                                                      \
-    Config cfg;                                                               \
-    SZ_decompress<T>(cfg, compressed_data, compressed_len, decompressed_data);\
+        T* decompressed_data,                                                 \
+        char* error,                                                          \
+        size_t error_capacity) {                                              \
+    return guarded(error, error_capacity, [&] {                               \
+        SZ3::Config cfg;                                                      \
+        SZ_decompress<T>(cfg, compressed_data, compressed_len,                \
+                         decompressed_data);                                  \
+    });                                                                       \
 }
 
 // Instantiate for all 10 supported types
@@ -172,9 +213,11 @@ extern "C" SZ3_Config_C sz3_decompress_config(const char* data, size_t len) {
     auto base = reinterpret_cast<const unsigned char*>(data);
     auto pos  = base;
 
-    Config cfg;
-    read(cfg.sz3MagicNumber, pos);
-    read(cfg.sz3DataVer, pos);
+    // The magic number and the version are SZ3's to check when decompressing.
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    read(magic, pos);
+    read(version, pos);
 
     uint64_t cmpDataSize = 0;
     read(cmpDataSize, pos);
@@ -224,6 +267,7 @@ extern "C" SZ3_Config_C sz3_decompress_config(const char* data, size_t len) {
 
     const unsigned char* confPos = trailer.data();
     try {
+        Config cfg;
         cfg.load(confPos);
         // `config_cpp_to_c` heap-allocates `dims` with `new[]`; a hostile
         // trailer that makes `cfg.dims.size()` huge can throw

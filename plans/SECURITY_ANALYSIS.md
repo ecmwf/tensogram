@@ -355,6 +355,11 @@ no UB (ASan)** on any input.
 - **Regression test:** `compression/sz3.rs::sec010_sz3_truncated_stream_rejected_not_oob`.
 - **Re-fuzz:** `fuzz_codec_decode` clean over 150 s after both SEC-009
   and SEC-010 fixes.
+- **Still open in SZ3 itself:** the shim turns every exception of SZ3 into an
+  error, but SZ3 can still crash on damaged payloads: it ignores a failed
+  `malloc` and zstd's error, and reads past a config that is cut off.
+  `fuzz_codec_decode` finds such inputs. `verify_hash` keeps accidental damage
+  away from the codec; it does not stop a hostile file.
 
 > **Native-codec pattern:** vendored C/C++ decompressors (zfp, SZ3,
 > likely others) trust their input stream length implicitly.  The
