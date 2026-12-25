@@ -157,7 +157,8 @@ CI image have their own steps: see `docs/src/dev/releasing.md`.
    - native `tensogram` wheels (Linux x86_64 + aarch64 and macOS arm64, CPython
      3.11 / 3.12 / 3.13 / 3.14 + free-threaded 3.14t)
    - pure-Python extras: `tensogram-xarray`, `tensogram-zarr`,
-     `tensogram-anemoi` (built via `make python-dist-extras`)
+     `tensogram-anemoi`, `tensogram-earthkit` (built via
+     `make python-dist-extras`)
    The publish job runs in the `pypi` environment, or `test-pypi` for Test
    PyPI.
 4. Wait for PyPI propagation (~1–2 min), then smoke test each package:
@@ -166,6 +167,7 @@ CI image have their own steps: see `docs/src/dev/releasing.md`.
    pip install tensogram-xarray==X.Y.Z
    pip install tensogram-zarr==X.Y.Z
    pip install tensogram-anemoi==X.Y.Z
+   pip install tensogram-earthkit==X.Y.Z
    ```
 5. Run `publish-npm.yml` (`gh workflow run publish-npm.yml --ref X.Y.Z`) —
    publishes `@ecmwf.int/tensogram` to npmjs.com. A first job builds and packs

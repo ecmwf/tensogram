@@ -23,6 +23,13 @@ fl.to_target("file", "out.tgm", encoder="tensogram")
 pip install tensogram-earthkit
 ```
 
+The package is on PyPI from release 0.25.0. To use an unreleased version,
+install it from a checkout of the repository:
+
+```bash
+pip install -e python/tensogram-earthkit/
+```
+
 The package depends on `tensogram`, `tensogram-xarray`, and
 `earthkit-data`; they are pulled in automatically.  It works with
 `earthkit-data` 1.0.2 and later 1.x releases.

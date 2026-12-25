@@ -18,6 +18,8 @@ import tensogram
 from tensogram_zarr import TensogramStore
 from tensogram_zarr.mapping import serialize_zarr_json
 
+from .conftest import complete
+
 
 class TestTgmToZarrRoundTrip:
     """Write TGM with tensogram API, read back through TensogramStore."""
@@ -108,10 +110,10 @@ class TestStoreWriteReadRoundTrip:
                 },
             }
             store._keys["field/zarr.json"] = serialize_zarr_json(arr_meta)
-            store._write_arrays["field"] = arr_meta
+            store._write_arrays["field"] = complete(arr_meta)
             chunk_bytes = data.astype("<f8").tobytes()
-            store._keys["field/c/0"] = chunk_bytes
-            store._write_chunks["field/c/0"] = chunk_bytes
+            store._keys["field/c/0/0"] = chunk_bytes
+            store._write_chunks["field/c/0/0"] = chunk_bytes
             store._dirty = True
 
         # Read back — written data goes through TGM encode/decode,
@@ -143,7 +145,7 @@ class TestStoreWriteReadRoundTrip:
                     "units": "K",
                 },
             }
-            store._write_arrays["temp"] = arr_meta
+            store._write_arrays["temp"] = complete(arr_meta)
             chunk = np.array([273, 280, 290], dtype=np.int32).tobytes()
             store._write_chunks["temp/c/0"] = chunk
             store._dirty = True

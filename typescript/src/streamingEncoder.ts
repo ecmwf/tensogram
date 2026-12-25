@@ -40,7 +40,7 @@ import {
   assertValidDescriptor,
   assertValidMetadata,
   smallMaskThresholdForWasm,
-  toUint8View,
+  toPayloadView,
 } from './internal/validation.js';
 import type {
   BaseEntry,
@@ -166,7 +166,10 @@ export class StreamingEncoder {
    * Encode and write a single data object.
    *
    * @param descriptor - Descriptor of the object.
-   * @param data       - Raw native-endian payload (any `ArrayBufferView`).
+   * @param data       - The payload (any `ArrayBufferView`).  A typed array of
+   *                     wider elements is stored in the descriptor's
+   *                     `byte_order`; `Uint8Array` and `DataView` bytes are
+   *                     stored as they are.
    */
   writeObject(descriptor: DataObjectDescriptor, data: ArrayBufferView): void {
     this.#assertOpen();
@@ -176,9 +179,8 @@ export class StreamingEncoder {
         'writeObject: data must be an ArrayBufferView (TypedArray, DataView, …)',
       );
     }
-    rethrowTyped(() =>
-      this.#handle.write_object(descriptor as unknown, toUint8View(data)),
-    );
+    const payload = toPayloadView(data, descriptor);
+    rethrowTyped(() => this.#handle.write_object(descriptor as unknown, payload));
   }
 
   /**

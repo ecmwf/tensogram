@@ -29,7 +29,7 @@ import {
   assertValidDescriptor,
   assertValidMetadata,
   smallMaskThresholdForWasm,
-  toUint8View,
+  toPayloadView,
 } from './internal/validation.js';
 import type {
   CompressionBackend,
@@ -51,7 +51,9 @@ const COMPRESSION_BACKENDS: Record<CompressionBackend, true> = {
  *
  * @param metadata - Global metadata (free-form CBOR; only `base`, `_reserved_`, and `_extra_` are library-interpreted)
  * @param objects  - Data objects; each `data` is any `ArrayBufferView`
- *                   (`TypedArray`, `DataView`, ...) in native byte order
+ *                   (`TypedArray`, `DataView`, ...).  A typed array of wider
+ *                   elements is stored in the descriptor's `byte_order`;
+ *                   `Uint8Array` and `DataView` bytes are stored as they are.
  * @param options  - Optional hash selection, strict-finite flags, and
  *                   aggregate-hash placement.  See {@link EncodeOptions}.
  * @returns Wire-format bytes as a `Uint8Array`
@@ -60,8 +62,10 @@ const COMPRESSION_BACKENDS: Record<CompressionBackend, true> = {
  *                         or if the strict-finite check catches a NaN/Inf
  * @throws {CompressionError} if a compression codec fails
  * @throws {InvalidArgumentError} if `aggregateHash` or `compressionBackend`
- *                         names an unknown value, or `smallMaskThresholdBytes`
- *                         is not a non-negative safe integer
+ *                         names an unknown value, `smallMaskThresholdBytes`
+ *                         is not a non-negative safe integer, or a typed array
+ *                         has elements of another width than the descriptor's
+ *                         dtype (`Uint8Array` and `DataView` fit any)
  */
 export function encode(
   metadata: GlobalMetadata,
@@ -85,7 +89,7 @@ export function encode(
   const wbg = getWbg();
   const objArray = objects.map((o) => ({
     descriptor: o.descriptor,
-    data: toUint8View(o.data),
+    data: toPayloadView(o.data, o.descriptor),
   }));
 
   // Default to hashing. Opt out explicitly with `{ hash: false }`.

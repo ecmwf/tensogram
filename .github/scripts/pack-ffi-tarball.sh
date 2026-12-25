@@ -19,7 +19,8 @@
 # Output: <out-asset> contains
 #   lib/                              libraries + pkgconfig
 #   include/tensogram/                C header
-#   share/doc/tensogram/{LICENSE,README.md,INSTALL.md}    metadata (FHS path)
+#   share/doc/tensogram/                                  metadata (FHS path):
+#       LICENSE, THIRD_PARTY_LICENSES, README.md, INSTALL.md
 # rooted such that the user extracts under /usr/local with
 #     sudo tar --no-same-owner -C /usr/local -xzf <out-asset>
 # matching the prefix=/usr/local baked into the bundled tensogram.pc.
@@ -35,8 +36,8 @@ LABEL="${3:?missing platform-label}"
 ASSET="${4:?missing out-asset}"
 
 if [ ! -d "$STAGING/usr/local" ]; then
-    echo "error: $STAGING/usr/local missing — did cargo cinstall succeed?" >&2
-    exit 1
+	echo "error: $STAGING/usr/local missing — did cargo cinstall succeed?" >&2
+	exit 1
 fi
 
 # Resolve the repo root from the script's own location so the LICENSE and
@@ -57,9 +58,11 @@ cp -a "$STAGING/usr/local/." "$ROOT/"
 DOCDIR="$ROOT/share/doc/tensogram"
 mkdir -p "$DOCDIR"
 cp "$REPO_ROOT/LICENSE" "$DOCDIR/"
+# The library has third-party code linked into it.
+cp "$REPO_ROOT/THIRD_PARTY_LICENSES" "$DOCDIR/"
 cp "$REPO_ROOT/rust/tensogram-ffi/README.md" "$DOCDIR/"
 
-cat > "$DOCDIR/INSTALL.md" <<EOF
+cat >"$DOCDIR/INSTALL.md" <<EOF
 # Tensogram FFI binary distribution ($VERSION, $LABEL)
 
 Default install (drop into \`/usr/local\`):
@@ -89,9 +92,9 @@ EOF
 # GNU tar (Linux) and BSD/libarchive tar (macOS) spell the flag differently;
 # distinguish by the `tar --version` banner.
 if tar --version 2>&1 | grep -q '^bsdtar'; then
-    TAR_OWN_FLAGS=(--uid 0 --gid 0)
+	TAR_OWN_FLAGS=(--uid 0 --gid 0)
 else
-    TAR_OWN_FLAGS=(--owner=0 --group=0)
+	TAR_OWN_FLAGS=(--owner=0 --group=0)
 fi
 
 tar "${TAR_OWN_FLAGS[@]}" -czf "$ASSET" -C "$ROOT" .

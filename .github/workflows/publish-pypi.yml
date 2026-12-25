@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # The runners sometimes lose the network for a moment: try downloads of
+  # crates and Python packages more often than the default (3 times).
+  CARGO_NET_RETRY: "10"
+  UV_HTTP_RETRIES: "10"
+
 jobs:
   # ── tensogram (native extension — maturin + PyO3) ─────────────────────────
 

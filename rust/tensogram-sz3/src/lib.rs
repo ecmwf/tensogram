@@ -342,20 +342,28 @@ mod private {
     pub trait Sealed: Copy {
         const SZ_DATA_TYPE: u8;
 
-        unsafe fn compress_size_bound(config: tensogram_sz3_sys::SZ3_Config) -> usize;
+        // `error` receives the text of an exception that SZ3 threw: each
+        // function then returns 0 or false.
+
+        unsafe fn compress_size_bound(
+            config: tensogram_sz3_sys::SZ3_Config,
+            error: &mut [u8],
+        ) -> usize;
 
         unsafe fn compress(
             config: tensogram_sz3_sys::SZ3_Config,
             data: *const Self,
             compressed_data: *mut u8,
             compressed_capacity: usize,
+            error: &mut [u8],
         ) -> usize;
 
         unsafe fn decompress(
             compressed_data: *const u8,
             compressed_len: usize,
             decompressed_data: *mut Self,
-        );
+            error: &mut [u8],
+        ) -> bool;
     }
 
     macro_rules! impl_sealed {
@@ -363,8 +371,17 @@ mod private {
             $(impl Sealed for tensogram_sz3_sys::$impl_mod::ty {
                 const SZ_DATA_TYPE: u8 = tensogram_sz3_sys::$impl_mod::DATA_TYPE_TYPE;
 
-                unsafe fn compress_size_bound(config: tensogram_sz3_sys::SZ3_Config) -> usize {
-                    unsafe { tensogram_sz3_sys::$impl_mod::compress_size_bound(config) }
+                unsafe fn compress_size_bound(
+                    config: tensogram_sz3_sys::SZ3_Config,
+                    error: &mut [u8],
+                ) -> usize {
+                    unsafe {
+                        tensogram_sz3_sys::$impl_mod::compress_size_bound(
+                            config,
+                            error.as_mut_ptr().cast(),
+                            error.len(),
+                        )
+                    }
                 }
 
                 unsafe fn compress(
@@ -372,6 +389,7 @@ mod private {
                     data: *const Self,
                     compressed_data: *mut u8,
                     compressed_capacity: usize,
+                    error: &mut [u8],
                 ) -> usize {
                     unsafe {
                         tensogram_sz3_sys::$impl_mod::compress(
@@ -379,6 +397,8 @@ mod private {
                             data,
                             compressed_data.cast(),
                             compressed_capacity,
+                            error.as_mut_ptr().cast(),
+                            error.len(),
                         )
                     }
                 }
@@ -387,12 +407,15 @@ mod private {
                     compressed_data: *const u8,
                     compressed_len: usize,
                     decompressed_data: *mut Self,
-                ) {
+                    error: &mut [u8],
+                ) -> bool {
                     unsafe {
                         tensogram_sz3_sys::$impl_mod::decompress(
                             compressed_data.cast(),
                             compressed_len,
                             decompressed_data,
+                            error.as_mut_ptr().cast(),
+                            error.len(),
                         )
                     }
                 }
@@ -542,9 +565,23 @@ pub enum SZ3Error {
     /// a config with `N == 0`; see SEC-010 in `plans/SECURITY_ANALYSIS.md`.
     #[error("malformed or truncated SZ3 compressed stream")]
     MalformedCompressedStream,
+    /// SZ3 threw a C++ exception, which the shim caught: the text is what the
+    /// exception says.  A damaged stream gets here, and so can settings that
+    /// SZ3 does not take.
+    #[error("SZ3 failed: {0}")]
+    Exception(String),
 }
 
 type Result<T> = std::result::Result<T, SZ3Error>;
+
+/// Room for the text of an exception that SZ3 threw.
+const ERROR_TEXT_LEN: usize = 256;
+
+/// The error for an exception whose text the shim wrote into `text`.
+fn exception(text: &[u8]) -> SZ3Error {
+    let text = std::ffi::CStr::from_bytes_until_nul(text).unwrap_or_default();
+    SZ3Error::Exception(text.to_string_lossy().into_owned())
+}
 
 // ---------------------------------------------------------------------------
 // Builder implementations (shared logic for immutable and mutable builders)
@@ -726,7 +763,11 @@ pub fn compress_into_with_config<V: SZ3Compressible, T: std::ops::Deref<Target =
         quantbinCnt: config.quantization_bincount as _,
     };
 
-    let capacity: usize = unsafe { V::compress_size_bound(raw_config) };
+    let mut error = [0u8; ERROR_TEXT_LEN];
+    let capacity: usize = unsafe { V::compress_size_bound(raw_config, &mut error) };
+    if capacity == 0 {
+        return Err(exception(&error));
+    }
     compressed_data.reserve(capacity);
 
     let len = unsafe {
@@ -738,8 +779,12 @@ pub fn compress_into_with_config<V: SZ3Compressible, T: std::ops::Deref<Target =
                 .as_mut_ptr()
                 .cast::<u8>(),
             capacity,
+            &mut error,
         )
     };
+    if len == 0 {
+        return Err(exception(&error));
+    }
     unsafe { compressed_data.set_len(compressed_data.len() + len) };
 
     Ok(())
@@ -790,15 +835,19 @@ pub fn decompress<V: SZ3Compressible, T: std::ops::Deref<Target = [u8]>>(
         .try_reserve_exact(len)
         .map_err(|_| SZ3Error::MalformedCompressedStream)?;
 
+    let mut error = [0u8; ERROR_TEXT_LEN];
     let decompressed_data = unsafe {
-        V::decompress(
+        if !V::decompress(
             compressed_data.as_ptr(),
             compressed_data.len(),
             decompressed_data
                 .spare_capacity_mut()
                 .as_mut_ptr()
                 .cast::<V>(),
-        );
+            &mut error,
+        ) {
+            return Err(exception(&error));
+        }
 
         decompressed_data.set_len(len);
         decompressed_data
@@ -816,7 +865,8 @@ pub fn decompress<V: SZ3Compressible, T: std::ops::Deref<Target = [u8]>>(
 /// Decompress an SZ3 blob into a pre-allocated [`DimensionedData`] buffer.
 ///
 /// Returns an error if the data type or dimensions of the compressed blob do
-/// not match the destination buffer.
+/// not match the destination buffer, or if SZ3 cannot decompress it; in the
+/// last case the buffer may hold part of the values.
 pub fn decompress_into_dimensioned<
     V: SZ3Compressible,
     C: std::ops::Deref<Target = [u8]>,
@@ -845,12 +895,17 @@ pub fn decompress_into_dimensioned<
 
     assert_eq!(decompressed_data.len(), len);
 
-    unsafe {
+    let mut error = [0u8; ERROR_TEXT_LEN];
+    let done = unsafe {
         V::decompress(
             compressed_data.as_ptr(),
             compressed_data.len(),
             decompressed_data.data.as_mut_ptr(),
-        );
+            &mut error,
+        )
+    };
+    if !done {
+        return Err(exception(&error));
     }
 
     Ok(config)

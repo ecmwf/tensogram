@@ -17,6 +17,10 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   TMPDIR: ${{ github.workspace }}/.tmp
+  # The runners sometimes lose the network for a moment: try downloads of
+  # crates and Python packages more often than the default (3 times).
+  CARGO_NET_RETRY: "10"
+  UV_HTTP_RETRIES: "10"
 
 jobs:
   preflight:
@@ -129,7 +133,7 @@ jobs:
           uv python install 3.13
           uv venv .venv --python 3.13
           . .venv/bin/activate
-          uv pip install "maturin[patchelf]" build twine
+          uv pip install "maturin[patchelf]>=1.9.3,<2.0" twine
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Build Python wheel (native extension)
@@ -138,19 +142,18 @@ jobs:
           cd python/bindings
           maturin build --release --features grib,netcdf
 
+      # The same target as publish-pypi.yml, so the same packages are checked.
       - name: Build pure Python packages
         run: |
           . .venv/bin/activate
-          python -m build python/tensogram-xarray/
-          python -m build python/tensogram-zarr/
+          make python-dist-extras
 
       - name: Validate Python packages
         run: |
           . .venv/bin/activate
-          twine check \
+          twine check --strict \
             python/bindings/target/wheels/*.whl \
-            python/tensogram-xarray/dist/* \
-            python/tensogram-zarr/dist/*
+            dist/extras/*
 
       - name: Cleanup
         if: always()

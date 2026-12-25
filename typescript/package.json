@@ -35,7 +35,8 @@
     "dist",
     "wasm",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_LICENSES"
   ],
   "scripts": {
     "build:wasm": "wasm-pack build ../rust/tensogram-wasm --release --target web --out-dir ../../typescript/wasm --out-name tensogram_wasm",

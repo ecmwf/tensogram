@@ -10,8 +10,16 @@
 //!
 //! This crate provides low-level C FFI bindings to the SZ3 header-only C++
 //! library via a thin C++ shim (`cpp/sz3_ffi.cpp`).
+//!
+//! SZ3 reports faults by throwing.  The shim catches what it throws: the
+//! per-type functions then return 0 or `false`, and write the text of the
+//! exception into the `error` buffer of `error_capacity` bytes that the caller
+//! gives them, cut to fit and ended with a NUL.  A fault of memory inside SZ3
+//! is not an exception, and nothing catches it.
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
+
+use core::ffi::c_char;
 
 /// Flat C-compatible configuration struct mirroring the SZ3 C++ `Config` class.
 ///
@@ -45,7 +53,7 @@ pub struct SZ3_Config {
 macro_rules! impl_sz3_type {
     ($mod_name:ident, $rust_ty:ty, $data_type:expr_2021, $suffix:ident) => {
         pub mod $mod_name {
-            use super::SZ3_Config;
+            use super::{SZ3_Config, c_char};
 
             /// The Rust primitive type this module operates on.
             pub type ty = $rust_ty;
@@ -55,7 +63,11 @@ macro_rules! impl_sz3_type {
 
             unsafe extern "C" {
                 #[link_name = concat!("sz3_compress_size_bound_", stringify!($suffix))]
-                pub fn compress_size_bound(config: SZ3_Config) -> usize;
+                pub fn compress_size_bound(
+                    config: SZ3_Config,
+                    error: *mut c_char,
+                    error_capacity: usize,
+                ) -> usize;
 
                 #[link_name = concat!("sz3_compress_", stringify!($suffix))]
                 pub fn compress(
@@ -63,6 +75,8 @@ macro_rules! impl_sz3_type {
                     data: *const ty,
                     compressed_data: *mut i8,
                     compressed_capacity: usize,
+                    error: *mut c_char,
+                    error_capacity: usize,
                 ) -> usize;
 
                 #[link_name = concat!("sz3_decompress_", stringify!($suffix))]
@@ -70,7 +84,9 @@ macro_rules! impl_sz3_type {
                     compressed_data: *const i8,
                     compressed_len: usize,
                     decompressed_data: *mut ty,
-                );
+                    error: *mut c_char,
+                    error_capacity: usize,
+                ) -> bool;
             }
         }
     };
