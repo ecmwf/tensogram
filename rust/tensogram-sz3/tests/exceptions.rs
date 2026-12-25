@@ -63,20 +63,28 @@ fn another_magic_number_or_version_is_an_error() {
 /// The magic number, the version and the size of what follows.
 const HEADER: usize = 16;
 
-/// Only the header is changed here.  After it come the size of the buffer that
-/// SZ3 decompresses into, and the zstd frame: SZ3 takes the size as it is and
-/// looks neither at what `malloc` answers nor at what zstd does, so damage
-/// there can end the process with a fault of memory, which is not an exception
-/// and which nothing here can catch.
+/// Only the header is changed here, and its size only to one that leaves no room
+/// for the config, which the shim refuses.  After the header come the size of
+/// the buffer that SZ3 decompresses into, and the zstd frame: SZ3 takes the size
+/// as it is and looks neither at what `malloc` answers nor at what zstd does, so
+/// damage there can end the process with a fault of memory, which is not an
+/// exception and which nothing here can catch.
 #[test]
-fn a_changed_header_byte_never_ends_the_process() {
+fn a_changed_header_never_ends_the_process() {
     let valid = valid();
-    for at in 0..HEADER {
+    for at in 0..8 {
         for flip in [0x01, 0x80, 0xff] {
             let mut damaged = valid.clone();
             damaged[at] ^= flip;
             read(&damaged);
         }
+    }
+    let length = valid.len() as u64;
+    for size in [length - 16, length, 1 << 63, u64::MAX] {
+        let mut damaged = valid.clone();
+        damaged[8..HEADER].copy_from_slice(&size.to_le_bytes());
+        assert!(decompress::<f64, _>(&*damaged).is_err(), "size {size}");
+        read(&damaged);
     }
 }
 
