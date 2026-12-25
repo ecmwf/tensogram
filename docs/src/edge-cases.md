@@ -61,6 +61,11 @@ comparing it with the descriptor. Three libraries do, on their own:
 A damaged or hostile payload can therefore still use far more memory than its
 descriptor says, or end the process, although the result is never larger.
 
+SZ3 can also crash on damaged payloads, because it does not check everything it
+reads. Decode whole messages or objects with `verify_hash = true` where a file
+may be damaged: the hash is checked before a codec sees the payload, for messages
+written with hashes (the default). It does not protect against a file made to do harm, whose hash fits.
+
 **Where a difference cannot be seen.** szip and ZFP streams do not record
 their number of values:
 
