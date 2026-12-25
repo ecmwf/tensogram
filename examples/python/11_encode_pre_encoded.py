@@ -21,6 +21,10 @@ IMPORTANT — bit-vs-byte gotcha:
   For example, if a compressed block starts at byte 16, the offset is 128
   (= 16 * 8). Getting this wrong silently breaks decode_range().
 
+  decode_range() trusts the offsets only with "szip_block_offsets_exact": True
+  next to them. Give it only for offsets that are exact; without it they are
+  found again in the stream, which is slower.
+
 NOTE: Requires building tensogram-python first:
     cd crates/tensogram-python && maturin develop
 """

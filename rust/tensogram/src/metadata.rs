@@ -178,13 +178,21 @@ pub fn object_descriptor_to_cbor(desc: &DataObjectDescriptor) -> Result<Vec<u8>>
     value_to_bytes(&value)
 }
 
-/// Deserialize a data object descriptor from CBOR bytes.
+/// Deserialize a data object descriptor from the CBOR bytes that a frame
+/// stores.
+///
+/// A stored `szip_block_offsets_exact` is dropped: in a descriptor that a
+/// caller hands to a writer it stands for the caller's word that the offsets
+/// are exact, which no file can give (see
+/// [`crate::wire::DataObjectFlags::SZIP_OFFSETS_EXACT`]).
 pub fn cbor_to_object_descriptor(cbor_bytes: &[u8]) -> Result<DataObjectDescriptor> {
     let value: ciborium::Value = ciborium::from_reader(cbor_bytes)
         .map_err(|e| TensogramError::Metadata(format!("failed to parse descriptor CBOR: {e}")))?;
-    value
+    let mut descriptor: DataObjectDescriptor = value
         .deserialized()
-        .map_err(|e| TensogramError::Metadata(format!("failed to deserialize descriptor: {e}")))
+        .map_err(|e| TensogramError::Metadata(format!("failed to deserialize descriptor: {e}")))?;
+    crate::szip_offsets::drop_stored_mark(&mut descriptor);
+    Ok(descriptor)
 }
 
 /// Serialize an index frame to deterministic CBOR bytes.

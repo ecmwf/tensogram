@@ -25,6 +25,56 @@ Tensoscope image now contain `THIRD_PARTY_LICENSES`. The file now holds the
 licence texts of the C, C++ and assembly code compiled into the binaries, and
 lists the Rust crates that were missing from it.
 
+### Fixed — partial reads of szip data returned wrong values
+
+- **What was wrong:** `decode_range`, and lazy slicing in xarray and dask, could
+  return wrong values of `szip` objects, without an error. A complete decode was
+  always right.
+- **Which versions:** files written by releases 0.1.0 to 0.24.0 that compress
+  with libaec (every binding but TypeScript/WASM, unless
+  `TENSOGRAM_COMPRESSION_BACKEND=pure`). libaec records some
+  `szip_block_offsets` too early.
+- **Which data:** fields with constant areas (zero precipitation, a fixed value
+  over sea). Smooth, noisy fields are usually not affected.
+- **Existing files** are now read right. Parts of them are read more slowly,
+  because the positions are found again in the compressed stream (100 MB field:
+  up to about 130 ms for a part, against 6 ms; 840 ms for a complete decode).
+- **To find affected files:** `tensogram validate` reports
+  `szip_block_offsets_wrong`. **To repair them:**
+  `tensogram reshuffle OLD.tgm -o NEW.tgm`.
+- **New files** have right positions, written as fast as before, and say so with
+  a new bit of the data object frame header, `SZIP_OFFSETS_EXACT` (bit 2,
+  WIRE_FORMAT §6.5.7). 0.24.0 reads them, parts included, and clears the bit
+  when it writes an object again.
+- **`encode_pre_encoded`** and the streaming forms of it: your
+  `szip_block_offsets` are trusted only with `"szip_block_offsets_exact": true`
+  in the descriptor, which is stored as that bit and not as a parameter. Without
+  it, partial reads are right but slower. The same holds for
+  `decode_range_from_payload`, which is given no frame.
+- Writing with libaec now refuses samples wider than `bits_per_sample` in some
+  cases where it used to write a stream that nothing can read.
+- The frame flag has a constant in every binding (Rust
+  `DataObjectFlags::SZIP_OFFSETS_EXACT`, C and Fortran
+  `TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT`, C++ `frame_flag_szip_offsets_exact`,
+  Python and TypeScript `FRAME_FLAG_SZIP_OFFSETS_EXACT`).
+- Rust: `IssueCode::SzipBlockOffsetsWrong`,
+  `tensogram_encodings::pipeline::{szip_stream_offsets,
+  szip_intervals_to_reach}`, `tensogram_szip::{aec_interval_offsets,
+  aec_next_interval}`.
+
+### Fixed — size of decoded data
+
+- The result of decoding an object never holds more than its descriptor says,
+  and a payload found to hold another number of bytes is an error. Before,
+  zstd, lz4, blosc2 and shuffled payloads could be returned at another size, and
+  a damaged LZ4 size prefix ended the WebAssembly module.
+- An szip payload that goes on after the values of its descriptor is refused.
+  Before, its first values were returned.
+- Not covered: szip and ZFP streams record no number of values, so some
+  differences cannot be seen; and the SZ3, c-blosc2 and pure-Rust zstd libraries
+  still reserve memory from numbers in the payload. See the edge cases in the
+  documentation.
+
 ### Added — `simple_packing` with szip at every bit count from 0 to 32
 
 - `compression: "szip"` with `simple_packing` works at any `sp_bits_per_value`
@@ -270,19 +320,6 @@ it writes along the unlimited dimension has two or more dimensions.
 - A server that advertises ranges and ignores them no longer has the file
   transferred twice: the unused answer is cancelled. An open that was aborted
   during `HEAD` no longer goes on to the complete download.
-
-### Fixed — size of decoded data
-
-- The result of decoding an object never holds more than its descriptor says,
-  and a payload found to hold another number of bytes is an error. Before,
-  zstd, lz4, blosc2 and shuffled payloads could be returned at another size, and
-  a damaged LZ4 size prefix ended the WebAssembly module.
-- An szip payload that goes on after the values of its descriptor is refused.
-  Before, its first values were returned.
-- Not covered: szip and ZFP streams record no number of values, so some
-  differences cannot be seen; and the SZ3, c-blosc2 and pure-Rust zstd libraries
-  still reserve memory from numbers in the payload. See the edge cases in the
-  documentation.
 
 ### Fixed — building with Rust 1.100 and later
 

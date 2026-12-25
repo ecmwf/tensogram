@@ -34,6 +34,7 @@ pub mod streaming;
 #[cfg(feature = "async")]
 pub mod streaming_async;
 pub(crate) mod substitute_and_mask;
+mod szip_offsets;
 pub mod types;
 pub mod validate;
 pub mod wire;

@@ -103,6 +103,7 @@ module tensogram
    public :: tensogram_object_has_hash
    public :: tensogram_message_version, tensogram_metadata_version
    public :: TGM_WIRE_VERSION
+   public :: TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT
    public :: tensogram_doctor, tensogram_compute_hash
    public :: tensogram_simple_packing_compute_params !> generic: real32/64, rank 0..7
    public :: tensogram_validate, tensogram_validate_file
@@ -188,6 +189,12 @@ module tensogram
    !  / tensogram_metadata_version report the version a live handle carries
    !  (always this value, since a v3 decoder rejects any other at parse time).
    integer(c_int), parameter :: TGM_WIRE_VERSION = 3
+
+   ! ---- Data object frame flag — mirror of the macro in tensogram.h --------
+   !> Bit of %flags() of a data object frame: its szip_block_offsets are
+   !> exactly where the reference sample intervals start.  Partial reads of an
+   !> object without it find the positions in the stream instead.
+   integer, parameter :: TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT = 4
 
    ! ---- tgm_value_type enum — mirror of tensogram.h (header order) ---------
    !  The kind of a metadata value handle. CBOR integers are i128-backed and
@@ -4195,7 +4202,8 @@ contains
    end function frame_version
 
    !> Raw 16-bit frame flags (0..65535); bit 1 is HASH_PRESENT — prefer
-   !> %has_hash(), which asks the library rather than the bit.
+   !> %has_hash(), which asks the library rather than the bit.  Bit 2 of a data
+   !> object frame is TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT.
    function frame_flags(self) result(f)
       class(tensogram_frame), intent(in) :: self
       integer :: f

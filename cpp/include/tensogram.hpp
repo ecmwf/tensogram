@@ -65,6 +65,15 @@ namespace tensogram {
 /// metadata frame.  Decoders reject any other preamble version.
 inline constexpr std::uint16_t wire_version = TGM_WIRE_VERSION;
 
+/// Bit of frame::flags() of a data object frame: its `szip_block_offsets` are
+/// exactly where the reference sample intervals start.  Partial reads of an
+/// object without it find the positions in the stream instead.
+///
+/// Mirrors the C macro `TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT` and the Rust
+/// constant `tensogram::wire::DataObjectFlags::SZIP_OFFSETS_EXACT`.
+inline constexpr std::uint16_t frame_flag_szip_offsets_exact =
+    TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT;
+
 // ============================================================
 // Error hierarchy
 // ============================================================
@@ -2022,7 +2031,8 @@ public:
     /// Frame-type-specific version field from the frame header.
     [[nodiscard]] std::uint16_t version() const noexcept { return raw_.version; }
 
-    /// Raw 16-bit frame flags; bit 1 is `HASH_PRESENT` (see has_hash()).
+    /// Raw 16-bit frame flags; bit 1 is `HASH_PRESENT` (see has_hash()), and
+    /// frame_flag_szip_offsets_exact is bit 2 of a data object frame.
     [[nodiscard]] std::uint16_t flags() const noexcept { return raw_.flags; }
 
     /// Byte offset of the frame header, relative to the start of the message.
@@ -2421,7 +2431,9 @@ public:
     ///
     /// For `szip` compression, the caller SHOULD include
     /// `szip_block_offsets` (bit offsets) in the descriptor's params so
-    /// that `decode_range()` can locate compressed block boundaries.
+    /// that `decode_range()` can locate compressed block boundaries, and
+    /// `"szip_block_offsets_exact": true` when they are exact: without it
+    /// `decode_range()` finds them again in the stream, which is slower.
     /// Other pipeline params (e.g. `simple_packing` reference value,
     /// scale factors) must also be present in the descriptor.
     void write_object_pre_encoded(const std::string& descriptor_json,
@@ -2516,7 +2528,8 @@ private:
 /// For `szip` compression, callers SHOULD include `szip_block_offsets`
 /// (bit offsets into the compressed payload) inside the matching
 /// descriptor's params so that `decode_range()` can locate szip block
-/// boundaries without rescanning the compressed stream. Other pipeline
+/// boundaries, with `"szip_block_offsets_exact": true` when they are exact:
+/// without it they are found again in the compressed stream. Other pipeline
 /// params (e.g. `simple_packing` reference value, scale factors) must
 /// also be present in the descriptor — they are not inferred from the
 /// bytes.

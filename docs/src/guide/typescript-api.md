@@ -156,7 +156,8 @@ for (const f of frames(msg)) {
   f.frameType;      // 'HeaderMetadata' | 'HeaderIndex' | … | 'NTensorFrame'
   f.frameTypeCode;  // the numeric wire code (1–3, 5–9)
   f.version;
-  f.flags;          // bit 1 is HASH_PRESENT, surfaced as f.hasHash
+  f.flags;          // bit 1 is HASH_PRESENT, surfaced as f.hasHash;
+                    // FRAME_FLAG_SZIP_OFFSETS_EXACT on a data object frame
   f.offset;         // start of the frame, relative to `buf`
   f.length;         // whole-frame span: frame header through `ENDF`
   f.payload;        // content only: frame header + footer stripped

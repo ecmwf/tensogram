@@ -42,7 +42,9 @@ Szip implements CCSDS 121.0-B-3, a lossless compressor designed for scientific d
 
 **Random access**: Szip records RSI (Reference Sample Interval) block boundaries during encoding. These offsets are stored in metadata as `szip_block_offsets`, enabling seek-to-block partial decode via `decompress_range`. When using `encode_pre_encoded`, the caller must provide these bit-precise block offsets themselves to enable random access (see [Pre-encoded Payloads](../guide/encode-pre-encoded.md)).
 
-The offsets are needed for partial reads only. Where the array is present, every read, `validate` and `encode_pre_encoded` check that it has one offset for each reference sample interval, that it starts at 0 and increases, and that it stays inside the compressed bytes; otherwise the object is an error. They do not check that each offset is exactly where its interval starts: only decompressing everything could tell. An object with nothing to compress (no elements, or `simple_packing` of 0 bits) has an empty payload, and empty or no offsets.
+**Exact offsets**: A decode can seek only to an offset that is known to be right. The encoders say so with the bit `SZIP_OFFSETS_EXACT` in the header of the object's frame (WIRE_FORMAT §6.5.7). Without it, as in files written up to 0.24.0, `decode_range` first finds the start of the interval by reading the codes of the stream from its beginning. The values are the same, the read is slower. See [Partial reads of older szip files](../edge-cases.md#partial-reads-of-older-szip-files).
+
+The offsets are needed for partial reads only. Where the array is present, every read, `validate` and `encode_pre_encoded` check that it has one offset for each reference sample interval, that it starts at 0 and increases, and that it stays inside the compressed bytes; otherwise the object is an error. Only `validate`, at the integrity level, also checks that each offset is exactly where its interval starts. An object with nothing to compress (no elements, or `simple_packing` of 0 bits) has an empty payload, and empty or no offsets.
 
 | Parameter | Type | Description |
 |---|---|---|
