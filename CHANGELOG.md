@@ -5,25 +5,160 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Added — `tensogram-earthkit` on PyPI
+## [0.25.0] - 2026-12-25
 
-`tensogram-earthkit`, the earthkit-data source and encoder plugin, is now
-published on PyPI with the other Python packages:
-`pip install tensogram-earthkit`.
+This release corrects errors that stored wrong values, lost data, or returned wrong
+values without an error message. **Read
+[Check data from 0.24.0 and earlier](docs/src/guide/files-of-older-releases.md)
+to find out whether your data is concerned.** The sections on these errors come
+first below.
 
-### Fixed — Python packages carry the licence
+**File format.** Releases up to 0.24.0 read the files of this release, with two
+exceptions, which they refuse with an error: `float32` data in `simple_packing`,
+and `szip` with `simple_packing` at a bit count that is not a multiple of 8.
 
-The wheels and source distributions of `tensogram`, `tensogram-xarray`,
-`-zarr`, `-anemoi` and `-earthkit` now contain `LICENSE` and `NOTICE`. The
-deprecated `License ::` classifier is gone: the licence expression
-`Apache-2.0` says it.
+### Fixed — partial reads of szip data returned wrong values
 
-### Fixed — binary packages carry the third-party licences
+- **What was wrong:** `decode_range`, and lazy slicing in xarray and dask, could
+  return wrong values of `szip` objects, without an error. A complete decode was
+  always right.
+- **Which versions:** files written by releases 0.1.0 to 0.24.0 that compress
+  with libaec (every binding but TypeScript/WASM, unless
+  `TENSOGRAM_COMPRESSION_BACKEND=pure`). libaec records some
+  `szip_block_offsets` too early.
+- **Which data:** fields with constant areas (zero precipitation, a fixed value
+  over sea). Smooth, noisy fields are usually not affected.
+- **Existing files** are now read right. Parts of them are read more slowly,
+  because the positions are found again in the compressed stream (100 MB field:
+  up to about 130 ms for a part, against 6 ms; 840 ms for a complete decode).
+- **To find affected files:** `tensogram validate` reports
+  `szip_block_offsets_wrong`. **To repair them:**
+  `tensogram reshuffle OLD.tgm -o NEW.tgm`.
+- **New files** have right positions, written as fast as before, and say so with
+  a new bit of the data object frame header, `SZIP_OFFSETS_EXACT` (bit 2,
+  WIRE_FORMAT §6.5.7). 0.24.0 reads them, parts included, and clears the bit
+  when it writes an object again.
+- **`encode_pre_encoded`** and the streaming forms of it: your
+  `szip_block_offsets` are trusted only with `"szip_block_offsets_exact": true`
+  in the descriptor, which is stored as that bit and not as a parameter. Without
+  it, partial reads are right but slower. The same holds for
+  `decode_range_from_payload`, which is given no frame.
+- Writing with libaec now refuses samples wider than `bits_per_sample` in some
+  cases where it used to write a stream that nothing can read.
+- The frame flag has a constant in every binding (Rust
+  `DataObjectFlags::SZIP_OFFSETS_EXACT`, C and Fortran
+  `TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT`, C++ `frame_flag_szip_offsets_exact`,
+  Python and TypeScript `FRAME_FLAG_SZIP_OFFSETS_EXACT`).
+- Rust: `IssueCode::SzipBlockOffsetsWrong`,
+  `tensogram_encodings::pipeline::{szip_stream_offsets,
+  szip_intervals_to_reach}`, `tensogram_szip::{aec_interval_offsets,
+  aec_next_interval}`.
 
-The `tensogram` wheel, the C library tarballs, `@ecmwf.int/tensogram` and the
-Tensoscope image now contain `THIRD_PARTY_LICENSES`. The file now holds the
-licence texts of the C, C++ and assembly code compiled into the binaries, and
-lists the Rust crates that were missing from it.
+### Fixed — wrong values with szip
+
+All of these affect 0.24.0 and earlier. "Native" means the libaec library, the
+default; "pure-Rust" means `szip-pure` (WebAssembly and TypeScript, builds
+without libaec, or `TENSOGRAM_COMPRESSION_BACKEND=pure`).
+
+**Damaged files: encode them again from the source.**
+
+- `simple_packing` with `szip` stored wrong values, without an error, for most
+  bit counts. Only 8, 16, 24 and 32 bits round-tripped. The values of other files
+  cannot be recovered.
+- The pure-Rust writer stored wrong values for 32-bit samples that do not
+  compress (packed, `int32`, `uint32` or `float32`). The file does not show it:
+  check such files against their source.
+- `szip_flags` with `AEC_PAD_RSI` (32) gave wrong values on reading.
+
+**Intact files that the pure-Rust reader read wrongly** now read correctly:
+some 8-bit and shuffled data written by libaec, and signed 32-bit samples
+(`AEC_DATA_SIGNED`) with large steps. Signed samples narrower than their
+container are now sign-extended, as by libaec.
+
+**Now refused**, when writing, reading and validating:
+
+- `simple_packing` of more than 32 bits, or after the `shuffle` filter at a bit
+  count other than 0, 8, 16, 24 or 32; reading a `simple_packing` object of another
+  bit count that 0.24.0 wrote (new ones are stored as
+  `simple_packing_aligned`, see above); unencoded, unshuffled elements of more
+  than 4 bytes, or bitmasks.
+- `szip_flags` containing 16 (`AEC_RESTRICTED`) or 32. The pure-Rust writer
+  ignored 16. Such a file can hold the other errors listed here: encode it again
+  from the source. If you no longer have the source, read the file with 0.24.0
+  and the same library, and check the values before you use them.
+- `szip_block_size` above 64 (possible with `AEC_NOT_ENFORCE`): libaec wrote
+  past its buffer.
+
+**Also fixed**
+
+- `decode_range` of the pure-Rust reader failed in the last, partly filled
+  reference sample interval and across two intervals.
+- A damaged szip block offset beyond 32 bits made the pure-Rust reader on
+  32-bit targets (WebAssembly) return values of another part of the array.
+- On 32-bit targets, `simple_packing` data of more than 512 MiB was packed and
+  unpacked at wrong positions.
+- `decode_range` returned bytes that are not values for a range past the end of
+  the array, and, natively, for a truncated szip stream. Both are errors now.
+- An incomplete compressed stream from libaec is an error.
+- `tensogram-encodings`: `bits_per_sample` must match the width of the samples
+  (12 on 16-bit elements dropped four bits).
+- `tensogram-szip`: `AEC_RESTRICTED` is 16, as in libaec, and `AEC_ALLOW_K13`
+  is gone; 128 has no effect, as in libaec. A stream of 1 to 4 bit samples
+  that the former version wrote with 128 uses the restricted options: read it
+  with 16, or it can give wrong values without an error. `tensogram` wrote such
+  samples only for `simple_packing` with 1 to 4 bits, which it refuses to read
+  because those values are damaged anyway.
+
+### Fixed — Python stored some NumPy arrays with their values in the wrong places
+
+**Affected: every release, 0.1.0 to 0.24.0.** An array whose memory is
+in Fortran order and not also in C order was written as it lies in memory, under
+the shape of the array. That is what `a.T`, `np.asfortranarray(a)`, a swap or
+reversal of all the axes, and many results of Fortran libraries and
+`order="F"` reshapes give. `encode`, `TensogramFile.append`,
+`StreamingEncoder.write_object` and `AsyncStreamingEncoder.write_object` were
+affected, and so were the NaN and Inf masks written with them.
+
+**There is no error and the file does not show it:** hashes and `validate`
+pass. Check files against their source. The `tensogram-earthkit` encoder and
+`tensogram-anemoi` hand over C-ordered arrays.
+
+**Repair.** For data that is *known* to come from such an array, with the
+array's own shape in the descriptor, this gives the array back, in 2, 3 or more
+dimensions:
+
+```python
+fixed = x.ravel().reshape(x.shape, order="F")   # x: the decoded array
+```
+
+(With another shape in the descriptor, use the array's shape:
+`x.ravel().reshape(shape_of_the_array, order="F")`.) Do not apply it to data
+that was stored correctly: it scrambles it. Other permutations of the axes, such
+as `np.transpose(a, (1, 0, 2))` of a C-ordered 3-D array, are contiguous in
+neither order and raised an error, so they never reached a file. (Axes of length
+1 change which permutations are contiguous; the formula holds for all that were
+written.)
+
+Now every array is stored in the order of its shape. What else changes:
+
+- Strided, reversed, sliced and misaligned arrays are accepted. They raised
+  "The given array is not contiguous or is misaligned", also in
+  `compute_packing_params`.
+- An array that is not in native byte order is converted (see the first section
+  above). Some were read element by element as byte values.
+- `encode_pre_encoded` and `write_object_pre_encoded` accept, of the NumPy
+  arrays, only one-dimensional `uint8` ones. Other 1-D integer arrays were taken
+  as one byte per element.
+- `tensogram-zarr`: an array with `transpose` codecs was stored as the codecs
+  left it, under the untransposed shape. The store now undoes them. To repair
+  such a file, combine the orders of the codecs, first to last, into one:
+
+  ```python
+  order = list(range(x.ndim))
+  for codec_order in orders:  # one for each transpose codec, as in `filters`
+      order = [order[i] for i in codec_order]
+  fixed = x.ravel().reshape([x.shape[i] for i in order]).transpose(np.argsort(order))
+  ```
 
 ### Fixed — arrays declared in the other byte order were stored wrongly
 
@@ -74,6 +209,36 @@ values, without an error. The elements of an array must now be as wide as those
 of the dtype. `uint8` and `int8` arrays, bytes, `Uint8Array` and `DataView` are
 raw bytes and fit any dtype. Give `float16` and `bfloat16` as 16-bit integers,
 and complex values as their float parts.
+
+### Fixed — Python read a buffer of wide elements as one byte each
+
+A `memoryview` or `array.array` of multi-byte integers, with a `uint8`
+descriptor, stored one byte per element (0.1.0 to 0.24.0): values up to 255 fit,
+so there was no error. Such buffers are now refused; pass `np.asarray(data)` or
+`bytes(data)`.
+
+### Fixed — ZFP and SZ3 data corruption
+
+- **ZFP and SZ3 now accept `float64` only, with `encoding: "none"` and
+  `filter: "none"`.** Other dtypes, `simple_packing` and `shuffle` could be
+  stored as wrong values without any error. Encoding them, including with
+  `encode_pre_encoded` and the streaming encoders, is now an error. So is
+  decoding a message that declares them, and `validate` reports
+  `unsupported_codec_input`. For `float32` use zstd, lz4, blosc2, or szip after
+  shuffle. Some data written this way may still be readable with an earlier
+  release: read it there, check the values, and encode it again.
+- ZFP and SZ3 now read their input in the descriptor's `byte_order`. Before,
+  they read it in the machine's own order, so big-endian input on a
+  little-endian machine was silently stored as wrong values. Encode such data
+  again from its source. A caller that declared a non-native `byte_order` but
+  passed native-order bytes must now declare the true order.
+- `doctor` tested ZFP and SZ3 on `float32` and checked only the output length,
+  so it reported them healthy. It now uses `float64` and compares values.
+- The `tensogram-encodings` pipeline refuses this too: ZFP and SZ3 take 8-byte
+  elements with no encoding and no filter. The pipeline does not know the dtype
+  and reads them as `float64`, so do not pass it `int64` or `uint64` data. For
+  these two codecs it also refuses input whose length does not match
+  `num_values`.
 
 ### Fixed — `tensogram-zarr` left arrays out of the file, or stored them wrongly
 
@@ -141,6 +306,12 @@ is made:
 Data that was not written is not in the file: write it again. Also, an empty
 array can now be read with Zarr releases before 3.5.
 
+### Fixed — `tensogram-zarr` wrote no file for Zarr format 2
+
+With `zarr_format=2`, the store logged "no arrays registered", wrote nothing and
+discarded the data (0.4.0 to 0.24.0). It now raises `ValueError` as soon as a
+group or array is created. Only format 3 can be written.
+
 ### Fixed — `tensogram-zarr`: a failed `close()` could damage the file
 
 **Affected: 0.4.0 to 0.24.0.** In mode `"w"` it left an existing file empty (for
@@ -148,80 +319,159 @@ example for a `float16` array), and in mode `"a"` a failed write could leave
 part of a message at the end. The file is now left as it was. In mode `"w"` the
 new file is written beside the old one and then takes its place.
 
-### Changed — `tensogram-zarr` needs Zarr 3.1.3 or later
+### Fixed — missing and unsigned values in NetCDF import
 
-It allowed `zarr>=3.0`, but with releases before 3.1.3 the store could not be
-created.
+- `_FillValue` and `missing_value` of every numeric type are recognised,
+  including several values and both attributes together. Before, `byte` and
+  unsigned fill values were scaled like data.
+- Missing points are found on the stored values, so 64-bit integers next to the
+  fill value are no longer turned into NaN.
+- `scale_factor` and `add_offset` of every numeric type are applied.
+- `_Unsigned = "true"` is applied when a variable is unpacked. Before, large
+  values came out negative.
+- A variable with a text or otherwise unusable packing attribute is stored as it
+  is in the file, with a warning, and with all the attributes the importer can
+  read. It is never packed.
+- With `--cf`, `valid_min`, `valid_max` and `valid_range` are no longer copied
+  for unpacked variables: they are in packed units.
 
-### Fixed — `tensogram-zarr` wrote no file for Zarr format 2
+### Fixed — tensogram-xarray
 
-With `zarr_format=2`, the store logged "no arrays registered", wrote nothing and
-discarded the data (0.4.0 to 0.24.0). It now raises `ValueError` as soon as a
-group or array is created. Only format 3 can be written.
+- Objects whose varying keys change together (an index and its label)
+  were all dropped but one, often without a warning; such keys now form
+  one dimension.  Objects that form no hypercube keep the first object,
+  always with a warning that names the objects left out.
+- Selecting one value on a stacked dimension kept the axis.
+- Of several objects of one name in a message only the last was shown,
+  silently; the first is now used and a warning names the others.
+- Stacked objects must name their dimensions alike (own `dim_names`, else
+  the message's); other names raise `ValueError` instead of one silently
+  winning.
+- A dimension made by stacking never takes the name of a variable, of any
+  variable's own dimension or of a coordinate's dimension; it gets the
+  variable's name as a suffix (`step_t`).
+- `open_datasets()` and `merge_objects=True` failed on `tensogram-anemoi`
+  files of several steps ("hypercube has a missing entry").
+- A scalar object with a coordinate name (`time`) failed to open; it is a
+  scalar coordinate now.  A coordinate of several dimensions without
+  `dim_names` still raises, with an error that says why.
+- A coordinate repeated in several messages with other values was
+  replaced by the first one; this now raises `ValueError`.
+- `merge_objects=True` ignored `drop_variables` and returned only the
+  first of several Datasets; it now applies `drop_variables` and returns
+  them as one, or raises when they do not fit in one (one variable name
+  with two shapes or dtypes, a named dimension with two sizes).
+- Opening a local file read every message, and every lazy read opened the
+  file again (scanning all messages).  Opening now reads only metadata and
+  descriptors, and one file handle is shared.
 
-### Fixed — Python read a buffer of wide elements as one byte each
+### Fixed — tensogram-earthkit
 
-A `memoryview` or `array.array` of multi-byte integers, with a `uint8`
-descriptor, stored one byte per element (0.1.0 to 0.24.0): values up to 255 fit,
-so there was no error. Such buffers are now refused; pass `np.asarray(data)` or
-`bytes(data)`.
+- `to_xarray()` read only the first message; it now opens all messages as
+  one Dataset (`merge_objects=True`).  `message_index=` still reads one.
 
-### Fixed — a damaged `sz3` payload could end the process
+### Fixed — Tensoscope could show an outdated or wrong field
 
-- Exceptions thrown by SZ3 are now errors (`SZ3Error::Exception`; the per-type
-  functions of `tensogram-sz3-sys` report failure and take a buffer for the
-  message). Damage that makes SZ3 itself read or write memory it does not have
-  can still crash it.
+- A render that finished late could replace the field on screen: an earlier
+  step or colour range came back, or the high-resolution layer reappeared after
+  it had been removed.
+- The point inspector no longer shows the previous point's values for a moment
+  after a new click, and no longer reloads the time series when only the
+  displayed field changes within one message.
+- Two different fields, or two grids, could show each other's cached picture.
+  At close zoom, so could two nearby windows.
+- A time series that is no longer wanted now stops decoding its remaining
+  steps.
+- Selecting another level of a packed field could keep showing the previous
+  level.
+- A field, slice or file that took long to decode or open could replace what was
+  selected or opened after it, or show its error there.
+- The previous file stays usable while the next one opens, and also when that
+  open fails. Until now it looked open but every selection failed.
+- Playback does not move on while a step is still being decoded. It does not
+  wait for the map to draw it.
+- A step clicked under a level now selects that level too, so the highlight,
+  the point inspector and playback follow the map.
+- The animation controls show the step of the field that is selected, also when
+  it was selected in the sidebar.
+- A packed field without level names showed level 0 for every numbered level.
+- A file that is not a Tensogram file, or whose first field cannot be read, now
+  shows an error and leaves the open file as it was. Until now it emptied the
+  view.
+- The point inspector on the flat map could stop the viewer in an endless
+  update loop.
+- The cache of decoded fields holds 32 at most. Fields picked by hand were
+  added to it without a limit.
 
-### Fixed — partial reads of szip data returned wrong values
+### Fixed — metadata-only reads of streamed messages
 
-- **What was wrong:** `decode_range`, and lazy slicing in xarray and dask, could
-  return wrong values of `szip` objects, without an error. A complete decode was
-  always right.
-- **Which versions:** files written by releases 0.1.0 to 0.24.0 that compress
-  with libaec (every binding but TypeScript/WASM, unless
-  `TENSOGRAM_COMPRESSION_BACKEND=pure`). libaec records some
-  `szip_block_offsets` too early.
-- **Which data:** fields with constant areas (zero precipitation, a fixed value
-  over sea). Smooth, noisy fields are usually not affected.
-- **Existing files** are now read right. Parts of them are read more slowly,
-  because the positions are found again in the compressed stream (100 MB field:
-  up to about 130 ms for a part, against 6 ms; 840 ms for a complete decode).
-- **To find affected files:** `tensogram validate` reports
-  `szip_block_offsets_wrong`. **To repair them:**
-  `tensogram reshuffle OLD.tgm -o NEW.tgm`.
-- **New files** have right positions, written as fast as before, and say so with
-  a new bit of the data object frame header, `SZIP_OFFSETS_EXACT` (bit 2,
-  WIRE_FORMAT §6.5.7). 0.24.0 reads them, parts included, and clears the bit
-  when it writes an object again.
-- **`encode_pre_encoded`** and the streaming forms of it: your
-  `szip_block_offsets` are trusted only with `"szip_block_offsets_exact": true`
-  in the descriptor, which is stored as that bit and not as a parameter. Without
-  it, partial reads are right but slower. The same holds for
-  `decode_range_from_payload`, which is given no frame.
-- Writing with libaec now refuses samples wider than `bits_per_sample` in some
-  cases where it used to write a stream that nothing can read.
-- The frame flag has a constant in every binding (Rust
-  `DataObjectFlags::SZIP_OFFSETS_EXACT`, C and Fortran
-  `TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT`, C++ `frame_flag_szip_offsets_exact`,
-  Python and TypeScript `FRAME_FLAG_SZIP_OFFSETS_EXACT`).
-- Rust: `IssueCode::SzipBlockOffsetsWrong`,
-  `tensogram_encodings::pipeline::{szip_stream_offsets,
-  szip_intervals_to_reach}`, `tensogram_szip::{aec_interval_offsets,
-  aec_next_interval}`.
+`decode_metadata()` returned the header metadata of a streamed message, which
+lists no objects. It now returns the same metadata as a full decode: the footer
+metadata frame, with the entries from preceder frames. This also fixes the
+Python, C, C++, WASM and `TensogramFile` readers, and the CLI `ls`, `get`,
+`dump`, `copy` and `set` commands.
 
-### Fixed — size of decoded data
+Metadata-only reads, local and remote, now give `base` one entry per object, and
+reject surplus entries, as a full decode does. Malformed input that could panic
+or never return now gives an error: a remote frame shorter than its header and
+footer, a remote footer offset outside its message (in async batch reads), and
+a zero-length frame when `verify_hash` is set. A frame that runs past the end of
+its message is no longer accepted by metadata-only reads or
+`data_object_inline_hashes`. Full reads (`decode`, `decode_object`,
+`decode_range`, `decode_descriptors` and `objects`) reject such a frame too.
 
-- The result of decoding an object never holds more than its descriptor says,
-  and a payload found to hold another number of bytes is an error. Before,
-  zstd, lz4, blosc2 and shuffled payloads could be returned at another size, and
-  a damaged LZ4 size prefix ended the WebAssembly module.
-- An szip payload that goes on after the values of its descriptor is refused.
-  Before, its first values were returned.
-- Not covered: szip and ZFP streams record no number of values, so some
-  differences cannot be seen; and the SZ3, c-blosc2 and pure-Rust zstd libraries
-  still reserve memory from numbers in the payload. See the edge cases in the
-  documentation.
+### Fixed — streamed messages
+
+- A stream finished with more `base` entries in its message metadata than data
+  objects dropped the surplus without a word. It is now refused, as in buffered
+  encoding, before anything is written; after a refused `finish_and_reset` the
+  encoder still takes the missing objects.
+- The footer frames are written in the specified order: hash, index, metadata.
+- A stream without data objects, with footer hashes on, now writes the empty
+  hash frame its flag announces.
+- The specification gives the canonical order of the mask keys: `nan`, `inf+`,
+  `inf-`.
+
+### Fixed — large integers in metadata
+
+- **Python** no longer rounds large integers in metadata or descriptor
+  parameters to floats. Integers from -2⁶³ to 2⁶⁴ − 1, NumPy integers included,
+  are written exactly, and Python now reads integers above 2⁶³ − 1 instead of
+  raising. Integers outside that range raise `ValueError`, which names the key
+  and the value.
+- **TypeScript**: an integer beyond ±(2⁵³ − 1) in metadata or a descriptor
+  parameter no longer makes the whole decode fail; it is returned as a `bigint`
+  with the exact value. Integers within that range are still `number`. Writing a
+  `bigint` outside -2⁶³ to 2⁶⁴ − 1 now throws a `MetadataError` that names the
+  key. The Tensoscope metadata panel and field search show and match such
+  values.
+- **TypeScript**: `ndim`, `shape` and `strides` are always `number`. A
+  descriptor with one beyond 2⁵³ − 1 (possible only in an empty tensor) throws a
+  `MetadataError` that names it; `decodeMetadata` still reads the message.
+
+### Added — `float32` in `simple_packing`
+
+`simple_packing` accepts `float32` data and decodes it as `float32`, in every
+binding. The packed integers and `sp_*` parameters are those of the same values
+as `float64`. No infinity is produced: values that would read back as one, near
+the largest `float32`, are refused. Releases up to 0.24.0 refuse such objects
+with "simple_packing only supports float64 dtype".
+
+- **Core (Rust)**: `EncodingType::SimplePackingFloat32`, `PackingValues`,
+  `compute_params_f32`, `compute_params_f32_with_threads` and
+  `simple_packing::validate_params`.
+- **Python**: `encode` and every decoding call take `float32`;
+  `compute_packing_params` takes a `float32` or `float64` array.
+- **TypeScript**: objects decode to `Float32Array`, and
+  `simplePackingComputeParams` takes a `Float32Array`.
+- **C**: `tgm_simple_packing_compute_params_f32`.
+- **C++**: `compute_simple_packing_params` for `float` samples.
+- **Fortran**: `tensogram_simple_packing_compute_params`, new, for `real32` and
+  `real64` arrays of rank 0 to 7. New example
+  `examples/fortran/simple_packing.f90`.
+- **tensogram-anemoi**: packed `float32` fields are stored as `float32`, or as
+  `float64` when the installed `tensogram` cannot pack `float32` (0.24.0).
+  Fields that are views with strides are written too.
 
 ### Added — `simple_packing` with szip at every bit count from 0 to 32
 
@@ -262,57 +512,6 @@ so there was no error. Such buffers are now refused; pass `np.asarray(data)` or
   `pipeline::refused_szip_block_size` now takes the flags too. TypeScript:
   `Encoding` names the new encoding.
 
-### Fixed — Python stored some NumPy arrays with their values in the wrong places
-
-**Affected: every release, 0.1.0 to 0.24.0.** An array whose memory is
-in Fortran order and not also in C order was written as it lies in memory, under
-the shape of the array. That is what `a.T`, `np.asfortranarray(a)`, a swap or
-reversal of all the axes, and many results of Fortran libraries and
-`order="F"` reshapes give. `encode`, `TensogramFile.append`,
-`StreamingEncoder.write_object` and `AsyncStreamingEncoder.write_object` were
-affected, and so were the NaN and Inf masks written with them.
-
-**There is no error and the file does not show it:** hashes and `validate`
-pass. Check files against their source. The `tensogram-earthkit` encoder and
-`tensogram-anemoi` hand over C-ordered arrays.
-
-**Repair.** For data that is *known* to come from such an array, with the
-array's own shape in the descriptor, this gives the array back, in 2, 3 or more
-dimensions:
-
-```python
-fixed = x.ravel().reshape(x.shape, order="F")   # x: the decoded array
-```
-
-(With another shape in the descriptor, use the array's shape:
-`x.ravel().reshape(shape_of_the_array, order="F")`.) Do not apply it to data
-that was stored correctly: it scrambles it. Other permutations of the axes, such
-as `np.transpose(a, (1, 0, 2))` of a C-ordered 3-D array, are contiguous in
-neither order and raised an error, so they never reached a file. (Axes of length
-1 change which permutations are contiguous; the formula holds for all that were
-written.)
-
-Now every array is stored in the order of its shape. What else changes:
-
-- Strided, reversed, sliced and misaligned arrays are accepted. They raised
-  "The given array is not contiguous or is misaligned", also in
-  `compute_packing_params`.
-- An array that is not in native byte order is converted (see the first section
-  above). Some were read element by element as byte values.
-- `encode_pre_encoded` and `write_object_pre_encoded` accept, of the NumPy
-  arrays, only one-dimensional `uint8` ones. Other 1-D integer arrays were taken
-  as one byte per element.
-- `tensogram-zarr`: an array with `transpose` codecs was stored as the codecs
-  left it, under the untransposed shape. The store now undoes them. To repair
-  such a file, combine the orders of the codecs, first to last, into one:
-
-  ```python
-  order = list(range(x.ndim))
-  for codec_order in orders:  # one for each transpose codec, as in `filters`
-      order = [order[i] for i in codec_order]
-  fixed = x.ravel().reshape([x.shape[i] for i in order]).transpose(np.argsort(order))
-  ```
-
 ### Changed — every streamed object has a preceder, and the flag is exact
 
 - The streaming encoders write a `PrecederMetadata` frame before every data
@@ -333,141 +532,6 @@ Now every array is stored in the order of its shape. What else changes:
   message with both metadata frames and a header index. The library writes no
   such message.
 
-### Fixed — streamed messages
-
-- A stream finished with more `base` entries in its message metadata than data
-  objects dropped the surplus without a word. It is now refused, as in buffered
-  encoding, before anything is written; after a refused `finish_and_reset` the
-  encoder still takes the missing objects.
-- The footer frames are written in the specified order: hash, index, metadata.
-- A stream without data objects, with footer hashes on, now writes the empty
-  hash frame its flag announces.
-- The specification gives the canonical order of the mask keys: `nan`, `inf+`,
-  `inf-`.
-
-### Added — `float32` in `simple_packing`
-
-`simple_packing` accepts `float32` data and decodes it as `float32`, in every
-binding. The packed integers and `sp_*` parameters are those of the same values
-as `float64`. No infinity is produced: values that would read back as one, near
-the largest `float32`, are refused. Releases up to 0.24.0 refuse such objects
-with "simple_packing only supports float64 dtype".
-
-- **Core (Rust)**: `EncodingType::SimplePackingFloat32`, `PackingValues`,
-  `compute_params_f32`, `compute_params_f32_with_threads` and
-  `simple_packing::validate_params`.
-- **Python**: `encode` and every decoding call take `float32`;
-  `compute_packing_params` takes a `float32` or `float64` array.
-- **TypeScript**: objects decode to `Float32Array`, and
-  `simplePackingComputeParams` takes a `Float32Array`.
-- **C**: `tgm_simple_packing_compute_params_f32`.
-- **C++**: `compute_simple_packing_params` for `float` samples.
-- **Fortran**: `tensogram_simple_packing_compute_params`, new, for `real32` and
-  `real64` arrays of rank 0 to 7. New example
-  `examples/fortran/simple_packing.f90`.
-- **tensogram-anemoi**: packed `float32` fields are stored as `float32`, or as
-  `float64` when the installed `tensogram` cannot pack `float32` (0.24.0).
-  Fields that are views with strides are written too.
-
-### Added — `allow_nan` and `allow_inf` in the Python converters
-
-`convert_grib`, `convert_grib_buffer` and `convert_netcdf` take `allow_nan` and
-`allow_inf`, as `--allow-nan` and `--allow-inf` on the command line. The NetCDF
-converter accepts NaN anyway; `simple_packing` of GRIB data still refuses NaN
-and Inf.
-
-### Changed — `simple_packing`
-
-- `apply_pipeline` takes `Option<PackingValues>` instead of `Option<&[f64]>`. It
-  says whether the dtype cannot be packed or no values were given, and leaves the
-  descriptor unchanged when it fails.
-- With packed bits, `sp_binary_scale_factor` may be from -1023 to 1023 (was ±256
-  when writing) and `sp_decimal_scale_factor` from -308 to 308. Their combined
-  step must be finite and not zero. Constant fields (0 bits) accept any factors.
-- `encode_pre_encoded` and `write_object_pre_encoded` refuse parameters that no
-  reader accepts.
-- `compute_params` reports an error when no accepted scale factor fits the data.
-- Data whose length does not match the shape is refused.
-- **Refused now, read by releases up to 0.24.0:** objects with packed bits whose
-  scale factors are outside these ranges or give an infinite or zero step, and
-  values that overflow `float64`. They used to read as the reference value,
-  infinity or NaN.
-
-### Fixed — `simple_packing`
-
-- Extreme scale factors such as the smallest 32-bit integer no longer cause a
-  panic or a wrapped value.
-- Damaged parameters never give infinity or NaN, and no values are written that
-  would read back as infinity.
-
-### Changed — NetCDF import with `simple_packing`
-
-- `float32` and `float64` data variables are packed. Coordinate variables are
-  never packed.
-- A data variable that cannot be packed is stored without `simple_packing`, with
-  one warning, and the conversion goes on. This covers integer variables;
-  variables with NaN (for example at missing points), or with infinity when
-  `--allow-inf` is given; float variables that contain their `_FillValue` or
-  `missing_value`; variables without `_FillValue` that contain the NetCDF default
-  fill value of their stored type; variables with an unusable packing attribute,
-  such as a text `missing_value`, whether they are scaled or not; and values that
-  no packing parameters can hold.
-- The number of bits must be 1 to 64. That, and any other setting the encoder
-  refuses, is an error even if no variable would be packed.
-
-### Changed — NetCDF import with `szip`
-
-`--compression szip` without a filter works with 8-byte variables (`float64`,
-`int64`, `uint64`) that are not packed: the importer shuffles them first.
-
-### Fixed — missing and unsigned values in NetCDF import
-
-- `_FillValue` and `missing_value` of every numeric type are recognised,
-  including several values and both attributes together. Before, `byte` and
-  unsigned fill values were scaled like data.
-- Missing points are found on the stored values, so 64-bit integers next to the
-  fill value are no longer turned into NaN.
-- `scale_factor` and `add_offset` of every numeric type are applied.
-- `_Unsigned = "true"` is applied when a variable is unpacked. Before, large
-  values came out negative.
-- A variable with a text or otherwise unusable packing attribute is stored as it
-  is in the file, with a warning, and with all the attributes the importer can
-  read. It is never packed.
-- With `--cf`, `valid_min`, `valid_max` and `valid_range` are no longer copied
-  for unpacked variables: they are in packed units.
-
-### Fixed — `to-netcdf` along the unlimited dimension
-
-`to-netcdf` no longer fails with "buffer size mismatch" when the first variable
-it writes along the unlimited dimension has two or more dimensions.
-
-### Fixed — TypeScript: remote files were downloaded whole in browsers
-
-- In 0.24.0 and earlier, `TensogramFile.fromUrl()` in a browser downloaded the
-  complete file instead of reading it by Range requests, when it used the
-  default `fetch` or was given `window.fetch`. The browser refused the call
-  (`Illegal invocation`), and the library fell back without saying so. Node was
-  not affected, nor was `createAwsSigV4Fetch`. Workaround for those versions:
-  `TensogramFile.fromUrl(url, { fetch: (...args) => fetch(...args) })`.
-- A Range request that fails while a file is opened (network error, HTTP
-  `403`, `500` and so on, abort) now rejects with `IoError`, as in Rust. It no
-  longer starts a download of the complete file. That download remains for a
-  server without Range support and for a file that cannot be walked by ranges;
-  `debug: true` now logs the reason as `tensogram:scan:eager-download`.
-- A wrong answer to a Range request is now an `IoError` instead of being used:
-  a `206` of the wrong length, with a `Content-Range` that names other bytes or
-  another file length, multipart or content-coded, or a `200` to a payload read
-  that does not have the file's length. A server on another origin should
-  expose `Content-Range` (`Access-Control-Expose-Headers`), so that browsers
-  can check it too.
-- A response that is longer than expected is no longer read to its end. This
-  holds for a range and for a complete download that declares no
-  `Content-Length`, which the length from `HEAD` then bounds. A file that has
-  grown since `HEAD` still opens when the download declares its length.
-- A server that advertises ranges and ignores them no longer has the file
-  transferred twice: the unused answer is cancelled. An open that was aborted
-  during `HEAD` no longer goes on to the complete download.
-
 ### Fixed — building with Rust 1.100 and later
 
 - The crates build with Rust 1.100 and later again. From crates.io, 0.19.0 to
@@ -481,113 +545,22 @@ it writes along the unlimited dimension has two or more dimensions.
 - The oldest supported Rust is 1.88. The crates declared 1.87, which could not
   compile `tensogram`.
 
-### Changed — tensogram
+### Added — `tensogram-earthkit` on PyPI
 
-- `TensogramFile::decode_descriptors` on a local file reads only the
-  metadata, the index and the descriptors, like the remote backend.
-  It reads the preceder frames too and merges their keys, as a full decode
-  does. Messages without an index are still read whole.
-  Damage in what is not read (payloads, masks, hash frames) is no longer
-  reported by this call, as for a remote file.
+`tensogram-earthkit`, the earthkit-data source and encoder plugin, is now
+published on PyPI with the other Python packages:
+`pip install tensogram-earthkit`.
 
-### Changed — tensogram-xarray (results differ from 0.24.0)
+### Changed — `tensogram-zarr` needs Zarr 3.1.3 or later
 
-- With `open_datasets()` and `merge_objects=True`, nested metadata maps
-  become dotted names (`mars.step`), in dimensions and attributes.
-- Coordinates follow the `dim_names` hint, also in `xr.open_dataset`:
-  point coordinates lie along `point`, not along a `latitude` dimension.
-- A `dim_names` hint (per object, else `_extra_`) now names its axis even
-  when a coordinate has the same size; coordinates of that size no longer
-  override it.  A coordinate shares a hinted dimension when it carries the
-  same hint.
-- Objects with different names are separate variables, not stacked into
-  one along `name` or `param`.
-- Outer dimensions are ordered as they vary in the file, slowest first,
-  not alphabetically.  Known axis keys (`number`, `step`, `levelist`,
-  `date`, `time`) name a dimension before other keys that change with them.
-- Storage parameters (`sp_reference_value`, `szip_block_offsets`, …) are no
-  longer dimensions of `open_datasets()`.  Objects that only they told
-  apart are duplicates: the first is kept, with a warning.
+It allowed `zarr>=3.0`, but with releases before 3.1.3 the store could not be
+created.
 
-### Fixed — tensogram-xarray
+### Removed — free-threaded Python 3.13
 
-- Objects whose varying keys change together (an index and its label)
-  were all dropped but one, often without a warning; such keys now form
-  one dimension.  Objects that form no hypercube keep the first object,
-  always with a warning that names the objects left out.
-- Selecting one value on a stacked dimension kept the axis.
-- Of several objects of one name in a message only the last was shown,
-  silently; the first is now used and a warning names the others.
-- Stacked objects must name their dimensions alike (own `dim_names`, else
-  the message's); other names raise `ValueError` instead of one silently
-  winning.
-- A dimension made by stacking never takes the name of a variable, of any
-  variable's own dimension or of a coordinate's dimension; it gets the
-  variable's name as a suffix (`step_t`).
-- `open_datasets()` and `merge_objects=True` failed on `tensogram-anemoi`
-  files of several steps ("hypercube has a missing entry").
-- A scalar object with a coordinate name (`time`) failed to open; it is a
-  scalar coordinate now.  A coordinate of several dimensions without
-  `dim_names` still raises, with an error that says why.
-- A coordinate repeated in several messages with other values was
-  replaced by the first one; this now raises `ValueError`.
-- `merge_objects=True` ignored `drop_variables` and returned only the
-  first of several Datasets; it now applies `drop_variables` and returns
-  them as one, or raises when they do not fit in one (one variable name
-  with two shapes or dtypes, a named dimension with two sizes).
-- Opening a local file read every message, and every lazy read opened the
-  file again (scanning all messages).  Opening now reads only metadata and
-  descriptors, and one file handle is shared.
-
-### Changed — tensogram-anemoi
-
-- `grid_latitude` and `grid_longitude` are labelled with the grid dimension
-  of the fields (`values`), no longer `latitude` and `longitude`, so that
-  they and the fields open along one dimension in xarray.
-
-### Fixed — tensogram-earthkit
-
-- `to_xarray()` read only the first message; it now opens all messages as
-  one Dataset (`merge_objects=True`).  `message_index=` still reads one.
-
-### Added — tensogram-xarray
-
-- `base[i]["chunk_offset"]`: blocks of one array, in one message or
-  several, are joined and read lazily.  Blocks that overlap or leave a gap
-  raise `ValueError`.
-
-### Fixed — Tensoscope could show an outdated or wrong field
-
-- A render that finished late could replace the field on screen: an earlier
-  step or colour range came back, or the high-resolution layer reappeared after
-  it had been removed.
-- The point inspector no longer shows the previous point's values for a moment
-  after a new click, and no longer reloads the time series when only the
-  displayed field changes within one message.
-- Two different fields, or two grids, could show each other's cached picture.
-  At close zoom, so could two nearby windows.
-- A time series that is no longer wanted now stops decoding its remaining
-  steps.
-- Selecting another level of a packed field could keep showing the previous
-  level.
-- A field, slice or file that took long to decode or open could replace what was
-  selected or opened after it, or show its error there.
-- The previous file stays usable while the next one opens, and also when that
-  open fails. Until now it looked open but every selection failed.
-- Playback does not move on while a step is still being decoded. It does not
-  wait for the map to draw it.
-- A step clicked under a level now selects that level too, so the highlight,
-  the point inspector and playback follow the map.
-- The animation controls show the step of the field that is selected, also when
-  it was selected in the sidebar.
-- A packed field without level names showed level 0 for every numbered level.
-- A file that is not a Tensogram file, or whose first field cannot be read, now
-  shows an error and leaves the open file as it was. Until now it emptied the
-  view.
-- The point inspector on the flat map could stop the viewer in an endless
-  update loop.
-- The cache of decoded fields holds 32 at most. Fields picked by hand were
-  added to it without a limit.
+Free-threaded CPython 3.13 (3.13t) is no longer supported, because the security
+fix in PyO3 needs a version that drops it. Use 3.14t, or stay on tensogram
+0.24.0. Python 3.11 to 3.14 with the GIL is unchanged.
 
 ### Added — structural introspection of a message in every binding
 
@@ -748,6 +721,29 @@ emits its header before any data object exists.
 - **TypeScript** also gets `TensogramFile.create` and the `nativeByteOrder`
   decode option.
 
+### Added — more options in Python and TypeScript
+
+- **Python**: every function that takes `threads` also takes
+  `parallel_threshold_bytes`. The guide describes what a cancelled await on
+  `AsyncStreamingEncoder` or `AsyncTensogramFile` leaves behind.
+- **TypeScript**: `StreamingEncoder` takes `aggregateHash` (`'auto'`,
+  `'footer'` or `'none'`). `TensogramFile.open`, `create` and `fromBytes` take
+  the scan options `bidirectional` and `maxMessageSize`. The WASM build has
+  one thread, so it has no threading options.
+
+### Added — `allow_nan` and `allow_inf` in the Python converters
+
+`convert_grib`, `convert_grib_buffer` and `convert_netcdf` take `allow_nan` and
+`allow_inf`, as `--allow-nan` and `--allow-inf` on the command line. The NetCDF
+converter accepts NaN anyway; `simple_packing` of GRIB data still refuses NaN
+and Inf.
+
+### Added — tensogram-xarray
+
+- `base[i]["chunk_offset"]`: blocks of one array, in one message or
+  several, are joined and read lazily.  Blocks that overlap or leave a gap
+  raise `ValueError`.
+
 ### Changed — `verify_hash` is honoured by every read of a whole frame
 
 `decode_with_masks`, the object iterator (`objects`) and the range reads
@@ -762,6 +758,150 @@ reads fetch the whole frame already, so nothing more is read. Only
   `objects`, `file_decode_range` and `file_decode_range_batch`, and
   TypeScript's `decodeWithMasks` passes `verifyHash` on.
 - The xarray backend with `verify_hash=True` verifies partial reads too.
+
+### Changed — `simple_packing`
+
+- `apply_pipeline` takes `Option<PackingValues>` instead of `Option<&[f64]>`. It
+  says whether the dtype cannot be packed or no values were given, and leaves the
+  descriptor unchanged when it fails.
+- With packed bits, `sp_binary_scale_factor` may be from -1023 to 1023 (was ±256
+  when writing) and `sp_decimal_scale_factor` from -308 to 308. Their combined
+  step must be finite and not zero. Constant fields (0 bits) accept any factors.
+- `encode_pre_encoded` and `write_object_pre_encoded` refuse parameters that no
+  reader accepts.
+- `compute_params` reports an error when no accepted scale factor fits the data.
+- Data whose length does not match the shape is refused.
+- **Refused now, read by releases up to 0.24.0:** objects with packed bits whose
+  scale factors are outside these ranges or give an infinite or zero step, and
+  values that overflow `float64`. They used to read as the reference value,
+  infinity or NaN.
+
+### Changed — NetCDF import with `simple_packing`
+
+- `float32` and `float64` data variables are packed. Coordinate variables are
+  never packed.
+- A data variable that cannot be packed is stored without `simple_packing`, with
+  one warning, and the conversion goes on. This covers integer variables;
+  variables with NaN (for example at missing points), or with infinity when
+  `--allow-inf` is given; float variables that contain their `_FillValue` or
+  `missing_value`; variables without `_FillValue` that contain the NetCDF default
+  fill value of their stored type; variables with an unusable packing attribute,
+  such as a text `missing_value`, whether they are scaled or not; and values that
+  no packing parameters can hold.
+- The number of bits must be 1 to 64. That, and any other setting the encoder
+  refuses, is an error even if no variable would be packed.
+
+### Changed — NetCDF import with `szip`
+
+`--compression szip` without a filter works with 8-byte variables (`float64`,
+`int64`, `uint64`) that are not packed: the importer shuffles them first.
+
+### Changed — tensogram-xarray (results differ from 0.24.0)
+
+- With `open_datasets()` and `merge_objects=True`, nested metadata maps
+  become dotted names (`mars.step`), in dimensions and attributes.
+- Coordinates follow the `dim_names` hint, also in `xr.open_dataset`:
+  point coordinates lie along `point`, not along a `latitude` dimension.
+- A `dim_names` hint (per object, else `_extra_`) now names its axis even
+  when a coordinate has the same size; coordinates of that size no longer
+  override it.  A coordinate shares a hinted dimension when it carries the
+  same hint.
+- Objects with different names are separate variables, not stacked into
+  one along `name` or `param`.
+- Outer dimensions are ordered as they vary in the file, slowest first,
+  not alphabetically.  Known axis keys (`number`, `step`, `levelist`,
+  `date`, `time`) name a dimension before other keys that change with them.
+- Storage parameters (`sp_reference_value`, `szip_block_offsets`, …) are no
+  longer dimensions of `open_datasets()`.  Objects that only they told
+  apart are duplicates: the first is kept, with a warning.
+
+### Changed — tensogram-anemoi
+
+- `grid_latitude` and `grid_longitude` are labelled with the grid dimension
+  of the fields (`values`), no longer `latitude` and `longitude`, so that
+  they and the fields open along one dimension in xarray.
+
+### Changed — tensogram
+
+- `TensogramFile::decode_descriptors` on a local file reads only the
+  metadata, the index and the descriptors, like the remote backend.
+  It reads the preceder frames too and merges their keys, as a full decode
+  does. Messages without an index are still read whole.
+  Damage in what is not read (payloads, masks, hash frames) is no longer
+  reported by this call, as for a remote file.
+
+### Fixed — Python packages carry the licence
+
+The wheels and source distributions of `tensogram`, `tensogram-xarray`,
+`-zarr`, `-anemoi` and `-earthkit` now contain `LICENSE` and `NOTICE`. The
+deprecated `License ::` classifier is gone: the licence expression
+`Apache-2.0` says it.
+
+### Fixed — binary packages carry the third-party licences
+
+The `tensogram` wheel, the C library tarballs, `@ecmwf.int/tensogram` and the
+Tensoscope image now contain `THIRD_PARTY_LICENSES`. The file now holds the
+licence texts of the C, C++ and assembly code compiled into the binaries, and
+lists the Rust crates that were missing from it.
+
+### Fixed — a damaged `sz3` payload could end the process
+
+- Exceptions thrown by SZ3 are now errors (`SZ3Error::Exception`; the per-type
+  functions of `tensogram-sz3-sys` report failure and take a buffer for the
+  message). Damage that makes SZ3 itself read or write memory it does not have
+  can still crash it.
+
+### Fixed — size of decoded data
+
+- The result of decoding an object never holds more than its descriptor says,
+  and a payload found to hold another number of bytes is an error. Before,
+  zstd, lz4, blosc2 and shuffled payloads could be returned at another size, and
+  a damaged LZ4 size prefix ended the WebAssembly module.
+- An szip payload that goes on after the values of its descriptor is refused.
+  Before, its first values were returned.
+- Not covered: szip and ZFP streams record no number of values, so some
+  differences cannot be seen; and the SZ3, c-blosc2 and pure-Rust zstd libraries
+  still reserve memory from numbers in the payload. See the edge cases in the
+  documentation.
+
+### Fixed — `simple_packing`
+
+- Extreme scale factors such as the smallest 32-bit integer no longer cause a
+  panic or a wrapped value.
+- Damaged parameters never give infinity or NaN, and no values are written that
+  would read back as infinity.
+
+### Fixed — `to-netcdf` along the unlimited dimension
+
+`to-netcdf` no longer fails with "buffer size mismatch" when the first variable
+it writes along the unlimited dimension has two or more dimensions.
+
+### Fixed — TypeScript: remote files were downloaded whole in browsers
+
+- In 0.24.0 and earlier, `TensogramFile.fromUrl()` in a browser downloaded the
+  complete file instead of reading it by Range requests, when it used the
+  default `fetch` or was given `window.fetch`. The browser refused the call
+  (`Illegal invocation`), and the library fell back without saying so. Node was
+  not affected, nor was `createAwsSigV4Fetch`. Workaround for those versions:
+  `TensogramFile.fromUrl(url, { fetch: (...args) => fetch(...args) })`.
+- A Range request that fails while a file is opened (network error, HTTP
+  `403`, `500` and so on, abort) now rejects with `IoError`, as in Rust. It no
+  longer starts a download of the complete file. That download remains for a
+  server without Range support and for a file that cannot be walked by ranges;
+  `debug: true` now logs the reason as `tensogram:scan:eager-download`.
+- A wrong answer to a Range request is now an `IoError` instead of being used:
+  a `206` of the wrong length, with a `Content-Range` that names other bytes or
+  another file length, multipart or content-coded, or a `200` to a payload read
+  that does not have the file's length. A server on another origin should
+  expose `Content-Range` (`Access-Control-Expose-Headers`), so that browsers
+  can check it too.
+- A response that is longer than expected is no longer read to its end. This
+  holds for a range and for a complete download that declares no
+  `Content-Length`, which the length from `HEAD` then bounds. A file that has
+  grown since `HEAD` still opens when the download declares its length.
+- A server that advertises ranges and ignores them no longer has the file
+  transferred twice: the unused answer is cancelled. An open that was aborted
+  during `HEAD` no longer goes on to the complete download.
 
 ### Fixed — options that were ignored without an error
 
@@ -782,116 +922,11 @@ reads fetch the whole frame already, so nothing more is read. Only
 - TypeScript `messageDescriptors` decoded every payload of an in-memory, local
   or downloaded file. It now reads the descriptors only.
 
-### Added — more options in Python and TypeScript
-
-- **Python**: every function that takes `threads` also takes
-  `parallel_threshold_bytes`. The guide describes what a cancelled await on
-  `AsyncStreamingEncoder` or `AsyncTensogramFile` leaves behind.
-- **TypeScript**: `StreamingEncoder` takes `aggregateHash` (`'auto'`,
-  `'footer'` or `'none'`). `TensogramFile.open`, `create` and `fromBytes` take
-  the scan options `bidirectional` and `maxMessageSize`. The WASM build has
-  one thread, so it has no threading options.
-
-### Fixed — wrong values with szip
-
-All of these affect 0.24.0 and earlier. "Native" means the libaec library, the
-default; "pure-Rust" means `szip-pure` (WebAssembly and TypeScript, builds
-without libaec, or `TENSOGRAM_COMPRESSION_BACKEND=pure`).
-
-**Damaged files: encode them again from the source.**
-
-- `simple_packing` with `szip` stored wrong values, without an error, for most
-  bit counts. Only 8, 16, 24 and 32 bits round-tripped. The values of other files
-  cannot be recovered.
-- The pure-Rust writer stored wrong values for 32-bit samples that do not
-  compress (packed, `int32`, `uint32` or `float32`). The file does not show it:
-  check such files against their source.
-- `szip_flags` with `AEC_PAD_RSI` (32) gave wrong values on reading.
-
-**Intact files that the pure-Rust reader read wrongly** now read correctly:
-some 8-bit and shuffled data written by libaec, and signed 32-bit samples
-(`AEC_DATA_SIGNED`) with large steps. Signed samples narrower than their
-container are now sign-extended, as by libaec.
-
-**Now refused**, when writing, reading and validating:
-
-- `simple_packing` of more than 32 bits, or after the `shuffle` filter at a bit
-  count other than 0, 8, 16, 24 or 32; reading a `simple_packing` object of another
-  bit count that 0.24.0 wrote (new ones are stored as
-  `simple_packing_aligned`, see above); unencoded, unshuffled elements of more
-  than 4 bytes, or bitmasks.
-- `szip_flags` containing 16 (`AEC_RESTRICTED`) or 32. The pure-Rust writer
-  ignored 16. Such a file can hold the other errors listed here: encode it again
-  from the source. If you no longer have the source, read the file with 0.24.0
-  and the same library, and check the values before you use them.
-- `szip_block_size` above 64 (possible with `AEC_NOT_ENFORCE`): libaec wrote
-  past its buffer.
-
-**Also fixed**
-
-- `decode_range` of the pure-Rust reader failed in the last, partly filled
-  reference sample interval and across two intervals.
-- A damaged szip block offset beyond 32 bits made the pure-Rust reader on
-  32-bit targets (WebAssembly) return values of another part of the array.
-- On 32-bit targets, `simple_packing` data of more than 512 MiB was packed and
-  unpacked at wrong positions.
-- `decode_range` returned bytes that are not values for a range past the end of
-  the array, and, natively, for a truncated szip stream. Both are errors now.
-- An incomplete compressed stream from libaec is an error.
-- `tensogram-encodings`: `bits_per_sample` must match the width of the samples
-  (12 on 16-bit elements dropped four bits).
-- `tensogram-szip`: `AEC_RESTRICTED` is 16, as in libaec, and `AEC_ALLOW_K13`
-  is gone; 128 has no effect, as in libaec. A stream of 1 to 4 bit samples
-  that the former version wrote with 128 uses the restricted options: read it
-  with 16, or it can give wrong values without an error. `tensogram` wrote such
-  samples only for `simple_packing` with 1 to 4 bits, which it refuses to read
-  because those values are damaged anyway.
-
 ### Fixed — constant fields
 
 - A constant field (`simple_packing` at 0 bits) failed to write with `blosc2`.
 - At 0 bits, NaN and Inf were not rejected with two or more threads and 8192 or
   more values.
-
-### Fixed — metadata-only reads of streamed messages
-
-`decode_metadata()` returned the header metadata of a streamed message, which
-lists no objects. It now returns the same metadata as a full decode: the footer
-metadata frame, with the entries from preceder frames. This also fixes the
-Python, C, C++, WASM and `TensogramFile` readers, and the CLI `ls`, `get`,
-`dump`, `copy` and `set` commands.
-
-Metadata-only reads, local and remote, now give `base` one entry per object, and
-reject surplus entries, as a full decode does. Malformed input that could panic
-or never return now gives an error: a remote frame shorter than its header and
-footer, a remote footer offset outside its message (in async batch reads), and
-a zero-length frame when `verify_hash` is set. A frame that runs past the end of
-its message is no longer accepted by metadata-only reads or
-`data_object_inline_hashes`. Full reads (`decode`, `decode_object`,
-`decode_range`, `decode_descriptors` and `objects`) reject such a frame too.
-
-### Fixed — ZFP and SZ3 data corruption
-
-- **ZFP and SZ3 now accept `float64` only, with `encoding: "none"` and
-  `filter: "none"`.** Other dtypes, `simple_packing` and `shuffle` could be
-  stored as wrong values without any error. Encoding them, including with
-  `encode_pre_encoded` and the streaming encoders, is now an error. So is
-  decoding a message that declares them, and `validate` reports
-  `unsupported_codec_input`. For `float32` use zstd, lz4, blosc2, or szip after
-  shuffle. Some data written this way may still be readable with an earlier
-  release: read it there, check the values, and encode it again.
-- ZFP and SZ3 now read their input in the descriptor's `byte_order`. Before,
-  they read it in the machine's own order, so big-endian input on a
-  little-endian machine was silently stored as wrong values. Encode such data
-  again from its source. A caller that declared a non-native `byte_order` but
-  passed native-order bytes must now declare the true order.
-- `doctor` tested ZFP and SZ3 on `float32` and checked only the output length,
-  so it reported them healthy. It now uses `float64` and compares values.
-- The `tensogram-encodings` pipeline refuses this too: ZFP and SZ3 take 8-byte
-  elements with no encoding and no filter. The pipeline does not know the dtype
-  and reads them as `float64`, so do not pass it `int64` or `uint64` data. For
-  these two codecs it also refuses input whose length does not match
-  `num_values`.
 
 ### Fixed — empty arrays
 
@@ -905,23 +940,6 @@ values as its descriptor says is now an error.
   `decode` does. It accepted frames of 20 to 27 bytes.
 - `validate` no longer reads a frame's hash slot as part of its CBOR. Truncated
   CBOR could pass, because the slot's bytes completed it.
-
-### Fixed — large integers in metadata
-
-- **Python** no longer rounds large integers in metadata or descriptor
-  parameters to floats. Integers from -2⁶³ to 2⁶⁴ − 1, NumPy integers included,
-  are written exactly, and Python now reads integers above 2⁶³ − 1 instead of
-  raising. Integers outside that range raise `ValueError`, which names the key
-  and the value.
-- **TypeScript**: an integer beyond ±(2⁵³ − 1) in metadata or a descriptor
-  parameter no longer makes the whole decode fail; it is returned as a `bigint`
-  with the exact value. Integers within that range are still `number`. Writing a
-  `bigint` outside -2⁶³ to 2⁶⁴ − 1 now throws a `MetadataError` that names the
-  key. The Tensoscope metadata panel and field search show and match such
-  values.
-- **TypeScript**: `ndim`, `shape` and `strides` are always `number`. A
-  descriptor with one beyond 2⁵³ − 1 (possible only in an empty tensor) throws a
-  `MetadataError` that names it; `decodeMetadata` still reads the message.
 
 ### Fixed — damaged messages in the WASM and TypeScript readers
 
@@ -985,12 +1003,6 @@ The format pages and the encoding and decoding guides now match the code (postam
 - **Fortran**: the lengths of the objects are checked against the data before
   any address is taken, and a string with a NUL inside is refused instead of
   being cut there.
-
-### Removed — free-threaded Python 3.13
-
-Free-threaded CPython 3.13 (3.13t) is no longer supported, because the security
-fix in PyO3 needs a version that drops it. Use 3.14t, or stay on tensogram
-0.24.0. Python 3.11 to 3.14 with the GIL is unchanged.
 
 ### Security — dependency updates
 
