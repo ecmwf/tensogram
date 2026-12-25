@@ -235,7 +235,7 @@ ds = xr.open_dataset("file.tgm", engine="tensogram",
 | Compression | Partial Read? | Notes |
 |-------------|:-------------:|-------|
 | `none` | Yes | Direct byte offset |
-| `szip` | Yes | RSI block seeking |
+| `szip` | Yes | RSI block seeking; [slower for files written up to 0.24.0](../edge-cases.md#partial-reads-of-older-szip-files) |
 | `blosc2` | Yes | Independent chunk decompression |
 | `zfp` (fixed_rate) | Yes | Fixed-size blocks |
 | `zfp` (other modes) | No | Variable-size blocks |

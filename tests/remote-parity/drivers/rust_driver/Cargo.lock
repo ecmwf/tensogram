@@ -1687,6 +1687,7 @@ dependencies = [
  "roaring",
  "serde",
  "tensogram-sz3",
+ "tensogram-szip",
  "thiserror",
  "tracing",
  "xxhash-rust",
@@ -1709,6 +1710,13 @@ version = "0.24.0"
 dependencies = [
  "cc",
  "zstd-sys",
+]
+
+[[package]]
+name = "tensogram-szip"
+version = "0.24.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

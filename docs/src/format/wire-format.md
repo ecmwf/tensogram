@@ -126,9 +126,12 @@ Offset  Size    Field
 ```
 
 Frame flag bit 1 (`HASH_PRESENT`) is common to all frame types: it
-says that the frame's inline hash slot holds a digest.  Bit 0
-depends on the frame type (see [Data Object
-Frames](#data-object-frames)).  The other bits are reserved.
+says that the frame's inline hash slot holds a digest.  Bits 0 and 2
+depend on the frame type (see [Data Object
+Frames](#data-object-frames)): on a data object frame, bit 2
+(`SZIP_OFFSETS_EXACT`) says that the `szip_block_offsets` of the object
+are exactly where the reference sample intervals start, so that a partial
+read may seek to them.  The other bits are reserved.
 
 Frame versions are independent from the message version and from
 each other.

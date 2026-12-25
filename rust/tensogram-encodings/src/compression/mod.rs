@@ -145,10 +145,11 @@ pub trait Compressor {
 /// Refuse an szip range read of an array of `decoded_size` bytes whose block
 /// offsets list a further reference sample interval.
 ///
-/// Only the offsets are compared, and no position is taken from them: libaec,
-/// which writes them, records an interval too early when the one before ends in
-/// zero blocks and one more block.  Where the stream ends can then only be told
-/// by reading all of it, which complete decoding does.
+/// Only the offsets are compared, and no position is taken from them: those
+/// written by releases up to 0.24.0 can be too early, as libaec records an
+/// interval too early when the one before ends in zero blocks and one more
+/// block.  Where the stream ends can only be told by reading all of it, which
+/// complete decoding does.
 ///
 /// libaec's own list ends with the end of the stream; one such entry, within
 /// the last block of the stream, is accepted.

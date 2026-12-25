@@ -585,7 +585,10 @@ whether partial reads via `decode_range(join=False)` are available:
 | Any | `shuffle` | No | Byte rearrangement breaks contiguous ranges |
 
 When partial reads are available, slicing a lazy array decodes only the
-requested region:
+requested region.  One exception: in `szip` files written by tensogram
+0.24.0 or earlier, a slice is read from the beginning of the compressed
+stream up to the region, which is right but slower (see
+[Partial reads of older szip files](../edge-cases.md#partial-reads-of-older-szip-files)):
 
 ```python
 ds = xr.open_dataset("szip_data.tgm", engine="tensogram")

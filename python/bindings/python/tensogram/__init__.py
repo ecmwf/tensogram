@@ -24,6 +24,7 @@ from .tensogram import *  # noqa: F403
 # ``AsyncStreamingEncoder`` is feature-gated on the ``async`` build
 # (default-on, like ``AsyncTensogramFile``) and is left to the star import so a
 # no-async build still imports cleanly.
+from .tensogram import FRAME_FLAG_SZIP_OFFSETS_EXACT as FRAME_FLAG_SZIP_OFFSETS_EXACT
 from .tensogram import Frame as Frame
 from .tensogram import FrameIter as FrameIter
 from .tensogram import MessageHeader as MessageHeader

@@ -50,6 +50,14 @@ export type { InitOptions } from './init.js';
  */
 export const WIRE_VERSION = 3;
 
+/**
+ * Bit of {@link Frame.flags} of a data object frame: the `szip_block_offsets`
+ * of its descriptor are exactly where the reference sample intervals of the
+ * stream start.  Partial reads of an object without it find the positions in
+ * the stream instead (`plans/WIRE_FORMAT.md` §6.5.7).
+ */
+export const FRAME_FLAG_SZIP_OFFSETS_EXACT = 1 << 2;
+
 export { encode } from './encode.js';
 export { decode, decodeMetadata, decodeObject, scan, scanWithOptions } from './decode.js';
 export { decodeWithMasks } from './decodeMasks.js';

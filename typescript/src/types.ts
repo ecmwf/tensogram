@@ -435,7 +435,8 @@ export interface Frame {
   version: number;
   /**
    * Raw 16-bit frame flags.  Bit 1 is `HASH_PRESENT`, surfaced as
-   * {@link Frame.hasHash}.
+   * {@link Frame.hasHash}; bit 2 of a data object frame is
+   * `FRAME_FLAG_SZIP_OFFSETS_EXACT`.
    */
   flags: number;
   /**
@@ -851,6 +852,8 @@ export interface PreEncodedInput {
    * For `encoding: "simple_packing"` this must be the packed-integer
    * output; for `compression: "szip"` it must be the szip-compressed
    * bytes and the descriptor's params must include `szip_block_offsets`.
+   * Partial reads trust them only with `szip_block_offsets_exact: true` next to
+   * them; without it they are found again in the stream, which is slower.
    */
   data: Uint8Array;
 }

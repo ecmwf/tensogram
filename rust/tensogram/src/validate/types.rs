@@ -101,6 +101,10 @@ pub enum IssueCode {
     NoHashAvailable,
     DecodePipelineFailed,
     PipelineConfigFailed,
+    /// `szip_block_offsets` are not where the reference sample intervals of the
+    /// stream start: a warning when partial reads by this release are right
+    /// all the same, an error when the frame says the offsets are exact.
+    SzipBlockOffsetsWrong,
 
     // ── Level 4: Fidelity ──
     DecodeObjectFailed,

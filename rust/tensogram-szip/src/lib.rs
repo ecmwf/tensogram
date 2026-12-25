@@ -37,6 +37,7 @@ mod encoder;
 mod error;
 pub mod params;
 mod preprocessor;
+mod walk;
 
 pub use error::AecError;
 pub use params::{
@@ -96,6 +97,29 @@ pub fn aec_decompress_range(
 ) -> Result<Vec<u8>, AecError> {
     params::validate(params)?;
     decoder::decode_range(data, block_offsets, byte_pos, byte_size, params)
+}
+
+/// The bit offsets of the first `count` reference sample intervals of the
+/// stream `data`, as [`aec_compress`] returns them, found by reading its codes
+/// from the start: much faster than decompressing.
+///
+/// `count` is at most the number of intervals of the stream.
+/// [`AEC_PAD_RSI`] says that every interval ends on a byte boundary.
+pub fn aec_interval_offsets(
+    data: &[u8],
+    count: usize,
+    params: &AecParams,
+) -> Result<Vec<u64>, AecError> {
+    params::validate(params)?;
+    walk::interval_offsets(data, count, params)
+}
+
+/// The bit offset after the reference sample interval that starts at bit
+/// `offset` of the stream `data`, found by reading its codes.  The interval
+/// must be a whole one.
+pub fn aec_next_interval(data: &[u8], offset: u64, params: &AecParams) -> Result<u64, AecError> {
+    params::validate(params)?;
+    walk::next_interval(data, offset, params)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

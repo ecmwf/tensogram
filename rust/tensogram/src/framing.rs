@@ -231,14 +231,14 @@ pub fn encode_data_object_frame(
     cbor_before: bool,
     hashing: bool,
 ) -> Result<Vec<u8>> {
-    let cbor_bytes = metadata::object_descriptor_to_cbor(descriptor)?;
-    // Bit 0 is type-specific (CBOR placement); bit 1 is the common
-    // `HASH_PRESENT` signal (`plans/WIRE_FORMAT.md` §2.5).
-    let mut flags = if cbor_before {
-        0
-    } else {
-        DataObjectFlags::CBOR_AFTER_PAYLOAD
-    };
+    let (stored, mark_flags) = crate::szip_offsets::split_mark(descriptor);
+    let cbor_bytes = metadata::object_descriptor_to_cbor(&stored)?;
+    // Bits 0 and 2 are type-specific (CBOR placement, exact szip offsets);
+    // bit 1 is the common `HASH_PRESENT` signal (`plans/WIRE_FORMAT.md` §2.5).
+    let mut flags = mark_flags;
+    if !cbor_before {
+        flags |= DataObjectFlags::CBOR_AFTER_PAYLOAD;
+    }
     if hashing {
         flags |= FrameFlags::HASH_PRESENT;
     }

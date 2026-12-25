@@ -199,11 +199,10 @@ impl MessageFlags {
 
 /// Common flags in every frame header's `flags: u16` field.
 ///
-/// Bit 0 is **type-specific** — its meaning depends on `frame_type`
-/// (e.g. [`DataObjectFlags::CBOR_AFTER_PAYLOAD`] for `NTensorFrame`).
-/// Bits 1–7 are common across all frame types.  Bits 8–15 are
-/// reserved for future common flags; encoders must write zero,
-/// decoders must ignore unknown bits.
+/// Bit 1 and bits 8–15 are common across all frame types.  Bits 0 and
+/// 2–7 are **type-specific** — their meaning depends on `frame_type`
+/// (see [`DataObjectFlags`] for `NTensorFrame`).  Encoders must write zero
+/// in bits that are not allocated, decoders must ignore unknown bits.
 ///
 /// See `plans/WIRE_FORMAT.md` §2.5 for the full bit-allocation
 /// table and the encoder/decoder contract.
@@ -230,7 +229,7 @@ impl FrameFlags {
 
 /// Flags in data object frame header.
 ///
-/// Type-specific bits live in bit 0; common flags (currently
+/// Type-specific bits live in bits 0 and 2; common flags (currently
 /// [`FrameFlags::HASH_PRESENT`] at bit 1) apply to every frame
 /// type and are documented separately.
 pub struct DataObjectFlags;
@@ -238,6 +237,12 @@ pub struct DataObjectFlags;
 impl DataObjectFlags {
     /// Bit 0: CBOR descriptor position. 0 = before payload, 1 = after payload (default).
     pub const CBOR_AFTER_PAYLOAD: u16 = 1 << 0;
+
+    /// Bit 2: the `szip_block_offsets` of the descriptor are exactly where the
+    /// reference sample intervals of the stream start.  Partial reads of an
+    /// object without it find the positions in the stream instead of taking
+    /// them from the descriptor (`plans/WIRE_FORMAT.md` §6.5.7).
+    pub const SZIP_OFFSETS_EXACT: u16 = 1 << 2;
 }
 
 // ── Preamble ─────────────────────────────────────────────────────────────────
