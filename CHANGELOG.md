@@ -18,6 +18,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   one coordinate for each, and no coordinate left over by all fields, such as
   `(lat, lon)` beside `(level, lat, lon)`.
 - **Always a warning** when the NetCDF names of the two differ; it quotes both.
+  The names of every object count, repeated coordinates included.
+- Turned into an error, the warning leaves no file open.
 - Files without `dim_names` can warn.
 
 ### Added — `tensogram-earthkit` on PyPI

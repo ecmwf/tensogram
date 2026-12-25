@@ -122,7 +122,7 @@ def open_datasets(
         verify_hash=verify_hash,
         storage_options=storage_options,
     )
-    guesses.warn(path)
+    guesses.warn(path, datasets)
     return datasets
 
 
@@ -138,7 +138,7 @@ def _open_datasets(
     """:func:`open_datasets`, and its matches by length for the caller to warn of."""
     file_index = scan_file(path, storage_options=storage_options)
     if not file_index.objects:
-        return [], LengthGuesses({})
+        return [], LengthGuesses({}, {})
 
     import tensogram
 
@@ -168,6 +168,7 @@ def _open_datasets(
 
     coord_vars: dict[str, xr.Variable] = {}
     coord_values: dict[str, np.ndarray] = {}
+    coord_metas: dict[str, list[dict[str, Any]]] = defaultdict(list)  # of all its copies
     shapes: dict[int, list[tuple[int, ...]]] = defaultdict(list)  # per message
     for a in arrays:
         shapes[a.first.msg_index].append(a.shape)
@@ -184,6 +185,7 @@ def _open_datasets(
             shapes[first.msg_index],
             names=arr.hinted_dims,
         )
+        coord_metas[name].append(arr.per_object_meta)
         if name in coord_vars:
             existing = coord_vars[name]
             if existing.shape != arr.shape:
@@ -219,7 +221,7 @@ def _open_datasets(
             strip_structural_keys(arr.parts[0][1].per_object_meta),
         )
 
-    guesses = LengthGuesses(coord_vars)
+    guesses = LengthGuesses(coord_vars, coord_metas)
 
     # Group data arrays by structural compatibility.
     groups = _group_by_structure([arrays[i] for i in var_indices])
@@ -554,7 +556,7 @@ def _build_dataset_from_group(
             coord_vars=coord_vars,
             dim_names=dim_names,
             variable_key=variable_key,
-            guesses=LengthGuesses(coord_vars),  # a group on its own never warns
+            guesses=LengthGuesses(coord_vars, {}),  # a group on its own never warns
         )
     if reserved is None:
         reserved = _reserved_names(variables, coord_vars)

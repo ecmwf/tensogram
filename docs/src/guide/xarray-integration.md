@@ -318,7 +318,8 @@ There is **no warning** when:
   This does not hold when the NetCDF names differ.
 
 When the field and the coordinate both have a NetCDF name for the axis and the
-names differ, it **always warns**, and quotes both.
+names differ, it **always warns**, and quotes both.  Every name that is there
+counts: of each array of a stack, and of each repeated copy of a coordinate.
 
 It warns for a single axis (unless a name confirms it), for two axes of one
 length, for two coordinates of one length, for an axis with no name and a

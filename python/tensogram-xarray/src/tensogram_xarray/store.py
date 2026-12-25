@@ -334,6 +334,7 @@ class TensogramDataStore:
         # Per name, the object shown and the others of that name left out.
         coord_first: dict[str, int] = {}
         coords_left_out: dict[str, list[int]] = {}
+        coord_metas: dict[str, list[dict[str, Any]]] = {}  # of the shown one and its copies
         for ci in coord_indices:
             desc = self._descriptors[ci]
             dim_name = coord_dim_names[ci]
@@ -365,7 +366,10 @@ class TensogramDataStore:
             if shown is None:
                 coord_vars[dim_name] = variable
                 coord_first[dim_name] = ci
-            elif not (shown.dims == variable.dims and _same_values(shown.values, variable.values)):
+                coord_metas[dim_name] = [obj_metas[ci]]
+            elif shown.dims == variable.dims and _same_values(shown.values, variable.values):
+                coord_metas[dim_name].append(obj_metas[ci])
+            else:
                 coords_left_out.setdefault(dim_name, []).append(ci)
 
         for name, left_out in coords_left_out.items():
@@ -374,7 +378,7 @@ class TensogramDataStore:
         coord_dim_sizes = dim_sizes(coord_vars)
 
         plans: list[_DataVarPlan] = []
-        guesses = LengthGuesses(coord_vars)
+        guesses = LengthGuesses(coord_vars, coord_metas)
         dropped = drop_variables or set()
         var_first: dict[str, int] = {}
         vars_left_out: dict[str, list[int]] = {}
@@ -447,7 +451,7 @@ class TensogramDataStore:
             lazy_data = indexing.LazilyIndexedArray(plan.backend_array)
             data_vars[plan.var_name] = xr.Variable(dims, lazy_data, plan.var_attrs)
 
-        guesses.warn(self.file_path, dropped)
+        guesses.warn(self.file_path, [self], dropped)
 
         return xr.Dataset(data_vars, coords=coord_vars, attrs=dataset_attrs)
 

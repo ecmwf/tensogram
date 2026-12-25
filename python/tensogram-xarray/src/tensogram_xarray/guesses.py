@@ -66,12 +66,20 @@ class _Field:
 class LengthGuesses:
     """The matches by length made while opening; those that are guesses get one warning.
 
-    *coord_vars* are the coordinates of everything opened.  Whether a match is
-    a guess depends on all variables, so it is settled by :meth:`warn`.
+    *coord_vars* are the coordinates of everything opened, and *coord_metas*
+    holds for each the metadata of every object that is that coordinate: a
+    repeated one counts for its names, though the Dataset shows the first.
+    Whether a match is a guess depends on all variables, so it is settled by
+    :meth:`warn`.
     """
 
-    def __init__(self, coord_vars: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        coord_vars: Mapping[str, Any],
+        coord_metas: Mapping[str, Sequence[Mapping[str, Any]]],
+    ) -> None:
         self._coord_vars = coord_vars
+        self._coord_metas = coord_metas
         self._sizes = dim_sizes(coord_vars)
         self._used: set[str] = set()  # coordinate dimensions some variable lies on
         self._fields: list[_Field] = []
@@ -93,8 +101,12 @@ class LengthGuesses:
             netcdf = [netcdf_dim_names(meta, len(shape)) for meta in metas]
             self._fields.append(_Field(variable, shape, tuple(dims), dict(by_length), netcdf))
 
-    def warn(self, file_path: str, dropped: Set[str] = frozenset()) -> None:
-        """Warn once, of all guesses whose variable is not in *dropped*."""
+    def warn(self, file_path: str, opened: Iterable[Any], dropped: Set[str] = frozenset()) -> None:
+        """Warn once, of all guesses whose variable is not in *dropped*.
+
+        A filter may turn the warning into an error.  The opening then fails,
+        so everything in *opened* is closed first.
+        """
         # (axis, length, dimension, its coordinates, disagreement) -> variables,
         # as an ordered set
         found: dict[tuple[int, int, str, tuple[str, ...], str], dict[str, None]] = {}
@@ -106,15 +118,19 @@ class LengthGuesses:
             for axis, dim in field.by_length.items():
                 coords = {n: v for n, v in self._coord_vars.items() if dim in v.dims}
                 theirs = {
-                    netcdf_dim_names(v.attrs, v.ndim)[v.dims.index(dim)] for v in coords.values()
+                    netcdf_dim_names(meta, v.ndim)[v.dims.index(dim)]
+                    for name, v in coords.items()
+                    for meta in self._coord_metas[name]
                 } - {None}
                 own = {names[axis] for names in field.netcdf}
                 if theirs and len(own | theirs) == 1:
                     continue  # the same NetCDF dimension
+                named = own - {None}
                 disagreement = ""
-                if theirs and None not in own:  # warned of even where the lengths pair off
+                # Of the names that are there; warned of even where the lengths pair off.
+                if theirs and named and len(named | theirs) > 1:
                     disagreement = (
-                        f", although netcdf._dims names the axis {_listed(own)} "
+                        f", although netcdf._dims names the axis {_listed(named)} "
                         f"and the coordinate's {_listed(theirs)}"
                     )
                 elif by_lengths_alone:
@@ -133,14 +149,19 @@ class LengthGuesses:
                 f"axis {axis} (length {length}) of {listed} taken as dimension {dim!r} "
                 f"of {noun} {', '.join(map(repr, coords))}{disagreement}"
             )
-        warnings.warn(
-            f"{file_path}: dimension guessed from the length alone, as no name says it: "
-            f"{'; '.join(lines)}. State the names, which also silences this warning: "
-            "base[i]['dim_names'] or _extra_['dim_names'] in the file's metadata, or "
-            "dim_names= when opening (which names the axes of every variable).",
-            DimensionGuessWarning,
-            stacklevel=_caller_stacklevel(),
-        )
+        try:
+            warnings.warn(
+                f"{file_path}: dimension guessed from the length alone, as no name says it: "
+                f"{'; '.join(lines)}. State the names, which also silences this warning: "
+                "base[i]['dim_names'] or _extra_['dim_names'] in the file's metadata, or "
+                "dim_names= when opening (which names the axes of every variable).",
+                DimensionGuessWarning,
+                stacklevel=_caller_stacklevel(),
+            )
+        except DimensionGuessWarning:
+            for each in opened:
+                each.close()
+            raise
 
     def _pairs_off(self, field: _Field) -> bool:
         """True if the lengths leave one way only to lay the axes on the coordinates.
@@ -160,7 +181,7 @@ class LengthGuesses:
         )
 
 
-def _listed(names: Set[str | None]) -> str:
+def _listed(names: Set[str]) -> str:
     return ", ".join(sorted(map(repr, names)))
 
 

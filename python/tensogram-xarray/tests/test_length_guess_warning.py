@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import gc
 import warnings
+import weakref
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -274,6 +276,106 @@ class TestNetcdfNames:
         first[1][0]["step"], other[0][0]["step"] = 0, 1
         path = _write(str(tmp_path / "m.tgm"), first, other)
         assert len(_guesses(lambda: open_datasets(path))) == (0 if second else 1)
+
+
+def _grid(*field_dims: str, latitude: str = "latitude") -> list[tuple]:
+    """A (3, 4) field and its coordinates, with NetCDF names."""
+    return [
+        _netcdf("latitude", (3,), latitude),
+        _netcdf("longitude", (4,), "longitude"),
+        _netcdf("t", (3, 4), *field_dims) if field_dims else _object("t", (3, 4)),
+    ]
+
+
+class TestEveryNetcdfNameCounts:
+    """A name that is there is compared, whichever object holds it."""
+
+    @pytest.mark.parametrize("first_axis", ["station", "latitude"], ids=["differs", "agrees"])
+    def test_a_stack_with_an_unnamed_array(self, tmp_path, first_axis):
+        first = _grid(first_axis, "longitude")
+        other = [_object("t", (3, 4))]
+        first[2][0]["step"], other[0][0]["step"] = 0, 1
+        path = _write(str(tmp_path / "m.tgm"), first, other)
+        for name in ("merge_objects", "open_datasets"):
+            caught = _guesses(partial(OPENERS[name], path))
+            if first_axis == "latitude":
+                assert not caught
+                continue
+            (warning,) = caught
+            text = str(warning.message)
+            assert "names the axis 'station' and the coordinate's 'latitude'" in text
+
+    def test_a_copy_of_a_coordinate_in_the_message(self, tmp_path, opener):
+        copy = _netcdf("latitude", (3,), "station")
+        path = _write(str(tmp_path / "c.tgm"), [*_grid("lat", "longitude", latitude="lat"), copy])
+        (warning,) = _guesses(lambda: opener(path))
+        assert "the coordinate's 'lat', 'station'" in str(warning.message)
+        opened = opener(path)
+        ds = opened[0] if isinstance(opened, list) else opened
+        assert list(ds["latitude"].attrs["netcdf"]["_dims"]) == ["lat"]
+
+    def test_a_copy_of_a_coordinate_in_a_later_message(self, tmp_path):
+        path = _write(
+            str(tmp_path / "c.tgm"),
+            _grid("lat", "longitude", latitude="lat"),
+            [_netcdf("latitude", (3,), "station")],
+        )
+        for name in ("merge_objects", "open_datasets"):
+            (warning,) = _guesses(partial(OPENERS[name], path))
+            assert "the coordinate's 'lat', 'station'" in str(warning.message)
+
+
+class _Handle:
+    """A ``TensogramFile`` that a weak reference can watch."""
+
+    def __init__(self, file: Any) -> None:
+        self._file = file
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._file, name)
+
+    def __len__(self) -> int:
+        return len(self._file)
+
+    def __enter__(self) -> _Handle:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._file.__exit__(*exc)
+
+
+@pytest.mark.parametrize(
+    ("name", "kwargs"),
+    [
+        ("one_message", {}),
+        ("one_message", {"drop_variables": ["q"]}),
+        ("merge_objects", {}),
+        ("merge_objects", {"drop_variables": ["q"]}),
+        ("open_datasets", {}),
+    ],
+)
+def test_as_an_error_it_leaves_no_file_open(tmp_path, monkeypatch, name, kwargs):
+    path = _write(str(tmp_path / "s.tgm"), _stations("t", "q"))
+    handles: list[weakref.ref[_Handle]] = []
+    real = tensogram.TensogramFile
+
+    class Watched:
+        @staticmethod
+        def open(file_path: str) -> _Handle:
+            handle = _Handle(real.open(file_path))
+            handles.append(weakref.ref(handle))
+            return handle
+
+    monkeypatch.setattr(tensogram, "TensogramFile", Watched)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DimensionGuessWarning)
+        # The exception, and with it every frame it passed, stays alive.
+        with pytest.raises(DimensionGuessWarning) as failed:
+            OPENERS[name](path, **kwargs)
+    gc.collect()
+    assert failed.value is not None
+    assert handles
+    assert [ref() for ref in handles if ref() is not None] == []
 
 
 def _levels_and_surface(*extra: tuple) -> list[tuple]:

@@ -149,7 +149,7 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
                 merged = ds
                 ds = merged.drop_vars(dropped, errors="ignore")
                 ds.set_close(merged.close)  # drop_vars does not keep it
-            guesses.warn(file_path, dropped=dropped)
+            guesses.warn(file_path, [ds], dropped)
             return ds
 
         store = TensogramDataStore(
