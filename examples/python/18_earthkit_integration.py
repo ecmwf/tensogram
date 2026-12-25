@@ -88,6 +88,7 @@ def _write_synthetic_mars_tgm(path: Path) -> None:
         {"name": "latitude"},
         {"name": "longitude"},
         {
+            "dim_names": ["latitude", "longitude"],
             "mars": {
                 "class": "od",
                 "type": "fc",
@@ -96,9 +97,10 @@ def _write_synthetic_mars_tgm(path: Path) -> None:
                 "time": "0000",
                 "step": 0,
                 "levtype": "sfc",
-            }
+            },
         },
         {
+            "dim_names": ["latitude", "longitude"],
             "mars": {
                 "class": "od",
                 "type": "fc",
@@ -107,7 +109,7 @@ def _write_synthetic_mars_tgm(path: Path) -> None:
                 "time": "0000",
                 "step": 6,
                 "levtype": "sfc",
-            }
+            },
         },
     ]
     meta = {"base": base, "_extra_": {"title": "demo MARS tensogram"}}

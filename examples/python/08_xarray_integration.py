@@ -18,6 +18,7 @@ Covers:
   - User-specified ``dim_names``
   - Multi-message files with ``open_datasets()``
   - Lazy loading and the ``range_threshold`` heuristic
+  - ``DimensionGuessWarning``: an axis named by its length alone
 
 Application metadata (``name``, ``mars``, ``cf``, ``product``, …) lives
 in ``metadata["base"][i]`` — one dict per data object, indexed
@@ -32,6 +33,7 @@ Prerequisites:
 """
 
 import tempfile
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -81,8 +83,10 @@ def example_basic(tmp: Path):
 def example_coords(tmp: Path):
     """2. Coordinate auto-detection from named data objects.
 
-    The xarray backend treats a 1-D object whose ``name`` matches a
-    dimension of another object as that dimension's coordinate.
+    The xarray backend treats a 1-D object whose ``name`` is a coordinate
+    name (``latitude``) as a coordinate.  A field says which dimensions its
+    axes are with ``dim_names``; without it they are matched by length, and
+    a ``DimensionGuessWarning`` tells where that is a guess.
     """
     lat = np.linspace(-90, 90, 5, dtype=np.float64)
     lon = np.linspace(0, 360, 8, endpoint=False, dtype=np.float64)
@@ -95,7 +99,7 @@ def example_coords(tmp: Path):
                 "base": [
                     {"name": "latitude"},
                     {"name": "longitude"},
-                    {"name": "temperature"},
+                    {"name": "temperature", "dim_names": ["latitude", "longitude"]},
                 ],
             },
             [
@@ -201,6 +205,47 @@ def example_lazy_and_threshold(tmp: Path):
     print()
 
 
+def example_stations(tmp: Path):
+    """7. Points with their own latitude and longitude: name the axis."""
+    lat = np.array([46.9, 46.2, 47.4, 46.0, 47.0])
+    lon = np.array([7.4, 6.1, 8.5, 8.9, 9.5])
+    temp = np.arange(5, dtype=np.float32)
+    path = str(tmp / "stations.tgm")
+
+    with tensogram.TensogramFile.create(path) as f:
+        f.append(
+            {
+                "base": [
+                    {"name": "latitude"},
+                    {"name": "longitude"},
+                    {"name": "temperature"},
+                ],
+            },
+            [
+                (_desc([5], dtype="float64"), lat),
+                (_desc([5], dtype="float64"), lon),
+                (_desc([5]), temp),
+            ],
+        )
+
+    # The file names no axis, so the length alone makes "temperature" lie
+    # along "latitude".  The backend warns about that guess.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ds = xr.open_dataset(path, engine="tensogram")
+    assert [w.category for w in caught] == [tensogram_xarray.DimensionGuessWarning]
+    print("7. Stations")
+    print(f"   Warned: {caught[0].message}")
+    assert ds["temperature"].dims == ("latitude",)
+
+    # A writer states the names in each base entry: "dim_names": ["station"].
+    # A reader can state them when opening, which also silences the warning.
+    ds = xr.open_dataset(path, engine="tensogram", dim_names=["station"])
+    assert ds["temperature"].dims == ("station",)
+    print(f"   With dim_names: {ds['temperature'].dims}")
+    print()
+
+
 def main():
     print("tensogram-xarray examples\n" + "=" * 40 + "\n")
 
@@ -212,6 +257,7 @@ def main():
         example_dim_names(tmp_path)
         example_multi_message(tmp_path)
         example_lazy_and_threshold(tmp_path)
+        example_stations(tmp_path)
 
     print("All examples passed.")
 

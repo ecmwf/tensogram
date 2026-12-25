@@ -747,6 +747,23 @@ emits its header before any data object exists.
 converter accepts NaN anyway; `simple_packing` of GRIB data still refuses NaN
 and Inf.
 
+### Added — a warning when xarray guesses a dimension from a length
+
+- `tensogram-xarray` gives an axis that nothing names the dimension of a
+  coordinate of the same length. It still does, but now says so: one
+  `tensogram_xarray.DimensionGuessWarning` (a `UserWarning`) per opened file or
+  Dataset, naming the variables, the axis and the coordinate.
+- **To silence it**, state the names (`dim_names` in the metadata, or the
+  `dim_names=` argument), or filter the category.
+- **No warning** when the NetCDF names (`netcdf._dims`) confirm the match, or
+  when the lengths leave one way only: two or more axes of different lengths,
+  one coordinate for each, and no coordinate left over by all fields, such as
+  `(lat, lon)` beside `(level, lat, lon)`.
+- **Always a warning** when the NetCDF names of the two differ; it quotes both.
+  The names of every object count, repeated coordinates included.
+- Turned into an error, the warning leaves no file open.
+- Files without `dim_names` can warn.
+
 ### Added — tensogram-xarray
 
 - `base[i]["chunk_offset"]`: blocks of one array, in one message or

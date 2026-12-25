@@ -122,6 +122,7 @@ def create_test_files(output_dir: Path) -> list[Path]:
             base.append(
                 {
                     "name": f"temperature_{level_hpa}hPa",
+                    "dim_names": ["latitude", "longitude"],
                     "mars": {"param": "t", "levelist": str(level_hpa), "date": date},
                 }
             )

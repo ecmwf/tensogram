@@ -28,6 +28,7 @@ from xarray.core import indexing
 
 from tensogram_xarray.array import TensogramBackendArray, _same_values, _supports_range_decode
 from tensogram_xarray.coords import detect_coords
+from tensogram_xarray.guesses import LengthGuesses
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
     coord_axes,
@@ -333,6 +334,7 @@ class TensogramDataStore:
         # Per name, the object shown and the others of that name left out.
         coord_first: dict[str, int] = {}
         coords_left_out: dict[str, list[int]] = {}
+        coord_metas: dict[str, list[dict[str, Any]]] = {}  # of the shown one and its copies
         for ci in coord_indices:
             desc = self._descriptors[ci]
             dim_name = coord_dim_names[ci]
@@ -364,7 +366,10 @@ class TensogramDataStore:
             if shown is None:
                 coord_vars[dim_name] = variable
                 coord_first[dim_name] = ci
-            elif not (shown.dims == variable.dims and _same_values(shown.values, variable.values)):
+                coord_metas[dim_name] = [obj_metas[ci]]
+            elif shown.dims == variable.dims and _same_values(shown.values, variable.values):
+                coord_metas[dim_name].append(obj_metas[ci])
+            else:
                 coords_left_out.setdefault(dim_name, []).append(ci)
 
         for name, left_out in coords_left_out.items():
@@ -373,21 +378,27 @@ class TensogramDataStore:
         coord_dim_sizes = dim_sizes(coord_vars)
 
         plans: list[_DataVarPlan] = []
+        guesses = LengthGuesses(coord_vars, coord_metas)
+        dropped = drop_variables or set()
         var_first: dict[str, int] = {}
         vars_left_out: dict[str, list[int]] = {}
         for vi in var_indices:
             desc = self._descriptors[vi]
             var_name = resolve_variable_name(vi, obj_metas[vi], self.variable_key)
-            if drop_variables and var_name in drop_variables:
-                continue
-            if var_name in var_first:
+            # A dropped variable still says which coordinates are in use.  With
+            # dim_names nothing is guessed, and its rank may not fit them.
+            if var_name in dropped:
+                if self.dim_names is not None:
+                    continue
+            elif var_name in var_first:
                 vars_left_out.setdefault(var_name, []).append(vi)
                 continue
-            var_first[var_name] = vi
+            else:
+                var_first[var_name] = vi
 
-            np_dtype = _to_numpy_dtype(desc.dtype)
             shape = tuple(desc.shape)
 
+            by_length: dict[int, str] = {}
             dims_with_provenance = resolve_dims_for_axes(
                 shape,
                 user_dim_names=self.dim_names,
@@ -395,7 +406,14 @@ class TensogramDataStore:
                 per_object_meta=obj_metas[vi],
                 extra_dim_names_hint=extra_dim_names_hint,
                 coord_axes=coord_axes(coord_vars),
+                by_length=by_length,
             )
+            dims = [dim for dim, _ in dims_with_provenance]
+            guesses.add(var_name, shape, dims, by_length, [obj_metas[vi]])
+            if var_name in dropped:
+                continue
+
+            np_dtype = _to_numpy_dtype(desc.dtype)
 
             backend_array = TensogramBackendArray(
                 file_path=self.file_path,
@@ -432,6 +450,8 @@ class TensogramDataStore:
         for plan, dims in zip(plans, resolved_dims, strict=True):
             lazy_data = indexing.LazilyIndexedArray(plan.backend_array)
             data_vars[plan.var_name] = xr.Variable(dims, lazy_data, plan.var_attrs)
+
+        guesses.warn(self.file_path, [self], dropped)
 
         return xr.Dataset(data_vars, coords=coord_vars, attrs=dataset_attrs)
 
