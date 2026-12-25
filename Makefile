@@ -484,7 +484,7 @@ cargo-c-header-check: cargo-c-build ## Diff the in-tree FFI header against cargo
 
 python-release-check: python-dist python-dist-extras ## Build all wheels + validate their metadata with twine
 	uv pip install twine
-	$(PYTHON) -m twine check python/bindings/dist/*.whl dist/extras/*
+	$(PYTHON) -m twine check --strict python/bindings/dist/*.whl dist/extras/*
 
 npm-pack-check: ts-build ## Verify the published npm tarball would include the wasm blob
 	cd typescript && set -o pipefail && npm pack --dry-run --json 2>/dev/null | \

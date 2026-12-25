@@ -37,6 +37,7 @@ jobs:
         working-directory: typescript
         run: |
           cp ../LICENSE ./LICENSE
+          cp ../THIRD_PARTY_LICENSES ./THIRD_PARTY_LICENSES
           mkdir -p "$GITHUB_WORKSPACE/npm-dist"
           npm pack --pack-destination "$GITHUB_WORKSPACE/npm-dist"
 
@@ -49,6 +50,14 @@ jobs:
         run: |
           tar -tzf npm-dist/*.tgz | grep -qx 'package/wasm/tensogram_wasm_bg.wasm' || {
             echo "::error::the wasm blob is missing from the npm tarball"
+            exit 1
+          }
+
+      # The wasm blob holds third-party crates.
+      - name: The tarball carries the third-party licences
+        run: |
+          tar -tzf npm-dist/*.tgz | grep -qx 'package/THIRD_PARTY_LICENSES' || {
+            echo "::error::THIRD_PARTY_LICENSES is missing from the npm tarball"
             exit 1
           }
 

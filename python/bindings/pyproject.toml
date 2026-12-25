@@ -7,12 +7,13 @@ name = "tensogram"
 version = "0.24.0"
 description = "Fast binary N-tensor message format for scientific data"
 license = "Apache-2.0"
+# Copies of the files at the repository root, held equal by a test.
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES"]
 requires-python = ">=3.11"
 authors = [{name = "ECMWF", email = "software@ecmwf.int"}]
 readme = "README.md"
 classifiers = [
     "Development Status :: 4 - Beta",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
