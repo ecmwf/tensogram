@@ -98,6 +98,7 @@
 
 - [Error Handling](guide/error-handling.md)
 - [Edge Cases](edge-cases.md)
+- [Check Data from 0.24.0 and Earlier](guide/files-of-older-releases.md)
 - [Mutation Testing](dev/mutation-testing.md)
 - [Releasing](dev/releasing.md)
 - [Internals](internals.md)

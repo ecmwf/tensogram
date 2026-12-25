@@ -373,6 +373,8 @@ The name alone makes an object a coordinate, whatever its shape: a surface `pres
 
 This applies to axes that no `dim_names` hint names; a hint always wins. When two coordinate arrays have the same size (e.g. latitude with 5 points and depth with 5 points), the dimension resolution assigns the first matching coord to the first axis that matches the size, and the second to the next axis. If the data variable is 2D [5, 5], one axis gets `"latitude"` and the other gets `"depth"`. When no coord has the matching size, the axis gets a generic `"dim_N"` name.
 
+The order of the objects decides which of two equally long coordinates an axis gets, so opening raises `tensogram_xarray.DimensionGuessWarning`. It does so for every guess by length, except when `netcdf._dims` gives the field's axis and the coordinate's the same name, or when the axes of the field (two or more, all of different lengths) each have exactly one coordinate dimension of their length and no coordinate is left over by all fields together. When the two `netcdf._dims` names are both there and differ, it always warns. See *The dimension guess warning* in the xarray guide.
+
 ### Multi-Message Merge with Different Keys
 
 When `open_datasets()` merges multiple messages, objects whose base entries have different key sets are handled as follows:

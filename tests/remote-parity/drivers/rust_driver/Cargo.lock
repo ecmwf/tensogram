@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "tensogram"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "built",
  "bytes",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "tensogram-encodings"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "blosc2",
  "blosc2-rs-sys",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "tensogram-sz3"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "tensogram-sz3-sys",
  "thiserror",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "tensogram-sz3-sys"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "cc",
  "zstd-sys",
@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "tensogram-szip"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "thiserror",
 ]

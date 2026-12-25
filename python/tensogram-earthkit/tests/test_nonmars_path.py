@@ -26,10 +26,14 @@ and hypercube merging live in exactly one place.
 
 from __future__ import annotations
 
+import warnings
+
 import earthkit.data as ekd
 import numpy as np
 import pytest
+import tensogram
 import xarray as xr
+from tensogram_xarray import DimensionGuessWarning
 
 
 class TestXarrayPath:
@@ -74,6 +78,27 @@ class TestXarrayPath:
         data = ekd.from_source("tensogram", str(nonmars_tensogram_file))
         with pytest.raises(NotImplementedError, match="MARS"):
             data.to_fieldlist()
+
+
+class TestDimensionGuessWarning:
+    def test_points_at_the_call_of_to_xarray(self, tmp_path) -> None:
+        """The backend's warning is shown at the user's line, not inside a library."""
+        path = tmp_path / "stations.tgm"
+        values = np.arange(5, dtype=np.float64)
+        desc = {"type": "ntensor", "shape": [5], "dtype": "float64"}
+        with tensogram.TensogramFile.create(str(path)) as f:
+            f.append(
+                {"base": [{"name": "latitude"}, {"name": "t"}]},
+                [(desc, values), (desc, values)],
+            )
+        data = ekd.from_source("tensogram", str(path))
+
+        for call in (data.to_xarray, data.to_numpy):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                call()
+            (warning,) = [w for w in caught if issubclass(w.category, DimensionGuessWarning)]
+            assert warning.filename == __file__
 
 
 class TestXarrayPathReaderSurface:

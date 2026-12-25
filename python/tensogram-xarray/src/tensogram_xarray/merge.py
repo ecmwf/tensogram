@@ -42,6 +42,7 @@ from tensogram_xarray.chunks import (
     _object_reader,
 )
 from tensogram_xarray.coords import detect_coords
+from tensogram_xarray.guesses import LengthGuesses
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
     STRUCTURAL_META_KEYS,
@@ -106,10 +107,38 @@ def open_datasets(
     -------
     list[xr.Dataset]
         One Dataset per compatible group.
+
+    Warns
+    -----
+    DimensionGuessWarning
+        Once per call, when an axis that nothing names is given a
+        coordinate's dimension because the lengths match.
     """
+    datasets, guesses = _open_datasets(
+        path,
+        dim_names=dim_names,
+        variable_key=variable_key,
+        range_threshold=range_threshold,
+        verify_hash=verify_hash,
+        storage_options=storage_options,
+    )
+    guesses.warn(path, datasets)
+    return datasets
+
+
+def _open_datasets(
+    path: str,
+    *,
+    dim_names: Sequence[str] | None,
+    variable_key: str | None,
+    range_threshold: float,
+    verify_hash: bool,
+    storage_options: dict[str, Any] | None,
+) -> tuple[list[xr.Dataset], LengthGuesses]:
+    """:func:`open_datasets`, and its matches by length for the caller to warn of."""
     file_index = scan_file(path, storage_options=storage_options)
     if not file_index.objects:
-        return []
+        return [], LengthGuesses({}, {})
 
     import tensogram
 
@@ -139,6 +168,7 @@ def open_datasets(
 
     coord_vars: dict[str, xr.Variable] = {}
     coord_values: dict[str, np.ndarray] = {}
+    coord_metas: dict[str, list[dict[str, Any]]] = defaultdict(list)  # of all its copies
     shapes: dict[int, list[tuple[int, ...]]] = defaultdict(list)  # per message
     for a in arrays:
         shapes[a.first.msg_index].append(a.shape)
@@ -155,6 +185,7 @@ def open_datasets(
             shapes[first.msg_index],
             names=arr.hinted_dims,
         )
+        coord_metas[name].append(arr.per_object_meta)
         if name in coord_vars:
             existing = coord_vars[name]
             if existing.shape != arr.shape:
@@ -190,6 +221,8 @@ def open_datasets(
             strip_structural_keys(arr.parts[0][1].per_object_meta),
         )
 
+    guesses = LengthGuesses(coord_vars, coord_metas)
+
     # Group data arrays by structural compatibility.
     groups = _group_by_structure([arrays[i] for i in var_indices])
 
@@ -202,6 +235,7 @@ def open_datasets(
             coord_vars=coord_vars,
             dim_names=dim_names,
             variable_key=variable_key,
+            guesses=guesses,
         )
         for group in groups
     ]
@@ -235,7 +269,7 @@ def open_datasets(
     for ds in datasets:
         ds.set_close(close)
 
-    return datasets
+    return datasets, guesses
 
 
 def _release_shared_file(backend_arrays: list[TensogramBackendArray]) -> None:
@@ -440,6 +474,7 @@ def _plan_group(
     coord_vars: Mapping[str, xr.Variable],
     dim_names: Sequence[str] | None,
     variable_key: str | None,
+    guesses: LengthGuesses,
 ) -> list[_Variable]:
     """Split a group into variables, and settle each one's stacking and inner dims."""
     by_var: dict[str, list[_Array]] = defaultdict(list)
@@ -464,6 +499,7 @@ def _plan_group(
             user_dim_names=dim_names,
             coord_vars=coord_vars,
             file_path=file_path,
+            guesses=guesses,
         )
         variables.append(_Variable(var_name, shown, plan, inner_dims))
     return variables
@@ -520,6 +556,7 @@ def _build_dataset_from_group(
             coord_vars=coord_vars,
             dim_names=dim_names,
             variable_key=variable_key,
+            guesses=LengthGuesses(coord_vars, {}),  # a group on its own never warns
         )
     if reserved is None:
         reserved = _reserved_names(variables, coord_vars)
@@ -641,6 +678,7 @@ def _resolve_inner_dims(
     user_dim_names: Sequence[str] | None,
     coord_vars: Mapping[str, xr.Variable],
     file_path: str,
+    guesses: LengthGuesses,
 ) -> tuple[str, ...]:
     """Dimension names of the inner axes of one variable.
 
@@ -654,7 +692,7 @@ def _resolve_inner_dims(
     drops any name that would collide with an existing coord dim of another
     size — those axes are renamed to ``obj_{i}_dim_{axis}`` to prevent
     ``xr.Dataset`` assembly from raising ``conflicting sizes for
-    dimension ...``.
+    dimension ...``.  The variable is noted in *guesses*.
     """
     inner_shape = arrays[0].shape
     coord_dim_sizes = dim_sizes(coord_vars)
@@ -704,6 +742,7 @@ def _resolve_inner_dims(
 
     if not stacked:  # only the first array is shown: nothing else names its axes
         agreed = list(next(iter(by_hint)))
+    by_length: dict[int, str] = {}
     dims_with_provenance = resolve_dims_for_axes(
         inner_shape,
         user_dim_names=user_dim_names,
@@ -712,10 +751,12 @@ def _resolve_inner_dims(
         extra_dim_names_hint=None,
         coord_axes=axes,
         bound_hints=agreed,
+        by_length=by_length,
     )
     if user_dim_names is None:
         for axis in disagreeing:
             dims_with_provenance[axis] = (f"dim_{axis}", True)
+            by_length.pop(axis, None)
 
     representative_obj_index = arrays[0].obj_index
     warned: set[str] = set()
@@ -741,4 +782,6 @@ def _resolve_inner_dims(
             result.append(f"obj_{representative_obj_index}_dim_{axis}")
         else:
             result.append(dim_name)
+    shown = arrays if stacked else arrays[:1]
+    guesses.add(var_name, inner_shape, result, by_length, [a.per_object_meta for a in shown])
     return tuple(result)

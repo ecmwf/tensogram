@@ -16,9 +16,11 @@ incompatible objects into separate Datasets.
 from __future__ import annotations
 
 from tensogram_xarray.backend import TensogramBackendEntrypoint
+from tensogram_xarray.guesses import DimensionGuessWarning
 from tensogram_xarray.merge import open_datasets
 
 __all__ = [
+    "DimensionGuessWarning",
     "TensogramBackendEntrypoint",
     "open_datasets",
 ]
