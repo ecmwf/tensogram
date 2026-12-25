@@ -38,9 +38,10 @@ def timed(fn, *args, **kwargs):
 
 
 def encoded_payload_hashes(msg: bytes) -> list[str]:
-    """Return per-object payload hashes — identical => encoded bytes identical."""
-    _, descriptors = tensogram.decode_descriptors(msg)
-    return [d.hash for d in descriptors]
+    """Return the stored hash of each object: equal hashes, equal encoded bytes."""
+    hashes = tensogram.object_inline_hashes(msg)
+    assert hashes and all(hashes), "the message was written without hashes"
+    return hashes
 
 
 def main() -> None:
