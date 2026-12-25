@@ -972,7 +972,9 @@ scope (§2.4).
 A writer of already encoded bytes is told with the descriptor parameter
 `szip_block_offsets_exact: true`.  It is not stored: the writer sets the
 bit instead.  `false` is the same as leaving it out, and any other value
-is an error.  A reader gives a stored parameter of this name no meaning.
+is an error.  A reader drops a stored parameter of this name before it
+hands the descriptor on: a copy of a descriptor read from a file must not
+pass for the word of a writer.
 
 **Releases up to 0.24.0** set no such bit.  Those that compress with
 libaec give some offsets too early: where, in the interval before, the

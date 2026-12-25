@@ -65,10 +65,6 @@ def objects():
     for dtype in (np.uint8, np.uint16, np.uint32):
         data = values(dtype)
         yield descriptor(data), data
-    # A descriptor that says "exact" about offsets that are not: a later version
-    # takes a mark from the frame header only.
-    data = values(np.uint8)
-    yield descriptor(data, szip_block_offsets_exact=True), data
     # Packed to 16 bits with a step of 1, so that the values are whole numbers.
     data = values(np.float64)
     params = {
@@ -77,7 +73,11 @@ def objects():
         "sp_decimal_scale_factor": 0,
         "sp_bits_per_value": 16,
     }
-    yield descriptor(data, encoding="simple_packing", **params), data
+    packed = descriptor(data, encoding="simple_packing", **params)
+    # A descriptor that says "exact" about offsets that are not: a later version
+    # takes a mark from the frame header only, and drops this one as it reads.
+    yield {**packed, "szip_block_offsets_exact": True}, data
+    yield packed, data
 
 
 def check(message):

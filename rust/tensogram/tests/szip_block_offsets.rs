@@ -21,11 +21,12 @@ use ciborium::Value;
 use tensogram::decode::decode_range_from_frame;
 use tensogram::framing::{self, EncodedObject, HashFramePolicy};
 use tensogram::streaming::StreamingEncoder;
-use tensogram::wire::DataObjectFlags;
+use tensogram::wire::{DataObjectFlags, FrameHeader};
 use tensogram::{
     ByteOrder, CompressionBackend, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions,
     GlobalMetadata, IssueCode, IssueSeverity, TensogramFile, ValidateOptions, ValidationIssue,
-    decode, decode_range, decode_range_from_payload, encode, encode_pre_encoded, validate_message,
+    decode, decode_descriptors, decode_object, decode_range, decode_range_from_payload, encode,
+    encode_pre_encoded, validate_message,
 };
 
 const OFFSETS: &str = "szip_block_offsets";
@@ -110,6 +111,17 @@ fn parts(message: &[u8]) -> (DataObjectDescriptor, Vec<u8>) {
     let decoded = framing::decode_message(message).unwrap();
     let (desc, payload, masks, _) = &decoded.objects[0];
     (desc.clone(), [*payload, *masks].concat())
+}
+
+/// The bytes of the data object frame of the object at `index`.
+fn frame_of(message: &[u8], index: usize) -> &[u8] {
+    let frame = tensogram::frames(message)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|frame| frame.frame_type.is_data_object())
+        .nth(index)
+        .expect("an object frame");
+    &message[frame.offset..frame.offset + frame.length]
 }
 
 /// For every object, whether the header of its frame says that the offsets are
@@ -424,12 +436,7 @@ fn file_and_frame_reads_of_unmarked_objects_are_right() {
         .unwrap();
     assert_eq!(read, expected);
 
-    let frame = tensogram::frames(&message)
-        .unwrap()
-        .map(Result::unwrap)
-        .find(|frame| frame.frame_type.is_data_object())
-        .unwrap();
-    let frame = &message[frame.offset..frame.offset + frame.length];
+    let frame = frame_of(&message, 0);
     let (_, read) = decode_range_from_frame(frame, &ranges, &DecodeOptions::default()).unwrap();
     assert_eq!(read, expected);
 }
@@ -473,12 +480,7 @@ fn every_read_of_a_frame_looks_at_its_header() {
     let options = DecodeOptions::default();
     assert!(misled(decode_range(&message, 0, &ranges, &options)));
 
-    let frame = tensogram::frames(&message)
-        .unwrap()
-        .map(Result::unwrap)
-        .find(|frame| frame.frame_type.is_data_object())
-        .unwrap();
-    let frame = &message[frame.offset..frame.offset + frame.length];
+    let frame = frame_of(&message, 0);
     assert!(misled(decode_range_from_frame(frame, &ranges, &options)));
 
     let dir = tempfile::tempdir().unwrap();
@@ -685,16 +687,15 @@ fn fixture_values() -> Vec<u32> {
 
 fn fixture_data() -> Vec<Vec<u8>> {
     let values = fixture_values();
-    let mut data: Vec<Vec<u8>> = [Dtype::Uint8, Dtype::Uint16, Dtype::Uint32, Dtype::Uint8]
+    let mut data: Vec<Vec<u8>> = [Dtype::Uint8, Dtype::Uint16, Dtype::Uint32]
         .into_iter()
         .map(|dtype| bytes(dtype, &values))
         .collect();
-    data.push(
-        values
-            .iter()
-            .flat_map(|&v| f64::from(v).to_ne_bytes())
-            .collect(),
-    );
+    let packed: Vec<u8> = values
+        .iter()
+        .flat_map(|&v| f64::from(v).to_ne_bytes())
+        .collect();
+    data.extend([packed.clone(), packed]);
     data
 }
 
@@ -723,12 +724,6 @@ fn check_fixture(message: &[u8], what: &str) {
 #[test]
 fn files_of_0_24_0_are_read_right() {
     assert_eq!(marks(WRONG_0_24_0), [false; 5]);
-    // One of its descriptors says "exact", which no reader takes from there.
-    let decoded = framing::decode_message(WRONG_0_24_0).unwrap();
-    assert_eq!(
-        decoded.objects[3].0.params.get(EXACT),
-        Some(&Value::Bool(true))
-    );
     check_fixture(WRONG_0_24_0, "as written");
 }
 
@@ -776,6 +771,132 @@ fn validate_finds_the_files_of_0_24_0_and_reencoding_repairs_them() {
         assert!(!desc.params.contains_key(EXACT));
     }
     check_fixture(&repaired, "repaired");
+}
+
+/// Object 3 of the fixture, whose stored descriptor says that its wrong offsets
+/// are exact.
+const VOUCHED_OBJECT: usize = 3;
+
+/// The descriptor of that object as every reader of a stored one gives it, and
+/// its encoded bytes.
+fn vouched_object() -> (Vec<(&'static str, DataObjectDescriptor)>, Vec<u8>) {
+    assert!(
+        WRONG_0_24_0
+            .windows(EXACT.len())
+            .any(|window| window == EXACT.as_bytes()),
+        "the fixture stores the parameter"
+    );
+    let message = framing::decode_message(WRONG_0_24_0).unwrap();
+    let (from_message, payload, ..) = &message.objects[VOUCHED_OBJECT];
+    let frame = frame_of(WRONG_0_24_0, VOUCHED_OBJECT);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.tgm");
+    std::fs::write(&path, WRONG_0_24_0).unwrap();
+    let file = TensogramFile::open(&path).unwrap();
+    let options = DecodeOptions::default();
+    let ranges = [(0, 1)];
+    let readers = vec![
+        ("the message", from_message.clone()),
+        (
+            "decode",
+            decode(WRONG_0_24_0, &options)
+                .unwrap()
+                .1
+                .swap_remove(VOUCHED_OBJECT)
+                .0,
+        ),
+        (
+            "decode_object",
+            decode_object(WRONG_0_24_0, VOUCHED_OBJECT, &options)
+                .unwrap()
+                .1,
+        ),
+        (
+            "decode_range",
+            decode_range(WRONG_0_24_0, VOUCHED_OBJECT, &ranges, &options)
+                .unwrap()
+                .0,
+        ),
+        (
+            "a frame",
+            framing::decode_data_object_frame(frame).unwrap().0,
+        ),
+        (
+            "decode_descriptors",
+            decode_descriptors(WRONG_0_24_0)
+                .unwrap()
+                .1
+                .swap_remove(VOUCHED_OBJECT),
+        ),
+        (
+            "the descriptors of a file",
+            file.decode_descriptors(0)
+                .unwrap()
+                .1
+                .swap_remove(VOUCHED_OBJECT),
+        ),
+    ];
+    (readers, payload.to_vec())
+}
+
+#[test]
+fn a_stored_parameter_reaches_no_reader() {
+    for (reader, desc) in vouched_object().0 {
+        assert!(desc.params.contains_key(OFFSETS), "{reader}");
+        assert!(!desc.params.contains_key(EXACT), "{reader}");
+    }
+}
+
+/// Every writer of already encoded bytes takes `true` in the descriptor as the
+/// word of its caller, so what a file says must not reach it.
+#[test]
+fn a_copy_of_a_stored_object_is_not_certified() {
+    let (readers, payload) = vouched_object();
+    let right = fixture_data().swap_remove(VOUCHED_OBJECT);
+    for (reader, desc) in &readers {
+        for streaming in [false, true] {
+            let copy = pre_encoded(desc, &payload, streaming);
+            assert_eq!(marks(&copy), [false], "{reader}, {streaming}");
+            check_ranges(&copy, &right, 8, &limits(197, 32), reader);
+        }
+        let frame = framing::encode_data_object_frame(desc, &payload, false, true).unwrap();
+        let header = FrameHeader::read_from(&frame).unwrap();
+        assert_eq!(
+            header.flags & DataObjectFlags::SZIP_OFFSETS_EXACT,
+            0,
+            "{reader}"
+        );
+        let (_, read) =
+            decode_range_from_frame(&frame, &[(32, 8)], &DecodeOptions::default()).unwrap();
+        assert_eq!(read[0], right[32 * 8..40 * 8], "{reader}");
+    }
+}
+
+/// `encode` writes the offsets itself, and so says itself whether they are
+/// exact, whatever the descriptor of its caller says about them.
+#[test]
+fn encode_replaces_what_the_caller_says_about_offsets() {
+    let (desc, data) = sample();
+    for given in [
+        Value::Bool(true),
+        Value::Bool(false),
+        Value::Text("yes".to_string()),
+        Value::Integer(1.into()),
+    ] {
+        for compression in ["szip", "none"] {
+            let mut desc = desc.clone();
+            desc.compression = compression.to_string();
+            desc.params.insert(EXACT.to_string(), given.clone());
+            for &writer in backends() {
+                for streaming in [false, true] {
+                    let message = encode_one(&desc, &data, writer, streaming);
+                    let what = format!("{given:?}, {compression}, {streaming}");
+                    assert_eq!(marks(&message), [compression == "szip"], "{what}");
+                    assert!(!parts(&message).0.params.contains_key(EXACT), "{what}");
+                }
+            }
+        }
+    }
 }
 
 /// An object written with right offsets, and written again with other values by

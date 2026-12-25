@@ -18,8 +18,9 @@
 //! The mark is in the header, not in the descriptor: releases up to 0.24.0 keep
 //! a parameter they do not know when they write an object again, with offsets
 //! of their own, but they write the header anew.  Until the frame is written,
-//! `szip_block_offsets_exact: true` in a descriptor stands for the bit, and a
-//! stored descriptor never holds that parameter.
+//! `szip_block_offsets_exact: true` in a descriptor stands for the bit.  It is
+//! never stored, and one that a file holds all the same is dropped where the
+//! descriptor is read, so that it cannot pass for the word of a later writer.
 
 use std::borrow::Cow;
 
@@ -31,6 +32,11 @@ use crate::wire::{DataObjectFlags, FrameHeader};
 
 const OFFSETS: &str = "szip_block_offsets";
 const EXACT: &str = "szip_block_offsets_exact";
+
+/// Drop the parameter from a descriptor read from a frame: see the module.
+pub(crate) fn drop_stored_mark(desc: &mut DataObjectDescriptor) {
+    desc.params.remove(EXACT);
+}
 
 /// Write into `desc` the offsets that the compressor returned for the stream it
 /// has just written, which are exact.  Whatever an earlier object left of a

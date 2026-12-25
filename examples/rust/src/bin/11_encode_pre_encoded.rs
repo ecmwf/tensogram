@@ -102,7 +102,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "sp_bits_per_value".to_string(),
         Value::Integer((packing.bits_per_value as i64).into()),
     );
-    params.insert("szip_rsi".to_string(), Value::Integer(128.into()));
+    // Intervals of 8 x 16 = 128 values, so that the 1024 values have 8 of them
+    // and the partial read below starts at a recorded position.
+    params.insert("szip_rsi".to_string(), Value::Integer(8.into()));
     params.insert("szip_block_size".to_string(), Value::Integer(16.into()));
     params.insert("szip_flags".to_string(), Value::Integer(8_i64.into()));
 
@@ -130,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         encoding: EncodingType::SimplePacking(packing.clone()),
         filter: FilterType::None,
         compression: CompressionType::Szip {
-            rsi: 128,
+            rsi: 8,
             block_size: 16,
             flags: 8,
             bits_per_sample: bits_per_value,
