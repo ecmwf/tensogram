@@ -5,6 +5,154 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — arrays declared in the other byte order were stored wrongly
+
+**Affected: Python 0.1.0 to 0.24.0 and TypeScript 0.13.0 to 0.24.0.** With
+`byte_order` set to the order the machine does not use (`"big"` on x86 and ARM),
+the native bytes of a NumPy array, or of a TypedArray of multi-byte elements,
+were stored under that label, without an error. From 0.9.0, which converts to
+native order on decoding, such values decode wrong.
+
+A value whose swapped bytes read as NaN or Inf made such a call fail or, with
+`allow_nan` or `allow_inf`, was masked and replaced with zero.
+
+**Repair**, for files *known* to come from such a call. It depends on how the
+object was encoded:
+
+- `encoding: "none"` (with any lossless filter or compression): the stored bytes
+  are those of the array. Decode them as they are, with a reader that can, see
+  below. Values masked as above are lost.
+- `simple_packing`: the numbers packed were wrong. Encode the data again from
+  its source.
+- `zfp` or `sz3`: those releases read the arrays in native order, so the values
+  decode right. Values masked as above stay lost. Real NaN and Inf were not
+  noticed either: with `zfp` they, and some finite values near them, are wrong.
+
+For the first case, the reader must still read the file's wire format:
+
+- Files of 0.17.0 to 0.24.0 (wire format version 3): with Python 0.17.0 or
+  later, this release included,
+  `tensogram.decode(msg, native_byte_order=False, restore_non_finite=False)`.
+  In TypeScript only a release after 0.24.0 can:
+  `decode(msg, { nativeByteOrder: false, restoreNonFinite: false })`; 0.24.0 and
+  earlier ignore `nativeByteOrder`.
+- Files of 0.16.1 or earlier (wire format version 2): today's decoders refuse
+  them. Use a Python reader of their time. With 0.9.0 to 0.16.1,
+  `tensogram.decode(msg, native_byte_order=False)`. Releases up to 0.8.0 did not
+  convert on decoding, so they give the values right.
+
+Now the values are converted to the descriptor's `byte_order` (native without
+one). This also accepts arrays of the other order, such as `>f4`, in `encode`,
+`append`, the streaming encoders and `compute_packing_params`. Bytes,
+`uint8`/`int8` arrays, `Uint8Array` and `DataView` are stored as they are.
+
+### Fixed — arrays of another width than the dtype were stored as raw memory
+
+**Affected: Python 0.1.0 to 0.24.0 and TypeScript 0.13.0 to 0.24.0.** Three
+`int32` values with dtype `uint8` and shape `[12]` were stored as twelve `uint8`
+values, without an error. The elements of an array must now be as wide as those
+of the dtype. `uint8` and `int8` arrays, bytes, `Uint8Array` and `DataView` are
+raw bytes and fit any dtype. Give `float16` and `bfloat16` as 16-bit integers,
+and complex values as their float parts.
+
+### Fixed — `tensogram-zarr` left arrays out of the file, or stored them wrongly
+
+**Affected: 0.4.0 to 0.24.0.**
+
+- An array that holds only its fill value, or that was never written, was left
+  out with only a log warning: Zarr stores no chunk for it. If all arrays were
+  like that, no file was written. Such an array is now written, filled with its
+  `fill_value`.
+- A 0-d array was always left out, and a 0-d object could not be opened through
+  the store.
+- Arrays with another chunk key encoding (separator `.`, or `v2`) were left out.
+- An array of several chunks, only one of them stored, could be written with its
+  values in the wrong places. It is now refused.
+- NaN and infinities are now written. They made `close()` fail.
+
+Data that was left out is not in the file: write it again.
+
+### Fixed — `tensogram-zarr` stored compressed chunks as values
+
+**Affected: 0.4.0 to 0.24.0.** The store took the bytes of a chunk as its
+values, and Zarr compresses by default (zstd). Usually the size did not fit and
+`close()` failed. When a chunk compressed to exactly its raw size, the
+compressed bytes were stored as values, without an error. The store now undoes
+the array's codecs with Zarr's own (compressors, filters, transposes, byte
+order, sharding), so Zarr's defaults work.
+
+**Repair**, only for an array with zstd (Zarr's default) as its one codec beside
+`bytes`, without other compressors, filters or transposes, on a little-endian
+machine (x86, ARM): an object that holds a compressed chunk starts with the
+bytes `28 b5 2f fd`, and
+`np.frombuffer(numcodecs.Zstd().decode(x.tobytes()), dtype=x.dtype).reshape(x.shape)`
+gives the values, where `x` is the decoded array.
+
+### Fixed — `tensogram-zarr` lost writes without an error
+
+**Affected: 0.4.0 to 0.24.0.** Each of these ended with a warning or nothing,
+and without the data in the file. Now it is written, or it is an error when it
+is made:
+
+- Mode `"a"`: writing into, resizing, deleting or replacing an array that the
+  file holds now raises `ValueError`. Mode `"a"` adds a message with the arrays
+  created in the session.
+- Group attributes without arrays are now written, as a message without objects.
+- An array at the root of the store (`zarr.save`, `zarr.create_array` without a
+  name, `zarr.open(..., shape=...)`) now raises `ValueError`.
+- Attributes of a nested group, and attribute names that the store uses itself
+  (`base`, `extra`, `_extra_`, `_reserved_`, other `_tensogram_` names), now
+  raise `ValueError`. So does a value given for one of the names that reading
+  adds (`_tensogram_variables`, `_tensogram_wire_version`, `_tensogram_params`,
+  `_tensogram_hash`): leave them out when you copy attributes to a new file.
+- Writing through the handle of a deleted array now raises `ValueError`.
+- A chunk left outside its array by `resize(delete_outside_chunks=False)` could
+  be written in place of the fill value. It is now an error.
+- A grid of uneven (rectilinear) chunks could be written with values in the
+  wrong places. Such grids are now refused.
+- `dimension_names`, which `xarray.to_zarr` uses, are written as `dim_names` and
+  read back.
+- Writing after `close()` raises `ValueError`.
+- Pickling a writable store, as process-based schedulers do, raises `TypeError`.
+  Writes to such copies never reached the file.
+- A writable store that is dropped without being closed logs an error. It still
+  writes nothing.
+
+Data that was not written is not in the file: write it again. Also, an empty
+array can now be read with Zarr releases before 3.5.
+
+### Fixed — `tensogram-zarr`: a failed `close()` could damage the file
+
+**Affected: 0.4.0 to 0.24.0.** In mode `"w"` it left an existing file empty (for
+example for a `float16` array), and in mode `"a"` a failed write could leave
+part of a message at the end. The file is now left as it was. In mode `"w"` the
+new file is written beside the old one and then takes its place.
+
+### Changed — `tensogram-zarr` needs Zarr 3.1.3 or later
+
+It allowed `zarr>=3.0`, but with releases before 3.1.3 the store could not be
+created.
+
+### Fixed — `tensogram-zarr` wrote no file for Zarr format 2
+
+With `zarr_format=2`, the store logged "no arrays registered", wrote nothing and
+discarded the data (0.4.0 to 0.24.0). It now raises `ValueError` as soon as a
+group or array is created. Only format 3 can be written.
+
+### Fixed — Python read a buffer of wide elements as one byte each
+
+A `memoryview` or `array.array` of multi-byte integers, with a `uint8`
+descriptor, stored one byte per element (0.1.0 to 0.24.0): values up to 255 fit,
+so there was no error. Such buffers are now refused; pass `np.asarray(data)` or
+`bytes(data)`.
+
+### Fixed — a damaged `sz3` payload could end the process
+
+- Exceptions thrown by SZ3 are now errors (`SZ3Error::Exception`; the per-type
+  functions of `tensogram-sz3-sys` report failure and take a buffer for the
+  message). Damage that makes SZ3 itself read or write memory it does not have
+  can still crash it.
+
 ### Fixed — partial reads of szip data returned wrong values
 
 - **What was wrong:** `decode_range`, and lazy slicing in xarray and dask, could
@@ -129,15 +277,14 @@ Now every array is stored in the order of its shape. What else changes:
 - Strided, reversed, sliced and misaligned arrays are accepted. They raised
   "The given array is not contiguous or is misaligned", also in
   `compute_packing_params`.
-- An array that is not in native byte order raises a `ValueError` that says so.
-  Some were read element by element as byte values.
+- An array that is not in native byte order is converted (see the first section
+  above). Some were read element by element as byte values.
 - `encode_pre_encoded` and `write_object_pre_encoded` accept, of the NumPy
   arrays, only one-dimensional `uint8` ones. Other 1-D integer arrays were taken
   as one byte per element.
-- `tensogram-zarr`: writing an array whose `transpose` codecs together change
-  the order of its values raises a `ValueError`. The store wrote the transposed
-  values under the untransposed shape. To repair such a file, combine the orders
-  of the codecs, first to last, into one:
+- `tensogram-zarr`: an array with `transpose` codecs was stored as the codecs
+  left it, under the untransposed shape. The store now undoes them. To repair
+  such a file, combine the orders of the codecs, first to last, into one:
 
   ```python
   order = list(range(x.ndim))

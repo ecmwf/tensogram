@@ -126,50 +126,24 @@ def read_with_zarr(path: str) -> None:
 
 
 def write_with_zarr(path: str) -> None:
-    """Write a .tgm file through the Zarr API (low-level store operations)."""
+    """Write a .tgm file through the Zarr API."""
     print("\n--- Writing .tgm through Zarr ---")
-
-    # The TensogramStore write path buffers data in memory
-    # and flushes to .tgm on close
-    from tensogram_zarr.mapping import serialize_zarr_json
 
     data = np.arange(30, dtype=np.float32).reshape(5, 6)
 
+    # The TensogramStore write path buffers data in memory and writes the
+    # .tgm file when the store is closed, so use it in a `with` block.
     with TensogramStore(path, mode="w") as store:
-        # Set root group
-        store._keys["zarr.json"] = serialize_zarr_json(
-            {
-                "zarr_format": 3,
-                "node_type": "group",
-                "attributes": {"experiment": "zarr-write-demo"},
-            }
+        root = zarr.open_group(store=store, mode="w")
+        root.attrs["experiment"] = "zarr-write-demo"
+
+        # One chunk per array. The `name` attribute names it on reading.
+        root.create_array(
+            "output",
+            data=data,
+            chunks=data.shape,
+            attributes={"name": "output", "units": "demo-units"},
         )
-        store._write_group_attrs = {"experiment": "zarr-write-demo"}
-
-        # Set array metadata
-        arr_meta = {
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [5, 6],
-            "data_type": "float32",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [5, 6]}},
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "fill_value": None,
-            "attributes": {
-                "_tensogram_encoding": "none",
-                "_tensogram_filter": "none",
-                "_tensogram_compression": "none",
-                "units": "demo-units",
-            },
-        }
-        store._keys["output/zarr.json"] = serialize_zarr_json(arr_meta)
-        store._write_arrays["output"] = arr_meta
-
-        # Set chunk data
-        chunk_bytes = data.astype("<f4").tobytes()
-        store._keys["output/c/0/0"] = chunk_bytes
-        store._write_chunks["output/c/0/0"] = chunk_bytes
-        store._dirty = True
 
     print(f"Written .tgm file: {path}")
 

@@ -18,14 +18,24 @@ Virtual filesystem layout (read path)::
     <variable>/c/0/0              # single chunk — decoded object data (2-D example)
 
 Write path: chunk data is buffered in memory and flushed to a ``.tgm`` file
-when the store is closed.
+when the store is closed.  Whatever cannot reach the file is refused when it is
+written.
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import io
 import logging
+import math
+import os
+import stat
 import sys
+import uuid
+import weakref
 from collections.abc import AsyncIterator, Iterable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -43,10 +53,14 @@ from tensogram_zarr.mapping import (
 try:
     from zarr.abc.store import ByteRequest, OffsetByteRequest, RangeByteRequest, SuffixByteRequest
     from zarr.abc.store import Store as ZarrStore
-    from zarr.core.buffer import Buffer, BufferPrototype
+    from zarr.core.array import create_codec_pipeline
+    from zarr.core.array_spec import ArrayConfig, ArraySpec
+    from zarr.core.buffer import Buffer, BufferPrototype, default_buffer_prototype
+    from zarr.core.metadata.v3 import ArrayV3Metadata
+    from zarr.core.sync import sync
 except ImportError as exc:
     raise ImportError(
-        "tensogram-zarr requires zarr>=3.0. Install with: pip install 'zarr>=3.0'"
+        "tensogram-zarr requires zarr>=3.1.3. Install with: pip install 'zarr>=3.1.3'"
     ) from exc
 
 _log = logging.getLogger(__name__)
@@ -55,6 +69,16 @@ _log = logging.getLogger(__name__)
 # name contains any of these, they are replaced with "_" to prevent
 # the virtual key space from creating spurious nested directories.
 _FORBIDDEN_KEY_CHARS = frozenset("/\\")
+
+# The metadata documents of Zarr format 2.  The write path builds the file from
+# the ``zarr.json`` documents of format 3, so a format 2 write would be lost.
+_ZARR_V2_DOCUMENTS = frozenset({".zgroup", ".zarray", ".zattrs", ".zmetadata"})
+
+# Attribute names that cannot be written: the message's own keys.  The
+# ``_tensogram_`` names are the store's: these choose how an array is stored, and
+# the others are added when a file is read, so they are accepted only unchanged.
+_MESSAGE_KEYS = frozenset({"base", "_extra_", "extra", "_reserved_"})
+_ARRAY_SETTINGS = frozenset({"_tensogram_encoding", "_tensogram_filter", "_tensogram_compression"})
 
 
 class TensogramStore(ZarrStore):
@@ -66,6 +90,11 @@ class TensogramStore(ZarrStore):
       each data object as a Zarr array with a single chunk.
     - **Write** (``mode="w"``): creates a new ``.tgm`` file. Chunk data is
       buffered in memory and flushed when the store is closed.
+    - **Append** (``mode="a"``): adds one message to the file, with the arrays
+      created in the session. What the file holds cannot be changed or removed.
+
+    A store that was closed refuses further writes, and a writable store cannot
+    be pickled: in both cases the writes would never reach the file.
 
     Parameters
     ----------
@@ -125,7 +154,33 @@ class TensogramStore(ZarrStore):
         self._write_arrays: dict[str, dict[str, Any]] = {}  # var → zarr_meta
         self._write_chunks: dict[str, bytes] = {}  # "var/c/0/0" → raw bytes
         self._write_group_attrs: dict[str, Any] = {}
-        self._dirty = False
+        self._closed = False  # what was written has been dealt with
+
+        # Mode "a": the keys and the arrays of the message that was read.
+        self._held_keys: frozenset[str] = frozenset()
+        self._held_arrays: frozenset[str] = frozenset()
+
+        # Shared with the finalizer, which must not hold the store.
+        self._pending = {"dirty": False}
+        if not read_only:
+            weakref.finalize(self, _report_unwritten, path, self._pending)
+
+    @property
+    def _dirty(self) -> bool:
+        """Whether something was written that is not in the file yet."""
+        return self._pending["dirty"]
+
+    @_dirty.setter
+    def _dirty(self, value: bool) -> None:
+        self._pending["dirty"] = value
+
+    def __getstate__(self) -> dict[str, Any]:
+        if not self.read_only:
+            raise TypeError(
+                f"cannot pickle a writable TensogramStore ({self._path!r}): writes to "
+                "the copy would never reach the file. Write from one process"
+            )
+        return self.__dict__.copy()
 
     # ------------------------------------------------------------------
     # Factory methods
@@ -189,6 +244,7 @@ class TensogramStore(ZarrStore):
             self._chunk_index.clear()
             if not flush_failed:
                 self._keys.clear()
+                self._closed = True
             self._is_open = False
 
     def __enter__(self):
@@ -211,6 +267,8 @@ class TensogramStore(ZarrStore):
                 self._file = None
                 self._chunk_index.clear()
                 self._keys.clear()
+                self._closed = True
+                self._dirty = False  # said above, if it could not be written
                 self._is_open = False
         else:
             self.close()
@@ -286,23 +344,62 @@ class TensogramStore(ZarrStore):
 
     async def set(self, key: str, value: Buffer) -> None:
         self._check_writable()
+        if key.rsplit("/", 1)[-1] in _ZARR_V2_DOCUMENTS:
+            raise ValueError(
+                f"TensogramStore cannot write Zarr format 2 (key {key!r}): nothing would "
+                "reach the file. Use zarr_format=3, the default"
+            )
+        self._check_not_closed()
         await self._ensure_open()
+        if key.split("/", 1)[0] in self._held_arrays and not key.endswith("zarr.json"):
+            raise ValueError(
+                f"TensogramStore in mode 'a' cannot change the values the file holds "
+                f"({key!r}): they would not reach it. Mode 'a' only adds arrays; to change "
+                "values, write a new file with mode 'w'"
+            )
         data = value.to_bytes()
-        self._keys[key] = data
-        self._dirty = True
 
-        # Track array metadata and chunk data for TGM flush
+        # Track array metadata and chunk data for TGM flush.  What would not be
+        # written is refused before anything is kept of it.
         if key == "zarr.json":
             meta = deserialize_zarr_json(data)
+            if meta.get("node_type") == "array":
+                raise ValueError(
+                    "TensogramStore writes arrays inside a group, not at its root: give "
+                    "the array a name, as in zarr.create_array(store, name='x', ...)"
+                )
+            _check_group_attributes(meta.get("attributes", {}), self._attributes_of(key))
             self._write_group_attrs = meta.get("attributes", {})
         elif key.endswith("/zarr.json"):
             var_name = key[: -len("/zarr.json")]
             if var_name:
                 meta = deserialize_zarr_json(data)
                 if meta.get("node_type") == "array":
+                    if var_name in self._held_arrays:
+                        held = deserialize_zarr_json(self._keys[key])
+                        if meta.get("shape") != held["shape"]:
+                            raise ValueError(
+                                f"TensogramStore in mode 'a' cannot resize {var_name!r}, which "
+                                "the file holds. Write a new file with mode 'w'"
+                            )
+                    _check_array_metadata(var_name, meta, self._attributes_of(key))
                     self._write_arrays[var_name] = meta
-        elif "/c/" in key:
+                elif meta.get("attributes"):
+                    raise ValueError(
+                        f"attributes of group {var_name!r} would not be written: the file "
+                        "has one group. Put them on the root group or on the arrays"
+                    )
+        else:
+            # A chunk, under whatever key the array's chunk key encoding gives it
+            if not self._belongs_to_an_array(key):
+                raise ValueError(
+                    f"chunk {key!r} belongs to no array of the store (was it deleted?): it "
+                    "would not reach the file"
+                )
             self._write_chunks[key] = data
+
+        self._keys[key] = data
+        self._dirty = True
 
     async def set_if_not_exists(self, key: str, value: Buffer) -> None:
         if not await self.exists(key):
@@ -314,7 +411,14 @@ class TensogramStore(ZarrStore):
 
     async def delete(self, key: str) -> None:
         self._check_writable()
+        self._check_not_closed()
         await self._ensure_open()
+        if key in self._held_keys:
+            raise ValueError(
+                f"TensogramStore in mode 'a' cannot remove or replace what the file holds "
+                f"({key!r}): the file would keep it. To change it, write a new file with "
+                "mode 'w'"
+            )
         self._keys.pop(key, None)
         if key == "zarr.json":
             # Clear stale group attributes to keep flush state consistent
@@ -323,6 +427,21 @@ class TensogramStore(ZarrStore):
             self._write_arrays.pop(key[: -len("/zarr.json")], None)
         self._write_chunks.pop(key, None)
         self._dirty = True
+
+    def _attributes_of(self, key: str) -> dict[str, Any]:
+        """The attributes that the metadata document ``key`` has now."""
+        data = self._keys.get(key)
+        return {} if data is None else deserialize_zarr_json(data).get("attributes", {})
+
+    def _belongs_to_an_array(self, key: str) -> bool:
+        return any(key.startswith(f"{name}/") for name in self._write_arrays)
+
+    def _check_not_closed(self) -> None:
+        if self._closed:
+            raise ValueError(
+                f"TensogramStore({self._path!r}) is closed: nothing written now would reach "
+                "the file. Create a new store (mode 'a' adds to the file)"
+            )
 
     # ------------------------------------------------------------------
     # Listing
@@ -450,6 +569,10 @@ class TensogramStore(ZarrStore):
             chunk_key = _chunk_key_for_shape(desc.shape)
             self._keys[f"{name}/{chunk_key}"] = arr.tobytes()
 
+        if self._mode == "a":
+            self._held_keys = frozenset(self._keys)
+            self._held_arrays = frozenset(names)
+
     def _scan_remote(self, f: Any) -> None:
         """Lazy scan: fetch only descriptors, decode chunks on demand."""
         try:
@@ -515,8 +638,6 @@ class TensogramStore(ZarrStore):
 
     def _flush_to_tgm(self) -> None:
         """Assemble buffered data into a TGM message and write to file."""
-        import tensogram
-
         # Build global metadata from group attributes.
         # In the free-form metadata model, message-level annotations
         # go into ``_extra_`` (any unknown top-level keys flow there
@@ -538,9 +659,16 @@ class TensogramStore(ZarrStore):
             # Put message-level metadata as extra (unknown keys at top level)
             global_meta.update(clean_attrs)
 
+        # Every chunk that was written has to reach the file with its array.
+        strays = [key for key in self._write_chunks if not self._belongs_to_an_array(key)]
+        if strays:
+            raise ValueError(
+                f"chunks {strays} belong to no array of the store: they would not reach the file"
+            )
+
         # Collect arrays ordered by name
         array_names = sorted(self._write_arrays.keys())
-        if not array_names:
+        if not array_names and not clean_attrs:
             _log.warning("flush to %r skipped: no arrays registered", self._path)
             return
 
@@ -551,14 +679,8 @@ class TensogramStore(ZarrStore):
             zarr_meta = self._write_arrays[var_name]
             parsed = parse_array_zarr_json(dict(zarr_meta))  # copy to avoid mutation
 
-            chunk_data = _find_chunk_data(var_name, self._write_chunks)
-            if chunk_data is None:
-                _log.warning("array %r has metadata but no chunk data; skipping", var_name)
-                continue
-
             shape = parsed["shape"]
             tgm_dtype = parsed["dtype"]
-            byte_order = parsed.get("byte_order", "little")
 
             # Use the proper TGM→NumPy dtype mapping (handles bfloat16 etc.)
             try:
@@ -566,21 +688,31 @@ class TensogramStore(ZarrStore):
             except ValueError as exc:
                 raise ValueError(f"unsupported dtype for variable {var_name!r}: {exc}") from exc
 
-            # Validate byte count matches expected size
-            n_elements = int(np.prod(shape)) if shape else 1
-            expected_bytes = n_elements * np_dtype.itemsize
-            if len(chunk_data) != expected_bytes:
-                raise ValueError(
-                    f"chunk data for {var_name!r}: expected {expected_bytes} bytes "
-                    f"({n_elements} elements x {np_dtype.itemsize} bytes/element), "
-                    f"got {len(chunk_data)}"
-                )
+            metadata = _array_metadata(var_name, zarr_meta)
+            chunk_shape = _regular_chunk_shape(var_name, metadata)
+            only_key = _only_chunk_key(var_name, metadata, shape)
+            chunk_data = _find_chunk_data(var_name, self._write_chunks, only_key)
+            if chunk_data is None and only_key:
+                # In mode "a" it may be a chunk that the file already holds.
+                chunk_data = self._keys.get(only_key)
 
-            arr = np.frombuffer(chunk_data, dtype=np_dtype).reshape(shape)
-
-            # Honor byte order from Zarr metadata — swap if big-endian
-            if byte_order == "big" and np_dtype.itemsize > 1:
-                arr = arr.byteswap().view(arr.dtype.newbyteorder("<"))
+            if chunk_data is None:
+                # Zarr stores no chunk that holds only the fill value, and none
+                # for an array never written: every element is the fill value.
+                arr = np.full(shape, metadata.fill_value, dtype=np_dtype)
+            else:
+                _check_single_chunk(var_name, chunk_shape, shape)
+                codecs = [codec.get("name") for codec in zarr_meta.get("codecs", [])]
+                if codecs in ([], ["bytes"]):
+                    byte_order = parsed.get("byte_order", "little")
+                    values = _values_of_bytes(
+                        var_name, chunk_shape, np_dtype, byte_order, chunk_data
+                    )
+                else:
+                    values = _decode_with_zarr_codecs(var_name, metadata, chunk_shape, chunk_data)
+                # A chunk may be larger than the array.
+                within = tuple(slice(size) for size in shape)
+                arr = np.asarray(values[within], dtype=np_dtype, order="C")
             desc_dict: dict[str, Any] = {
                 "type": "ntensor",
                 "shape": list(arr.shape),
@@ -598,21 +730,17 @@ class TensogramStore(ZarrStore):
                 # Filter out _reserved_ — the encoder auto-populates it
                 # and user-set values would collide.
                 base_entry.update({k: v for k, v in parsed["attrs"].items() if k != "_reserved_"})
+            if dimension_names := _dimension_names(zarr_meta):
+                base_entry["dim_names"] = dimension_names
             base_entries.append(base_entry)
-
-        if not descriptors_and_data:
-            _log.warning("flush to %r produced no data (all arrays skipped)", self._path)
-            return
 
         if base_entries:
             global_meta["base"] = base_entries
 
         if self._mode == "a":
-            with tensogram.TensogramFile.open(self._path) as f:
-                f.append(global_meta, descriptors_and_data)
+            _append_or_leave(self._path, global_meta, descriptors_and_data)
         else:
-            with tensogram.TensogramFile.create(self._path) as f:
-                f.append(global_meta, descriptors_and_data)
+            _replace_or_leave(self._path, global_meta, descriptors_and_data)
 
         self._dirty = False
 
@@ -660,11 +788,15 @@ def _apply_byte_range(data: bytes, byte_range: ByteRequest) -> bytes:
     raise TypeError(f"unsupported ByteRequest type: {type(byte_range).__name__}")
 
 
-def _find_chunk_data(var_name: str, chunks: dict[str, bytes]) -> bytes | None:
+def _find_chunk_data(
+    var_name: str, chunks: dict[str, bytes], only_key: str | None = None
+) -> bytes | None:
     """Find the single chunk data for a variable in the write buffer.
 
-    Matches any key that starts with ``<var_name>/c/`` — since we only
-    support single-chunk arrays, there must be at most one match.
+    Matches any key under ``<var_name>/`` but its ``zarr.json``: the key of a
+    chunk depends on the array's chunk key encoding.  Since we only support
+    single-chunk arrays, there must be at most one match, and with ``only_key``
+    it must be that one (``""`` for an array without values, which has none).
 
     Raises
     ------
@@ -672,29 +804,303 @@ def _find_chunk_data(var_name: str, chunks: dict[str, bytes]) -> bytes | None:
         If multiple chunk keys are found for the same variable (Tensogram
         only supports single-chunk arrays).
     """
-    prefix = f"{var_name}/c/"
-    matches = [(key, data) for key, data in chunks.items() if key.startswith(prefix)]
+    prefix = f"{var_name}/"
+    matches = [
+        (key, data)
+        for key, data in chunks.items()
+        if key.startswith(prefix) and key != f"{prefix}zarr.json"
+    ]
     if not matches:
         return None
     if len(matches) > 1:
         keys = [m[0] for m in matches]
         raise ValueError(
             f"variable {var_name!r} has {len(matches)} chunk keys {keys}; "
-            f"TensogramStore only supports single-chunk arrays"
+            f"TensogramStore only supports single-chunk arrays: create it with chunks=shape"
         )
-    return matches[0][1]
+    key, data = matches[0]
+    if only_key is not None and key != only_key:
+        raise ValueError(
+            f"array {var_name!r} has the chunk {key!r}, which is not the one chunk of a "
+            "single-chunk array: create it with chunks=shape, and leave no chunk outside "
+            "it (resize with delete_outside_chunks=True)"
+        )
+    return data
+
+
+def _flush_to_disk(path: str) -> None:
+    """Wait until what was written is on disk: a full one may only say so here."""
+    with open(path, "rb+") as file:
+        os.fsync(file.fileno())
+
+
+def _existing_file(path: str, flags: int) -> int:
+    """An ``opener`` that does not create the file."""
+    return os.open(path, flags & ~os.O_CREAT)
+
+
+def _append_or_leave(path: str, global_meta: dict[str, Any], objects: list) -> None:
+    """Append one message to the file, or leave the file as it was.
+
+    Another writer may append while this one works, so the file is cut back only
+    when what was added since our write began is the start of our own message.
+    """
+    import tensogram
+
+    # Encoded before the file is touched.  NaN and infinities are values of a
+    # Zarr array like any other.
+    message = tensogram.encode(global_meta, objects, allow_nan=True, allow_inf=True)
+    with open(path, "a+b", buffering=0, opener=_existing_file) as file:
+        size = os.fstat(file.fileno()).st_size
+        try:
+            rest = memoryview(message)
+            while rest:
+                rest = rest[file.write(rest) :]
+            os.fsync(file.fileno())
+        except BaseException as exc:
+            try:
+                taken_back = _cut_back(file, size, message)
+            except OSError:
+                taken_back = False
+            if not taken_back:
+                exc.add_note(
+                    f"{path!r} was left as it is: what follows its first {size} bytes is "
+                    "not only this store's message, or could not be removed"
+                )
+            raise
+
+
+def _cut_back(file: io.FileIO, size: int, message: bytes) -> bool:
+    """Remove what a failed write added after ``size``, if all of it is ours."""
+    added = file.seek(0, os.SEEK_END) - size
+    if not 0 <= added <= len(message):
+        return False
+    file.seek(size)
+    if not message.startswith(file.readall()):
+        return False
+    file.truncate(size)
+    return True
+
+
+def _target_of(path: str) -> str:
+    """The file that writing ``path`` writes, as the system reads the path.
+
+    Missing folders of a new file are made, as ``TensogramFile.create`` does,
+    unless the path goes back up (``..``) from one of them.
+    """
+    try:
+        os.stat(path)
+        return os.path.realpath(path, strict=True)
+    except FileNotFoundError:
+        pass
+    if os.path.islink(path):  # to a file that is not there yet
+        return _target_of(os.path.join(os.path.dirname(path), os.readlink(path)))
+    folder, name = os.path.split(path)
+    if not name:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    folder = folder or "."
+    if ".." not in Path(folder).parts:
+        os.makedirs(folder, exist_ok=True)
+    return os.path.join(os.path.realpath(folder, strict=True), name)
+
+
+def _replace_or_leave(path: str, global_meta: dict[str, Any], objects: list) -> None:
+    """Write a file of one message in place of ``path``, or leave ``path`` as it was.
+
+    The message goes to a temporary file in the same folder, which takes the
+    place of the old one only when it is complete and on disk.  As when a file
+    is overwritten, a symbolic link stays a link, a file without write
+    permission is refused, and the permissions and, where the system allows,
+    the owner and group stay.
+    """
+    import tensogram
+
+    target = _target_of(path)
+    try:
+        old = os.stat(target)
+    except FileNotFoundError:
+        old = None
+    if old is not None:
+        if not stat.S_ISREG(old.st_mode):
+            raise OSError(f"cannot write {path!r}: it is not a regular file")
+        if not os.access(target, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+
+    folder, name = os.path.split(target)
+    temporary = os.path.join(folder, f".{name[:64]}.{uuid.uuid4().hex}.tmp")
+    try:
+        if old is not None:
+            # Never open to more than the old file while it is written.
+            permissions = stat.S_IMODE(old.st_mode) | stat.S_IWUSR
+            os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, permissions))
+        with tensogram.TensogramFile.create(temporary) as file:
+            file.append(global_meta, objects, allow_nan=True, allow_inf=True)
+        if old is not None and hasattr(os, "chown"):
+            try:
+                os.chown(temporary, old.st_uid, old.st_gid)
+            except OSError:  # only the owner may be out of reach
+                with contextlib.suppress(OSError):
+                    os.chown(temporary, -1, old.st_gid)
+        _flush_to_disk(temporary)
+        if old is not None:
+            os.chmod(temporary, stat.S_IMODE(old.st_mode))
+        os.replace(temporary, target)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(temporary)
+        raise
+
+
+def _report_unwritten(path: str, pending: dict[str, bool]) -> None:
+    """Say that a store was dropped with writes that no file has."""
+    if pending["dirty"]:
+        _log.error(
+            "what was written to TensogramStore(%r) never reached the file: the store was "
+            "not closed, or closing it failed",
+            path,
+        )
+
+
+def _check_attribute(owner: str, name: str, value: Any, before: dict[str, Any]) -> None:
+    """Refuse an attribute that would not be written as it is."""
+    if name in _MESSAGE_KEYS:
+        raise ValueError(
+            f"{owner} attribute {name!r} would not be written: the store uses that name "
+            "itself. Rename it"
+        )
+    if name.startswith("_tensogram_") and not (name in before and before[name] == value):
+        raise ValueError(
+            f"{owner} attribute {name!r} would not be written: the store adds it when it "
+            "reads a file, and a new file gets its own. Remove it"
+        )
+
+
+def _check_group_attributes(attrs: dict[str, Any], before: dict[str, Any]) -> None:
+    """Refuse root group attributes that the flush would leave out."""
+    for name, value in attrs.items():
+        _check_attribute("group", name, value, before)
+
+
+def _check_array_metadata(
+    var_name: str, zarr_meta: dict[str, Any], before: dict[str, Any]
+) -> None:
+    """Refuse an array that the flush could not write as it is."""
+    grid = zarr_meta.get("chunk_grid", {}).get("name", "regular")
+    if grid != "regular":
+        raise ValueError(
+            f"array {var_name!r} has a {grid!r} chunk grid, which TensogramStore does not "
+            "support: create it with chunks=shape"
+        )
+    attrs = zarr_meta.get("attributes", {})
+    for name, value in attrs.items():
+        if name not in _ARRAY_SETTINGS:
+            _check_attribute(f"array {var_name!r}", name, value, before)
+    dimension_names = _dimension_names(zarr_meta)
+    if dimension_names and attrs.get("dim_names", dimension_names) != dimension_names:
+        raise ValueError(
+            f"array {var_name!r} has dimension_names {dimension_names} and an attribute "
+            f"dim_names {attrs['dim_names']}: the file holds one of them. Drop the attribute"
+        )
+
+
+def _dimension_names(zarr_meta: dict[str, Any]) -> list[str | None] | None:
+    """The array's dimension names, ``None`` when it names none."""
+    names = zarr_meta.get("dimension_names")
+    if not names or all(name is None for name in names):
+        return None
+    return list(names)
+
+
+def _array_metadata(var_name: str, zarr_meta: dict[str, Any]) -> ArrayV3Metadata:
+    """The array's metadata as Zarr itself reads it."""
+    try:
+        return ArrayV3Metadata.from_dict(dict(zarr_meta))
+    except Exception as exc:
+        raise ValueError(f"cannot read the metadata of array {var_name!r}: {exc}") from exc
+
+
+def _regular_chunk_shape(var_name: str, metadata: ArrayV3Metadata) -> tuple[int, ...]:
+    """The chunk shape of a regular grid; other grids are refused."""
+    chunk_shape = getattr(metadata.chunk_grid, "chunk_shape", None)
+    if chunk_shape is None:
+        raise ValueError(
+            f"array {var_name!r} has a chunk grid that TensogramStore does not support: "
+            "create it with chunks=shape"
+        )
+    return chunk_shape
+
+
+def _only_chunk_key(var_name: str, metadata: ArrayV3Metadata, shape: list[int]) -> str:
+    """The key of the one chunk of a single-chunk array, ``""`` if it has no values."""
+    if 0 in shape:
+        return ""
+    return f"{var_name}/{metadata.chunk_key_encoding.encode_chunk_key((0,) * len(shape))}"
+
+
+def _check_single_chunk(var_name: str, chunk_shape: tuple[int, ...], shape: list[int]) -> None:
+    """Refuse the chunk of an array whose grid has more than one.
+
+    The other chunks may be missing because they hold the fill value, and one
+    chunk can have as many bytes as the whole array without being it.
+    """
+    if any(chunk < size for chunk, size in zip(chunk_shape, shape, strict=True)):
+        raise ValueError(
+            f"array {var_name!r} has chunks of shape {chunk_shape}, smaller than its shape "
+            f"{tuple(shape)}; TensogramStore only supports single-chunk arrays: create it "
+            "with chunks=shape"
+        )
+
+
+def _values_of_bytes(
+    var_name: str,
+    chunk_shape: tuple[int, ...],
+    np_dtype: np.dtype,
+    byte_order: str,
+    chunk_data: bytes,
+) -> np.ndarray:
+    """The values of a chunk that no codec but ``bytes`` has touched."""
+    n_elements = math.prod(chunk_shape)
+    expected_bytes = n_elements * np_dtype.itemsize
+    if len(chunk_data) != expected_bytes:
+        raise ValueError(
+            f"chunk data for {var_name!r}: expected {expected_bytes} bytes "
+            f"({n_elements} elements x {np_dtype.itemsize} bytes/element), "
+            f"got {len(chunk_data)}"
+        )
+    stored = np_dtype.newbyteorder(">" if byte_order == "big" else "<")
+    return np.frombuffer(chunk_data, dtype=stored).reshape(chunk_shape)
+
+
+def _decode_with_zarr_codecs(
+    var_name: str,
+    metadata: ArrayV3Metadata,
+    chunk_shape: tuple[int, ...],
+    chunk_data: bytes,
+) -> np.ndarray:
+    """Undo the array's codecs (compressors, filters, sharding) with Zarr's own."""
+    prototype = default_buffer_prototype()
+    spec = ArraySpec(
+        shape=chunk_shape,
+        dtype=metadata.data_type,
+        fill_value=metadata.fill_value,
+        config=ArrayConfig.from_dict({}),
+        prototype=prototype,
+    )
+    pipeline = create_codec_pipeline(metadata)
+    try:
+        [chunk] = sync(pipeline.decode([(prototype.buffer.from_bytes(chunk_data), spec)]))
+    except Exception as exc:
+        raise ValueError(f"cannot decode the chunk of {var_name!r}: {exc}") from exc
+    return chunk.as_numpy_array()
 
 
 def _chunk_key_for_shape(shape: list[int] | tuple[int, ...]) -> str:
     """Build the Zarr v3 chunk key for a single-chunk array.
 
     For a 2-D array the key is ``c/0/0``, for 3-D ``c/0/0/0``, etc.
-    Scalar arrays (ndim=0) use ``c/0``.
+    Scalar arrays (ndim=0) use ``c``.
     """
-    ndim = len(shape) if shape else 0
-    if ndim == 0:
-        return "c/0"
-    return "c/" + "/".join("0" for _ in range(ndim))
+    return "/".join(["c", *("0" for _ in shape or ())])
 
 
 def _sanitize_key_segment(name: str) -> str:

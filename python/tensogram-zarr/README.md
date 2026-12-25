@@ -10,7 +10,7 @@ consumer that speaks the Zarr v3 store protocol.
 pip install tensogram-zarr
 ```
 
-The `tensogram` native package and `zarr>=3.0` are pulled in automatically.
+The `tensogram` native package and `zarr>=3.1.3` are pulled in automatically.
 
 ## Usage
 

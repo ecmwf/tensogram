@@ -32,6 +32,7 @@ from tensogram_zarr.store import _chunk_key_for_shape, _sanitize_key_segment
 # ---------------------------------------------------------------------------
 # Invalid mode
 # ---------------------------------------------------------------------------
+from .conftest import complete
 
 
 class TestInvalidMode:
@@ -152,8 +153,8 @@ class TestZeroObjectMessage:
 
 class TestChunkKeyShapes:
     def test_0d(self):
-        assert _chunk_key_for_shape([]) == "c/0"
-        assert _chunk_key_for_shape(()) == "c/0"
+        assert _chunk_key_for_shape([]) == "c"
+        assert _chunk_key_for_shape(()) == "c"
 
     def test_1d(self):
         assert _chunk_key_for_shape([5]) == "c/0"
@@ -387,7 +388,7 @@ class TestReservedKeyWritePath:
                     "units": "K",
                 },
             }
-            store._write_arrays["temp"] = arr_meta
+            store._write_arrays["temp"] = complete(arr_meta)
             store._write_chunks["temp/c/0"] = data.tobytes()
             store._dirty = True
 

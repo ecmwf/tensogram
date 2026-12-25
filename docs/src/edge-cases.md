@@ -61,6 +61,11 @@ comparing it with the descriptor. Three libraries do, on their own:
 A damaged or hostile payload can therefore still use far more memory than its
 descriptor says, or end the process, although the result is never larger.
 
+SZ3 can also crash on damaged payloads, because it does not check everything it
+reads. Decode whole messages or objects with `verify_hash = true` where a file
+may be damaged: the hash is checked before a codec sees the payload, for messages
+written with hashes (the default). It does not protect against a file made to do harm, whose hash fits.
+
 **Where a difference cannot be seen.** szip and ZFP streams do not record
 their number of values:
 
@@ -262,19 +267,26 @@ Strides are validated for length: `strides.len()` must match `shape.len()`. Non-
   values in the order of the array's shape (C order). Fortran-ordered,
   transposed, strided, reversed, misaligned and read-only arrays give the same
   message as `np.ascontiguousarray` of them; only an array that is not already
-  C-contiguous and aligned is copied. `compute_packing_params` reads its 1-D
+  C-contiguous, aligned and in native byte order is copied. `compute_packing_params` reads its 1-D
   array the same way. Releases up to 0.24.0 stored Fortran-ordered arrays in the
   wrong order, without an error (see the CHANGELOG).
 - **Descriptor `strides`** describe the stored tensor, not the memory of the
   array you pass, and the data is never read through them. Leave them out: they
   default to row-major.
-- **Byte order.** An array that is not in native byte order raises
-  `ValueError`. Convert it with `a.astype(a.dtype.newbyteorder("="))`.
-- **`byte_order` in the descriptor** says how the bytes you pass are read, and
-  nothing is swapped. The values of an array are taken in the machine's byte
-  order, so leave `byte_order` out when you pass an array: with the other order
-  declared, the values decode wrong, without an error. It is for `bytes` and
-  `bytearray` that already are in that order.
+- **Byte order.** The stored bytes are in the descriptor's `byte_order`, the
+  machine's own order without one. An array of either order is converted to it,
+  also for `simple_packing`, whose input is read in that order.
+  `compute_packing_params` takes either order.
+- **Bytes are not converted.** `bytes`, `bytearray`, a `memoryview` of bytes and
+  `uint8` or `int8` arrays are stored as they are: they must already be in
+  `byte_order`.
+- **Another width than the dtype.** The elements of an array must be as wide as
+  those of the dtype (for a complex dtype, as one part), in either byte order:
+  an `int32` array under dtype `uint8` raises `ValueError`. `uint8` and `int8`
+  arrays are raw bytes and fit any dtype.
+- **Buffers of wider elements** (`memoryview`, `array.array`) are refused; they
+  would be read as one byte per element. Pass `np.asarray(data)` or
+  `bytes(data)`.
 - **Pre-encoded payloads** are bytes: of the NumPy arrays, only a
   one-dimensional `uint8` array is accepted.
 
