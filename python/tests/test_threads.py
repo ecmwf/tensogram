@@ -33,20 +33,17 @@ import tensogram
 THREAD_COUNTS = (0, 1, 2, 4, 8)
 
 
-def _encoded_payloads(msg: bytes) -> list[bytes]:
-    """Extract encoded payload bytes per object (ignoring top-level metadata).
+def _encoded_payloads(msg: bytes) -> list[str]:
+    """The stored hash of each object, which covers its encoded payload.
 
-    This is the structural equality used by the determinism contract.
+    The top-level metadata is not part of it: its uuid and time differ between
+    two messages. An object without a hash would make the comparison pass
+    without comparing anything, so it is an error here.
     """
-    # The Python bindings don't expose raw frame bytes, but descriptors
-    # include the xxh3 hash computed over the payload.  Equal hashes
-    # => equal payloads.  We compare hashes instead.
-    #
-    # Use decode_descriptors (metadata-only) so we don't need to compare
-    # decoded ndarrays (which would also round-trip losslessly for
-    # transparent pipelines, but hash equality is the stronger claim).
-    _, descriptors = tensogram.decode_descriptors(msg)
-    return [d.hash for d in descriptors]
+    hashes = tensogram.object_inline_hashes(msg)
+    assert hashes
+    assert all(hashes), "an object has no stored hash"
+    return hashes
 
 
 def _make_transparent_msg(threads: int, n: int = 200_000) -> bytes:
