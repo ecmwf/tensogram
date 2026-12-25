@@ -18,12 +18,13 @@ first below.
 error:
 
 - `float32` data in `simple_packing`;
-- `simple_packing` with `szip` at 0 bits (constant fields), or at a bit count that
-  is not a multiple of 8;
+- `simple_packing` with `szip` at 0 bits, or at a bit count that is not a
+  multiple of 8;
 - empty arrays with `sz3`.
 
-Its reading errors, which this release corrects, still apply when 0.24.0 opens a
-new file.
+Releases up to 0.24.0 can also refuse large integers in metadata or descriptor
+parameters in some languages. The reading errors that this release corrects, those
+of `blosc2` masks among them, still apply when an older release opens a new file.
 
 ### Fixed — partial reads of szip data returned wrong values
 

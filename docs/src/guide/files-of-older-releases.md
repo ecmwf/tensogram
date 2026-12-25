@@ -51,12 +51,12 @@ Compare the file with its source. "Write again" means from the source.
 
 | What you did | What happened | What to do |
 |---|---|---|
-| Python or TypeScript: passed an array whose element size differs from the `dtype` of the descriptor (three `int32` as twelve `uint8`) | bytes taken as other elements | Write again |
+| Python or TypeScript: passed an array of multi-byte elements whose size differs from that of the descriptor's `dtype` (three `int32` as twelve `uint8`) | bytes taken as other elements | Write again |
 | Python: passed a buffer (`memoryview`, `array.array`) of wider integers as `uint8`, or a wider integer array as data that is already encoded | one byte for each element | Compare with the bytes you meant; write again |
-| Python: integers below -2⁶³ or above 2⁶³ - 1 in metadata or parameters | rounded | Compare with the source; write again |
+| Python: integers below -2⁶³ or above 2⁶³ - 1 in metadata or parameters | could be rounded to floating point | Compare with the source; write again |
 | `zfp` or `sz3` with bytes in the other order than the machine's, declared as such | wrong values | Write again |
 | `szip_flags` containing 16 or 32 | possibly wrong values | Write again. **`validate` reports it** |
-| `simple_packing` with scale factors outside the accepted range, or with values that overflow `float64` | the reference value, infinity or NaN instead of the data | Write again. **`validate` reports it** |
+| `simple_packing` with more than 0 bits and scale factors outside the accepted ranges, a combined step that is zero or infinite, or values that overflow `float64` | the reference value, infinity or NaN instead of the data | Write again. **`validate` reports it** |
 | wrote or read more than 512 MiB of packed `simple_packing` data in WebAssembly or on a 32-bit system | some values at wrong positions | If written there, compare with the source. If only read there, read again |
 | Streams with more metadata entries than objects | the surplus was dropped | Add the metadata again |
 | Fortran: text with a NUL character | cut off there | Write again |
