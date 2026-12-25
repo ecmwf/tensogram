@@ -13,9 +13,17 @@ values without an error message. **Read
 to find out whether your data is concerned.** The sections on these errors come
 first below.
 
-**File format.** Releases up to 0.24.0 read the files of this release, with two
-exceptions, which they refuse with an error: `float32` data in `simple_packing`,
-and `szip` with `simple_packing` at a bit count that is not a multiple of 8.
+**File format.** Files have wire format version 3, as those of 0.17.0 and later.
+0.24.0 reads the files of this release, except these, which it refuses with an
+error:
+
+- `float32` data in `simple_packing`;
+- `simple_packing` with `szip` at 0 bits (constant fields), or at a bit count that
+  is not a multiple of 8;
+- empty arrays with `sz3`.
+
+Its reading errors, which this release corrects, still apply when 0.24.0 opens a
+new file.
 
 ### Fixed — partial reads of szip data returned wrong values
 
@@ -921,6 +929,12 @@ it writes along the unlimited dimension has two or more dimensions.
   `AsyncTensogramFile.decode_message`.
 - TypeScript `messageDescriptors` decoded every payload of an in-memory, local
   or downloaded file. It now reads the descriptors only.
+
+### Fixed — masks compressed with `blosc2`
+
+A NaN or Inf mask written with `blosc2` could not be read in a process that had
+not used `blosc2` before ("blosc2 from_buffer: Generic failure"). The files are
+right.
 
 ### Fixed — constant fields
 
