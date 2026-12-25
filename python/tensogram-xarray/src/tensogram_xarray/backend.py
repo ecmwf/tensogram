@@ -105,6 +105,12 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
         Returns
         -------
         xr.Dataset
+
+        Warns
+        -----
+        DimensionGuessWarning
+            Once per call, when an axis that nothing names is given a
+            coordinate's dimension because the lengths match.
         """
         file_path = str(filename_or_obj)
 
@@ -114,9 +120,9 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
 
         if merge_objects:
             # Delegate to open_datasets; its Datasets must fit in one.
-            from tensogram_xarray.merge import _as_one_dataset, open_datasets
+            from tensogram_xarray.merge import _as_one_dataset, _open_datasets
 
-            datasets = open_datasets(
+            datasets, guesses = _open_datasets(
                 file_path,
                 dim_names=dim_names,
                 variable_key=variable_key,
@@ -138,10 +144,12 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
                     "message_index= for one message"
                 )
                 raise ValueError(msg)
-            if drop_variables:
+            dropped = set(drop_variables or ())
+            if dropped:
                 merged = ds
-                ds = merged.drop_vars(list(drop_variables), errors="ignore")
+                ds = merged.drop_vars(dropped, errors="ignore")
                 ds.set_close(merged.close)  # drop_vars does not keep it
+            guesses.warn(file_path, dropped=dropped)
             return ds
 
         store = TensogramDataStore(

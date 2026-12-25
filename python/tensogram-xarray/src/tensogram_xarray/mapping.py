@@ -195,6 +195,7 @@ def resolve_dims_for_axes(
     extra_dim_names_hint: Any,
     coord_axes: Mapping[str, str] | None = None,
     bound_hints: Sequence[str | None] | None = None,
+    by_length: dict[int, str] | None = None,
 ) -> list[tuple[str, bool]]:
     """Return ``(name, is_generic_fallback)`` per axis using the full priority chain.
 
@@ -214,6 +215,9 @@ def resolve_dims_for_axes(
     when the caller has settled them over several objects: it names
     dimensions already, and is not bound again (a dimension may itself be an
     alias of another coordinate).
+
+    *by_length*, when given, receives the dimension of every axis that step 4
+    named.
 
     Only axes from step 5 are flagged generic; all earlier sources count as
     user-visible hints and are never auto-renamed.  A hinted-name collision
@@ -243,6 +247,8 @@ def resolve_dims_for_axes(
                 (c for c, size in coord_dim_sizes.items() if size == axis_size and c not in used),
                 None,
             )
+            if name is not None and by_length is not None:
+                by_length[axis] = name
         if name is None:
             dims.append((f"dim_{axis}", True))
             continue

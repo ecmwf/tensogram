@@ -52,8 +52,10 @@ When you call `xr.open_dataset("file.tgm", engine="tensogram")`:
    known coordinate name (`latitude`, `longitude`, `time`, ...) become
    coordinate arrays.
 3. **Name dimensions** -- if you provided `dim_names`, those are used.
-   Otherwise, axes matching a detected coordinate use that coordinate's
-   name; remaining axes become `dim_0`, `dim_1`, ...
+   Otherwise the names in the file are used.  An axis without a name takes
+   the dimension of a coordinate of the same length, with a
+   [warning](#the-dimension-guess-warning) where that is a guess; remaining
+   axes become `dim_0`, `dim_1`, ...
 4. **Name variables** -- if you provided `variable_key`, the value at that
    metadata path becomes the variable name.  Otherwise `object_0`, `object_1`, ...
 5. **Wrap data lazily** -- each tensor is backed by a `BackendArray` that
@@ -124,7 +126,7 @@ temp = np.random.default_rng(42).random((5, 8)).astype(np.float32)
 meta = {"base": [
     {"name": "latitude"},
     {"name": "longitude"},
-    {"name": "temperature"},
+    {"name": "temperature", "dim_names": ["latitude", "longitude"]},
 ]}
 
 with tensogram.TensogramFile.create("with_coords.tgm") as f:
@@ -156,9 +158,12 @@ Attributes:
 - Objects with `name: "latitude"` and `name: "longitude"` match known
   coordinate names (case-insensitive).
 - They become coordinate arrays on the Dataset.
-- The temperature object's shape `(5, 8)` matches the sizes of
-  `latitude` (5) and `longitude` (8), so its dimensions are automatically
-  resolved to `("latitude", "longitude")`.
+- The temperature object says with `dim_names` which dimensions its axes
+  are: `("latitude", "longitude")`.
+- Without `dim_names` the lengths decide: 5 is `latitude`, 8 is
+  `longitude`.  See
+  [The dimension guess warning](#the-dimension-guess-warning) for when this
+  warns.
 
 ### Known Coordinate Names
 
@@ -262,6 +267,70 @@ attach a coordinate to a hinted dimension, give it the same `dim_names`.
 The same chain applies in the merge path (`open_datasets` and
 `xr.open_dataset(..., merge_objects=True)`) to keep behaviour
 consistent regardless of entry point.
+
+### The dimension guess warning
+
+Step 4 is a guess: nothing says that an axis of 5 values is `latitude` just
+because `latitude` has 5 values.  Points that carry their own latitude and
+longitude, such as weather stations, are the usual case: the field's axis is
+taken as `latitude`, although it is an axis of stations.
+
+Such a guess raises `tensogram_xarray.DimensionGuessWarning`, a subclass of
+`UserWarning`.  It comes once for each call that opens a file or a Dataset,
+and names the variables, the axis and the coordinate:
+
+```text
+DimensionGuessWarning: stations.tgm: dimension guessed from the length alone,
+as no name says it: axis 0 (length 5) of 't', 'q' taken as dimension
+'latitude' of coordinate 'latitude'. ...
+```
+
+To silence it, state the names:
+
+- in the file, best for whoever writes it: `dim_names` in each object's
+  `base[i]` entry, on fields and coordinates alike (for the stations,
+  `["station"]` on all of them), or `_extra_["dim_names"]`;
+- when opening: `dim_names=[...]`.  It names the axes of every data
+  variable, so all of them need that number of axes.
+
+Or filter the category:
+
+```python
+import warnings
+import tensogram_xarray
+
+warnings.filterwarnings("ignore", category=tensogram_xarray.DimensionGuessWarning)
+```
+
+There is **no warning** when:
+
+- a name says so (the argument or a hint), or the object is itself the
+  coordinate;
+- the NetCDF names confirm the match.  The NetCDF importer records the
+  dimensions of each variable in `netcdf._dims`.  When the field's axis and the
+  coordinate's axis have the same name there, the match is right: a time series
+  `t(time)` with its `time` coordinate is quiet;
+- the lengths leave one way only: the field has **two or more axes, all of
+  different lengths, each with exactly one coordinate dimension of its
+  length**, and **no coordinate is left over** by all the fields together.  A
+  field of shape `(5, 8)` with `latitude` (5) and `longitude` (8) is quiet, and
+  so is it beside a field of shape `(level, 5, 8)` in a file with `level`.
+  This does not hold when the NetCDF names differ.
+
+When the field and the coordinate both have a NetCDF name for the axis and the
+names differ, it **always warns**, and quotes both.
+
+It warns for a single axis (unless a name confirms it), for two axes of one
+length, for two coordinates of one length, for an axis with no name and a
+coordinate that no field uses.  With `open_datasets()` the coordinates and
+fields of the whole file count, and so do variables left out with
+`drop_variables`.
+
+`netcdf._dims` only confirms: it never changes which dimension an axis gets.
+So for stations imported from NetCDF, with `t`, `latitude` and `longitude` all
+on the NetCDF dimension `station`, `t` is quietly taken along `latitude`, and
+`longitude` keeps a dimension of its own.  Pass `dim_names` to put them
+together, or write `dim_names` in the file.
 
 ---
 
@@ -728,6 +797,12 @@ fetches the whole object anyway, so verification costs only the computation
 of the hash, with no second download.  It still decodes only the part asked
 for, except with `tensogram` 0.24.0, which cannot verify a partial read:
 there the whole object is decoded.
+
+### Warnings
+
+`DimensionGuessWarning` is a Python warning: see
+[The dimension guess warning](#the-dimension-guess-warning).  Everything else
+the backend reports goes to the log.
 
 ### Logging
 
