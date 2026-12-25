@@ -21,7 +21,12 @@ Two calls, each taking the bytes of **one** message:
 - **The frame walk** — one record per frame, in wire order, carrying the
   frame's type, its frame-header `version` and raw `flags`, its `offset`
   and `length` within the message, its content bytes, and a `has_hash`
-  predicate.
+  predicate. Bit 2 of the `flags` of a data object frame says that its
+  `szip_block_offsets` are exact: the constant is
+  `DataObjectFlags::SZIP_OFFSETS_EXACT` (Rust),
+  `TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT` (C, Fortran),
+  `frame_flag_szip_offsets_exact` (C++) and `FRAME_FLAG_SZIP_OFFSETS_EXACT`
+  (Python, TypeScript).
 
 | Language | Frame walk | Message header |
 |---|---|---|

@@ -8,11 +8,14 @@
 
 //! Level 3: Integrity validation — hash verification and decompression checks.
 
+use crate::decode::extract_block_offsets;
 use crate::encode::build_decode_pipeline_config;
 use crate::error::TensogramError;
 use crate::hash;
 use crate::metadata;
+use crate::types::DataObjectDescriptor;
 use crate::wire::FrameType;
+use tensogram_encodings::pipeline::{PipelineConfig, szip_stream_offsets};
 
 use super::structure::FrameWalkResult;
 use super::types::*;
@@ -103,6 +106,70 @@ fn verify_object_frame_hash(
             ));
             HashCheckResult::Failed
         }
+    }
+}
+
+/// Compare the block offsets of an szip object, which only partial reads use,
+/// with where its stream says the reference sample intervals start.
+fn check_block_offsets(
+    desc: &DataObjectDescriptor,
+    payload: &[u8],
+    offsets_exact: bool,
+    config: &PipelineConfig,
+    object_index: usize,
+    frame_offset: usize,
+) -> Option<ValidationIssue> {
+    // Offsets that are missing or malformed are not this check's.
+    let recorded = extract_block_offsets(&desc.params).ok()?;
+    // Nothing to compress has no stream, and no offsets.
+    if recorded.is_empty() {
+        return None;
+    }
+    let report = |is_error: bool, description: String| {
+        let code = IssueCode::SzipBlockOffsetsWrong;
+        let level = ValidationLevel::Integrity;
+        let object = Some(object_index);
+        let at = Some(frame_offset);
+        Some(if is_error {
+            err(code, level, object, at, description)
+        } else {
+            warn(code, level, object, at, description)
+        })
+    };
+    let found = match szip_stream_offsets(payload, config, recorded.len()) {
+        Ok(found) => found,
+        Err(e) => {
+            return report(
+                true,
+                format!("szip block offsets cannot be checked against the stream: {e}"),
+            );
+        }
+    };
+    let mut wrong = recorded.iter().zip(&found).enumerate();
+    let (first, (&offset, &start)) = wrong.find(|(_, (a, b))| a != b)?;
+    let count = 1 + wrong.filter(|(_, (a, b))| a != b).count();
+    let which = format!(
+        "{count} of {} szip_block_offsets are wrong (the first: reference sample interval \
+         {first} starts at bit {start}, not {offset})",
+        recorded.len()
+    );
+    if offsets_exact {
+        report(
+            true,
+            format!(
+                "{which}, although its frame says they are exact: partial reads return wrong \
+                 values. Rewrite the file with `tensogram reshuffle`"
+            ),
+        )
+    } else {
+        report(
+            false,
+            format!(
+                "{which}: partial reads by releases up to 0.24.0 return wrong values. The values \
+                 are whole, and this release reads parts of them right, but more slowly: rewrite \
+                 the file with `tensogram reshuffle` to put the offsets right"
+            ),
+        )
     }
 }
 
@@ -317,6 +384,17 @@ pub(crate) fn validate_integrity(
                             false,
                         ) {
                             Ok(decoded) => {
+                                if desc.compression == "szip" {
+                                    let frame = buf.get(obj.frame_offset..).unwrap_or_default();
+                                    issues.extend(check_block_offsets(
+                                        desc,
+                                        obj.payload,
+                                        crate::szip_offsets::frame_says_exact(frame),
+                                        &config,
+                                        i,
+                                        obj.frame_offset,
+                                    ));
+                                }
                                 if cache_decoded {
                                     obj.decode_state = DecodeState::Decoded(decoded);
                                 }

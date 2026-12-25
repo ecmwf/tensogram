@@ -37,6 +37,18 @@
  */
 #define TGM_WIRE_VERSION 3
 
+/**
+ * Bit of the flags of a data object frame (`tgm_frame_t::flags`): the
+ * `szip_block_offsets` of its descriptor are exactly where the reference
+ * sample intervals of the stream start.  Partial reads of an object without it
+ * find the positions in the stream instead (see `plans/WIRE_FORMAT.md`
+ * §6.5.7).  cbindgen emits this as a `#define` in the generated header.
+ *
+ * Mirrored from `tensogram::wire::DataObjectFlags::SZIP_OFFSETS_EXACT` for
+ * the same reason as `TGM_WIRE_VERSION`.
+ */
+#define TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT 4
+
 typedef enum {
   TGM_ERROR_OK = 0,
   TGM_ERROR_FRAMING = 1,
@@ -592,8 +604,9 @@ typedef struct {
    */
   uint16_t version;
   /**
-   * Raw 16-bit frame flags; bit 1 is `HASH_PRESENT` (see
-   * [`tgm_frame_has_hash`]).
+   * Raw 16-bit frame flags.  Bit 1 is `HASH_PRESENT` (see
+   * [`tgm_frame_has_hash`]); bit 2 of a data object frame is
+   * `TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT`.
    */
   uint16_t flags;
   /**
@@ -869,7 +882,9 @@ tgm_error tgm_file_append_with_encode_options(tgm_file_t *file,
  * - For `szip` compression, callers SHOULD include `szip_block_offsets`
  *   (a list of bit offsets into the compressed payload) inside the
  *   matching descriptor's params so that `tgm_decode_range` can locate
- *   szip block boundaries without rescanning the compressed stream.
+ *   szip block boundaries, with `"szip_block_offsets_exact": true` when
+ *   they are exact: without it they are found again in the compressed
+ *   stream.
  * - Other pipeline params (e.g. `simple_packing` reference value, scale
  *   factors) must also be present in the descriptor — they are not
  *   inferred from the bytes.
@@ -2093,7 +2108,8 @@ tgm_error tgm_streaming_encoder_write(tgm_streaming_encoder_t *enc,
  *
  * For `szip` compression, callers SHOULD include `szip_block_offsets`
  * (bit offsets, not byte offsets) in the descriptor's params so that
- * `tgm_decode_range` can locate compressed block boundaries later.
+ * `tgm_decode_range` can locate compressed block boundaries later, with
+ * `"szip_block_offsets_exact": true` when they are exact.
  * Other pipeline params (e.g. `simple_packing` reference value, scale
  * factors) must also be present in the descriptor.
  *

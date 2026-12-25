@@ -186,10 +186,10 @@ undefined.  Every 64-bit value — including `0x0000000000000000`
 ### 2.5 Frame header `flags` field
 
 The 16-bit `flags` field of every frame header (§2.1) is split
-into a *common* region (bits 8–15 reserved, bit 1 currently
-allocated) and a *type-specific* region (bit 0).  Common bits
-have the same meaning regardless of frame type; type-specific
-bits are interpreted in the context of `frame_type`.
+into a *common* region (bit 1 and bits 8–15) and a *type-specific*
+region (bits 0 and 2–7).  Common bits have the same meaning
+regardless of frame type; type-specific bits are interpreted in the
+context of `frame_type`.
 
 ```
 Bit  Name              Scope               Meaning
@@ -201,7 +201,10 @@ Bit  Name              Scope               Meaning
                                             the body.  When clear, the slot is
                                             undefined and decoders MUST NOT
                                             inspect it.
-2-7  reserved          per frame type      Set 0; allocate via this section.
+2    type-specific     per frame type      NTensorFrame: SZIP_OFFSETS_EXACT
+                                            (§6.5.7).  Other frame types:
+                                            reserved, set 0.
+3-7  reserved          per frame type      Set 0; allocate via this section.
 8-15 reserved          common              Set 0; allocate via this section.
 ```
 
@@ -569,7 +572,9 @@ swapped but every other offset is unchanged.
 to NTensorFrame and selects the layout variant (above).  Bit 1
 (`HASH_PRESENT`) is the common cross-type flag defined in §2.5
 and signals whether the inline hash slot in the footer holds a
-real digest.  All other bits in the `flags` field are reserved.
+real digest.  Bit 2 (`SZIP_OFFSETS_EXACT`) is type-specific and
+says that the `szip_block_offsets` of the descriptor are exact
+(§6.5.7).  All other bits in the `flags` field are reserved.
 
 **Fixed offsets** (relative to `frame_end`, the byte after `ENDF`):
 
@@ -887,8 +892,9 @@ offsets" below).
   32 and any other bit are refused.
 
 **Partial reads.**  The elements `a` up to `b` are the bytes `a * w` up
-to `b * w` of the decompressed stream, and decoding them starts at
-`szip_block_offsets[floor(a / (szip_rsi * szip_block_size))]`.  The
+to `b * w` of the decompressed stream, and decoding them starts where
+reference sample interval `floor(a / (szip_rsi * szip_block_size))`
+starts (see "Exact offsets" in §6.5.7).  The
 same holds for `simple_packing` at 8, 16, 24 and 32 bits, with
 `w = B / 8`.
 
@@ -940,7 +946,43 @@ already encoded bytes check, without decompressing anything, that
   (masks follow those bytes and do not count).
 
 A reader need not check that an offset is exactly where its interval
-starts: only decompressing the whole stream could tell.
+starts: that takes reading the stream from its beginning.
+
+**Exact offsets.**  A partial read that starts from a wrong offset
+returns wrong values, and nothing in the stream at that place tells.  A
+writer says that the offsets are **exact**, that is where the intervals
+start, with bit 2 (`SZIP_OFFSETS_EXACT`) of the flags of the object's
+frame (§2.5).  A writer sets it only for offsets that it knows to be
+exact.  The encoders set it for every `szip` stream that they compress,
+`simple_packing_aligned` included, and for nothing else.
+
+A reader that does not find the bit must not take from the offsets the
+start of any interval but the first, which is at bit 0: it finds the
+others by reading the codes of the stream from its beginning, and the
+values are then the same as those of a complete read.  A reader that is
+given a payload without its frame does the same.
+
+The mark is in the frame header, not in the descriptor, because releases
+up to 0.24.0 keep a descriptor parameter that they do not know when they
+write an object again, with offsets of their own; they write the frame
+header anew, with the bit clear.  A copy of a whole frame keeps the bit,
+the offsets and the payload together.  The flags are outside the hash
+scope (§2.4).
+
+A writer of already encoded bytes is told with the descriptor parameter
+`szip_block_offsets_exact: true`.  It is not stored: the writer sets the
+bit instead.  `false` is the same as leaving it out, and any other value
+is an error.  A reader drops a stored parameter of this name before it
+hands the descriptor on: a copy of a descriptor read from a file must not
+pass for the word of a writer.
+
+**Releases up to 0.24.0** set no such bit.  Those that compress with
+libaec give some offsets too early: where, in the interval before, the
+last block is not zero after preprocessing and the block before it is.
+Their partial reads of such an object return wrong values; the values
+themselves are whole.  `validate` reports such offsets at the integrity
+level.  These releases ignore the bit, and their partial reads of
+objects with exact offsets are right.
 
 **Nothing to compress.**  An object without elements, and a
 `simple_packing` object of 0 bits, has no szip stream: its encoded

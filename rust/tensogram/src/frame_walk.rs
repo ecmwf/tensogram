@@ -40,8 +40,9 @@ pub struct FrameInfo<'a> {
     pub frame_type: FrameType,
     /// Frame-type-specific version field from the frame header.
     pub version: u16,
-    /// Raw 16-bit frame flags (bit 1 is `HASH_PRESENT`; see
-    /// [`has_hash`](Self::has_hash)).
+    /// Raw 16-bit frame flags.  Bit 1 is `HASH_PRESENT` (see
+    /// [`has_hash`](Self::has_hash)); bit 2 of a data object frame is
+    /// [`SZIP_OFFSETS_EXACT`](crate::wire::DataObjectFlags::SZIP_OFFSETS_EXACT).
     pub flags: u16,
     /// Byte offset of the frame header, **relative to the start of the
     /// message** that was passed to [`frames`].

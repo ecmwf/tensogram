@@ -329,6 +329,12 @@ fn test_golden_simple_packing_aligned() {
         ("simple_packing_aligned_f32.tgm", Dtype::Float32),
     ] {
         let data = std::fs::read(golden_dir().join(name)).unwrap();
+        for frame in tensogram::frames(&data).unwrap().map(Result::unwrap) {
+            if frame.frame_type.is_data_object() {
+                let exact = tensogram::wire::DataObjectFlags::SZIP_OFFSETS_EXACT;
+                assert_ne!(frame.flags & exact, 0, "{name}");
+            }
+        }
         let (_, objects) = decode::decode(&data, &DecodeOptions::default()).unwrap();
         let (desc, bytes) = &objects[0];
         assert_eq!(desc.dtype, dtype);

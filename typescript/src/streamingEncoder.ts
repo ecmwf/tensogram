@@ -186,7 +186,8 @@ export class StreamingEncoder {
    *
    * The descriptor must accurately describe the encoding that was
    * already applied, including any codec-specific params (e.g.
-   * `szip_block_offsets`).
+   * `szip_block_offsets`, with `szip_block_offsets_exact: true` if they are
+   * exact).
    */
   writeObjectPreEncoded(descriptor: DataObjectDescriptor, data: Uint8Array): void {
     this.#assertOpen();

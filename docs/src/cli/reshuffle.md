@@ -27,6 +27,8 @@ This is a decode → re-encode operation: index and hash information moves in fr
 
 The messages written have no preceder frames and their `PRECEDER_METADATA` flag is clear. This is how to repair a stream of version 0.24.0 or earlier that `tensogram validate` reports with a [`flag_mismatch` error](../format/wire-format.md#preceder-metadata-frame). Per-object metadata stays.
 
+Because every object is encoded again, `reshuffle` also repairs the `szip_block_offsets` of files written by releases up to 0.24.0 (see [Partial reads of older szip files](../edge-cases.md#partial-reads-of-older-szip-files)).
+
 ## Examples
 
 ```bash
