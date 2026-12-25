@@ -324,7 +324,8 @@ def test_array_attribute_under_a_name_the_store_uses_is_an_error(output_path: st
         write()
 
 
-def test_attributes_read_from_a_store_can_be_written_again(held: str, tmp_path):
+def test_attributes_of_a_copy_leave_out_what_reading_added(held: str, tmp_path):
+    """The new file has its own: a copied value would be dropped."""
     with TensogramStore(held, mode="r") as store:
         source = zarr.open_group(store=store, mode="r")
         group_attributes = source.attrs.asdict()
@@ -335,6 +336,12 @@ def test_attributes_read_from_a_store_can_be_written_again(held: str, tmp_path):
         root.attrs.update(group_attributes)
         root.create_array("x", shape=(1,), dtype="int32", attributes=array_attributes)
 
+    with pytest.raises(ValueError, match="_tensogram_"):
+        _write(copy, create)
+
+    added = {"_tensogram_wire_version", "_tensogram_variables", "_tensogram_hash"}
+    group_attributes = {k: v for k, v in group_attributes.items() if k not in added}
+    array_attributes = {k: v for k, v in array_attributes.items() if k not in added}
     _write(copy, create)
 
     assert _message(copy)[0].base[0]["name"] == "x"
@@ -425,3 +432,146 @@ def test_store_that_is_never_closed_says_so(output_path: str, caplog):
         gc.collect()
 
     assert "never reached the file" in caplog.text
+
+
+# ── Grids and chunks ─────────────────────────────────────────────────────────
+
+
+def _write_uneven_chunks(path: str, chunks: tuple, compressors) -> None:
+    with TensogramStore(path, mode="w") as store:
+        array = zarr.open_group(store=store).create_array(
+            "x", shape=(3, 4), chunks=chunks, dtype="int32", compressors=compressors
+        )
+        array[:2] = [[1, 2, 3, 4], [5, 6, 7, 8]]
+
+
+@pytest.mark.skipif(
+    not hasattr(zarr.core.metadata.v3, "RectilinearChunkGridMetadata"),
+    reason="this Zarr has no rectilinear grids",
+)
+@pytest.mark.parametrize("compressors", ["auto", None])
+def test_rectilinear_grid_is_an_error(output_path: str, compressors):
+    with (
+        zarr.config.set({"array.rectilinear_chunks": True}),
+        pytest.raises(ValueError, match="chunk grid"),
+    ):
+        _write_uneven_chunks(output_path, ((1, 2), (4,)), compressors)
+
+
+@pytest.mark.parametrize("compressors", ["auto", None])
+def test_padded_chunk_is_not_taken_for_the_array(output_path: str, compressors):
+    """Its first chunk has as many values as the array, but other ones.
+
+    Which grid these chunks make, and whether Zarr takes them at all, differs
+    between Zarr releases; each way it is an error.
+    """
+    with (
+        zarr.config.set({"array.rectilinear_chunks": True}),
+        pytest.raises((ValueError, TypeError), match=r"chunk|iterable"),
+    ):
+        _write_uneven_chunks(output_path, ((2, 1), 6), compressors)
+
+
+@pytest.mark.parametrize("size", [2, 0])
+def test_chunk_left_outside_the_array_by_a_resize_is_an_error(output_path: str, size: int):
+    """What was resized away must not come back in place of the fill value."""
+
+    def write() -> None:
+        with TensogramStore(output_path, mode="w") as store:
+            array = zarr.open_group(store=store).create_array(
+                "x", shape=(4,), chunks=(2,), dtype="int32", compressors=None
+            )
+            array[2:] = [3, 4]
+            # ``async_array`` is ``_async_array`` in older Zarr releases.
+            inner = array.async_array if hasattr(array, "async_array") else array._async_array
+            sync(inner.resize((size,), delete_outside_chunks=False))
+
+    with pytest.raises(ValueError, match="x/c/1"):
+        write()
+
+
+@pytest.mark.parametrize("another", [False, True], ids=["alone", "beside-another"])
+def test_write_through_a_deleted_array_is_an_error(output_path: str, another: bool):
+    with TensogramStore(output_path, mode="w") as store:
+        root = zarr.open_group(store=store)
+        array = root.create_array("x", shape=(3,), dtype="int32")
+        if another:
+            root.create_array("y", data=np.arange(3))
+        del root["x"]
+
+        with pytest.raises(ValueError, match="no array"):
+            array[:] = 9
+
+
+def test_key_that_belongs_to_no_array_is_an_error(output_path: str):
+    text = default_buffer_prototype().buffer.from_bytes(b"text")
+    with (
+        TensogramStore(output_path, mode="w") as store,
+        pytest.raises(ValueError, match="no array"),
+    ):
+        sync(store.set("notes", text))
+
+
+# ── Attributes that reading adds ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("_tensogram_variables", ["mine"]), ("_tensogram_wire_version", 99)],
+)
+def test_group_attribute_added_by_reading_cannot_be_given(output_path: str, name, value):
+    with pytest.raises(ValueError, match=name):
+        _write(output_path, lambda root: root.attrs.update({name: value}))
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("_tensogram_params", {"zstd_level": 19}), ("_tensogram_hash", "mine")],
+)
+def test_array_attribute_added_by_reading_cannot_be_given(output_path: str, name, value):
+    with pytest.raises(ValueError, match=name):
+        _write(
+            output_path,
+            lambda root: root.create_array(
+                "x", shape=(1,), dtype="int32", attributes={name: value}
+            ),
+        )
+
+
+@pytest.fixture
+def held_with_parameters(output_path: str) -> str:
+    descriptor = {"type": "ntensor", "shape": [3], "dtype": "int32", "mine": 1}
+    with tensogram.TensogramFile.create(output_path) as file:
+        file.append({"base": [{"name": "x"}]}, [(descriptor, np.arange(3, dtype="int32"))])
+    return output_path
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda root: root.attrs.update({"_tensogram_variables": ["y"]}),
+        lambda root: root.attrs.update({"_tensogram_wire_version": 99}),
+        lambda root: root["x"].attrs.update({"_tensogram_params": {"mine": 2}}),
+        lambda root: root["x"].attrs.update({"_tensogram_hash": "other"}),
+    ],
+    ids=["variables", "wire-version", "params", "hash"],
+)
+def test_changing_an_attribute_added_by_reading_is_an_error(held_with_parameters: str, change):
+    with pytest.raises(ValueError, match="_tensogram_"):
+        _write(held_with_parameters, change, mode="a")
+
+
+def test_unchanged_attributes_added_by_reading_are_accepted(held_with_parameters: str):
+    """Zarr writes all of an array's attributes when one of them changes."""
+
+    def change(root) -> None:
+        assert root["x"].attrs["_tensogram_params"] == {"mine": 1}
+        root["x"].attrs["units"] = "K"
+        root.attrs["title"] = "t"
+
+    _write(held_with_parameters, change, mode="a")
+
+    meta, arrays = _message(held_with_parameters, 1)
+    assert meta.base[0]["units"] == "K"
+    assert meta.extra["title"] == "t"
+    np.testing.assert_array_equal(arrays["x"], [0, 1, 2])

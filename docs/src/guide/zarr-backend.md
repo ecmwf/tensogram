@@ -9,7 +9,7 @@ uv venv .venv && source .venv/bin/activate   # if not already in a virtualenv
 uv pip install tensogram-zarr
 ```
 
-Requires `zarr >= 3.0`, `tensogram`, and `numpy`.
+Requires `zarr >= 3.1.3`, `tensogram`, and `numpy`.
 
 ## Reading a .tgm file through Zarr
 
@@ -198,7 +198,14 @@ What the file cannot hold is refused, so that no write is lost without an error:
 - an array at the root of the store (`zarr.save(store, x)`, or
   `zarr.create_array` without a name);
 - attributes of a nested group (the file has one group), and the attribute names
-  `base`, `extra`, `_extra_`, `_reserved_` and other `_tensogram_` names;
+  `base`, `extra`, `_extra_` and `_reserved_`;
+- `_tensogram_` names, but for `_tensogram_encoding`, `_tensogram_filter` and
+  `_tensogram_compression` on arrays. The others are added when a file is read:
+  unchanged they are accepted in mode `"a"`, and you leave them out when you copy
+  attributes to a new file;
+- writing through the handle of a deleted array, and a chunk left outside its
+  array by `resize(delete_outside_chunks=False)`;
+- chunk grids other than the regular one;
 - a write after `close()`;
 - pickling a writable store: write from one process (threads are fine);
 - chunks smaller than the array, `float16`, `complex` and `bool` arrays, and
@@ -313,11 +320,23 @@ The read path normalises all chunk data to little-endian (matching the Zarr `byt
 
 A chunk that does not give `product(chunk_shape)` values of the array's dtype raises `ValueError`: the byte count of an uncompressed chunk, or Zarr's error when its codecs cannot decode it.
 
-### close() exception safety
+### When `close()` fails
 
-If `_flush_to_tgm()` fails during `close()`, the store is still marked as closed (`_is_open = False`). The exception propagates normally — partial writes do not corrupt the file since TGM messages are written atomically.
+A `close()` that fails raises, and leaves the file as it was: an existing file
+keeps its content, and no new file appears. The store keeps what was written, so
+`close()` can be called again. In a `with` block that already raises, the failure
+is logged at `WARNING` level instead of replacing that error.
 
-When used as a context manager and an exception is already in flight, flush errors are logged at `WARNING` level instead of replacing the original exception.
+In mode `"a"` the message is added to the file, which is cut back to its earlier
+length if that fails. Use one writer at a time.
+
+In mode `"w"` the new file is written beside the old one, as
+`.<name>.<random>.tmp`, and then takes its place. So it needs write access to the
+folder and room for both files. As with a plain overwrite, a symbolic link stays
+a link, a file without write permission is refused, and the permissions stay;
+owner and group stay where the system allows it. **Not kept**: other hard links
+keep the old content, and access control lists and extended attributes are those
+of a new file. A process that is killed may leave the `.tmp` file behind.
 
 ## Error handling
 

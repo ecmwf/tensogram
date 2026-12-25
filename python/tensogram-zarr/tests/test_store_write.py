@@ -20,6 +20,8 @@ import zarr
 from tensogram_zarr import TensogramStore
 from tensogram_zarr.mapping import serialize_zarr_json
 
+from .conftest import complete
+
 
 class TestWriteBasic:
     """Test basic write operations."""
@@ -66,7 +68,7 @@ class TestWriteBasic:
                 },
             }
             store._keys["temperature/zarr.json"] = serialize_zarr_json(array_meta)
-            store._write_arrays["temperature"] = array_meta
+            store._write_arrays["temperature"] = complete(array_meta)
 
             # Set chunk data (2D → chunk key c/0/0)
             chunk_bytes = data.astype("<f4").tobytes()
@@ -119,7 +121,7 @@ class TestWriteMultipleArrays:
                 },
             }
             store._keys["pressure_levels/zarr.json"] = serialize_zarr_json(temp_meta)
-            store._write_arrays["pressure_levels"] = temp_meta
+            store._write_arrays["pressure_levels"] = complete(temp_meta)
 
             press_meta = {
                 "zarr_format": 3,
@@ -136,7 +138,7 @@ class TestWriteMultipleArrays:
                 },
             }
             store._keys["temperature/zarr.json"] = serialize_zarr_json(press_meta)
-            store._write_arrays["temperature"] = press_meta
+            store._write_arrays["temperature"] = complete(press_meta)
 
             # 2D chunk key: c/0/0; 1D chunk key: c/0
             store._keys["pressure_levels/c/0/0"] = temp.astype("<f8").tobytes()

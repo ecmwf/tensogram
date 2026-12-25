@@ -81,10 +81,11 @@ compressed bytes were stored as values, without an error. The store now undoes
 the array's codecs with Zarr's own (compressors, filters, transposes, byte
 order, sharding), so Zarr's defaults work.
 
-**Repair** an object that holds a compressed chunk (its bytes start with
-`28 b5 2f fd` for zstd):
-`np.frombuffer(numcodecs.Zstd().decode(x.tobytes()), dtype=x.dtype).reshape(x.shape)`,
-where `x` is the decoded array.
+**Repair**, for zstd (Zarr's default) on a little-endian machine (x86, ARM): an
+object that holds a compressed chunk starts with the bytes `28 b5 2f fd`, and
+`np.frombuffer(numcodecs.Zstd().decode(x.tobytes()), dtype=x.dtype).reshape(x.shape)`
+gives the values, where `x` is the decoded array. With another compressor or
+machine this does not hold as it stands.
 
 ### Fixed — `tensogram-zarr` lost writes without an error
 
@@ -100,7 +101,14 @@ is made:
   name, `zarr.open(..., shape=...)`) now raises `ValueError`.
 - Attributes of a nested group, and attribute names that the store uses itself
   (`base`, `extra`, `_extra_`, `_reserved_`, other `_tensogram_` names), now
-  raise `ValueError`.
+  raise `ValueError`. So does a value given for one of the names that reading
+  adds (`_tensogram_variables`, `_tensogram_wire_version`, `_tensogram_params`,
+  `_tensogram_hash`): leave them out when you copy attributes to a new file.
+- Writing through the handle of a deleted array now raises `ValueError`.
+- A chunk left outside its array by `resize(delete_outside_chunks=False)` could
+  be written in place of the fill value. It is now an error.
+- A grid of uneven (rectilinear) chunks could be written with values in the
+  wrong places. Such grids are now refused.
 - `dimension_names`, which `xarray.to_zarr` uses, are written as `dim_names` and
   read back.
 - Writing after `close()` raises `ValueError`.
@@ -111,6 +119,18 @@ is made:
 
 Data that was not written is not in the file: write it again. Also, an empty
 array can now be read with Zarr releases before 3.5.
+
+### Fixed — `tensogram-zarr`: a failed `close()` could damage the file
+
+**Affected: 0.4.0 to 0.24.0.** In mode `"w"` it left an existing file empty (for
+example for a `float16` array), and in mode `"a"` a failed write could leave
+part of a message at the end. The file is now left as it was. In mode `"w"` the
+new file is written beside the old one and then takes its place.
+
+### Changed — `tensogram-zarr` needs Zarr 3.1.3 or later
+
+It allowed `zarr>=3.0`, but with releases before 3.1.3 the store could not be
+created.
 
 ### Fixed — `tensogram-zarr` wrote no file for Zarr format 2
 

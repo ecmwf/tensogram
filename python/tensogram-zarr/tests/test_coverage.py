@@ -40,6 +40,15 @@ from tensogram_zarr.store import (
 # ===================================================================
 # 1. Async method tests (get, exists, set, delete, list, list_prefix)
 # ===================================================================
+from .conftest import complete
+
+
+async def _set_array(store: TensogramStore, name: str) -> None:
+    """Register an array, as Zarr does before it writes a chunk of it."""
+    from zarr.core.buffer import default_buffer_prototype
+
+    document = serialize_zarr_json(complete({"shape": [3], "data_type": "float32"}))
+    await store.set(f"{name}/zarr.json", default_buffer_prototype().buffer.from_bytes(document))
 
 
 class TestAsyncGet:
@@ -171,6 +180,19 @@ class TestAsyncSet:
             store = TensogramStore(output_path, mode="w")
             await store._open()
             proto = default_buffer_prototype()
+            arr_json = serialize_zarr_json(
+                {
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": [3],
+                    "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
+                    "chunk_key_encoding": {"name": "default"},
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "fill_value": 0.0,
+                }
+            )
+            await store.set("temp/zarr.json", proto.buffer.from_bytes(arr_json))
             await store.set("temp/c/0", proto.buffer.from_bytes(b"\x00" * 12))
             assert "temp/c/0" in store._write_chunks
             store.close()
@@ -209,9 +231,11 @@ class TestAsyncSetIfNotExists:
             store2 = TensogramStore(str(Path(simple_tgm).parent / "out.tgm"), mode="w")
             await store2._open()
             proto = default_buffer_prototype()
-            await store2.set("key", proto.buffer.from_bytes(b"first"))
-            await store2.set_if_not_exists("key", proto.buffer.from_bytes(b"second"))
-            assert store2._keys["key"] == b"first"
+            await _set_array(store2, "a")
+            await store2.set("a/c/0", proto.buffer.from_bytes(b"first"))
+            await store2.set_if_not_exists("a/c/0", proto.buffer.from_bytes(b"second"))
+            assert store2._keys["a/c/0"] == b"first"
+            store2._dirty = False  # the bytes are no chunk of the array
             store2.close()
 
         asyncio.run(run())
@@ -225,6 +249,8 @@ class TestAsyncSetMany:
             store = TensogramStore(output_path, mode="w")
             await store._open()
             proto = default_buffer_prototype()
+            await _set_array(store, "a")
+            await _set_array(store, "b")
             await store._set_many(
                 [
                     ("a/c/0", proto.buffer.from_bytes(b"aaa")),
@@ -233,6 +259,7 @@ class TestAsyncSetMany:
             )
             assert store._keys["a/c/0"] == b"aaa"
             assert store._keys["b/c/0"] == b"bbb"
+            store._dirty = False  # the bytes are no chunks of the arrays
             store.close()
 
         asyncio.run(run())
@@ -246,6 +273,7 @@ class TestAsyncDelete:
             store = TensogramStore(output_path, mode="w")
             await store._open()
             proto = default_buffer_prototype()
+            await _set_array(store, "var")
             await store.set("var/c/0", proto.buffer.from_bytes(b"data"))
             assert "var/c/0" in store._keys
             await store.delete("var/c/0")
@@ -343,18 +371,20 @@ class TestAppendMode:
 
         # Append via store
         with TensogramStore(path, mode="a") as store:
-            store._write_arrays["second"] = {
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [3],
-                "data_type": "int32",
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "attributes": {
-                    "_tensogram_encoding": "none",
-                    "_tensogram_filter": "none",
-                    "_tensogram_compression": "none",
-                },
-            }
+            store._write_arrays["second"] = complete(
+                {
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": [3],
+                    "data_type": "int32",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "attributes": {
+                        "_tensogram_encoding": "none",
+                        "_tensogram_filter": "none",
+                        "_tensogram_compression": "none",
+                    },
+                }
+            )
             store._write_chunks["second/c/0"] = np.array([10, 20, 30], dtype="<i4").tobytes()
             store._dirty = True
 
@@ -371,16 +401,18 @@ class TestFlushErrors:
     def test_byte_count_mismatch_raises(self, output_path: str):
         store = TensogramStore(output_path, mode="w")
         store._open_sync()
-        store._write_arrays["bad"] = {
-            "shape": [4],
-            "data_type": "float32",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "attributes": {
-                "_tensogram_encoding": "none",
-                "_tensogram_filter": "none",
-                "_tensogram_compression": "none",
-            },
-        }
+        store._write_arrays["bad"] = complete(
+            {
+                "shape": [4],
+                "data_type": "float32",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "attributes": {
+                    "_tensogram_encoding": "none",
+                    "_tensogram_filter": "none",
+                    "_tensogram_compression": "none",
+                },
+            }
+        )
         # 3 bytes instead of 16 (4 floats * 4 bytes)
         store._write_chunks["bad/c/0"] = b"\x00\x00\x00"
         with pytest.raises(ValueError, match=r"expected 16 bytes.*got 3"):
@@ -408,16 +440,18 @@ class TestExitExceptionHandling:
         store = TensogramStore(path, mode="w")
         store._open_sync()
         store._dirty = True
-        store._write_arrays["x"] = {
-            "shape": [1],
-            "data_type": "float32",
-            "codecs": [],
-            "attributes": {
-                "_tensogram_encoding": "none",
-                "_tensogram_filter": "none",
-                "_tensogram_compression": "none",
-            },
-        }
+        store._write_arrays["x"] = complete(
+            {
+                "shape": [1],
+                "data_type": "float32",
+                "codecs": [],
+                "attributes": {
+                    "_tensogram_encoding": "none",
+                    "_tensogram_filter": "none",
+                    "_tensogram_compression": "none",
+                },
+            }
+        )
         store._write_chunks["x/c/0"] = b"\x00"  # Wrong size → flush will fail
         # Simulate __exit__ with an exception in flight
         try:
@@ -598,16 +632,18 @@ class TestRustErrorWrapping:
         """Verify a basic flush with float32 data works end-to-end."""
         store = TensogramStore(output_path, mode="w")
         store._open_sync()
-        store._write_arrays["valid"] = {
-            "shape": [3],
-            "data_type": "float32",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "attributes": {
-                "_tensogram_encoding": "none",
-                "_tensogram_filter": "none",
-                "_tensogram_compression": "none",
-            },
-        }
+        store._write_arrays["valid"] = complete(
+            {
+                "shape": [3],
+                "data_type": "float32",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "attributes": {
+                    "_tensogram_encoding": "none",
+                    "_tensogram_filter": "none",
+                    "_tensogram_compression": "none",
+                },
+            }
+        )
         store._write_chunks["valid/c/0"] = np.array([1.0, 2.0, 3.0], dtype="<f4").tobytes()
         store._dirty = True
         store._flush_to_tgm()
@@ -695,16 +731,18 @@ class TestWritePathBigEndian:
         """Big-endian byte order triggers byteswap on flush."""
         store = TensogramStore(output_path, mode="w")
         store._open_sync()
-        store._write_arrays["be_data"] = {
-            "shape": [3],
-            "data_type": "float32",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "big"}}],
-            "attributes": {
-                "_tensogram_encoding": "none",
-                "_tensogram_filter": "none",
-                "_tensogram_compression": "none",
-            },
-        }
+        store._write_arrays["be_data"] = complete(
+            {
+                "shape": [3],
+                "data_type": "float32",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "big"}}],
+                "attributes": {
+                    "_tensogram_encoding": "none",
+                    "_tensogram_filter": "none",
+                    "_tensogram_compression": "none",
+                },
+            }
+        )
         # Write big-endian bytes
         data = np.array([1.0, 2.0, 3.0], dtype=">f4")
         store._write_chunks["be_data/c/0"] = data.tobytes()
@@ -739,16 +777,18 @@ class TestWriteReservedTopLevelKeys:
             "_tensogram_internal": "internal",  # should be filtered (starts with _tensogram_)
             "experiment": "real_attr",  # should be kept
         }
-        store._write_arrays["temp"] = {
-            "shape": [2],
-            "data_type": "float32",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "attributes": {
-                "_tensogram_encoding": "none",
-                "_tensogram_filter": "none",
-                "_tensogram_compression": "none",
-            },
-        }
+        store._write_arrays["temp"] = complete(
+            {
+                "shape": [2],
+                "data_type": "float32",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "attributes": {
+                    "_tensogram_encoding": "none",
+                    "_tensogram_filter": "none",
+                    "_tensogram_compression": "none",
+                },
+            }
+        )
         store._write_chunks["temp/c/0"] = np.array([1.0, 2.0], dtype="<f4").tobytes()
         store._dirty = True
         store._flush_to_tgm()
@@ -902,18 +942,20 @@ class TestWritePathBaseEntryAttrs:
         """Array attributes (excluding _tensogram_ and _reserved_) go to base."""
         store = TensogramStore(output_path, mode="w")
         store._open_sync()
-        store._write_arrays["temp"] = {
-            "shape": [3],
-            "data_type": "float32",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "attributes": {
-                "_tensogram_encoding": "none",
-                "_tensogram_filter": "none",
-                "_tensogram_compression": "none",
-                "units": "K",
-                "mars": {"param": "2t"},
-            },
-        }
+        store._write_arrays["temp"] = complete(
+            {
+                "shape": [3],
+                "data_type": "float32",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "attributes": {
+                    "_tensogram_encoding": "none",
+                    "_tensogram_filter": "none",
+                    "_tensogram_compression": "none",
+                    "units": "K",
+                    "mars": {"param": "2t"},
+                },
+            }
+        )
         store._write_chunks["temp/c/0"] = np.array([1.0, 2.0, 3.0], dtype="<f4").tobytes()
         store._dirty = True
         store._flush_to_tgm()
@@ -1073,16 +1115,18 @@ class TestFlushCleanGroupAttrs:
             "source": "test",
             "date": "2026-01-01",
         }
-        store._write_arrays["arr"] = {
-            "shape": [2],
-            "data_type": "int32",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "attributes": {
-                "_tensogram_encoding": "none",
-                "_tensogram_filter": "none",
-                "_tensogram_compression": "none",
-            },
-        }
+        store._write_arrays["arr"] = complete(
+            {
+                "shape": [2],
+                "data_type": "int32",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "attributes": {
+                    "_tensogram_encoding": "none",
+                    "_tensogram_filter": "none",
+                    "_tensogram_compression": "none",
+                },
+            }
+        )
         store._write_chunks["arr/c/0"] = np.array([10, 20], dtype="<i4").tobytes()
         store._dirty = True
         store._flush_to_tgm()
@@ -1569,16 +1613,18 @@ class TestFlushUnsupportedDtype:
     def test_unsupported_dtype_raises_contextual_error(self, output_path: str):
         store = TensogramStore(output_path, mode="w")
         store._open_sync()
-        store._write_arrays["v"] = {
-            "shape": [2],
-            "data_type": "float32",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "attributes": {
-                "_tensogram_encoding": "none",
-                "_tensogram_filter": "none",
-                "_tensogram_compression": "none",
-            },
-        }
+        store._write_arrays["v"] = complete(
+            {
+                "shape": [2],
+                "data_type": "float32",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "attributes": {
+                    "_tensogram_encoding": "none",
+                    "_tensogram_filter": "none",
+                    "_tensogram_compression": "none",
+                },
+            }
+        )
         store._write_chunks["v/c/0"] = np.array([1.0, 2.0], dtype="<f4").tobytes()
         store._dirty = True
         bogus_parsed = {
