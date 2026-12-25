@@ -155,7 +155,7 @@ This runs, in order:
 | `crates-verify` | `cargo package --list` for every workspace crate + a real `cargo publish --dry-run` of the leaf crates (`tensogram-szip`, `tensogram-sz3-sys`), which compiles the packaged tarball and catches missing `include` files or bad metadata. |
 | `cargo-c-header-check` | Diffs the in-tree `rust/tensogram-ffi/tensogram.h` against the header `cargo-c` generates — a drift guard for C/C++ consumers. |
 | `python-release-check` | Builds the binding wheel for every discovered interpreter plus the pure-Python extra packages, then validates their metadata with `twine check`. |
-| `npm-pack-check` | Verifies the published npm tarball would include `wasm/tensogram_wasm_bg.wasm` (wasm-pack writes a `.gitignore` that npm otherwise honours, silently dropping the wasm blob). |
+| `npm-pack-check` | Builds and packs the npm tarball with `make npm-pack`, the target that `publish-npm.yml` uses, into `dist/npm/`. It fails unless the tarball holds `LICENSE`, `THIRD_PARTY_LICENSES` and `wasm/tensogram_wasm_bg.wasm` (wasm-pack writes a `.gitignore` that npm otherwise honours, silently dropping the wasm blob). |
 | `image-scan` | Scans the Tensoscope image, built from the tree, and the published `ci` and `ci-ffi` images. See [The container image scan](#the-container-image-scan). |
 
 `make release-check` may be run on a working tree that still has the
@@ -219,10 +219,12 @@ gh workflow run publish-npm.yml --ref X.Y.Z
 - `publish-crates.yml` — crates.io, in dependency order. It skips versions that
   are already there, so it is safe to run again.
 - `publish-pypi.yml` — the binding wheels (`tensogram`) and the pure-Python
-  packages `tensogram-xarray`, `tensogram-zarr` and `tensogram-anemoi`. It does
-  **not** publish `tensogram-earthkit`, although that package's version and
-  ranges are bumped with the others. With `use_test_pypi=true` it uploads to
-  Test PyPI instead, and skips files that are already there.
+  packages `tensogram-xarray`, `tensogram-zarr`, `tensogram-anemoi` and
+  `tensogram-earthkit`. With `use_test_pypi=true` it uploads to Test PyPI
+  instead, and skips files that are already there. If an upload to PyPI stops
+  part way, fix the cause and use **Re-run failed jobs** on the same run: it
+  uploads the same files, and PyPI accepts a file that it already has if it is
+  identical. A new run builds new files, which PyPI may refuse.
 - `publish-npm.yml` — `@ecmwf.int/tensogram` (with the wasm-blob guard). It
   skips a version that is already on npm. With `dry_run=true` it builds, packs
   and tests the token exchange with npm, but publishes nothing. Its publish job
@@ -407,9 +409,16 @@ tags publish by themselves; a manual run publishes only if you set its
 
 > **Before the first release that uses trusted publishing**, every existing
 > package must be registered once, or its publish step fails: the ten crates on
-> crates.io and the four Python packages on PyPI (and on Test PyPI, if you use
-> it). Only the owner of a package can do this. The entries do not expire. For
-> npm, do it on the day of the release.
+> crates.io and the four Python packages that are on PyPI (and on Test PyPI, if
+> you use it). Only the owner of a package can do this. These entries do not
+> expire. For npm, do it on the day of the release.
+>
+> **`tensogram-earthkit` is not on PyPI yet.** Before its first release, add a
+> *pending publisher* for it (see below), on PyPI and, if you use it, on Test
+> PyPI. PyPI removes a pending publisher that is not used within 30 days, and it
+> does not reserve the name. Without it, the upload stops at
+> `tensogram-earthkit`, and the files after it (`tensogram-xarray`,
+> `tensogram-zarr` and the source distributions) are not published.
 
 A new package needs a trusted publisher on its registry:
 

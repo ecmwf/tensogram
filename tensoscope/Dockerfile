@@ -60,4 +60,7 @@ RUN chmod +x /docker-entrypoint.d/40-base-path.sh
 # Static assets from the build stage
 COPY --from=builder /workspace/tensoscope/dist/ /usr/share/nginx/html
 
+# The WebAssembly among them holds third-party crates.
+COPY THIRD_PARTY_LICENSES /usr/share/doc/tensogram/
+
 EXPOSE 8000

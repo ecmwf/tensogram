@@ -32,25 +32,11 @@ jobs:
         run: make ts-build
 
       # The publish job publishes this file as it is. Publishing a tarball runs
-      # no lifecycle scripts, so `prepack` has to run here.
+      # no lifecycle scripts, so `prepack` has to run here. The target copies in
+      # the licences and fails if they or the wasm blob are not in the tarball;
+      # `make npm-pack-check` runs the same one.
       - name: Pack the tarball
-        working-directory: typescript
-        run: |
-          cp ../LICENSE ./LICENSE
-          mkdir -p "$GITHUB_WORKSPACE/npm-dist"
-          npm pack --pack-destination "$GITHUB_WORKSPACE/npm-dist"
-
-      # wasm-pack writes a `.gitignore` ("*") into its output directory. npm
-      # honours that nested ignore file when packing and silently drops the
-      # whole wasm/ directory (@ecmwf.int/tensogram@0.21.0 shipped like that).
-      # The package's `prepack` script removes the file; this step checks that
-      # the tarball really carries the wasm blob.
-      - name: The tarball carries the wasm blob
-        run: |
-          tar -tzf npm-dist/*.tgz | grep -qx 'package/wasm/tensogram_wasm_bg.wasm' || {
-            echo "::error::the wasm blob is missing from the npm tarball"
-            exit 1
-          }
+        run: make npm-pack NPM_DIST="$GITHUB_WORKSPACE/npm-dist"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

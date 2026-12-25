@@ -201,6 +201,10 @@ Error bound modes:
 
 No random access — `decode_range` is not supported with SZ3.
 
+Tensogram's binaries contain SZ3, whose licence asks for this acknowledgment:
+"This product includes software produced by UChicago Argonne, LLC under Contract
+No. DE-AC02-06CH11357 with the Department of Energy."
+
 > **Important**: Like ZFP, SZ3 operates on `float64` values. Use `encoding: "none"` and `filter: "none"`.
 
 ## Choosing a Compressor

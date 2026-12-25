@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — `tensogram-earthkit` on PyPI
+
+`tensogram-earthkit`, the earthkit-data source and encoder plugin, is now
+published on PyPI with the other Python packages:
+`pip install tensogram-earthkit`.
+
+### Fixed — Python packages carry the licence
+
+The wheels and source distributions of `tensogram`, `tensogram-xarray`,
+`-zarr`, `-anemoi` and `-earthkit` now contain `LICENSE` and `NOTICE`. The
+deprecated `License ::` classifier is gone: the licence expression
+`Apache-2.0` says it.
+
+### Fixed — binary packages carry the third-party licences
+
+The `tensogram` wheel, the C library tarballs, `@ecmwf.int/tensogram` and the
+Tensoscope image now contain `THIRD_PARTY_LICENSES`. The file now holds the
+licence texts of the C, C++ and assembly code compiled into the binaries, and
+lists the Rust crates that were missing from it.
+
 ### Fixed — arrays declared in the other byte order were stored wrongly
 
 **Affected: Python 0.1.0 to 0.24.0 and TypeScript 0.13.0 to 0.24.0.** With

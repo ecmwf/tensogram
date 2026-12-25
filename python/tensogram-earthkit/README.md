@@ -9,6 +9,9 @@ plugins for [Tensogram](https://github.com/ecmwf/tensogram) `.tgm` files.
 pip install tensogram-earthkit
 ```
 
+On PyPI from release 0.25.0. See the
+[earthkit-data integration guide](https://sites.ecmwf.int/docs/tensogram/main/guide/earthkit-integration.html).
+
 ## Read
 
 ```python

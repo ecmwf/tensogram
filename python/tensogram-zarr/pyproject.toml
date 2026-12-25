@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -9,10 +9,11 @@ description = "Zarr v3 store backend for tensogram .tgm files"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
+# Copies of the files at the repository root, held equal by a test.
+license-files = ["LICENSE", "NOTICE"]
 authors = [{name = "ECMWF", email = "software@ecmwf.int"}]
 classifiers = [
     "Development Status :: 4 - Beta",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
