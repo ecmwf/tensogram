@@ -123,6 +123,7 @@ python-dist-extras: ## Build distributable wheels for pure-Python extra packages
 	uv build python/tensogram-xarray --out-dir dist/extras
 	uv build python/tensogram-zarr --out-dir dist/extras
 	uv build python/tensogram-anemoi --out-dir dist/extras
+	uv build python/tensogram-earthkit --out-dir dist/extras
 
 python-test: python-build ## Run all Python tests
 	# TODO pip installs should come from workspace-level pyproject

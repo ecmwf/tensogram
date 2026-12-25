@@ -219,10 +219,12 @@ gh workflow run publish-npm.yml --ref X.Y.Z
 - `publish-crates.yml` — crates.io, in dependency order. It skips versions that
   are already there, so it is safe to run again.
 - `publish-pypi.yml` — the binding wheels (`tensogram`) and the pure-Python
-  packages `tensogram-xarray`, `tensogram-zarr` and `tensogram-anemoi`. It does
-  **not** publish `tensogram-earthkit`, although that package's version and
-  ranges are bumped with the others. With `use_test_pypi=true` it uploads to
-  Test PyPI instead, and skips files that are already there.
+  packages `tensogram-xarray`, `tensogram-zarr`, `tensogram-anemoi` and
+  `tensogram-earthkit`. With `use_test_pypi=true` it uploads to Test PyPI
+  instead, and skips files that are already there. If an upload to PyPI stops
+  part way, fix the cause and use **Re-run failed jobs** on the same run: it
+  uploads the same files, and PyPI accepts a file that it already has if it is
+  identical. A new run builds new files, which PyPI may refuse.
 - `publish-npm.yml` — `@ecmwf.int/tensogram` (with the wasm-blob guard). It
   skips a version that is already on npm. With `dry_run=true` it builds, packs
   and tests the token exchange with npm, but publishes nothing. Its publish job
@@ -407,9 +409,16 @@ tags publish by themselves; a manual run publishes only if you set its
 
 > **Before the first release that uses trusted publishing**, every existing
 > package must be registered once, or its publish step fails: the ten crates on
-> crates.io and the four Python packages on PyPI (and on Test PyPI, if you use
-> it). Only the owner of a package can do this. The entries do not expire. For
-> npm, do it on the day of the release.
+> crates.io and the four Python packages that are on PyPI (and on Test PyPI, if
+> you use it). Only the owner of a package can do this. These entries do not
+> expire. For npm, do it on the day of the release.
+>
+> **`tensogram-earthkit` is not on PyPI yet.** Before its first release, add a
+> *pending publisher* for it (see below), on PyPI and, if you use it, on Test
+> PyPI. PyPI removes a pending publisher that is not used within 30 days, and it
+> does not reserve the name. Without it, the upload stops at
+> `tensogram-earthkit`, and the files after it (`tensogram-xarray`,
+> `tensogram-zarr` and the source distributions) are not published.
 
 A new package needs a trusted publisher on its registry:
 

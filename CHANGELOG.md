@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — `tensogram-earthkit` on PyPI
+
+`tensogram-earthkit`, the earthkit-data source and encoder plugin, is now
+published on PyPI with the other Python packages:
+`pip install tensogram-earthkit`.
+
 ### Fixed — Python packages carry the licence
 
 The wheels and source distributions of `tensogram`, `tensogram-xarray`,
