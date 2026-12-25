@@ -81,11 +81,12 @@ compressed bytes were stored as values, without an error. The store now undoes
 the array's codecs with Zarr's own (compressors, filters, transposes, byte
 order, sharding), so Zarr's defaults work.
 
-**Repair**, for zstd (Zarr's default) on a little-endian machine (x86, ARM): an
-object that holds a compressed chunk starts with the bytes `28 b5 2f fd`, and
+**Repair**, only for an array with zstd (Zarr's default) as its one codec beside
+`bytes`, without other compressors, filters or transposes, on a little-endian
+machine (x86, ARM): an object that holds a compressed chunk starts with the
+bytes `28 b5 2f fd`, and
 `np.frombuffer(numcodecs.Zstd().decode(x.tobytes()), dtype=x.dtype).reshape(x.shape)`
-gives the values, where `x` is the decoded array. With another compressor or
-machine this does not hold as it stands.
+gives the values, where `x` is the decoded array.
 
 ### Fixed — `tensogram-zarr` lost writes without an error
 

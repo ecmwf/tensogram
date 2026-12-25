@@ -201,3 +201,142 @@ def test_symbolic_link_stays_and_its_target_is_written(old: Path, tmp_path: Path
     assert link.is_symlink()
     assert _values(old, message=1 if mode == "a" else 0) == [1.0, 1.0, 1.0]
     assert os.listdir(old.parent) == [old.name]
+
+
+# ── Another writer ───────────────────────────────────────────────────────────
+
+
+def _append_directly(path, value: int) -> None:
+    """What another writer of the file does."""
+    descriptor = {"type": "ntensor", "shape": [1], "dtype": "int32"}
+    with tensogram.TensogramFile.open(str(path)) as file:
+        file.append({}, [(descriptor, np.array([value], dtype="int32"))])
+
+
+def _all_values(path) -> list:
+    with tensogram.TensogramFile.open(str(path)) as file:
+        return [file.decode_message(i).objects[0][1].tolist() for i in range(len(file))]
+
+
+def test_failure_after_another_writer_appended_leaves_its_message(old: Path, monkeypatch):
+    """Cutting the file back would erase what it wrote after ours."""
+
+    def fail(_fd):
+        _append_directly(old, 7)
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="no space left") as error:
+        _write(old, np.ones(3), mode="a", name="y")
+
+    assert _all_values(old)[-1] == [7]
+    assert "left as it is" in " ".join(error.value.__notes__)
+
+
+def _while_encoding(monkeypatch, then):
+    """Call ``then`` once the store's message is encoded, before it is written."""
+    encode = tensogram.encode
+
+    def encode_then(*args, **kwargs):
+        message = encode(*args, **kwargs)
+        monkeypatch.setattr(tensogram, "encode", encode)
+        then()
+        return message
+
+    monkeypatch.setattr(tensogram, "encode", encode_then)
+
+
+def test_failed_write_takes_back_only_its_own_message(old: Path, monkeypatch):
+    """Another writer appended between the encoding and the write."""
+
+    def fail(_fd):
+        raise OSError("no space left on device")
+
+    def other_writer_then_full_disk() -> None:
+        _append_directly(old, 7)
+        monkeypatch.setattr(os, "fsync", fail)
+
+    _while_encoding(monkeypatch, other_writer_then_full_disk)
+
+    with pytest.raises(OSError, match="no space left"):
+        _write(old, np.ones(3), mode="a", name="y")
+
+    assert _all_values(old) == [[0, 1, 2], [7]]
+
+
+def test_encoding_error_does_not_touch_the_file(old: Path, monkeypatch):
+    """Nothing was written, so nothing is cut: another writer's message stays."""
+
+    def refuse(*_args, **_kwargs):
+        _append_directly(old, 7)
+        raise ValueError("cannot encode")
+
+    monkeypatch.setattr(tensogram, "encode", refuse)
+
+    with pytest.raises(ValueError, match="cannot encode"):
+        _write(old, np.ones(3), mode="a", name="y")
+
+    assert _all_values(old) == [[0, 1, 2], [7]]
+
+
+# ── Paths ────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("path", ["missing/../a.tgm", "a.tgm/", "a.tgm/../a.tgm"])
+def test_path_that_cannot_be_opened_does_not_replace_a_file(old: Path, path: str):
+    before = old.read_bytes()
+
+    with pytest.raises((FileNotFoundError, NotADirectoryError)):
+        _write(f"{old.parent}/{path}", np.ones(3))
+
+    assert old.read_bytes() == before
+    assert os.listdir(old.parent) == [old.name]
+
+
+def test_missing_folders_of_a_new_file_are_made(tmp_path: Path):
+    path = tmp_path / "one" / "two" / "new.tgm"
+
+    _write(path, np.ones(3))
+
+    assert _values(path) == [1.0, 1.0, 1.0]
+
+
+def test_link_to_a_file_that_is_not_there_yet_stays_a_link(tmp_path: Path):
+    link = tmp_path / "link.tgm"
+    link.symlink_to("target.tgm")
+
+    _write(link, np.ones(3))
+
+    assert link.is_symlink()
+    assert _values(tmp_path / "target.tgm") == [1.0, 1.0, 1.0]
+
+
+# ── Steps of the replacement that fail ───────────────────────────────────────
+
+
+def test_failure_to_replace_leaves_the_file_as_it_was(old: Path, monkeypatch):
+    before = old.read_bytes()
+
+    def fail(*_args):
+        raise OSError("cannot replace")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="cannot replace"):
+        _write(old, np.ones(3))
+
+    assert old.read_bytes() == before
+    assert os.listdir(old.parent) == [old.name]
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="no owners here")
+def test_owner_that_cannot_be_kept_does_not_stop_the_write(old: Path, monkeypatch):
+    old.chmod(0o640)
+
+    def fail(*_args):
+        raise PermissionError("not the owner")
+
+    monkeypatch.setattr(os, "chown", fail)
+    _write(old, np.ones(3))
+
+    assert _values(old) == [1.0, 1.0, 1.0]
+    assert stat.S_IMODE(old.stat().st_mode) == 0o640

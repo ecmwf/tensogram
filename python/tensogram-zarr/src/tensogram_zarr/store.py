@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import io
 import logging
 import math
 import os
@@ -34,6 +35,7 @@ import sys
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Iterable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -826,34 +828,80 @@ def _find_chunk_data(
     return data
 
 
-def _append_message(
-    path: str, global_meta: dict[str, Any], objects: list, *, create: bool
-) -> None:
-    """Write one message to the end of ``path``, or of a new file there."""
-    import tensogram
-
-    open_file = tensogram.TensogramFile.create if create else tensogram.TensogramFile.open
-    with open_file(path) as file:
-        # NaN and infinities are values of a Zarr array like any other.
-        file.append(global_meta, objects, allow_nan=True, allow_inf=True)
-
-
 def _flush_to_disk(path: str) -> None:
     """Wait until what was written is on disk: a full one may only say so here."""
     with open(path, "rb+") as file:
         os.fsync(file.fileno())
 
 
+def _existing_file(path: str, flags: int) -> int:
+    """An ``opener`` that does not create the file."""
+    return os.open(path, flags & ~os.O_CREAT)
+
+
 def _append_or_leave(path: str, global_meta: dict[str, Any], objects: list) -> None:
-    """Append one message to the file, or leave the file as it was."""
-    size = os.path.getsize(path)
+    """Append one message to the file, or leave the file as it was.
+
+    Another writer may append while this one works, so the file is cut back only
+    when what was added since our write began is the start of our own message.
+    """
+    import tensogram
+
+    # Encoded before the file is touched.  NaN and infinities are values of a
+    # Zarr array like any other.
+    message = tensogram.encode(global_meta, objects, allow_nan=True, allow_inf=True)
+    with open(path, "a+b", buffering=0, opener=_existing_file) as file:
+        size = os.fstat(file.fileno()).st_size
+        try:
+            rest = memoryview(message)
+            while rest:
+                rest = rest[file.write(rest) :]
+            os.fsync(file.fileno())
+        except BaseException as exc:
+            try:
+                taken_back = _cut_back(file, size, message)
+            except OSError:
+                taken_back = False
+            if not taken_back:
+                exc.add_note(
+                    f"{path!r} was left as it is: what follows its first {size} bytes is "
+                    "not only this store's message, or could not be removed"
+                )
+            raise
+
+
+def _cut_back(file: io.FileIO, size: int, message: bytes) -> bool:
+    """Remove what a failed write added after ``size``, if all of it is ours."""
+    added = file.seek(0, os.SEEK_END) - size
+    if not 0 <= added <= len(message):
+        return False
+    file.seek(size)
+    if not message.startswith(file.readall()):
+        return False
+    file.truncate(size)
+    return True
+
+
+def _target_of(path: str) -> str:
+    """The file that writing ``path`` writes, as the system reads the path.
+
+    Missing folders of a new file are made, as ``TensogramFile.create`` does,
+    unless the path goes back up (``..``) from one of them.
+    """
     try:
-        _append_message(path, global_meta, objects, create=False)
-        _flush_to_disk(path)
-    except BaseException:
-        if os.path.getsize(path) != size:
-            os.truncate(path, size)  # take off the part that was written
-        raise
+        os.stat(path)
+        return os.path.realpath(path, strict=True)
+    except FileNotFoundError:
+        pass
+    if os.path.islink(path):  # to a file that is not there yet
+        return _target_of(os.path.join(os.path.dirname(path), os.readlink(path)))
+    folder, name = os.path.split(path)
+    if not name:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    folder = folder or "."
+    if ".." not in Path(folder).parts:
+        os.makedirs(folder, exist_ok=True)
+    return os.path.join(os.path.realpath(folder, strict=True), name)
 
 
 def _replace_or_leave(path: str, global_meta: dict[str, Any], objects: list) -> None:
@@ -865,7 +913,9 @@ def _replace_or_leave(path: str, global_meta: dict[str, Any], objects: list) -> 
     permission is refused, and the permissions and, where the system allows,
     the owner and group stay.
     """
-    target = os.path.realpath(path)
+    import tensogram
+
+    target = _target_of(path)
     try:
         old = os.stat(target)
     except FileNotFoundError:
@@ -883,7 +933,8 @@ def _replace_or_leave(path: str, global_meta: dict[str, Any], objects: list) -> 
             # Never open to more than the old file while it is written.
             permissions = stat.S_IMODE(old.st_mode) | stat.S_IWUSR
             os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, permissions))
-        _append_message(temporary, global_meta, objects, create=True)
+        with tensogram.TensogramFile.create(temporary) as file:
+            file.append(global_meta, objects, allow_nan=True, allow_inf=True)
         if old is not None and hasattr(os, "chown"):
             try:
                 os.chown(temporary, old.st_uid, old.st_gid)

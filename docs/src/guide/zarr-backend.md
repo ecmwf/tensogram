@@ -327,16 +327,21 @@ keeps its content, and no new file appears. The store keeps what was written, so
 `close()` can be called again. In a `with` block that already raises, the failure
 is logged at `WARNING` level instead of replacing that error.
 
-In mode `"a"` the message is added to the file, which is cut back to its earlier
-length if that fails. Use one writer at a time.
+In mode `"a"` the message is encoded first and then added to the file. If adding
+it fails, the file is cut back to the length it had just before, but only when
+everything after that is the start of this message: what another writer appended
+is never removed. The error then says that the file was left as it is. Use one
+writer at a time: the store takes no lock.
 
 In mode `"w"` the new file is written beside the old one, as
 `.<name>.<random>.tmp`, and then takes its place. So it needs write access to the
 folder and room for both files. As with a plain overwrite, a symbolic link stays
 a link, a file without write permission is refused, and the permissions stay;
-owner and group stay where the system allows it. **Not kept**: other hard links
-keep the old content, and access control lists and extended attributes are those
-of a new file. A process that is killed may leave the `.tmp` file behind.
+owner and group stay where the system allows it. Missing folders of a new file
+are made, except for a path that goes back up (`..`) from a missing one, which
+is an error. **Not kept**: other hard links keep the old content, and access
+control lists and extended attributes are those of a new file. A process that is
+killed may leave the `.tmp` file behind.
 
 ## Error handling
 
