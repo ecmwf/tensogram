@@ -12,7 +12,7 @@
 .PHONY: help all build check test lint fmt docs clean \
         bump-version version-check \
         release-check feature-tests crates-verify cargo-c-header-check \
-        python-release-check npm-pack-check \
+        python-release-check npm-pack npm-pack-check \
         rust-check rust-build rust-test rust-lint rust-fmt rust-clippy \
         python-build python-dist python-dist-extras python-test python-lint python-fmt \
         earthkit-install earthkit-test earthkit-lint \
@@ -85,6 +85,9 @@ RUFF    ?= uv run --with ruff ruff
 # HEAD.  The `python-build` recipe below installs maturin into `.venv`
 # explicitly before invoking this macro.
 MATURIN ?= uv run --no-project maturin
+# The range of `build-system.requires` in python/bindings/pyproject.toml, which
+# `maturin build` does not read.  Older releases lose the licence files.
+MATURIN_REQUIREMENT = maturin[patchelf]>=1.9.3,<2.0
 RUFF_CFG ?= python/bindings/pyproject.toml
 # Space-separated --interpreter flags passed to maturin build; defaults to
 # auto-discovery. Override in CI: MATURIN_INTERP_ARGS="--interpreter /path/to/py"
@@ -99,7 +102,7 @@ python-build: ## Build Python bindings via maturin (dev install into .venv)
 	# `[patchelf]` ships the patchelf binary maturin uses to set the
 	# shared-library rpath on Linux (matches release-preflight CI; without
 	# it maturin only warns).
-	uv pip install 'maturin[patchelf]'
+	uv pip install '$(MATURIN_REQUIREMENT)'
 	# Force a fresh cdylib link. Across repeated `maturin develop --uv`
 	# runs, cargo/maturin can leave a 0-byte, hardlinked libtensogram.so in
 	# target/ while cargo's fingerprint still reads "fresh", so cargo never
@@ -116,7 +119,7 @@ python-dist: ## Build tensogram distributable wheels for the current platform
 	# `python-dist` must be self-contained: install maturin into .venv (it is
 	# not pre-installed in a fresh CI job — locally it only worked because a
 	# prior `python-build` had installed it). `[patchelf]` for Linux rpath.
-	uv pip install 'maturin[patchelf]'
+	uv pip install '$(MATURIN_REQUIREMENT)'
 	cd python/bindings && $(MATURIN) build --release --out dist $(MATURIN_INTERP_ARGS) $(MATURIN_COMPAT_ARG)
 
 python-dist-extras: ## Build distributable wheels for pure-Python extra packages
@@ -487,9 +490,25 @@ python-release-check: python-dist python-dist-extras ## Build all wheels + valid
 	uv pip install twine
 	$(PYTHON) -m twine check --strict python/bindings/dist/*.whl dist/extras/*
 
-npm-pack-check: ts-build ## Verify the published npm tarball would include the wasm blob
-	cd typescript && set -o pipefail && npm pack --dry-run --json 2>/dev/null | \
-	  node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{const f=JSON.parse(d)[0].files.map(x=>x.path); if(!f.includes('wasm/tensogram_wasm_bg.wasm')){console.error('FATAL: wasm blob missing from npm tarball');process.exit(1)} console.log('ok: wasm blob present in npm tarball')})"
+NPM_DIST ?= $(CURDIR)/dist/npm
+
+# publish-npm.yml packs with this target, and publishes the tarball as it is.
+# The licences are copied from the root.  wasm-pack writes a `.gitignore` ("*")
+# into wasm/, which npm honours and so drops the whole folder: the package's
+# `prepack` script removes it (0.21.0 was published without the wasm blob).
+npm-pack: ## Pack the npm tarball into NPM_DIST and check it (after ts-build)
+	cp LICENSE THIRD_PARTY_LICENSES typescript/
+	mkdir -p "$(NPM_DIST)"
+	rm -f "$(NPM_DIST)"/ecmwf.int-tensogram-*.tgz
+	cd typescript && npm pack --pack-destination "$(NPM_DIST)"
+	files=$$(tar -tzf "$(NPM_DIST)"/ecmwf.int-tensogram-*.tgz) || exit 1; \
+	for file in wasm/tensogram_wasm_bg.wasm LICENSE THIRD_PARTY_LICENSES; do \
+	  printf '%s\n' "$$files" | grep -qx "package/$$file" || \
+	    { echo "FATAL: $$file is missing from the npm tarball" >&2; exit 1; }; \
+	done
+
+npm-pack-check: ts-build ## Build and pack the npm tarball as it would be published
+	$(MAKE) npm-pack
 
 release-check: version-check feature-tests crates-verify cargo-c-header-check python-release-check npm-pack-check ## Release-readiness gate — run AFTER `make all`, before tagging
 	$(MAKE) image-scan CI_IMAGES=registry

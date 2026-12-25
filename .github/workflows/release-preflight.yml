@@ -129,7 +129,7 @@ jobs:
           uv python install 3.13
           uv venv .venv --python 3.13
           . .venv/bin/activate
-          uv pip install "maturin[patchelf]" twine
+          uv pip install "maturin[patchelf]>=1.9.3,<2.0" twine
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Build Python wheel (native extension)

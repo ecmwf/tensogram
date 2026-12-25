@@ -12,7 +12,7 @@ npm package and the Tensoscope image.
 
 from __future__ import annotations
 
-import json
+import shutil
 import subprocess
 import tarfile
 
@@ -79,15 +79,90 @@ def test_the_c_library_tarball_carries_the_licences(tmp_path):
             assert member.read() == (REPO / name).read_bytes()
 
 
-def test_the_npm_package_carries_the_third_party_licences():
-    package = json.loads((REPO / "typescript" / "package.json").read_text())
-    assert THIRD_PARTY in package["files"]
+# Older releases of these tools leave the licences out, of the metadata or of a
+# wheel built from the sdist.
+MATURIN = "maturin>=1.9.3,<2.0"
+HATCHLING = "hatchling>=1.27.0"
+
+
+@pytest.mark.parametrize("package", PACKAGES, ids=lambda path: path.name)
+def test_the_build_backend_knows_the_licence_metadata(package):
+    pyproject = tomllib.loads((package / "pyproject.toml").read_text())
+    wanted = MATURIN if package.name == "bindings" else HATCHLING
+    assert pyproject["build-system"]["requires"] == [wanted]
+
+
+def test_the_maturin_that_builds_what_we_publish_is_new_enough():
+    # `maturin build` is run directly, so `build-system.requires` does not count.
+    installed = MATURIN.replace("maturin", "maturin[patchelf]")
+    commands = make("-n", "python-dist", cwd=REPO).stdout
+    commands += make("-n", "python-build", cwd=REPO).stdout
+    assert commands.count(f"uv pip install '{installed}'") == 2
+    path = REPO / ".github" / "workflows" / "release-preflight.yml"
+    assert f'"{installed}"' in path.read_text()
+
+
+def make(*args: str, cwd):
+    return subprocess.run(
+        ["make", "--no-print-directory", *args],
+        check=False,
+        cwd=cwd,
+        env=clean_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+@pytest.fixture
+def typescript_tree(tmp_path):
+    """What `make npm-pack` needs, with stand-ins for the build output."""
+    for name in ("Makefile", "LICENSE", THIRD_PARTY):
+        shutil.copyfile(REPO / name, tmp_path / name)
+    package = tmp_path / "typescript"
+    for folder in ("dist", "wasm"):
+        (package / folder).mkdir(parents=True)
+    for name in ("package.json", "README.md", ".gitignore"):
+        shutil.copyfile(REPO / "typescript" / name, package / name)
+    (package / "dist" / "index.js").write_text("")
+    (package / "wasm" / "tensogram_wasm_bg.wasm").write_bytes(b"\0asm")
+    (package / "wasm" / ".gitignore").write_text("*\n")  # as wasm-pack leaves it
+    return tmp_path
+
+
+def test_the_npm_tarball_is_packed_with_the_licences(typescript_tree):
+    out = typescript_tree / "out"
+    result = make("npm-pack", f"NPM_DIST={out}", cwd=typescript_tree)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (tarball,) = out.glob("*.tgz")
+    with tarfile.open(tarball) as packed:
+        assert "package/wasm/tensogram_wasm_bg.wasm" in packed.getnames()
+        for name in ("LICENSE", THIRD_PARTY):
+            member = packed.extractfile(f"package/{name}")
+            assert member.read() == (REPO / name).read_bytes()
+
+
+@pytest.mark.parametrize("missing", ["wasm/tensogram_wasm_bg.wasm", THIRD_PARTY])
+def test_packing_fails_when_a_file_is_not_in_the_tarball(typescript_tree, missing):
+    if missing == THIRD_PARTY:
+        package = typescript_tree / "typescript" / "package.json"
+        package.write_text(package.read_text().replace(f'"{THIRD_PARTY}"', '"none"'))
+    else:
+        (typescript_tree / "typescript" / missing).unlink()
+    out = typescript_tree / "out"
+    result = make("npm-pack", f"NPM_DIST={out}", cwd=typescript_tree)
+    assert result.returncode != 0
+    assert f"{missing} is missing from the npm tarball" in result.stderr
+
+
+def test_the_publication_and_the_local_check_pack_in_the_same_way():
     path = REPO / ".github" / "workflows" / "publish-npm.yml"
     steps = yaml.safe_load(path.read_text())["jobs"]["build"]["steps"]
-    pack = next(step["run"] for step in steps if "npm pack" in step.get("run", ""))
-    assert pack.index(f"cp ../{THIRD_PARTY} ") < pack.index("npm pack")
-    checks = "\n".join(step.get("run", "") for step in steps)
-    assert f"package/{THIRD_PARTY}" in checks
+    runs = "\n".join(step.get("run", "") for step in steps)
+    assert 'make npm-pack NPM_DIST="$GITHUB_WORKSPACE/npm-dist"' in runs
+    assert "npm pack" not in runs.replace("make npm-pack", "")
+    local = make("-n", "npm-pack-check", cwd=REPO).stdout
+    assert "npm pack --pack-destination" in local
 
 
 def test_the_tensoscope_image_carries_the_third_party_licences():

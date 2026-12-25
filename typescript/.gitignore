@@ -6,3 +6,7 @@ coverage/
 
 # Generated wasm-pack output. Re-created by `npm run build:wasm`.
 wasm/
+
+# Copied from the repository root by `make npm-pack`.
+/LICENSE
+/THIRD_PARTY_LICENSES

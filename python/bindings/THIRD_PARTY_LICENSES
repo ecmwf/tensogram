@@ -1,21 +1,36 @@
-# Third-Party Dependency Licences
+# Third-Party Licences
 #
-# Tensogram is licensed under Apache-2.0.
-# This file catalogues all third-party dependencies and their licences.
+# Tensogram is licensed under Apache-2.0.  This file is about the third-party
+# code that is used with it.  It is NOT complete.
 #
-# Audit date : 2025-07-16
-# Branch      : prep-open-source
-# Audited by  : automated licence scan (cargo metadata + manual review)
+# What it covers:
+#   - The licence texts of all third-party C, C++ and assembly code compiled
+#     into our binaries: the Python wheel (`tensogram` on PyPI), the C library
+#     tarballs and the WebAssembly package (which has no such code).
+#   - The names, versions and licence identifiers of Rust crates: those of an
+#     audit of 2025-07-16 (build and test tools among them), and those linked
+#     into these binaries that the audit lacked (added 2026-12-25).  A build
+#     may use newer versions.
+#
+# What it does NOT cover:
+#   - The licence texts and copyright notices of the Rust crates.  MIT, BSD,
+#     ISC and Unicode-3.0, among others, ask for them in binary distributions.
+#   - The Rust standard library, which is linked into the binaries.
+#   - The JavaScript libraries bundled into the Tensoscope viewer.
+#   - What the container images take from their base images.
+#   - Libraries of the operating system, and Python or npm packages that are
+#     installed as dependencies: we do not distribute them.
+#   - Builds with the `grib` or `netcdf` features (ecCodes, NetCDF): we do not
+#     distribute such binaries.
 #
 # Compatible licences : Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC,
 #                       Zlib, MPL-2.0, Unlicense, BSL-1.0,
-#                       Apache-2.0 WITH LLVM-exception, Unicode-3.0
+#                       Apache-2.0 WITH LLVM-exception, Unicode-3.0, and the
+#                       SZ3 licence (see note 2)
 # Incompatible        : GPL-2.0-only, GPL-3.0-only, AGPL, SSPL, CPAL
-#
-# ⚠  BLOCKING ISSUE — see "FINDINGS" section at the bottom.
 
 ================================================================================
- RUST DEPENDENCIES  (from cargo metadata)
+ RUST DEPENDENCIES  (audit of 2025-07-16, from cargo metadata)
 ================================================================================
 
 Crate                          Version        Licence                                   Status
@@ -223,21 +238,22 @@ Library                Version   Licence                                        
 ----------------------+--------+----------------------------------------------+-----------
 libaec (szip compat)   1.1+      BSD-2-Clause                                   OK
 zfp                    1.0.x     BSD-3-Clause (LLNL)                            OK
-SZ3 (upstream C++)     3.3.2     BSD-3-Clause (Argonne / UChicago)              OK (note 2)
+SZ3 (upstream C++)     3.3.2     SZ3 licence, four conditions (SF-16-105)       OK (note 2)
 c-blosc2               2.x       BSD-3-Clause (Blosc Development Team)          OK
-zstd (libzstd)         1.5.7     BSD-3-Clause (Meta Platforms)                  OK
+zstd (libzstd)         1.5, 1.6  BSD-3-Clause (Meta Platforms)                  OK
 lz4 (liblz4)           1.10.x    BSD-2-Clause (lib/) / GPL-2.0 (tools only)    OK (lib only)
 zlib-ng / zlib         2.0.7     Zlib (in C-Blosc2)                             OK
 FastLZ (as BloscLZ)    —         MIT (in C-Blosc2)                              OK
 Bitshuffle             —         MIT (in C-Blosc2)                              OK
-xxHash                 —         BSD-2-Clause (in C-Blosc2 and libzstd)         OK
+xxHash (NDLZ plugin)   —         BSD-2-Clause (in C-Blosc2)                     OK
+xxHash (in libzstd)    —         BSD-3-Clause, as Zstandard                     OK
 divsufsort             —         MIT (in libzstd)                               OK
 ring (C and assembly)  0.17.x    Apache-2.0 AND ISC (Python wheel only)         OK
 
 The licence texts of these libraries are at the end of this file.
 
 ================================================================================
- PYTHON DEPENDENCIES  (from pyproject.toml files)
+ PYTHON DEPENDENCIES  (audit of 2025-07-16; not part of our packages)
 ================================================================================
 
 Package                Licence                              Status
@@ -260,12 +276,12 @@ PyO3                   MIT OR Apache-2.0                    OK (build only)
 ✅ RESOLVED: sz3-sys GPL-3.0-only dependency replaced
    -----------------------------------------------------------------------
    The published sz3-sys crate (0.4.1) declared GPL-3.0-only. The upstream
-   SZ3 C++ library (szcompressor/SZ3) is BSD-3-Clause (Argonne National Lab,
-   licence SF-16-105).
+   SZ3 C++ library (szcompressor/SZ3) has its own BSD-style licence (Argonne
+   National Lab, SF-16-105; see note 2).
 
    Resolution: Created clean-room replacements:
      - tensogram-sz3-sys (Apache-2.0 OR MIT) — thin C++ FFI shim wrapping
-       the BSD-licensed SZ3 header-only library directly
+       the SZ3 header-only library directly
      - tensogram-sz3 (Apache-2.0 OR MIT) — high-level API matching the
        published sz3 crate interface
 
@@ -279,10 +295,12 @@ Note 1: xxhash-rust (BSL-1.0 — Boost Software Licence 1.0)
    with Apache-2.0. No action required.
 
 Note 2: SZ3 upstream C++ library
-   Uses a 4-clause BSD-style licence with an acknowledgment requirement
-   (clause 4). This is sometimes called "modified BSD" or "BSD-4-Clause".
-   It is compatible with Apache-2.0 but the acknowledgment clause should
-   be honoured in documentation/NOTICE if SZ3 is distributed.
+   Its licence (SF-16-105) is BSD-style with four conditions.  It is not
+   BSD-3-Clause: the fourth asks that the software, and any end-user
+   documentation included with it, carry an acknowledgment of UChicago
+   Argonne.  It is not BSD-4-Clause either, whose extra condition is about
+   advertising.  SZ3 is compiled into the Python wheel and the C library;
+   the acknowledgment and the licence are reproduced at the end of this file.
 
 Note 3: Unlicense crates (aho-corasick, memchr, walkdir, same-file, winapi-util)
    All dual-licensed Unlicense/MIT. We select MIT. No action required.
@@ -301,17 +319,6 @@ Note 6: r-efi triple-licensed MIT OR Apache-2.0 OR LGPL-2.1-or-later
 
 Note 7: unicode-ident requires (MIT OR Apache-2.0) AND Unicode-3.0
    Unicode-3.0 is a permissive data licence. Compatible. No action required.
-
-================================================================================
- SUMMARY
-================================================================================
-
- Total Rust crates scanned  : 150 (excluding 7 workspace crates)
- Total C/C++ libraries      : 6
- Total Python packages      : 10
- Compatible                 : 166 / 166
- Blockers                   : 0  (sz3-sys replaced with tensogram-sz3-sys)
- Action items               : 0
 
 ================================================================================
   RUST CRATES LINKED INTO THE BINARIES AND NOT LISTED ABOVE
@@ -458,6 +465,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 --------------------------------------------------------------------------------
   Zstandard (crate zstd-sys)
 --------------------------------------------------------------------------------
+
+Zstandard is used under its BSD licence, not the GPLv2 that it also offers.
+This covers its own xxHash implementation (xxhash.c and xxhash.h), Copyright (c)
+Yann Collet - Meta Platforms, Inc, in this copy and in the one inside C-Blosc2.
 
 BSD License
 
@@ -716,7 +727,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-  xxHash, part of C-Blosc2 and of Zstandard
+  xxHash, the copy in the NDLZ plugin of C-Blosc2
 --------------------------------------------------------------------------------
 
 /*

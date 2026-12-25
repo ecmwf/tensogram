@@ -239,7 +239,7 @@ Single-threaded Tensogram from Python is slower than ecCodes from C (the PyO3 bo
 
 - Python >= 3.14t for free-threaded mode (GIL-enabled 3.11 to 3.14 also works)
 - NumPy >= 2.1 (free-threaded support)
-- maturin >= 1.8 (free-threaded wheel building)
+- maturin >= 1.9.3 (free-threaded wheel building, and the licence files)
 
 ## Known Limitations
 

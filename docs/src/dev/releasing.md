@@ -155,7 +155,7 @@ This runs, in order:
 | `crates-verify` | `cargo package --list` for every workspace crate + a real `cargo publish --dry-run` of the leaf crates (`tensogram-szip`, `tensogram-sz3-sys`), which compiles the packaged tarball and catches missing `include` files or bad metadata. |
 | `cargo-c-header-check` | Diffs the in-tree `rust/tensogram-ffi/tensogram.h` against the header `cargo-c` generates — a drift guard for C/C++ consumers. |
 | `python-release-check` | Builds the binding wheel for every discovered interpreter plus the pure-Python extra packages, then validates their metadata with `twine check`. |
-| `npm-pack-check` | Verifies the published npm tarball would include `wasm/tensogram_wasm_bg.wasm` (wasm-pack writes a `.gitignore` that npm otherwise honours, silently dropping the wasm blob). |
+| `npm-pack-check` | Builds and packs the npm tarball with `make npm-pack`, the target that `publish-npm.yml` uses, into `dist/npm/`. It fails unless the tarball holds `LICENSE`, `THIRD_PARTY_LICENSES` and `wasm/tensogram_wasm_bg.wasm` (wasm-pack writes a `.gitignore` that npm otherwise honours, silently dropping the wasm blob). |
 | `image-scan` | Scans the Tensoscope image, built from the tree, and the published `ci` and `ci-ffi` images. See [The container image scan](#the-container-image-scan). |
 
 `make release-check` may be run on a working tree that still has the
