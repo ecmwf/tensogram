@@ -1697,6 +1697,9 @@ fn py_decode_range(
 ///
 /// The payload must be the object's on-wire encoded bytes matching the
 /// descriptor's ``encoding`` / ``filter`` / ``compression`` / ``params``.
+/// Without the frame header nothing says that ``szip_block_offsets`` are
+/// exact, so an szip stream is read from its beginning up to the ranges:
+/// the same values as :func:`decode_range`, more slowly.
 /// A ``filter`` other than ``"none"`` (e.g. ``shuffle``) and the
 /// sub-byte ``bitmask`` dtype are rejected — the same constraints as the
 /// Rust core.
@@ -2340,7 +2343,8 @@ fn frame_type_name(frame_type: FrameType) -> &'static str {
 ///         (1, 2, 3, 5, 6, 7, 8, 9 — code 4 is reserved and never appears).
 ///     version (int): Frame-type-specific version from the frame header.
 ///     flags (int): Raw 16-bit frame flags; bit 1 is ``HASH_PRESENT``
-///         (see :attr:`has_hash`).
+///         (see :attr:`has_hash`), and bit 2 of a data object frame is
+///         ``tensogram.FRAME_FLAG_SZIP_OFFSETS_EXACT``.
 ///     offset (int): Byte offset of the frame header within the message.
 ///     length (int): Whole-frame span in bytes, frame header through
 ///         ``ENDF``, excluding trailing alignment padding.
@@ -4941,6 +4945,12 @@ fn tensogram(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // CBOR metadata frame.  Exposed here so tooling and notebooks can
     // read it without having to decode a message first.
     m.add("WIRE_VERSION", tensogram_lib::WIRE_VERSION)?;
+    // Bit of `Frame.flags` of a data object frame: its `szip_block_offsets`
+    // are exact.  See `plans/WIRE_FORMAT.md` §6.5.7.
+    m.add(
+        "FRAME_FLAG_SZIP_OFFSETS_EXACT",
+        tensogram_lib::wire::DataObjectFlags::SZIP_OFFSETS_EXACT,
+    )?;
 
     // Package version (`tensogram.__version__`).  Sourced from the
     // bindings crate's `CARGO_PKG_VERSION` at compile time, so it always

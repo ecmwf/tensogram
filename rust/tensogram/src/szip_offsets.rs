@@ -6,52 +6,31 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-//! Whether the `szip_block_offsets` of a descriptor can be trusted.
+//! Whether the `szip_block_offsets` of an object can be trusted.
 //!
 //! libaec records some offsets too early, and releases up to 0.24.0 wrote them
 //! as it gave them: the values are right, partial reads of them are not.  An
-//! object whose offsets are right says so with `szip_block_offsets_exact`; a
-//! partial read of any other one reads where the intervals start from the
-//! stream itself.  See `plans/WIRE_FORMAT.md` §6.5.7.
+//! object whose offsets are exact says so in the header of its frame
+//! ([`DataObjectFlags::SZIP_OFFSETS_EXACT`]); a partial read of any other one
+//! reads where the intervals start from the stream itself.  See
+//! `plans/WIRE_FORMAT.md` §6.5.7.
 //!
-//! The mark is a digest of the offsets it vouches for, not a flag: releases up
-//! to 0.24.0 keep a parameter they do not know when they write an object again,
-//! with offsets of their own.
+//! The mark is in the header, not in the descriptor: releases up to 0.24.0 keep
+//! a parameter they do not know when they write an object again, with offsets
+//! of their own, but they write the header anew.  Until the frame is written,
+//! `szip_block_offsets_exact: true` in a descriptor stands for the bit, and a
+//! stored descriptor never holds that parameter.
+
+use std::borrow::Cow;
 
 use ciborium::Value;
-use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::error::{Result, TensogramError};
 use crate::types::DataObjectDescriptor;
+use crate::wire::{DataObjectFlags, FrameHeader};
 
 const OFFSETS: &str = "szip_block_offsets";
 const EXACT: &str = "szip_block_offsets_exact";
-
-/// The value of `szip_block_offsets_exact` for a list of offsets: the xxh3-64
-/// of the offsets, each as 8 bytes big-endian, as 16 hexadecimal digits.
-fn digest(offsets: impl IntoIterator<Item = u64>) -> String {
-    let mut hasher = Xxh3Default::new();
-    for offset in offsets {
-        hasher.update(&offset.to_be_bytes());
-    }
-    crate::hash::format_xxh3_digest(hasher.digest())
-}
-
-/// Whether the values of `desc` are stored in the encoding whose offsets the
-/// specification requires to be exact, so that they need no mark.
-fn exact_by_encoding(desc: &DataObjectDescriptor) -> bool {
-    desc.encoding == "simple_packing_aligned"
-}
-
-/// Whether `offsets`, those of `desc`, are known to be where the reference
-/// sample intervals start.
-pub(crate) fn are_exact(desc: &DataObjectDescriptor, offsets: &[u64]) -> bool {
-    exact_by_encoding(desc)
-        || matches!(
-            desc.params.get(EXACT),
-            Some(Value::Text(mark)) if *mark == digest(offsets.iter().copied())
-        )
-}
 
 /// Write into `desc` the offsets that the compressor returned for the stream it
 /// has just written, which are exact.  Whatever an earlier object left of a
@@ -66,56 +45,59 @@ pub(crate) fn record(desc: &mut DataObjectDescriptor, offsets: Option<&[u64]>) {
         Value::Array(offsets.iter().map(|&o| Value::Integer(o.into())).collect()),
     );
     // Without offsets there is nothing to vouch for.
-    if !offsets.is_empty() && !exact_by_encoding(desc) {
-        desc.params.insert(
-            EXACT.to_string(),
-            Value::Text(digest(offsets.iter().copied())),
-        );
+    if !offsets.is_empty() {
+        desc.params.insert(EXACT.to_string(), Value::Bool(true));
     }
 }
 
-/// Take over the mark of a descriptor that comes with already encoded bytes.
-///
-/// `true` vouches for the offsets given with it, and is written as their digest.
-/// The digest of those very offsets is kept, as for an object copied whole.
-/// The digest of other offsets says nothing about these, and is dropped, as is
-/// `false`.  Offsets without a mark are not trusted by readers.
+/// Take over the mark of a descriptor that comes with already encoded bytes:
+/// `true` vouches for the offsets given with it, `false` does not.  Offsets
+/// without a mark are not trusted by readers.
 pub(crate) fn take_given_mark(desc: &mut DataObjectDescriptor) -> Result<()> {
-    let Some(mark) = desc.params.remove(EXACT) else {
-        return Ok(());
-    };
-    let vouched = match &mark {
-        Value::Bool(vouched) => *vouched,
-        Value::Text(_) => false,
-        other => {
+    match desc.params.remove(EXACT) {
+        None | Some(Value::Bool(false)) => return Ok(()),
+        Some(Value::Bool(true)) => {}
+        Some(other) => {
             return Err(TensogramError::Metadata(format!(
-                "{EXACT} must be true, or the text a writer of this library put there, got \
-                 {other:?}"
+                "{EXACT} must be true or false, got {other:?}"
             )));
         }
-    };
-    if desc.compression != "szip" || exact_by_encoding(desc) {
+    }
+    if desc.compression != "szip" {
         return Ok(());
     }
-    // `check_szip_stream` has checked the offsets that are there.
-    let offsets = match desc.params.get(OFFSETS) {
-        Some(Value::Array(offsets)) => offsets
-            .iter()
-            .filter_map(|o| o.as_integer().and_then(|i| u64::try_from(i).ok()))
-            .collect::<Vec<u64>>(),
-        _ if vouched => {
-            return Err(TensogramError::Metadata(format!(
-                "{EXACT} vouches for {OFFSETS}, which is missing"
-            )));
+    match desc.params.get(OFFSETS) {
+        Some(Value::Array(offsets)) if offsets.is_empty() => Ok(()),
+        // `check_szip_stream` has checked the offsets that are there.
+        Some(_) => {
+            desc.params.insert(EXACT.to_string(), Value::Bool(true));
+            Ok(())
         }
-        _ => return Ok(()),
+        None => Err(TensogramError::Metadata(format!(
+            "{EXACT} vouches for {OFFSETS}, which is missing"
+        ))),
+    }
+}
+
+/// What a data object frame stores for `desc`: the descriptor without the mark,
+/// and the header flags that say the same.
+pub(crate) fn split_mark(desc: &DataObjectDescriptor) -> (Cow<'_, DataObjectDescriptor>, u16) {
+    let Some(mark) = desc.params.get(EXACT) else {
+        return (Cow::Borrowed(desc), 0);
     };
-    if offsets.is_empty() {
-        return Ok(());
-    }
-    let digest = digest(offsets);
-    if vouched || matches!(&mark, Value::Text(given) if *given == digest) {
-        desc.params.insert(EXACT.to_string(), Value::Text(digest));
-    }
-    Ok(())
+    let flags = if desc.compression == "szip" && *mark == Value::Bool(true) {
+        DataObjectFlags::SZIP_OFFSETS_EXACT
+    } else {
+        0
+    };
+    let mut stored = desc.clone();
+    stored.params.remove(EXACT);
+    (Cow::Owned(stored), flags)
+}
+
+/// Whether the header of the data object frame at the start of `frame` says
+/// that the offsets are exact.
+pub(crate) fn frame_says_exact(frame: &[u8]) -> bool {
+    FrameHeader::read_from(frame)
+        .is_ok_and(|header| header.flags & DataObjectFlags::SZIP_OFFSETS_EXACT != 0)
 }

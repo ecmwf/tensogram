@@ -431,7 +431,8 @@ export interface Frame {
   version: number;
   /**
    * Raw 16-bit frame flags.  Bit 1 is `HASH_PRESENT`, surfaced as
-   * {@link Frame.hasHash}.
+   * {@link Frame.hasHash}; bit 2 of a data object frame is
+   * `FRAME_FLAG_SZIP_OFFSETS_EXACT`.
    */
   flags: number;
   /**

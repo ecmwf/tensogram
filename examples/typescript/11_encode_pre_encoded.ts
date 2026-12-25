@@ -49,7 +49,9 @@ async function main(): Promise<void> {
   // Raw bytes that represent a 4×4 float32 image.  For this demo we
   // use `encoding: 'none'`, so "pre-encoded" is just the native bytes.
   // In a real pipeline the bytes might be szip-compressed with
-  // `szip_block_offsets` already computed.
+  // `szip_block_offsets` already computed, with
+  // `szip_block_offsets_exact: true` next to them if they are exact: partial
+  // reads trust them only then.
   const img = new Float32Array(16);
   for (let i = 0; i < 16; i++) img[i] = i * 1.5;
   const bytes = new Uint8Array(img.buffer, img.byteOffset, img.byteLength);

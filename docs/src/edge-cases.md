@@ -129,25 +129,26 @@ one block that is not constant.
 - **What was wrong:** partial reads only (`decode_range`, and lazy slicing in
   xarray and dask) returned wrong values, without an error. A complete decode
   was always right.
-- **Reading those files now:** right. An object without
-  `szip_block_offsets_exact` has its positions found again in the stream, so a
-  partial read of it reads the codes from the beginning up to the range. For a
+- **Reading those files now:** right. An object whose frame header lacks the
+  bit `SZIP_OFFSETS_EXACT` has its positions found again in the stream, so a
+  partial read of it reads the codes from the beginning up to the range. The
+  same holds for `decode_range_from_payload`, which is given no frame. For a
   field of 100 MB of 16-bit values, on one thread of a server, 1000 values took
   about 5 ms at the start, 70 ms in the middle and 130 ms at the end, against
-  6 ms with the mark and 840 ms for a complete decode. A remote read transfers
+  6 ms with the bit and 840 ms for a complete decode. A remote read transfers
   no more than before: it fetches the whole object frame either way.
 - **Finding them:** `tensogram validate FILE` reports each affected object with
   the code `szip_block_offsets_wrong` (a warning). `--json` gives the code for
   scripts.
 - **Repairing them:** `tensogram reshuffle OLD.tgm -o NEW.tgm` writes every
-  object again, with right positions and the mark. `merge`, `split` and `set`
+  object again, with right positions and the bit. `merge`, `split` and `set`
   do the same; `copy` keeps the objects as they are. Add `--allow-nan` and
   `--allow-inf` if the file has NaN or Infinity masks. Every object is decoded
   and encoded again: objects compressed with a lossy codec (`zfp`, `sz3`) lose
   precision a second time.
 - **Older readers:** 0.24.0 reads new files, and its partial reads of them are
   right. If 0.24.0 writes such a file again, the new positions are wrong again;
-  later releases see that the mark does not fit them and read right.
+  it writes new frame headers without the bit, so later releases read right.
 
 ## Bitmask Byte Width
 

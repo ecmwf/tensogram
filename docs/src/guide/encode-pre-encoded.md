@@ -122,13 +122,18 @@ offsets are empty.
 **Say that they are exact.** A position that is not exactly where its interval
 starts makes a partial read return wrong values. So the library does not trust
 your positions unless you say they are exact, with
-`"szip_block_offsets_exact": true` next to them. The library writes a digest of
-the positions in its place. Without it, `decode_range` still returns right
-values: it finds the positions in the stream, which is slower. Give `true` only
-for positions that are exact. The positions that libaec's encoder returns
-(`aec_encode_get_offsets`) are **not** always exact; those its decoder records
-(`aec_decode_enable_offsets`) and those of `tensogram-szip` are. For
-`simple_packing_aligned` the positions must always be exact, and need no mark.
+`"szip_block_offsets_exact": true` next to them. The library does not store that
+parameter: it sets a bit in the header of the object's frame
+(`SZIP_OFFSETS_EXACT`). Without it, `decode_range` still returns right values:
+it finds the positions in the stream, which is slower.
+
+A decoded descriptor therefore does not carry the parameter. If you copy a
+descriptor and its bytes into a new message, say it again when the frame you
+read had the bit (the frame walker shows its `flags`).
+
+Give `true` only for positions that are exact. The positions that libaec's
+encoder returns (`aec_encode_get_offsets`) are **not** always exact; those its
+decoder records (`aec_decode_enable_offsets`) and those of `tensogram-szip` are.
 
 ## Worked example: simple_packing + szip with decode_range
 
@@ -156,6 +161,9 @@ params.insert("szip_block_offsets".into(),
     Value::Array(szip_offsets_bits.into_iter()
         .map(|o| Value::Integer(o.into()))
         .collect()));
+// Only if these positions are exactly where the intervals start: then
+// `decode_range` seeks to them. Without this line it finds them itself.
+params.insert("szip_block_offsets_exact".into(), Value::Bool(true));
 
 let desc = DataObjectDescriptor {
     obj_type: "ntensor".into(),

@@ -100,10 +100,11 @@ At the integrity level `validate` compares `szip_block_offsets` with where the
 reference sample intervals of the stream really start, and reports
 `szip_block_offsets_wrong`:
 
-- a **warning** for an object without the mark `szip_block_offsets_exact`, as
-  releases up to 0.24.0 wrote them: partial reads by those releases return wrong
-  values, this release reads them right but more slowly;
-- an **error** for an object that says its offsets are exact.
+- a **warning** for an object whose frame header lacks the bit
+  `SZIP_OFFSETS_EXACT`, as releases up to 0.24.0 wrote them: partial reads by
+  those releases return wrong values, this release reads them right but more
+  slowly;
+- an **error** for an object whose frame says that its offsets are exact.
 
 `tensogram reshuffle` puts the offsets right. See
 [Partial reads of older szip files](../edge-cases.md#partial-reads-of-older-szip-files).

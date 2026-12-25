@@ -11,6 +11,7 @@
 //!
 //! libaec records an offset too early when the interval before ends in zero
 //! blocks and one block that is not, and releases up to 0.24.0 wrote it so.
+//! Offsets are trusted only where the frame header says that they are exact.
 
 #![cfg(any(feature = "szip", feature = "szip-pure"))]
 
@@ -20,13 +21,15 @@ use ciborium::Value;
 use tensogram::decode::decode_range_from_frame;
 use tensogram::framing::{self, EncodedObject, HashFramePolicy};
 use tensogram::streaming::StreamingEncoder;
+use tensogram::wire::DataObjectFlags;
 use tensogram::{
     ByteOrder, CompressionBackend, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions,
     GlobalMetadata, IssueCode, IssueSeverity, TensogramFile, ValidateOptions, ValidationIssue,
-    decode, decode_range, encode, encode_pre_encoded, validate_message,
+    decode, decode_range, decode_range_from_payload, encode, encode_pre_encoded, validate_message,
 };
 
 const OFFSETS: &str = "szip_block_offsets";
+/// The parameter that stands for the header bit until a frame is written.
 const EXACT: &str = "szip_block_offsets_exact";
 
 /// The two szip libraries, when both are built in.
@@ -101,11 +104,23 @@ fn encode_one(
     }
 }
 
-/// The descriptor and the encoded bytes of the first object.
+/// The descriptor of the first object, and its payload with the masks after
+/// the encoded values.
 fn parts(message: &[u8]) -> (DataObjectDescriptor, Vec<u8>) {
     let decoded = framing::decode_message(message).unwrap();
-    let (desc, payload, ..) = &decoded.objects[0];
-    (desc.clone(), payload.to_vec())
+    let (desc, payload, masks, _) = &decoded.objects[0];
+    (desc.clone(), [*payload, *masks].concat())
+}
+
+/// For every object, whether the header of its frame says that the offsets are
+/// exact.
+fn marks(message: &[u8]) -> Vec<bool> {
+    tensogram::frames(message)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|frame| frame.frame_type.is_data_object())
+        .map(|frame| frame.flags & DataObjectFlags::SZIP_OFFSETS_EXACT != 0)
+        .collect()
 }
 
 fn offsets(desc: &DataObjectDescriptor) -> Vec<u64> {
@@ -166,10 +181,11 @@ fn message_of(desc: &DataObjectDescriptor, payload: &[u8]) -> Vec<u8> {
 /// The message with no mark, and `change` made to its offsets.
 fn unmarked(message: &[u8], change: impl Fn(&[u64]) -> Vec<u64>) -> Vec<u8> {
     let (mut desc, payload) = parts(message);
-    desc.params.remove(EXACT);
     let changed = change(&offsets(&desc));
     set_offsets(&mut desc, &changed);
-    message_of(&desc, &payload)
+    let message = message_of(&desc, &payload);
+    assert_eq!(marks(&message), [false]);
+    message
 }
 
 /// Require every one of `ranges` to be that part of `full`, alone, all in one
@@ -323,20 +339,14 @@ fn every_range_of_packed_values() {
         for &writer in backends() {
             let message = encode_one(&desc, &data, writer, false);
             let full = complete(&message, writer);
-            let (written, _) = parts(&message);
-            // The offsets of `simple_packing_aligned` are exact as they are.
-            assert_eq!(
-                written.params.contains_key(EXACT),
-                written.encoding == "simple_packing",
-                "{bits}"
-            );
+            assert_eq!(marks(&message), [true], "{bits}");
+            assert!(!parts(&message).0.params.contains_key(EXACT), "{bits}");
             let what = format!("{bits} bits, {writer:?}");
             check_ranges(&message, &full, 8, &limits(700, 64), &what);
             assert!(offsets_issue(&message).is_none(), "{what}");
-            if written.encoding == "simple_packing" {
-                let message = unmarked(&message, too_early);
-                check_ranges(&message, &full, 8, &limits(700, 64), &what);
-            }
+            // `simple_packing_aligned` as any other encoding.
+            let message = unmarked(&message, too_early);
+            check_ranges(&message, &full, 8, &limits(700, 64), &what);
         }
     }
 }
@@ -370,21 +380,29 @@ fn written_offsets_are_right_and_say_so() {
     for &writer in backends() {
         for streaming in [false, true] {
             let message = encode_one(&desc, &data, writer, streaming);
+            assert_eq!(marks(&message), [true], "{writer:?}, {streaming}");
             let (written, _) = parts(&message);
-            let Some(Value::Text(mark)) = written.params.get(EXACT) else {
-                panic!("no mark: {:?}", written.params);
-            };
-            assert_eq!(mark.len(), 16, "{mark}");
-            let expected: Vec<u8> = offsets(&written)
-                .iter()
-                .flat_map(|o| o.to_be_bytes())
-                .collect();
-            assert_eq!(*mark, tensogram::compute_hash(&expected));
+            assert!(!written.params.contains_key(EXACT), "{:?}", written.params);
             assert!(offsets_issue(&message).is_none());
             lists.push(offsets(&written));
         }
     }
     assert!(lists.iter().all(|list| *list == lists[0]), "{lists:?}");
+}
+
+/// A caller of `decode_range_from_payload` gives no frame, so nothing says that
+/// the offsets are exact.
+#[test]
+fn a_read_of_a_payload_alone_does_not_trust_the_offsets() {
+    let (desc, data) = sample();
+    let (mut written, payload) = parts(&encode_one(&desc, &data, backends()[0], false));
+    let wrong = too_early(&offsets(&written));
+    set_offsets(&mut written, &wrong);
+    written.params.insert(EXACT.to_string(), Value::Bool(true));
+    let parts =
+        decode_range_from_payload(&written, &payload, &[(390, 10)], &DecodeOptions::default())
+            .unwrap();
+    assert_eq!(parts[0], data[390 * 8..]);
 }
 
 #[test]
@@ -406,14 +424,12 @@ fn file_and_frame_reads_of_unmarked_objects_are_right() {
         .unwrap();
     assert_eq!(read, expected);
 
-    let start = message
-        .windows(2)
-        .enumerate()
-        .skip(24)
-        .find_map(|(i, w)| (w == b"FR" && message[i + 2..i + 4] == [0, 9]).then_some(i))
-        .expect("an object frame");
-    let length = u64::from_be_bytes(message[start + 8..start + 16].try_into().unwrap());
-    let frame = &message[start..start + length as usize];
+    let frame = tensogram::frames(&message)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|frame| frame.frame_type.is_data_object())
+        .unwrap();
+    let frame = &message[frame.offset..frame.offset + frame.length];
     let (_, read) = decode_range_from_frame(frame, &ranges, &DecodeOptions::default()).unwrap();
     assert_eq!(read, expected);
 }
@@ -435,6 +451,43 @@ fn a_truncated_unmarked_stream_is_an_error() {
     }
 }
 
+/// Right values do not show that a read has seen the bit: they come out either
+/// way.  An object whose frame vouches for wrong offsets does, as only a read
+/// that looks at the frame header is misled by it.
+#[test]
+fn every_read_of_a_frame_looks_at_its_header() {
+    let (desc, data) = sample();
+    let (mut written, payload) = parts(&encode_one(&desc, &data, backends()[0], false));
+    let wrong = too_early(&offsets(&written));
+    set_offsets(&mut written, &wrong);
+    written.params.insert(EXACT.to_string(), Value::Bool(true));
+    let message = pre_encoded(&written, &payload, false);
+    assert_eq!(marks(&message), [true]);
+
+    let ranges = [(390, 10)];
+    let right = data[390 * 8..].to_vec();
+    let misled = |read: tensogram::Result<(DataObjectDescriptor, Vec<Vec<u8>>)>| match read {
+        Ok((_, parts)) => parts[0] != right,
+        Err(_) => true,
+    };
+    let options = DecodeOptions::default();
+    assert!(misled(decode_range(&message, 0, &ranges, &options)));
+
+    let frame = tensogram::frames(&message)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|frame| frame.frame_type.is_data_object())
+        .unwrap();
+    let frame = &message[frame.offset..frame.offset + frame.length];
+    assert!(misled(decode_range_from_frame(frame, &ranges, &options)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("forged.tgm");
+    std::fs::write(&path, &message).unwrap();
+    let file = TensogramFile::open(&path).unwrap();
+    assert!(misled(file.decode_range(0, 0, &ranges, &options)));
+}
+
 // ── The mark of already encoded bytes ────────────────────────────────────────
 
 #[test]
@@ -445,8 +498,9 @@ fn a_caller_vouches_for_its_offsets_with_true() {
     let mut given = written.clone();
     given.params.insert(EXACT.to_string(), Value::Bool(true));
     for streaming in [false, true] {
-        let (copy, _) = parts(&pre_encoded(&given, &payload, streaming));
-        assert_eq!(copy.params.get(EXACT), written.params.get(EXACT));
+        let copy = pre_encoded(&given, &payload, streaming);
+        assert_eq!(marks(&copy), [true]);
+        assert_eq!(parts(&copy).0.params, written.params);
     }
 }
 
@@ -457,31 +511,19 @@ fn offsets_without_a_mark_are_not_trusted() {
     let (written, payload) = parts(&message);
     let mut given = written.clone();
     set_offsets(&mut given, &too_early(&offsets(&written)));
-    for mark in [
-        None,
-        Some(Value::Bool(false)),
-        // The mark of the offsets that were there before these.
-        written.params.get(EXACT).cloned(),
-    ] {
+    // A decoded descriptor and its payload, copied, carry no mark.
+    for mark in [None, Some(Value::Bool(false))] {
         given.params.remove(EXACT);
         if let Some(mark) = &mark {
             given.params.insert(EXACT.to_string(), mark.clone());
         }
         for streaming in [false, true] {
             let message = pre_encoded(&given, &payload, streaming);
+            assert_eq!(marks(&message), [false], "{mark:?}");
             assert!(!parts(&message).0.params.contains_key(EXACT), "{mark:?}");
             check_ranges(&message, &data, 8, &limits(400, 32), "given offsets");
         }
     }
-}
-
-/// The mark is what readers trust: it is kept only with the very offsets.
-#[test]
-fn a_copied_object_keeps_its_mark() {
-    let (desc, data) = sample();
-    let (written, payload) = parts(&encode_one(&desc, &data, backends()[0], false));
-    let (copy, _) = parts(&pre_encoded(&written, &payload, false));
-    assert_eq!(copy.params, written.params);
 }
 
 #[test]
@@ -489,16 +531,18 @@ fn a_mark_that_cannot_be_one_is_refused() {
     let (desc, data) = sample();
     let (written, payload) = parts(&encode_one(&desc, &data, backends()[0], false));
     let meta = GlobalMetadata::default();
-    let mut number = written.clone();
-    number
-        .params
-        .insert(EXACT.to_string(), Value::Integer(1.into()));
-    let mut nothing_to_vouch_for = written.clone();
+    let with = |mark: Value| {
+        let mut given = written.clone();
+        given.params.insert(EXACT.to_string(), mark);
+        given
+    };
+    let mut nothing_to_vouch_for = with(Value::Bool(true));
     nothing_to_vouch_for.params.remove(OFFSETS);
-    nothing_to_vouch_for
-        .params
-        .insert(EXACT.to_string(), Value::Bool(true));
-    for given in [number, nothing_to_vouch_for] {
+    for given in [
+        with(Value::Integer(1.into())),
+        with(Value::Text("true".to_string())),
+        nothing_to_vouch_for,
+    ] {
         let error = encode_pre_encoded(
             &meta,
             &[(&given, payload.as_slice())],
@@ -510,15 +554,87 @@ fn a_mark_that_cannot_be_one_is_refused() {
     }
 }
 
-/// A descriptor taken from a decode goes into another encode with what the
-/// earlier stream left in it.
+/// A descriptor that goes into another encode with a mark in it leaves none
+/// where there is no szip stream.
 #[test]
 fn another_encode_leaves_no_old_mark() {
     let (desc, data) = sample();
     let (mut written, _) = parts(&encode_one(&desc, &data, backends()[0], false));
     written.compression = "none".to_string();
+    written.params.insert(EXACT.to_string(), Value::Bool(true));
     let message = encode_one(&written, &data, backends()[0], false);
+    assert_eq!(marks(&message), [false]);
     assert!(!parts(&message).0.params.contains_key(EXACT));
+}
+
+// ── Masked float32 ───────────────────────────────────────────────────────────
+
+#[test]
+fn every_range_of_a_masked_float32_object() {
+    let mut random = xorshift(23);
+    let mut values: Vec<f32> = piecewise(&mut random, 600, 40, 50_000)
+        .into_iter()
+        .map(|v| v as f32)
+        .collect();
+    values[100..170].fill(f32::NAN);
+    for i in (3..600).step_by(31) {
+        values[i] = f32::NAN;
+    }
+    let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let (mut desc, _) = sample();
+    desc.shape = vec![600];
+    desc.dtype = Dtype::Float32;
+    for &writer in backends() {
+        let options = EncodeOptions {
+            allow_nan: true,
+            compression_backend: writer,
+            ..Default::default()
+        };
+        let message = encode(&GlobalMetadata::default(), &[(&desc, &data)], &options).unwrap();
+        assert!(parts(&message).0.masks.is_some());
+        assert_eq!(marks(&message), [true]);
+        assert!(offsets_issue(&message).is_none());
+        let full = complete(&message, writer);
+        check_ranges(&message, &full, 4, &limits(600, 32), "masked");
+        let message = unmarked(&message, too_early);
+        check_ranges(&message, &full, 4, &limits(600, 32), "masked, unmarked");
+        let (severity, _) = offsets_issue(&message).unwrap();
+        assert_eq!(severity, IssueSeverity::Warning);
+    }
+}
+
+// ── Asynchronous streaming ───────────────────────────────────────────────────
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn asynchronous_streaming_marks_exact_offsets() {
+    use tensogram::AsyncStreamingEncoder;
+
+    let (desc, data) = sample();
+    let (written, payload) = parts(&encode_one(&desc, &data, backends()[0], false));
+    let mut vouched = written.clone();
+    vouched.params.insert(EXACT.to_string(), Value::Bool(true));
+
+    let meta = GlobalMetadata::default();
+    let mut encoder = AsyncStreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default())
+        .await
+        .unwrap();
+    encoder.write_object(&desc, &data).await.unwrap();
+    for given in [&vouched, &written] {
+        encoder
+            .write_object_pre_encoded(given, &payload)
+            .await
+            .unwrap();
+    }
+    let message = encoder.finish().await.unwrap();
+
+    assert_eq!(marks(&message), [true, true, false]);
+    for index in 0..3 {
+        let (desc, read) =
+            decode_range(&message, index, &[(390, 10)], &DecodeOptions::default()).unwrap();
+        assert!(!desc.params.contains_key(EXACT));
+        assert_eq!(read[0], data[390 * 8..], "object {index}");
+    }
 }
 
 // ── validate ─────────────────────────────────────────────────────────────────
@@ -541,7 +657,7 @@ fn validate_reports_wrong_offsets() {
     );
     assert!(text.contains("tensogram reshuffle"), "{text}");
 
-    // With it, this release reads wrong too: an error.
+    // With the header bit, this release reads wrong too: an error.
     let (mut written, payload) = parts(&message);
     let wrong = too_early(&offsets(&written));
     set_offsets(&mut written, &wrong);
@@ -606,6 +722,13 @@ fn check_fixture(message: &[u8], what: &str) {
 
 #[test]
 fn files_of_0_24_0_are_read_right() {
+    assert_eq!(marks(WRONG_0_24_0), [false; 5]);
+    // One of its descriptors says "exact", which no reader takes from there.
+    let decoded = framing::decode_message(WRONG_0_24_0).unwrap();
+    assert_eq!(
+        decoded.objects[3].0.params.get(EXACT),
+        Some(&Value::Bool(true))
+    );
     check_fixture(WRONG_0_24_0, "as written");
 }
 
@@ -647,9 +770,59 @@ fn validate_finds_the_files_of_0_24_0_and_reencoding_repairs_them() {
             .iter()
             .all(|issue| issue.code != IssueCode::SzipBlockOffsetsWrong)
     );
+    assert_eq!(marks(&repaired), [true; 5]);
     let written = framing::decode_message(&repaired).unwrap();
     for (desc, ..) in &written.objects {
-        assert!(matches!(desc.params.get(EXACT), Some(Value::Text(_))));
+        assert!(!desc.params.contains_key(EXACT));
     }
     check_fixture(&repaired, "repaired");
+}
+
+/// An object written with right offsets, and written again with other values by
+/// 0.24.0, which keeps every parameter and records the same list of offsets,
+/// now wrong.
+#[test]
+fn an_object_written_again_by_0_24_0_is_not_trusted() {
+    let exact = include_bytes!("wrong_offsets_0_24_0/exact.tgm");
+    let rewritten = include_bytes!("wrong_offsets_0_24_0/rewritten.tgm");
+    let second = (0..24u32).map(|i| i * 7);
+    let first: Vec<u8> = [63]
+        .into_iter()
+        .chain([64; 7])
+        .chain([0; 16])
+        .chain(second.clone())
+        .map(|v| v as u8)
+        .collect();
+    let other: Vec<u8> = [255; 8]
+        .into_iter()
+        .chain([0; 8])
+        .chain([255; 8])
+        .chain(second)
+        .map(|v| v as u8)
+        .collect();
+
+    // The same list in both, and only the header tells which to believe.
+    for (message, data, marked) in [(&exact[..], &first, true), (rewritten, &other, false)] {
+        assert_eq!(offsets(&parts(message).0), [0, 72]);
+        assert_eq!(marks(message), [marked]);
+        assert_eq!(complete(message, backends()[0]), *data);
+        check_ranges(message, data, 1, &limits(48, 24), "written again");
+    }
+    let (severity, text) = offsets_issue(rewritten).unwrap();
+    assert_eq!(severity, IssueSeverity::Warning);
+    assert!(text.contains("bit 139, not 72"), "{text}");
+    assert!(offsets_issue(exact).is_none());
+
+    // The frame that this release writes for the first values is the one that
+    // the script made by setting the bit.
+    let (desc, payload) = parts(exact);
+    for &writer in backends() {
+        let mut given = descriptor(Dtype::Uint8, 48, 3, 8, 0);
+        given.byte_order = desc.byte_order;
+        let message = encode_one(&given, &first, writer, false);
+        assert_eq!(marks(&message), [true]);
+        let (written, bytes) = parts(&message);
+        assert_eq!(written.params, desc.params);
+        assert_eq!(bytes, payload);
+    }
 }

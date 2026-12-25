@@ -65,6 +65,15 @@ namespace tensogram {
 /// metadata frame.  Decoders reject any other preamble version.
 inline constexpr std::uint16_t wire_version = TGM_WIRE_VERSION;
 
+/// Bit of frame::flags() of a data object frame: its `szip_block_offsets` are
+/// exactly where the reference sample intervals start.  Partial reads of an
+/// object without it find the positions in the stream instead.
+///
+/// Mirrors the C macro `TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT` and the Rust
+/// constant `tensogram::wire::DataObjectFlags::SZIP_OFFSETS_EXACT`.
+inline constexpr std::uint16_t frame_flag_szip_offsets_exact =
+    TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT;
+
 // ============================================================
 // Error hierarchy
 // ============================================================
@@ -2022,7 +2031,8 @@ public:
     /// Frame-type-specific version field from the frame header.
     [[nodiscard]] std::uint16_t version() const noexcept { return raw_.version; }
 
-    /// Raw 16-bit frame flags; bit 1 is `HASH_PRESENT` (see has_hash()).
+    /// Raw 16-bit frame flags; bit 1 is `HASH_PRESENT` (see has_hash()), and
+    /// frame_flag_szip_offsets_exact is bit 2 of a data object frame.
     [[nodiscard]] std::uint16_t flags() const noexcept { return raw_.flags; }
 
     /// Byte offset of the frame header, relative to the start of the message.

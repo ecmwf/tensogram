@@ -668,7 +668,8 @@ pub fn decode_range_from_frame(
         verify_lone_frame(frame_bytes)?;
     }
     let (desc, payload_bytes, mask_region, _) = framing::decode_data_object_frame(frame_bytes)?;
-    let mut parts = decode_range_from_payload(&desc, payload_bytes, ranges, options)?;
+    let exact = crate::szip_offsets::frame_says_exact(frame_bytes);
+    let mut parts = decode_ranges(&desc, payload_bytes, exact, ranges, options)?;
     if options.restore_non_finite && desc.masks.is_some() {
         let mask_set = crate::restore::decode_mask_set(&desc, mask_region)?;
         crate::restore::restore_non_finite_into_ranges(
@@ -711,8 +712,9 @@ pub fn decode_range(
         )));
     }
 
-    let (desc, payload_bytes, mask_region, _) = &msg.objects[object_index];
-    let mut parts = decode_range_from_payload(desc, payload_bytes, ranges, options)?;
+    let (desc, payload_bytes, mask_region, frame_start) = &msg.objects[object_index];
+    let exact = crate::szip_offsets::frame_says_exact(&buf[*frame_start..]);
+    let mut parts = decode_ranges(desc, payload_bytes, exact, ranges, options)?;
     // Apply mask-aware NaN / Inf restoration to each requested
     // sub-range (see `docs/src/guide/nan-inf-handling.md`).
     if options.restore_non_finite && desc.masks.is_some() {
@@ -748,9 +750,27 @@ fn output_byte_order(
 /// **`options.verify_hash` has no effect here**: the hash lives in the
 /// frame around the payload.  [`decode_range`] and
 /// [`decode_range_from_frame`] have the frame and verify it.
+///
+/// The frame header also says whether `szip_block_offsets` are exact
+/// ([`crate::wire::DataObjectFlags::SZIP_OFFSETS_EXACT`]).  Without it they
+/// are not trusted here: an szip stream is read from its beginning up to the
+/// ranges, which gives the same values more slowly.  Prefer the two functions
+/// above where you have the frame.
 pub fn decode_range_from_payload(
     desc: &DataObjectDescriptor,
     payload_bytes: &[u8],
+    ranges: &[(u64, u64)],
+    options: &DecodeOptions,
+) -> Result<Vec<Vec<u8>>> {
+    decode_ranges(desc, payload_bytes, false, ranges, options)
+}
+
+/// [`decode_range_from_payload`] of a payload whose frame header says, or does
+/// not say, that the szip block offsets are exact.
+fn decode_ranges(
+    desc: &DataObjectDescriptor,
+    payload_bytes: &[u8],
+    offsets_exact: bool,
     ranges: &[(u64, u64)],
     options: &DecodeOptions,
 ) -> Result<Vec<Vec<u8>>> {
@@ -810,7 +830,7 @@ pub fn decode_range_from_payload(
     let has_intervals = pipeline::szip_intervals(&config) != Some(0);
     let block_offsets = if desc.compression == "szip" && has_intervals {
         let mut offsets = extract_block_offsets(&desc.params)?;
-        if !crate::szip_offsets::are_exact(desc, &offsets) {
+        if !offsets_exact {
             // Read from the stream those that the ranges need, once for all
             // of them.
             let count = pipeline::szip_intervals_to_reach(&config, ranges).min(offsets.len());

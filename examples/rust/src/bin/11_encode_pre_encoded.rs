@@ -24,13 +24,17 @@
 //!   `szip_block_offsets` are **BIT** offsets, not byte offsets.  For
 //!   example, if a compressed block starts at byte 16 the offset is 128
 //!   (= 16 * 8).  Getting this wrong silently breaks `decode_range()`.
+//!
+//! - Partial reads trust the offsets only when you say that they are exact,
+//!   with `szip_block_offsets_exact: true` next to them.  Without it they are
+//!   found again in the stream, which is slower.
 
 use std::collections::BTreeMap;
 
 use ciborium::Value;
 use tensogram::{
     ByteOrder, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions, GlobalMetadata,
-    StreamingEncoder, decode, encode_pre_encoded,
+    StreamingEncoder, decode, decode_range, encode_pre_encoded,
 };
 use tensogram_encodings::pipeline::{CompressionType, EncodingType, FilterType, PipelineConfig};
 use tensogram_encodings::{pipeline, simple_packing};
@@ -162,6 +166,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect(),
             ),
         );
+        // These offsets are exact, as those of this library's compressors
+        // are.  Saying so lets `decode_range` seek to them.  The library keeps
+        // the mark in the frame header, not in the descriptor.
+        packed_desc
+            .params
+            .insert("szip_block_offsets_exact".to_string(), Value::Bool(true));
     }
 
     // ── 4. Wrap the pre-encoded bytes into a wire-format message ─────────────
@@ -205,6 +215,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .fold(0.0f64, f64::max);
     println!("Max quantisation error: {max_err:.6}");
     assert!(max_err < 0.01, "error {max_err} exceeds tolerance");
+
+    // A partial read returns that part of the complete one.
+    let wire_order = DecodeOptions {
+        native_byte_order: false,
+        ..DecodeOptions::default()
+    };
+    let (_, parts) = decode_range(&message, 0, &[(600, 10)], &wire_order)?;
+    assert_eq!(parts[0], decoded_payload[600 * 8..610 * 8]);
+    println!("Partial read of values 600..610: OK");
 
     // ── 6. encoding="none" variant ──────────────────────────────────────────
     //

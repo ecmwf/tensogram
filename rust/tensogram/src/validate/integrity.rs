@@ -114,6 +114,7 @@ fn verify_object_frame_hash(
 fn check_block_offsets(
     desc: &DataObjectDescriptor,
     payload: &[u8],
+    offsets_exact: bool,
     config: &PipelineConfig,
     object_index: usize,
     frame_offset: usize,
@@ -152,11 +153,11 @@ fn check_block_offsets(
          {first} starts at bit {start}, not {offset})",
         recorded.len()
     );
-    if crate::szip_offsets::are_exact(desc, &recorded) {
+    if offsets_exact {
         report(
             true,
             format!(
-                "{which}, although the object says they are exact: partial reads return wrong \
+                "{which}, although its frame says they are exact: partial reads return wrong \
                  values. Rewrite the file with `tensogram reshuffle`"
             ),
         )
@@ -384,9 +385,11 @@ pub(crate) fn validate_integrity(
                         ) {
                             Ok(decoded) => {
                                 if desc.compression == "szip" {
+                                    let frame = buf.get(obj.frame_offset..).unwrap_or_default();
                                     issues.extend(check_block_offsets(
                                         desc,
                                         obj.payload,
+                                        crate::szip_offsets::frame_says_exact(frame),
                                         &config,
                                         i,
                                         obj.frame_offset,

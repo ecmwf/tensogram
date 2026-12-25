@@ -37,6 +37,18 @@
  */
 #define TGM_WIRE_VERSION 3
 
+/**
+ * Bit of the flags of a data object frame (`tgm_frame_t::flags`): the
+ * `szip_block_offsets` of its descriptor are exactly where the reference
+ * sample intervals of the stream start.  Partial reads of an object without it
+ * find the positions in the stream instead (see `plans/WIRE_FORMAT.md`
+ * §6.5.7).  cbindgen emits this as a `#define` in the generated header.
+ *
+ * Mirrored from `tensogram::wire::DataObjectFlags::SZIP_OFFSETS_EXACT` for
+ * the same reason as `TGM_WIRE_VERSION`.
+ */
+#define TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT 4
+
 typedef enum {
   TGM_ERROR_OK = 0,
   TGM_ERROR_FRAMING = 1,
@@ -592,8 +604,9 @@ typedef struct {
    */
   uint16_t version;
   /**
-   * Raw 16-bit frame flags; bit 1 is `HASH_PRESENT` (see
-   * [`tgm_frame_has_hash`]).
+   * Raw 16-bit frame flags.  Bit 1 is `HASH_PRESENT` (see
+   * [`tgm_frame_has_hash`]); bit 2 of a data object frame is
+   * `TGM_FRAME_FLAG_SZIP_OFFSETS_EXACT`.
    */
   uint16_t flags;
   /**

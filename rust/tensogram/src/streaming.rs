@@ -358,7 +358,7 @@ impl<W: Write> StreamingEncoder<W> {
         };
 
         // Everything that can refuse the object happens before the first byte.
-        let (cbor_bytes, frame_len) =
+        let (cbor_bytes, frame_len, mark_flags) =
             data_object_frame_parts(&object.descriptor, encoded_bytes.len())?;
         let preceder = build_preceder_frame(&object, self.held_preceder.as_ref(), self.hashing)?;
         let start_offset = self.bytes_written + preceder.len() as u64;
@@ -369,6 +369,7 @@ impl<W: Write> StreamingEncoder<W> {
             &mut self.writer,
             &cbor_bytes,
             frame_len,
+            mark_flags,
             encoded_bytes,
             self.hashing,
         )?;
@@ -897,8 +898,9 @@ fn write_padding(writer: &mut impl Write, bytes_written: &mut u64) -> std::io::R
     Ok(())
 }
 
-/// The CBOR descriptor of a data object frame and the frame's
-/// `total_length`, worked out before any byte of it is written.
+/// The CBOR descriptor of a data object frame, the frame's `total_length` and
+/// the header flags that stand for the descriptor's marks, worked out before
+/// any byte of it is written.
 ///
 /// # Errors
 ///
@@ -907,12 +909,13 @@ fn write_padding(writer: &mut impl Write, bytes_written: &mut u64) -> std::io::R
 fn data_object_frame_parts(
     descriptor: &DataObjectDescriptor,
     payload_len: usize,
-) -> Result<(Vec<u8>, u64)> {
+) -> Result<(Vec<u8>, u64, u16)> {
     use crate::wire::DATA_OBJECT_FOOTER_SIZE;
 
     // Serialise the CBOR descriptor up front — in v3 its length is
     // deterministic (no hash placeholder needed).
-    let cbor_bytes = metadata::object_descriptor_to_cbor(descriptor)?;
+    let (stored, mark_flags) = crate::szip_offsets::split_mark(descriptor);
+    let cbor_bytes = metadata::object_descriptor_to_cbor(&stored)?;
     let cbor_len = cbor_bytes.len();
 
     // Compute `total_length` with checked arithmetic.  An overflow
@@ -930,7 +933,7 @@ fn data_object_frame_parts(
                 FRAME_HEADER_SIZE + DATA_OBJECT_FOOTER_SIZE
             ))
         })?;
-    Ok((cbor_bytes, total_length))
+    Ok((cbor_bytes, total_length, mark_flags))
 }
 
 /// Write a data object frame directly to `writer` while optionally hashing
@@ -949,7 +952,8 @@ fn data_object_frame_parts(
 /// [FrameHeader 16B][Payload][CBOR][cbor_offset 8B][hash 8B][ENDF 4B]
 /// ```
 ///
-/// `cbor_bytes` and `total_length` come from [`data_object_frame_parts`].
+/// `cbor_bytes`, `total_length` and `mark_flags` come from
+/// [`data_object_frame_parts`].
 ///
 /// The inline hash slot is populated with the xxh3-64 digest of the
 /// frame *body* (`payload + CBOR` in this layout — the hash scope
@@ -973,6 +977,7 @@ fn write_data_object_frame_hashed<W: Write>(
     writer: &mut W,
     cbor_bytes: &[u8],
     total_length: u64,
+    mark_flags: u16,
     payload: &[u8],
     hashing: bool,
 ) -> Result<Option<u64>> {
@@ -983,11 +988,12 @@ fn write_data_object_frame_hashed<W: Write>(
     // ── 1) Frame header ──────────────────────────────────────────────
     //
     // v3 emits `NTensorFrame` (type 9).  Bit 0 = CBOR_AFTER_PAYLOAD
-    // (always set — streaming layout puts payload first).  Bit 1 =
+    // (always set — streaming layout puts payload first).  Bit 2 =
+    // SZIP_OFFSETS_EXACT, part of `mark_flags`.  Bit 1 =
     // HASH_PRESENT, set when `hashing` is true so a reader can
     // identify the slot's contents from the frame header alone
     // without consulting the message preamble.
-    let mut header_flags = DataObjectFlags::CBOR_AFTER_PAYLOAD;
+    let mut header_flags = DataObjectFlags::CBOR_AFTER_PAYLOAD | mark_flags;
     if hashing {
         header_flags |= FrameFlags::HASH_PRESENT;
     }
