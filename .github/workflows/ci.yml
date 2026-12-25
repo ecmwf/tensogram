@@ -17,6 +17,10 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   TMPDIR: ${{ github.workspace }}/.tmp
+  # The runners sometimes lose the network for a moment: try downloads of
+  # crates and Python packages more often than the default (3 times).
+  CARGO_NET_RETRY: "10"
+  UV_HTTP_RETRIES: "10"
   CARGO_C_VERSION: "0.10.21"
   # sccache with S3-compatible backend (ECMWF object store). These settings
   # alone switch nothing on: the Linux jobs set RUSTC_WRAPPER and the S3 key.
@@ -815,12 +819,15 @@ jobs:
       - name: Build the Fortran binding via fpm (drift check)
         run: |
           FPM_VERSION=0.10.0
+          FPM_SHA256=5d54c1f39a088b9c9a7bec13366c6901df4abddf1be39448e112a5f0385cdc12
           mkdir -p "$HOME/.local/bin"
           # v0.10.0 ships a single statically-linked binary named
           # fpm-<ver>-linux-x86_64 (the -gcc-12 suffix only appears on newer
           # releases). The static build avoids a libgfortran runtime dependency.
-          curl -fsSL -o "$HOME/.local/bin/fpm" \
+          curl -fsSL --retry 8 --retry-delay 10 --retry-all-errors \
+            -o "$HOME/.local/bin/fpm" \
             "https://github.com/fortran-lang/fpm/releases/download/v${FPM_VERSION}/fpm-${FPM_VERSION}-linux-x86_64"
+          echo "$FPM_SHA256  $HOME/.local/bin/fpm" | sha256sum --check
           chmod +x "$HOME/.local/bin/fpm"
           export PATH="$HOME/.local/bin:$PATH"
           make fortran-fpm-test

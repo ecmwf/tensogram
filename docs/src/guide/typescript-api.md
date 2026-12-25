@@ -92,6 +92,14 @@ await init({ wasmInput: new URL('...', import.meta.url) });  // custom location
 
 Returns: `Uint8Array` containing the complete wire-format message.
 
+**Byte order.** A typed array of multi-byte elements is in the host's order. It
+is stored in the descriptor's `byte_order`, converted if needed. The bytes of a
+`Uint8Array` or `DataView` are stored as they are, so they must already be in
+that order. The elements of any other typed array must be as wide as those of
+the dtype (for a complex dtype, as one part), in either byte order: otherwise an
+`InvalidArgumentError` is thrown. `StreamingEncoder#writeObject` and
+`TensogramFile#append` do the same.
+
 `aggregateHash` decides where the redundant list of per-object digests is
 written; the per-frame inline hash slots stay authoritative either way.
 Use [`frames()`](#framesbuf) to observe the resulting placement.

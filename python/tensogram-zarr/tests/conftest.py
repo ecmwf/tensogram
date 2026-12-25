@@ -122,3 +122,19 @@ def empty_tgm(tmp_dir: Path) -> str:
 def output_path(tmp_dir: Path) -> str:
     """Return a path for writing output .tgm files."""
     return str(tmp_dir / "output.tgm")
+
+
+def complete(array_document: dict) -> dict:
+    """A hand-made array ``zarr.json`` with what Zarr always writes filled in."""
+    shape = array_document["shape"]
+    document = {
+        "zarr_format": 3,
+        "node_type": "array",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": shape}},
+        "chunk_key_encoding": {"name": "default"},
+        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        **array_document,
+    }
+    if document.get("fill_value") is None:
+        document["fill_value"] = 0
+    return document

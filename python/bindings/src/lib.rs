@@ -27,7 +27,7 @@ use pyo3::exceptions::{
 use pyo3::exceptions::PyFileNotFoundError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView};
 
 #[cfg(feature = "async")]
 use std::sync::Arc;
@@ -1334,7 +1334,9 @@ impl PyFileIter {
 ///     global_meta_dict: ``{"base": [...], ...}`` with any extra keys.
 ///     descriptors_and_data: list of ``(descriptor_dict, numpy_array)`` pairs.
 ///         An array is stored in the order of its shape (C order), whatever
-///         its memory layout; it must be in native byte order.
+///         its memory layout, and in the ``byte_order`` of its descriptor
+///         (native without one), whatever its own.  ``bytes`` are stored as
+///         they are and must already be in that order.
 ///     hash: ``"xxh3"`` (default) or ``None`` to skip integrity hashing.
 ///     aggregate_hash: where to place the aggregate hash frame —
 ///         ``"auto"`` (default; buffered → header), ``"none"``,
@@ -2781,8 +2783,8 @@ fn py_doctor(py: Python<'_>) -> PyResult<PyObject> {
 /// float64; the values are not copied to a float64 array first.
 ///
 /// Args:
-///     values: 1-d float32 or float64 numpy array in native byte order, of
-///         any memory layout (must not contain NaN or Inf).
+///     values: 1-d float32 or float64 numpy array of any memory layout and
+///         byte order (must not contain NaN or Inf).
 ///     bits_per_value: quantization depth (e.g. 16).
 ///     decimal_scale_factor: decimal scaling (usually 0).
 ///
@@ -2997,16 +2999,17 @@ impl PyStreamingEncoder {
     ///     descriptor: dict with ``type``/``shape``/``dtype`` plus encoding
     ///         pipeline fields (``encoding``, ``filter``, ``compression``,
     ///         ``params``, etc.).
-    ///     data: numpy array or ``bytes``-like object carrying the raw
-    ///         native-endian payload to encode.  An array is stored in the
-    ///         order of its shape (C order), whatever its memory layout.
+    ///     data: numpy array or ``bytes``-like object with the payload to
+    ///         encode.  An array is stored in the order of its shape (C order)
+    ///         and in the descriptor's ``byte_order``; ``bytes`` are stored as
+    ///         they are.
     fn write_object(
         &mut self,
         descriptor: &Bound<'_, PyDict>,
         data: &Bound<'_, pyo3::PyAny>,
     ) -> PyResult<()> {
         let desc = dict_to_data_object_descriptor(descriptor)?;
-        let bytes = extract_single_data_item(data)?;
+        let bytes = extract_payload(data, &desc)?;
         let inner = self
             .inner
             .as_mut()
@@ -4024,7 +4027,7 @@ impl PyAsyncStreamingEncoder {
         data: &Bound<'_, pyo3::PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let desc = dict_to_data_object_descriptor(descriptor)?;
-        let bytes = extract_single_data_item(data)?;
+        let bytes = extract_payload(data, &desc)?;
         let inner = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = inner.lock().await;
@@ -5135,14 +5138,15 @@ fn extract_descriptor_data_pairs(
         })?;
         let desc = dict_to_data_object_descriptor(&desc_dict)?;
         let data_item = tuple.get_item(1)?;
-        let data = extract_single_data_item(&data_item)?;
+        let data = extract_payload(&data_item, &desc)?;
         result.push((desc, data));
     }
     Ok(result)
 }
 
-/// The NumPy array `item` with its elements in C order and aligned: itself when
-/// it already is, else a copy.  Anything else is returned as it is.
+/// The NumPy array `item` with its elements in C order, aligned and in native
+/// byte order: itself when it already is, else a copy with the same values.
+/// Anything else is returned as it is.
 ///
 /// Every reader of an array's memory goes through this.  `as_slice()` also
 /// accepts a Fortran-contiguous array, whose memory is not in the order of its
@@ -5151,22 +5155,64 @@ fn c_ordered<'py>(item: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let Ok(array) = item.cast::<PyUntypedArray>() else {
         return Ok(item.clone());
     };
-    let dtype = array.dtype();
-    if dtype.is_native_byteorder() == Some(false) {
-        return Err(PyValueError::new_err(format!(
-            "numpy array of dtype '{}' is not in native byte order; convert it with \
-             array.astype(array.dtype.newbyteorder('='))",
-            dtype.getattr("str")?
-        )));
-    }
-    let py = item.py();
-    py.import("numpy")?
-        .call_method1("require", (item, py.None(), ("C", "A")))
+    let native = array.dtype().call_method1("newbyteorder", ("=",))?;
+    item.py()
+        .import("numpy")?
+        .call_method1("require", (item, native, ("C", "A")))
 }
 
-/// Extract raw native-endian bytes from a numpy array (any supported dtype)
-/// or a Python `bytes` object.  The elements of an array are taken in the
-/// order of its shape (C order), whatever its memory layout.
+/// The payload of one object handed to the encoder: the bytes of `item`, as
+/// [`extract_single_data_item`] reads them, those of a NumPy array put in the
+/// byte order that `desc` declares.  The core reads the payload in that order.
+///
+/// An array's elements must be as wide as those of the descriptor's dtype (for
+/// a complex dtype, as one part).  Bytes, and arrays of one-byte elements, are
+/// taken as they are under any dtype: the caller says what they are.
+fn extract_payload(item: &Bound<'_, PyAny>, desc: &DataObjectDescriptor) -> PyResult<Vec<u8>> {
+    let mut bytes = extract_single_data_item(item)?;
+    let Ok(array) = item.cast::<PyUntypedArray>() else {
+        return Ok(bytes);
+    };
+    let dtype = array.dtype();
+    let width = dtype.itemsize();
+    if width == 1 {
+        return Ok(bytes);
+    }
+    if width != desc.dtype.swap_unit_size() {
+        return Err(PyValueError::new_err(format!(
+            "numpy array of dtype '{}' does not fit the descriptor dtype '{}', whose elements \
+             have another width; pass an array of that dtype (of its parts for a complex one), \
+             or raw bytes (a uint8 array or bytes)",
+            dtype.getattr("str")?,
+            desc.dtype
+        )));
+    }
+    if desc.byte_order != ByteOrder::native() {
+        bytes.chunks_exact_mut(width).for_each(<[u8]>::reverse);
+    }
+    Ok(bytes)
+}
+
+/// Refuses a buffer (`memoryview`, `array.array`, …) of elements wider than one
+/// byte: read as bytes, each element would become one byte.
+fn refuse_wide_buffer(item: &Bound<'_, PyAny>) -> PyResult<()> {
+    if item.cast::<PyUntypedArray>().is_err()
+        && let Ok(view) = PyMemoryView::from(item)
+    {
+        let width: usize = view.getattr("itemsize")?.extract()?;
+        if width != 1 {
+            return Err(PyValueError::new_err(format!(
+                "cannot take a buffer of {width}-byte elements as bytes; pass it as a numpy \
+                 array (np.asarray) or as its bytes (bytes(data))"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Extract raw bytes from a numpy array (any supported dtype) or a Python
+/// `bytes` object.  The elements of an array are taken in the order of its shape
+/// (C order), whatever its memory layout, and in native byte order.
 ///
 /// Tries each numpy scalar type in turn. Uses `to_ne_bytes()` to produce
 /// the byte representation the Rust encoder expects.
@@ -5204,6 +5250,7 @@ fn extract_single_data_item(item: &Bound<'_, pyo3::PyAny>) -> PyResult<Vec<u8>> 
     try_numpy!(f64);
 
     // Raw bytes fallback
+    refuse_wide_buffer(item)?;
     if let Ok(b) = item.extract::<Vec<u8>>() {
         return Ok(b);
     }
@@ -5258,6 +5305,7 @@ fn extract_pre_encoded_item(item: &Bound<'_, PyAny>, caller: &str) -> PyResult<V
         }
         return extract_single_data_item(item);
     }
+    refuse_wide_buffer(item)?;
     item.extract::<Vec<u8>>().map_err(|_| {
         let type_name = item
             .get_type()

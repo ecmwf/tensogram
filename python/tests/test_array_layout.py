@@ -247,32 +247,6 @@ def test_compute_packing_params_reads_any_layout(layout):
     )
 
 
-# ── Byte order ───────────────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("dtype", ["uint16", "int32", "int64", "float32", "float64"])
-@pytest.mark.parametrize("way", WAYS)
-def test_byte_swapped_arrays_are_refused_with_their_reason(way, dtype, tmp_path):
-    native = _values((3, 4), dtype)
-    swapped = native.astype(native.dtype.newbyteorder("S"))
-    for array in (swapped, np.asfortranarray(swapped), swapped[0]):
-        with pytest.raises(ValueError, match="native byte order"):
-            WAYS[way](array, tmp_path)
-
-
-def test_byte_swapped_array_is_not_read_as_byte_values():
-    """It used to be taken element by element, one byte each, as ``uint8``."""
-    swapped = np.arange(3, dtype=np.dtype("int32").newbyteorder("S"))
-    with pytest.raises(ValueError, match="native byte order"):
-        tensogram.encode({}, [({"type": "ntensor", "shape": [3], "dtype": "uint8"}, swapped)])
-
-
-def test_compute_packing_params_refuses_a_byte_swapped_array():
-    swapped = np.arange(3.0).astype(np.dtype("float64").newbyteorder("S"))
-    with pytest.raises(ValueError, match="native byte order"):
-        tensogram.compute_packing_params(swapped, 16, 0)
-
-
 # ── Pre-encoded payloads are bytes ───────────────────────────────────────────
 
 
