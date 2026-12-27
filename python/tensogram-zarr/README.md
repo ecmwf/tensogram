@@ -28,6 +28,9 @@ print(arr[0, :10, :10])  # Zarr-style chunk-aware access
 `TensogramStore` is a standard `zarr.abc.store.Store`, so the full Zarr
 surface (groups, arrays, async reads, region I/O) applies.
 
+An array written through the store is read back under the name it was written
+with, in its groups. The guide says what the store cannot hold.
+
 ## Documentation
 
 - Full guide: https://sites.ecmwf.int/docs/tensogram/main/guide/zarr-backend.html

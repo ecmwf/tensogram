@@ -122,7 +122,7 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
             # Delegate to open_datasets; its Datasets must fit in one.
             from tensogram_xarray.merge import _as_one_dataset, _open_datasets
 
-            datasets, guesses = _open_datasets(
+            datasets, guesses, paths = _open_datasets(
                 file_path,
                 dim_names=dim_names,
                 variable_key=variable_key,
@@ -134,7 +134,11 @@ class TensogramBackendEntrypoint(BackendEntrypoint):
                 return xr.Dataset()
             ds = _as_one_dataset(datasets)
             if ds is None:
-                found = ", ".join(f"{list(d.data_vars)} {dict(d.sizes)}" for d in datasets)
+                # Objects of Zarr groups are told apart by their stored paths.
+                found = ", ".join(
+                    f"{[paths.get(name, name) for name in d.data_vars]} {dict(d.sizes)}"
+                    for d in datasets
+                )
                 count = len(datasets)
                 for d in datasets:
                     d.close()

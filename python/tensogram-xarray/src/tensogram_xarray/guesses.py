@@ -6,7 +6,11 @@
 # granted to it by virtue of its status as an intergovernmental organisation nor
 # does it submit to any jurisdiction.
 
-"""The warning about axes that got a coordinate only because the lengths match."""
+"""The warning about labels that a field may not mean.
+
+An axis that got a coordinate only because the lengths match, and a field that
+is labelled by the coordinate of a Zarr group it does not belong to.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Any
 
+from tensogram_xarray.coords import stored_path
 from tensogram_xarray.mapping import dim_sizes
 
 #: Packages whose frames stand between a user's call and the warning.
@@ -26,12 +31,28 @@ _LISTED = 8
 
 
 class DimensionGuessWarning(UserWarning):
-    """An axis without a name was given a coordinate's dimension by its length alone.
+    """A variable may carry the labels of a coordinate that are not its own.
 
-    Nothing in the file or the call says that the axis is that dimension, so
-    the pairing may be wrong.  State the names to silence the warning, or
-    filter this category.
+    Either an axis without a name was given a coordinate's dimension by its
+    length alone (nothing in the file or the call says that the axis is that
+    dimension; state the names to silence the warning), or a field of one Zarr
+    group lies on a dimension that only the coordinate of another group labels.
+    Filter this category to silence it.
     """
+
+
+def _stored_paths(metas: Iterable[Mapping[str, Any]]) -> dict[str, None]:
+    """The stored paths of the objects that have one, as an ordered set."""
+    return dict.fromkeys(path for meta in metas if (path := stored_path(meta)) is not None)
+
+
+def _under(path: str, other: str) -> bool:
+    """Whether the object at *path* is in the group of the one at *other*, or below it.
+
+    The root group, of a path without ``/``, is above every object.
+    """
+    group = other.rpartition("/")[0]
+    return not group or path.startswith(f"{group}/")
 
 
 def netcdf_dim_names(meta: Mapping[str, Any], ndim: int) -> tuple[str | None, ...]:
@@ -64,7 +85,8 @@ class _Field:
 
 
 class LengthGuesses:
-    """The matches by length made while opening; those that are guesses get one warning.
+    """What one opening has to warn of, in one :class:`DimensionGuessWarning`: the
+    matches by length that are guesses, and the labels taken from another group.
 
     *coord_vars* are the coordinates of everything opened, and *coord_metas*
     holds for each the metadata of every object that is that coordinate: a
@@ -83,6 +105,8 @@ class LengthGuesses:
         self._sizes = dim_sizes(coord_vars)
         self._used: set[str] = set()  # coordinate dimensions some variable lies on
         self._fields: list[_Field] = []
+        # Per name in the Dataset, the stored paths of its objects.
+        self._paths = {name: _stored_paths(metas) for name, metas in coord_metas.items()}
 
     def add(
         self,
@@ -96,14 +120,42 @@ class LengthGuesses:
 
         *metas* holds the metadata of every object shown in the variable.
         """
+        metas = list(metas)
         self._used.update(d for d, n in zip(dims, shape) if self._sizes.get(d) == n)
+        self._paths.setdefault(variable, {}).update(_stored_paths(metas))
         if by_length:
             netcdf = [netcdf_dim_names(meta, len(shape)) for meta in metas]
             self._fields.append(_Field(variable, shape, tuple(dims), dict(by_length), netcdf))
 
-    def warn(self, file_path: str, opened: Iterable[Any], dropped: Set[str] = frozenset()) -> None:
-        """Warn once, of all guesses whose variable is not in *dropped*.
+    def _borrowed(self, datasets: Iterable[Any]) -> dict[tuple[str, str], dict[str, None]]:
+        """``(coordinate, its paths)`` -> the variables it labels from another group.
 
+        Asked of what was opened, so that every coordinate that xarray puts on
+        a variable counts.  A coordinate of the variable's own group, or of a
+        group above it, may be shared.
+        """
+        found: dict[tuple[str, str], dict[str, None]] = {}
+        for ds in datasets:
+            for variable in ds.data_vars:
+                mine = self._paths.get(variable)
+                if not mine:
+                    continue
+                for name in ds[variable].coords:
+                    theirs = self._paths.get(name)
+                    if theirs and not all(any(_under(p, t) for t in theirs) for p in mine):
+                        found.setdefault((name, ", ".join(theirs)), {})[variable] = None
+        return found
+
+    def warn(
+        self,
+        file_path: str,
+        opened: Iterable[Any],
+        dropped: Set[str] = frozenset(),
+        datasets: Iterable[Any] | None = None,
+    ) -> None:
+        """Warn once, of all there is to say of variables not in *dropped*.
+
+        *datasets* are the Datasets opened, when *opened* holds something else.
         A filter may turn the warning into an error.  The opening then fails,
         so everything in *opened* is closed first.
         """
@@ -137,24 +189,38 @@ class LengthGuesses:
                     continue
                 key = (axis, field.shape[axis], dim, tuple(coords), disagreement)
                 found.setdefault(key, {})[field.variable] = None
-        if not found:
-            return
         lines = []
         for (axis, length, dim, coords, disagreement), variables in found.items():
-            listed = ", ".join(repr(v) for v in list(variables)[:_LISTED])
-            if len(variables) > _LISTED:
-                listed += f" and {len(variables) - _LISTED} more"
+            listed = _variables(variables)
             noun = "coordinate" if len(coords) == 1 else "coordinates"
             lines.append(
                 f"axis {axis} (length {length}) of {listed} taken as dimension {dim!r} "
                 f"of {noun} {', '.join(map(repr, coords))}{disagreement}"
             )
-        try:
-            warnings.warn(
-                f"{file_path}: dimension guessed from the length alone, as no name says it: "
+        said = []
+        if lines:
+            said.append(
+                "dimension guessed from the length alone, as no name says it: "
                 f"{'; '.join(lines)}. State the names, which also silences this warning: "
                 "base[i]['dim_names'] or _extra_['dim_names'] in the file's metadata, or "
-                "dim_names= when opening (which names the axes of every variable).",
+                "dim_names= when opening (which names the axes of every variable)."
+            )
+        borrowed = [
+            f"coordinate {name!r} of {paths} labels {_variables(others)}"
+            for (name, paths), others in self._borrowed(
+                opened if datasets is None else datasets
+            ).items()
+        ]
+        if borrowed:
+            said.append(
+                f"labels from another group: {'; '.join(borrowed)}, whose groups have no "
+                "such coordinate. If they are not theirs, open each group with tensogram-zarr."
+            )
+        if not said:
+            return
+        try:
+            warnings.warn(
+                f"{file_path}: {' Also, '.join(said)}",
                 DimensionGuessWarning,
                 stacklevel=_caller_stacklevel(),
             )
@@ -179,6 +245,15 @@ class LengthGuesses:
             and all(self._sizes.get(d) == n for d, n in zip(field.dims, field.shape))
             and all(lengths.count(field.shape[axis]) == 1 for axis in field.by_length)
         )
+
+
+def _variables(names: Iterable[str]) -> str:
+    """The first :data:`_LISTED` of *names*, and how many more there are."""
+    names = list(names)
+    listed = ", ".join(map(repr, names[:_LISTED]))
+    if len(names) > _LISTED:
+        listed += f" and {len(names) - _LISTED} more"
+    return listed
 
 
 def _listed(names: Set[str]) -> str:
