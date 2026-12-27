@@ -401,11 +401,12 @@ fn encode_one_object(
     let dtype = desc.dtype;
 
     // Build the descriptor we will emit on the wire.  For Raw mode this
-    // includes the auto-compute step: when `encoding=simple_packing` and
-    // the user left out `sp_reference_value` / `sp_binary_scale_factor`
-    // we derive them from the data here so the final descriptor carries
-    // the full explicit 4-key set.  `PreEncoded` skips this — the bytes
-    // are opaque, the user must have supplied complete params.
+    // completes the params the user left out: the szip settings, and for
+    // `encoding=simple_packing` the `sp_reference_value` /
+    // `sp_binary_scale_factor` derived from the data, so that the final
+    // descriptor carries every param a reader needs.  `PreEncoded` skips
+    // this — the bytes are opaque, the user must have supplied complete
+    // params.
     //
     // Use the ORIGINAL `data` (pre-substitute), not `pipeline_input`:
     // when `allow_nan` / `allow_inf` are on, NaN / Inf get replaced
@@ -417,7 +418,7 @@ fn encode_one_object(
     // params or pre-substitute their data.
     let mut final_desc = desc.clone();
     if matches!(mode, EncodeMode::Raw) {
-        resolve_simple_packing_params(&mut final_desc, data)?;
+        complete_params(&mut final_desc, data)?;
     }
 
     let mut config = build_pipeline_config_with_backend(
@@ -1363,6 +1364,18 @@ fn extract_simple_packing_params(
     })
 }
 
+/// Complete the params of a descriptor whose values are about to be encoded
+/// with those that it may leave out: the szip settings (see
+/// [`crate::pipeline::fill_szip_defaults`]) and the params that
+/// `simple_packing` computes from the values.
+///
+/// Every encoder of values calls this before it builds the pipeline.  The
+/// writers of bytes that are already encoded do not.
+pub(crate) fn complete_params(desc: &mut DataObjectDescriptor, data_bytes: &[u8]) -> Result<()> {
+    crate::pipeline::fill_szip_defaults(desc);
+    resolve_simple_packing_params(desc, data_bytes)
+}
+
 /// Auto-compute the reference / binary-scale params for a
 /// `simple_packing` descriptor when they are absent.
 ///
@@ -1432,11 +1445,10 @@ pub(crate) fn resolve_simple_packing_params(
     // builder with a less specific message.
     if !desc.params.contains_key("sp_bits_per_value") {
         return Err(TensogramError::Metadata(
-            "simple_packing requires sp_bits_per_value (the encoder can \
-             auto-compute sp_reference_value + sp_binary_scale_factor from \
-             the data, but the bit-width and decimal scale are the user \
-             knobs).  Provide at least sp_bits_per_value, or the full \
-             explicit 4-key set."
+            "simple_packing requires sp_bits_per_value, the number of bits of each packed \
+             value: add sp_bits_per_value to the descriptor, for example 16. \
+             The encoder can auto-compute sp_reference_value and sp_binary_scale_factor \
+             from the data when both are left out."
                 .to_string(),
         ));
     }

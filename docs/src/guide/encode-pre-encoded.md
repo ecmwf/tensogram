@@ -116,8 +116,11 @@ encoding `simple_packing_aligned` (see
 nothing to compress: the encoding stays `simple_packing`, and your bytes and
 offsets are empty.
 
-`szip_rsi`, `szip_block_size` and `szip_flags` must be values that szip takes
-(see [What szip takes](../encodings/compression.md#what-szip-takes)).
+Give all of `szip_rsi`, `szip_block_size` and `szip_flags`: they say how your
+bytes were compressed, so the
+[default settings](../encodings/compression.md#default-settings) of `encode` do
+not apply here. They must be values that szip takes (see
+[What szip takes](../encodings/compression.md#what-szip-takes)).
 
 **Say that they are exact.** A position that is not exactly where its interval
 starts makes a partial read return wrong values. So the library does not trust

@@ -120,16 +120,33 @@ cargo install tensogram-cli --features grib,netcdf
 
 ### Rust
 ```rust
-let desc = DataObjectDescriptor {
-    obj_type: "ntensor".into(), ndim: 2,
-    shape: vec![100, 200], strides: vec![200, 1],
-    dtype: Dtype::Float32, byte_order: ByteOrder::Big,
-    encoding: "simple_packing".into(), filter: "none".into(),
-    compression: "szip".into(), masks: None, params,
+// Cargo dependencies: tensogram and ciborium
+use std::collections::BTreeMap;
+
+use ciborium::Value;
+use tensogram::{
+    ByteOrder, DataObjectDescriptor, DecodeOptions, Dtype, EncodeOptions, GlobalMetadata, decode,
+    encode,
 };
 
-let message = encode(&meta, &[(&desc, &raw)], &EncodeOptions::default())?;
-let (_, objects) = decode(&message, &DecodeOptions::default())?;
+fn main() -> Result<(), tensogram::TensogramError> {
+    // simple_packing needs the number of bits. The szip settings have defaults.
+    let params = BTreeMap::from([("sp_bits_per_value".into(), Value::Integer(16.into()))]);
+    let desc = DataObjectDescriptor {
+        obj_type: "ntensor".into(), ndim: 2,
+        shape: vec![100, 200], strides: vec![200, 1],
+        dtype: Dtype::Float32, byte_order: ByteOrder::native(),
+        encoding: "simple_packing".into(), filter: "none".into(),
+        compression: "szip".into(), masks: None, params,
+    };
+    let raw: Vec<u8> = (0..20_000).flat_map(|i| (250.0 + i as f32 / 100.0).to_ne_bytes()).collect();
+
+    let meta = GlobalMetadata::default();
+    let message = encode(&meta, &[(&desc, &raw)], &EncodeOptions::default())?;
+    let (_, objects) = decode(&message, &DecodeOptions::default())?;
+    assert_eq!(objects[0].1.len(), raw.len());
+    Ok(())
+}
 ```
 
 See `examples/rust/` for metadata, streaming, compression, the file API, and more.
@@ -137,6 +154,9 @@ See `examples/rust/` for metadata, streaming, compression, the file API, and mor
 ### Python
 
 ```python
+import numpy as np
+import tensogram
+
 data = np.random.randn(100, 200).astype(np.float32)
 # Application metadata (names, units, vocabularies) lives in meta["base"][i].
 # The "product" key below is an example namespace — the library is
@@ -145,7 +165,8 @@ data = np.random.randn(100, 200).astype(np.float32)
 msg = tensogram.encode(
     {"version": 3, "base": [{"product": {"name": "temperature", "units": "K"}}]},
     [({"type": "ntensor", "shape": [100, 200], "dtype": "float32",
-       "encoding": "simple_packing", "compression": "szip"}, data)],
+       "encoding": "simple_packing", "sp_bits_per_value": 16,
+       "compression": "szip"}, data)],
 )
 result = tensogram.decode(msg)
 arr = result.objects[0][1]  # numpy array
@@ -158,14 +179,18 @@ to pick a name out of a namespaced vocabulary.
 ### xarray
 
 ```python
+import xarray as xr
+
 ds = xr.open_dataset("data.tgm", engine="tensogram")  # lazy-loaded
 ```
 
 ### Zarr v3
 
 ```python
-# open all .tgm files in a directory
-group = zarr.open_group(store=TensogramStore.open_dir("somedir/"), mode="r")  # loads somedir/*.tgm
+import zarr
+from tensogram_zarr import TensogramStore
+
+group = zarr.open_group(store=TensogramStore.open_tgm("data.tgm"), mode="r")
 ```
 
 See `examples/python/` for encode/decode, metadata, packing, file API, iterators, xarray, zarr, and streaming consumer patterns. For **narrative walk-throughs** with live visualisations, see `examples/jupyter/` — five Jupyter notebooks covering quickstart/MARS, encoding pipeline fidelity, GRIB conversion, NetCDF → xarray, and validation + multi-threaded encoding.

@@ -239,6 +239,10 @@ The `params` field in `DataObjectDescriptor` is for encoding parameters only (e.
 
 **szip:**
 
+Every `szip` object holds `szip_rsi`, `szip_block_size` and `szip_flags`. When
+you encode values and leave one out, the encoder uses 128, 16 or 8 and writes
+it here: see [Default settings](../encodings/compression.md#default-settings).
+
 | Key | Type | Description |
 |-----|------|-------------|
 | `szip_rsi` | uint | Reference sample interval, in blocks: 1 to 4096 |

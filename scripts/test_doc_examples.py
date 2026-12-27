@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation nor
 # does it submit to any jurisdiction.
 
-"""Run the *self-contained, runnable* code examples in ``docs/src/**/*.md``.
+"""Run the code examples in ``docs/src/**/*.md`` and in the READMEs.
 
 mdBook code blocks are not exercised by ``cargo test`` (only ``///`` doctests
 are) or by ``mdbook build``, so a broken example — e.g. one whose assertion is
@@ -15,8 +15,9 @@ wrong on little-endian hosts — can sit in the docs indefinitely. This harness
 closes that gap by extracting fenced blocks and *running* the ones that are
 self-contained, so CI fails when a documented example stops working.
 
-Classification (deliberately conservative — only obviously-runnable blocks run;
-everything else is skipped, so partial snippets never cause false failures):
+Classification of the blocks in ``docs/src`` (deliberately conservative — only
+obviously-runnable blocks run; everything else is skipped, so partial snippets
+never cause false failures):
 
   * ``rust``   runnable  iff the block contains ``fn main(`` (a complete program)
   * ``python`` runnable  iff the block has a top-level ``import``/``from`` line
@@ -25,6 +26,12 @@ everything else is skipped, so partial snippets never cause false failures):
     ``skip``), when it contains a bare ``...`` placeholder line, or — for
     Python — when it references user-supplied files / remote stores / optional
     build features (it would need data or a feature we cannot assume here).
+
+The Python blocks of the READMEs (the repository's and those of the packages
+under ``python/``) are meant to run as printed: every one runs, unless it
+carries an opt-out tag or a ``...`` line.  A reader follows a README from the
+top, so each block runs after the ones above it.  They run in a directory of
+their own, which first receives the files that they open.
 
 Rust blocks compile against the in-tree ``tensogram`` crate (path dependency)
 and are executed; Python blocks run under this interpreter (which must have the
@@ -44,7 +51,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 _BUILTINS = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__spec__"}
@@ -121,6 +128,28 @@ SKIP_TAGS = {
     "console",
 }
 
+# The files that README examples open as the reader's own, and the script that
+# writes them: a temperature field over time on a grid, and one MARS field.
+README_INPUTS = ("data.tgm", "forecast.tgm", "file.tgm")
+WRITE_README_INPUTS = """\
+import numpy as np
+import tensogram
+
+
+def write(path, base, values):
+    descriptor = {"type": "ntensor", "shape": list(values.shape), "dtype": "float32"}
+    with open(path, "wb") as file:
+        file.write(tensogram.encode({"base": [base]}, [(descriptor, values)]))
+
+
+temperature = (250 + np.arange(2 * 20 * 30).reshape(2, 20, 30) / 100).astype(np.float32)
+write("data.tgm", {"name": "temperature"}, temperature)
+write("forecast.tgm", {"name": "temperature"}, temperature)
+mars = {"class": "od", "stream": "oper", "type": "fc", "param": "2t", "levtype": "sfc"}
+mars |= {"date": "2025-01-01", "time": "0000", "step": 6}
+write("file.tgm", {"mars": mars}, temperature[0])
+"""
+
 # Python blocks touching any of these need data, a network, or an optional
 # build feature we cannot assume in a generic CI job — skip them.
 PY_DENY = (
@@ -144,6 +173,13 @@ PY_DENY = (
     "model.run",
     "model(",
     "_is_gil_enabled",
+)
+
+# How an example says that an optional package is absent: Python's own error,
+# or the one of xarray for the Dask that `chunks=` needs.
+MISSING_PACKAGE_RE = re.compile(
+    r"ModuleNotFoundError: No module named '([\w.]+)'"
+    r"|ImportError: chunk manager '(dask)' is not available"
 )
 
 BLOCK_RE = re.compile(r"^```([^\n`]*)\n(.*?)^```\s*$", re.MULTILINE | re.DOTALL)
@@ -194,25 +230,55 @@ def is_runnable(b: Block) -> bool:
     return False
 
 
-def _run(cmd: list[str], timeout: int) -> tuple[int, str]:
+def readme_examples(md: Path) -> list[Block]:
+    """The Python examples of a README, each with the code of those above it."""
+    examples: list[Block] = []
+    above = ""
+    for b in iter_blocks(md):
+        if b.lang not in ("python", "py") or b.tags & SKIP_TAGS or has_ellipsis(b.code):
+            continue
+        above += b.code
+        examples.append(replace(b, code=above))
+    return examples
+
+
+def _run(cmd: list[str], timeout: int, cwd: Path | None = None) -> tuple[int, str]:
     """Run a subprocess, returning (returncode, combined-output). A timeout is
     a failure (124), not a harness crash — so a runaway example is reported."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
         return r.returncode, r.stdout + r.stderr
     except subprocess.TimeoutExpired:
         return 124, f"timed out after {timeout}s"
 
 
-def run_python(blocks: list[Block]) -> tuple[list[tuple[Block, str]], list[tuple[Block, str]]]:
-    """Run each block; return the failures and those skipped for a missing package."""
+def _run_readme_example(script: Path, code: str, cwd: Path) -> tuple[int, str]:
+    """Run a README example in the new directory ``cwd``, with the files it opens."""
+    cwd.mkdir()
+    if any(name in code for name in README_INPUTS):
+        seed = script.with_suffix(".inputs.py")
+        seed.write_text(WRITE_README_INPUTS, encoding="utf-8")
+        rc, output = _run([sys.executable, str(seed)], timeout=90, cwd=cwd)
+        if rc != 0:
+            return rc, output
+    return _run([sys.executable, str(script)], timeout=90, cwd=cwd)
+
+
+def run_python(
+    blocks: list[Block], readmes: list[Block]
+) -> tuple[list[tuple[Block, str]], list[tuple[Block, str]]]:
+    """Run each documentation block and each README example; return the failures
+    and those skipped for a missing package."""
     fails: list[tuple[Block, str]] = []
     skips: list[tuple[Block, str]] = []
     with tempfile.TemporaryDirectory() as td:
-        for i, b in enumerate(blocks):
+        for i, b in enumerate([*blocks, *readmes]):
             f = Path(td) / f"block_{i}.py"
             f.write_text(b.code, encoding="utf-8")
-            rc, output = _run([sys.executable, str(f)], timeout=90)
+            if i < len(blocks):
+                rc, output = _run([sys.executable, str(f)], timeout=90)
+            else:
+                rc, output = _run_readme_example(f, b.code, Path(td) / f"readme_{i}")
             tag = f"{b.path.relative_to(REPO_ROOT)}:{b.line}"
             if rc == 0:
                 print(f"  pass  {tag}")
@@ -221,10 +287,11 @@ def run_python(blocks: list[Block]) -> tuple[list[tuple[Block, str]], list[tuple
             # An optional doc dependency that isn't installed here is a skip,
             # not a failure — keeps the gate robust as the docs grow. A missing
             # `tensogram` (or any logic error) still fails.
-            mod = re.search(r"ModuleNotFoundError: No module named '([\w.]+)'", out)
-            if mod and mod.group(1).split(".")[0] != "tensogram":
+            mod = MISSING_PACKAGE_RE.search(out)
+            name = mod and (mod.group(1) or mod.group(2))
+            if name and name.split(".")[0] != "tensogram":
                 skips.append((b, out[-1500:]))
-                print(f"  skip  {tag}  (optional dep '{mod.group(1)}' absent)")
+                print(f"  skip  {tag}  (optional dep '{name}' absent)")
             else:
                 fails.append((b, out[-1500:]))
                 print(f"  FAIL  {tag}")
@@ -276,7 +343,7 @@ def run_rust(blocks: list[Block]) -> list[tuple[Block, str]]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the runnable code examples in docs/src.")
+    parser = argparse.ArgumentParser(description="Run the code examples of docs/src and READMEs.")
     parser.add_argument(
         "--no-skips",
         action="store_true",
@@ -289,17 +356,21 @@ def main(argv: list[str] | None = None) -> int:
     rust = [b for b in all_blocks if b.lang == "rust" and is_runnable(b)]
     py = [b for b in all_blocks if b.lang in ("python", "py") and is_runnable(b)]
 
+    readme_files = [REPO_ROOT / "README.md", *sorted(REPO_ROOT.glob("python/*/README.md"))]
+    readmes = [b for md in readme_files if md.is_file() for b in readme_examples(md)]
+
     total = len(all_blocks)
     print(f"docs/src: {len(mds)} files, {total} fenced blocks")
-    print(f"runnable: {len(rust)} Rust, {len(py)} Python (others skipped)\n")
+    print(f"runnable: {len(rust)} Rust, {len(py)} Python (others skipped)")
+    print(f"READMEs: {len(readmes)} Python examples\n")
 
     print("Python examples:")
-    py_fails, skips = run_python(py)
+    py_fails, skips = run_python(py, readmes)
     print("\nRust examples:")
     rust_fails = run_rust(rust)
 
     fails = py_fails + rust_fails
-    ran = len(rust) + len(py) - len(skips)
+    ran = len(rust) + len(py) + len(readmes) - len(skips)
     print("\n" + "=" * 60)
     print(f"ran {ran}, passed {ran - len(fails)}, failed {len(fails)}, skipped {len(skips)}")
     if args.no_skips:

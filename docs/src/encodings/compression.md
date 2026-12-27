@@ -46,12 +46,42 @@ Szip implements CCSDS 121.0-B-3, a lossless compressor designed for scientific d
 
 The offsets are needed for partial reads only. Where the array is present, every read, `validate` and `encode_pre_encoded` check that it has one offset for each reference sample interval, that it starts at 0 and increases, and that it stays inside the compressed bytes; otherwise the object is an error. Only `validate`, at the integrity level, also checks that each offset is exactly where its interval starts. An object with nothing to compress (no elements, or `simple_packing` of 0 bits) has an empty payload, and empty or no offsets.
 
-| Parameter | Type | Description |
-|---|---|---|
-| `szip_rsi` | uint | Reference sample interval, in blocks: 1 to 4096 |
-| `szip_block_size` | uint | Samples per block: 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in `szip_flags`, any even number from 2 to 64 |
-| `szip_flags` | uint | AEC encoding flags (e.g., `AEC_DATA_PREPROCESS`) |
-| `szip_block_offsets` | array of uint | Bit offsets of RSI block boundaries (computed during encoding) |
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `szip_rsi` | uint | 128 | Reference sample interval, in blocks: 1 to 4096 |
+| `szip_block_size` | uint | 16 | Samples per block: 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in `szip_flags`, any even number from 2 to 64 |
+| `szip_flags` | uint | 8 (`AEC_DATA_PREPROCESS`) | AEC encoding flags |
+| `szip_block_offsets` | array of uint | computed | Bit offsets of RSI block boundaries |
+
+#### Default settings
+
+When you encode values, you can leave out `szip_rsi`, `szip_block_size` and
+`szip_flags`, all of them or only some:
+
+```python
+import numpy as np
+import tensogram
+
+temps = np.linspace(250.0, 300.0, 1000, dtype=np.float32)
+desc = {"type": "ntensor", "shape": [1000], "dtype": "float32", "compression": "szip"}
+[(stored, decoded)] = tensogram.decode(tensogram.encode({}, [(desc, temps)])).objects
+
+assert np.array_equal(decoded, temps)
+assert stored.params["szip_rsi"] == 128
+assert stored.params["szip_block_size"] == 16
+assert stored.params["szip_flags"] == 8
+```
+
+- The buffered, streaming and asynchronous encoders and the file append do
+  this, in every language. A value that you give is kept.
+- The values used are written into the object's descriptor, so every `szip`
+  object holds all three, and readers have no defaults.
+- For bytes that are compressed already
+  ([Pre-encoded Payloads](../guide/encode-pre-encoded.md)) you must give all
+  three, because they say how your bytes were made.
+- Reading an object that lacks one of them is an error.
+- Releases up to 0.25.0 have no defaults: there you give all three when you
+  encode.
 
 > **Important**: libaec encodes integers only. For floating-point data, use either:
 > - `simple_packing` → `szip` (lossy quantization to integers, then compress)
