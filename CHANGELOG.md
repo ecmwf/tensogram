@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-## [0.25.0] - 2026-12-25
+## [0.25.0] - 2026-12-27
 
 This release corrects errors that stored wrong values, lost data, or returned wrong
 values without an error message. **Read
