@@ -250,6 +250,23 @@ class TestRemoteIssue67DescriptorNameFallback:
             assert list(root.keys()) == ["temperature"]
 
 
+class TestRemoteNestedNames:
+    def test_remote_scan_keeps_names_and_groups(self, serve_tgm_bytes, tmp_path):
+        path = str(tmp_path / "nested.tgm")
+        with TensogramStore(path, mode="w") as store:
+            root = zarr.open_group(store=store, mode="w")
+            root.create_array("g/x", data=np.arange(3.0))
+            root.create_array("h/x", data=np.arange(3.0) + 1)
+        with open(path, "rb") as fh:
+            url = serve_tgm_bytes(fh.read())
+
+        with TensogramStore.open_tgm(url) as store:
+            root = zarr.open_group(store=store, mode="r")
+            assert sorted(root.group_keys()) == ["g", "h"]
+            np.testing.assert_array_equal(root["g/x"][...], np.arange(3.0))
+            np.testing.assert_array_equal(root["h/x"][...], np.arange(3.0) + 1)
+
+
 class TestZarrRemoteWriteRejection:
     def test_remote_write_rejected(self):
         with pytest.raises(ValueError, match="remote URLs do not support"):

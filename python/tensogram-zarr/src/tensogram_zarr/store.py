@@ -14,8 +14,13 @@ allowing Zarr to read from and write to ``.tgm`` files transparently.
 Virtual filesystem layout (read path)::
 
     zarr.json                     # root group — from GlobalMetadata
+    <group>/zarr.json             # a group that a nested array is in
     <variable>/zarr.json          # array metadata — from DataObjectDescriptor
     <variable>/c/0/0              # single chunk — decoded object data (2-D example)
+
+``<variable>`` is the array's path in the store, such as ``x`` or ``g/x``.  The
+write path keeps it in ``base[i]``, so an array is read back under the name it
+was written with.
 
 Write path: chunk data is buffered in memory and flushed to a ``.tgm`` file
 when the store is closed.  Whatever cannot reach the file is refused when it is
@@ -41,9 +46,12 @@ from typing import Any
 import numpy as np
 
 from tensogram_zarr.mapping import (
+    ARRAY_PATH_KEY,
     build_array_zarr_json,
     build_group_zarr_json,
     deserialize_zarr_json,
+    has_metadata_value,
+    is_array_path,
     parse_array_zarr_json,
     resolve_variable_name,
     serialize_zarr_json,
@@ -108,6 +116,7 @@ class TensogramStore(ZarrStore):
         Which message to read (default ``0``). Only used in read mode.
     variable_key : str | None
         Dotted metadata path for variable naming (e.g. ``"mars.param"``).
+        It names the objects that have it, also those written by this store.
     storage_options : dict[str, Any] | None
         Key-value pairs forwarded to the object store backend for
         remote URLs.  Used for credentials, region, endpoint overrides,
@@ -351,7 +360,8 @@ class TensogramStore(ZarrStore):
             )
         self._check_not_closed()
         await self._ensure_open()
-        if key.split("/", 1)[0] in self._held_arrays and not key.endswith("zarr.json"):
+        of_held_array = any(key.startswith(f"{name}/") for name in self._held_arrays)
+        if of_held_array and not key.endswith("zarr.json"):
             raise ValueError(
                 f"TensogramStore in mode 'a' cannot change the values the file holds "
                 f"({key!r}): they would not reach it. Mode 'a' only adds arrays; to change "
@@ -372,23 +382,28 @@ class TensogramStore(ZarrStore):
             self._write_group_attrs = meta.get("attributes", {})
         elif key.endswith("/zarr.json"):
             var_name = key[: -len("/zarr.json")]
-            if var_name:
-                meta = deserialize_zarr_json(data)
-                if meta.get("node_type") == "array":
-                    if var_name in self._held_arrays:
-                        held = deserialize_zarr_json(self._keys[key])
-                        if meta.get("shape") != held["shape"]:
-                            raise ValueError(
-                                f"TensogramStore in mode 'a' cannot resize {var_name!r}, which "
-                                "the file holds. Write a new file with mode 'w'"
-                            )
-                    _check_array_metadata(var_name, meta, self._attributes_of(key))
-                    self._write_arrays[var_name] = meta
-                elif meta.get("attributes"):
+            meta = deserialize_zarr_json(data)
+            if meta.get("node_type") == "array":
+                if not is_array_path(var_name):
                     raise ValueError(
-                        f"attributes of group {var_name!r} would not be written: the file "
-                        "has one group. Put them on the root group or on the arrays"
+                        f"{var_name!r} cannot name an array of the file: it would not be read "
+                        "back under it. Use names separated by '/', none of them empty, '.' or "
+                        "'..', without backslashes and lone surrogates"
                     )
+                if var_name in self._held_arrays:
+                    held = deserialize_zarr_json(self._keys[key])
+                    if meta.get("shape") != held["shape"]:
+                        raise ValueError(
+                            f"TensogramStore in mode 'a' cannot resize {var_name!r}, which "
+                            "the file holds. Write a new file with mode 'w'"
+                        )
+                _check_array_metadata(var_name, meta, self._attributes_of(key))
+                self._write_arrays[var_name] = meta
+            elif meta.get("attributes"):
+                raise ValueError(
+                    f"attributes of group {var_name!r} would not be written: the file "
+                    "has one group. Put them on the root group or on the arrays"
+                )
         else:
             # A chunk, under whatever key the array's chunk key encoding gives it
             if not self._belongs_to_an_array(key):
@@ -549,11 +564,10 @@ class TensogramStore(ZarrStore):
         names = self._resolve_names(descriptors, base)
         self._variable_names = names
 
-        group_meta = build_group_zarr_json(meta, names)
-        self._keys["zarr.json"] = serialize_zarr_json(group_meta)
+        self._add_groups(meta, names)
 
         for i, (desc, name) in enumerate(zip(descriptors, names, strict=True)):
-            per_obj = _filter_reserved(base[i]) if i < len(base) else {}
+            per_obj = _array_attributes(base[i]) if i < len(base) else {}
             array_meta = build_array_zarr_json(desc, per_obj)
             self._keys[f"{name}/zarr.json"] = serialize_zarr_json(array_meta)
 
@@ -591,32 +605,60 @@ class TensogramStore(ZarrStore):
         names = self._resolve_names(descriptors, base)
         self._variable_names = names
 
-        group_meta = build_group_zarr_json(meta, names)
-        self._keys["zarr.json"] = serialize_zarr_json(group_meta)
+        self._add_groups(meta, names)
 
         for i, (desc, name) in enumerate(zip(descriptors, names, strict=True)):
-            per_obj = _filter_reserved(base[i]) if i < len(base) else {}
+            per_obj = _array_attributes(base[i]) if i < len(base) else {}
             array_meta = build_array_zarr_json(desc, per_obj)
             self._keys[f"{name}/zarr.json"] = serialize_zarr_json(array_meta)
 
             chunk_key = _chunk_key_for_shape(desc.shape)
             self._chunk_index[f"{name}/{chunk_key}"] = i
 
+    def _add_groups(self, meta: Any, names: list[str]) -> None:
+        """Add the root group and the groups that nested arrays are in."""
+        self._keys["zarr.json"] = serialize_zarr_json(build_group_zarr_json(meta, names))
+        nested = serialize_zarr_json({"zarr_format": 3, "node_type": "group", "attributes": {}})
+        for group in sorted(_groups_of(names)):
+            self._keys[f"{group}/zarr.json"] = nested
+
     def _resolve_names(self, descriptors: list, base: list) -> list[str]:
-        names: list[str] = []
-        name_counts: dict[str, int] = {}
-        for i, desc in enumerate(descriptors):
-            base_entry = base[i] if i < len(base) else {}
-            merged_meta = _merge_base_with_desc_params(base_entry, desc)
-            raw_name = resolve_variable_name(i, merged_meta, None, self._variable_key)
-            name = _sanitize_key_segment(raw_name)
-            if name in name_counts:
-                name_counts[name] += 1
-                name = f"{name}_{name_counts[name]}"
-            else:
-                name_counts[name] = 0
-            names.append(name)
-        return names
+        wanted = [
+            self._wanted_name(i, desc, base[i] if i < len(base) else {})
+            for i, desc in enumerate(descriptors)
+        ]
+        return _unique_names(wanted)
+
+    def _wanted_name(self, index: int, desc: Any, base_entry: Any) -> str:
+        """The name of an object, before names that are taken are told apart.
+
+        It is the path the object was written under, unless ``variable_key``
+        names the object.  Without a path, the metadata names it.
+        """
+        merged_meta = _merge_base_with_desc_params(base_entry, desc)
+        key = self._variable_key
+        if not (key and has_metadata_value(merged_meta, key)):
+            path = self._stored_path(index, base_entry)
+            if path is not None:
+                return path
+        return _sanitize_key_segment(resolve_variable_name(index, merged_meta, None, key))
+
+    def _stored_path(self, index: int, base_entry: Any) -> str | None:
+        """The array path in ``base[i]``, ``None`` if it holds none that can be used."""
+        if not isinstance(base_entry, dict) or ARRAY_PATH_KEY not in base_entry:
+            return None
+        path = base_entry[ARRAY_PATH_KEY]
+        if is_array_path(path):
+            return path
+        _log.warning(
+            "object %d of %r: %s %r is not the path of an array, so the object is named "
+            "from its other metadata",
+            index,
+            self._path,
+            ARRAY_PATH_KEY,
+            path,
+        )
+        return None
 
     def _decode_chunk(self, chunk_key: str) -> bytes | None:
         """Decode a single chunk on demand, caching for repeat access."""
@@ -732,6 +774,7 @@ class TensogramStore(ZarrStore):
                 base_entry.update({k: v for k, v in parsed["attrs"].items() if k != "_reserved_"})
             if dimension_names := _dimension_names(zarr_meta):
                 base_entry["dim_names"] = dimension_names
+            base_entry[ARRAY_PATH_KEY] = var_name
             base_entries.append(base_entry)
 
         if base_entries:
@@ -755,6 +798,42 @@ def _filter_reserved(entry: dict) -> dict:
     if not isinstance(entry, dict):
         return {}
     return {k: v for k, v in entry.items() if k != "_reserved_"}
+
+
+def _array_attributes(entry: dict) -> dict:
+    """What a base entry says about its array, but for the keys that are not attributes."""
+    attributes = _filter_reserved(entry)
+    attributes.pop(ARRAY_PATH_KEY, None)
+    return attributes
+
+
+def _groups_of(names: list[str]) -> set[str]:
+    """The paths of the groups that the arrays of these paths are in."""
+    return {name[:end] for name in names for end, char in enumerate(name) if char == "/"}
+
+
+def _unique_names(wanted: list[str]) -> list[str]:
+    """Give every object a name of its own, so that none hides another.
+
+    A name that an earlier object or a group has gets the next suffix ``_1``,
+    ``_2``, ... that no object or group asks for.
+    """
+    groups = _groups_of(wanted)
+    asked = groups.union(wanted)
+    taken = set(groups)
+    last_suffix: dict[str, int] = {}
+    names = []
+    for name in wanted:
+        unique = name
+        if unique in taken:
+            number = last_suffix.get(name, 0)
+            while unique in taken or unique in asked:
+                number += 1
+                unique = f"{name}_{number}"
+            last_suffix[name] = number
+        taken.add(unique)
+        names.append(unique)
+    return names
 
 
 def _merge_base_with_desc_params(base_entry: Any, desc: Any) -> dict:
