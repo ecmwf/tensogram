@@ -359,12 +359,13 @@ docs-build: ## Build mdbook documentation
 	mdbook build docs/
 
 # Run the self-contained, runnable code examples embedded in docs/src/**/*.md
-# (Rust `fn main()` blocks + self-contained Python blocks). mdbook code blocks
-# are not exercised by `cargo test`, so this gate catches documented examples
-# that stop working. Needs cargo on PATH and the `tensogram` Python binding
-# importable by `$(PYTHON)` (plus any optional deps the examples use, e.g.
-# numpy / xarray / zarr — missing optional deps are skipped, not failed).
-doc-examples: ## Run the runnable code examples in docs/src (Rust + Python)
+# (Rust `fn main()` blocks + self-contained Python blocks) and the Python
+# examples of the READMEs. These code blocks are not exercised by `cargo test`,
+# so this gate catches documented examples that stop working. Needs cargo on
+# PATH and the `tensogram` Python binding importable by `$(PYTHON)` (plus any
+# optional deps the examples use, e.g. numpy / xarray / zarr — missing optional
+# deps are skipped, not failed).
+doc-examples: ## Run the code examples in docs/src (Rust + Python) and the READMEs (Python)
 	$(PYTHON) scripts/test_doc_examples.py
 
 # ── Container image scan ──────────────────────────────────────────────────

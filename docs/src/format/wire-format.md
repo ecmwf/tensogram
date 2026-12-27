@@ -187,6 +187,10 @@ encoding the descriptor is sometimes only fully known once the
 payload has been written (e.g. after determining the compressed
 size or the `szip` block offsets).
 
+The descriptor does not hold every setting of a codec. To decompress an `szip`
+payload with libaec, see
+[Reading the stream with libaec](../encodings/compression.md#reading-the-stream-with-libaec).
+
 ### `NTensorFrame` (type 9) — v3 canonical layout
 
 ```

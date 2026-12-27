@@ -333,7 +333,8 @@ class TensogramOutput(Output):
             # and spread the returned dict into the descriptor instead.
             descriptor["sp_bits_per_value"] = self.bits
         if self.compression == "szip":
-            # The library has no defaults for szip: these are the converters'.
+            # The converters' settings. tensogram 0.25.0, which this package
+            # accepts, has no defaults for them.
             descriptor.update(szip_rsi=128, szip_block_size=16, szip_flags=8)
         return descriptor
 
