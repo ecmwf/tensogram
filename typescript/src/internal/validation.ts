@@ -24,6 +24,7 @@ import { InvalidArgumentError } from '../errors.js';
 import type {
   AggregateHashPolicy,
   DataObjectDescriptor,
+  Dtype,
   GlobalMetadata,
   ScanOptions,
 } from '../types.js';
@@ -184,12 +185,48 @@ export function toUint8View(view: ArrayBufferView): Uint8Array {
 }
 
 /**
+ * The typed arrays a dtype takes besides the views of bytes: those holding its
+ * values, the parts of a complex dtype, or the bits of a half-precision one.
+ * `advice` says the same in the error that refuses another.
+ */
+const DTYPE_ARRAYS: Record<Dtype, { names: readonly string[]; advice: string }> = {
+  float16: {
+    names: ['Float16Array', 'Uint16Array'],
+    advice: 'a Float16Array, or a Uint16Array of its bits',
+  },
+  bfloat16: { names: ['Uint16Array'], advice: 'a Uint16Array of its bits' },
+  float32: { names: ['Float32Array'], advice: 'a Float32Array' },
+  float64: { names: ['Float64Array'], advice: 'a Float64Array' },
+  complex64: { names: ['Float32Array'], advice: 'a Float32Array of its parts' },
+  complex128: { names: ['Float64Array'], advice: 'a Float64Array of its parts' },
+  int8: { names: [], advice: 'an Int8Array' },
+  int16: { names: ['Int16Array'], advice: 'an Int16Array' },
+  int32: { names: ['Int32Array'], advice: 'an Int32Array' },
+  int64: { names: ['BigInt64Array'], advice: 'a BigInt64Array' },
+  uint8: { names: [], advice: 'a Uint8Array' },
+  uint16: { names: ['Uint16Array'], advice: 'a Uint16Array' },
+  uint32: { names: ['Uint32Array'], advice: 'a Uint32Array' },
+  uint64: { names: ['BigUint64Array'], advice: 'a BigUint64Array' },
+  bitmask: { names: [], advice: 'a Uint8Array of the packed bits' },
+};
+
+/**
+ * Called on a view, gives the name of its typed array type (also for a
+ * subclass, or an array of another realm), and `undefined` for a `DataView`.
+ */
+const typedArrayNameOf = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype) as object,
+  Symbol.toStringTag,
+)!.get!;
+
+/**
  * The payload of one object handed to the encoder: the bytes of `data`, those
  * of a typed array of wider elements put in the byte order that `descriptor`
- * declares, which is the order the encoder reads them in.  Such elements must
- * be as wide as those of the dtype (for a complex dtype, as one part).  The
- * bytes of a `Uint8Array`, `Int8Array`, `Uint8ClampedArray` or `DataView` are
- * raw: they are taken as they are under any dtype.
+ * declares, which is the order the encoder reads them in.  Such an array must
+ * fit the dtype, see {@link DTYPE_ARRAYS}: nothing is converted, and no values
+ * are read as another type.  The bytes of a `Uint8Array`, `Int8Array`,
+ * `Uint8ClampedArray` or `DataView` are raw: they are taken as they are under
+ * any dtype.
  */
 export function toPayloadView(
   data: ArrayBufferView,
@@ -199,12 +236,16 @@ export function toPayloadView(
   const width = (data as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
   if (width === 1) return bytes;
   const { dtype } = descriptor;
+  const name = typedArrayNameOf.call(data) as string;
+  const { names, advice } = DTYPE_ARRAYS[dtype];
+  // For a complex dtype, the width of one part, which is what is swapped.
   const unit = DTYPE_BYTE_WIDTH[dtype] / (dtype.startsWith('complex') ? 2 : 1);
-  if (width !== unit) {
+  if (!names.includes(name)) {
+    const reason = width === unit ? 'are of another type' : 'have another width';
     throw new InvalidArgumentError(
-      `an array of ${width}-byte elements does not fit dtype '${dtype}', whose ` +
-        `elements have another width; pass an array of that dtype (of its parts ` +
-        `for a complex one), or raw bytes as a Uint8Array`,
+      `${name} does not fit dtype '${dtype}', whose elements ${reason}: convert the ` +
+        `array or correct the descriptor's dtype. '${dtype}' takes ${advice}; a ` +
+        `Uint8Array, Int8Array or DataView is taken as raw bytes`,
     );
   }
   if ((descriptor.byte_order === 'little') === HOST_LITTLE_ENDIAN) return bytes;

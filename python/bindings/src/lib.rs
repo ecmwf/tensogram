@@ -838,6 +838,7 @@ impl PyTensogramFile {
     ///     descriptors_and_data: list of ``(descriptor_dict, data)`` pairs.
     ///         Each descriptor_dict requires ``type``, ``shape``, ``dtype`` and
     ///         optionally ``byte_order``, ``encoding``, ``filter``, ``compression``.
+    ///         The data is taken as by :func:`encode`.
     ///     hash: ``"xxh3"`` (default) or ``None`` to skip hashing.
     ///     threads: thread budget (0 = sequential / env fallback).
     ///     parallel_threshold_bytes: payload size from which the thread budget
@@ -1336,7 +1337,9 @@ impl PyFileIter {
 ///         An array is stored in the order of its shape (C order), whatever
 ///         its memory layout, and in the ``byte_order`` of its descriptor
 ///         (native without one), whatever its own.  ``bytes`` are stored as
-///         they are and must already be in that order.
+///         they are and must already be in that order.  An array's type must
+///         fit the dtype of its descriptor (``uint8`` and ``int8`` arrays are
+///         raw bytes and fit any); another raises ``ValueError``.
 ///     hash: ``"xxh3"`` (default) or ``None`` to skip integrity hashing.
 ///     aggregate_hash: where to place the aggregate hash frame —
 ///         ``"auto"`` (default; buffered → header), ``"none"``,
@@ -3002,7 +3005,9 @@ impl PyStreamingEncoder {
     ///     data: numpy array or ``bytes``-like object with the payload to
     ///         encode.  An array is stored in the order of its shape (C order)
     ///         and in the descriptor's ``byte_order``; ``bytes`` are stored as
-    ///         they are.
+    ///         they are.  An array whose type does not fit the descriptor's
+    ///         dtype raises ``ValueError``; ``uint8`` and ``int8`` arrays are
+    ///         raw bytes and fit any dtype.
     fn write_object(
         &mut self,
         descriptor: &Bound<'_, PyDict>,
@@ -5165,32 +5170,90 @@ fn c_ordered<'py>(item: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
 /// [`extract_single_data_item`] reads them, those of a NumPy array put in the
 /// byte order that `desc` declares.  The core reads the payload in that order.
 ///
-/// An array's elements must be as wide as those of the descriptor's dtype (for
-/// a complex dtype, as one part).  Bytes, and arrays of one-byte elements, are
-/// taken as they are under any dtype: the caller says what they are.
+/// An array is taken only under a dtype that its type fits, see
+/// [`array_fits`]: nothing is converted, and no values are read as another
+/// type.  Arrays of bytes and `bytes` are taken as they are under any dtype:
+/// the caller says what they are.
 fn extract_payload(item: &Bound<'_, PyAny>, desc: &DataObjectDescriptor) -> PyResult<Vec<u8>> {
-    let mut bytes = extract_single_data_item(item)?;
     let Ok(array) = item.cast::<PyUntypedArray>() else {
-        return Ok(bytes);
+        return extract_single_data_item(item);
     };
-    let dtype = array.dtype();
-    let width = dtype.itemsize();
-    if width == 1 {
-        return Ok(bytes);
+    let array_type = array.dtype();
+    let name: String = array_type.getattr("name")?.extract()?;
+    let width = array_type.itemsize();
+    if !array_fits(&name, array_type.kind(), width, desc.dtype) {
+        return Err(refused_array(&name, width, desc.dtype));
     }
-    if width != desc.dtype.swap_unit_size() {
-        return Err(PyValueError::new_err(format!(
-            "numpy array of dtype '{}' does not fit the descriptor dtype '{}', whose elements \
-             have another width; pass an array of that dtype (of its parts for a complex one), \
-             or raw bytes (a uint8 array or bytes)",
-            dtype.getattr("str")?,
-            desc.dtype
-        )));
-    }
-    if desc.byte_order != ByteOrder::native() {
+    let mut bytes = extract_single_data_item(item)?;
+    if width > 1 && desc.byte_order != ByteOrder::native() {
         bytes.chunks_exact_mut(width).for_each(<[u8]>::reverse);
     }
     Ok(bytes)
+}
+
+/// Whether a NumPy array of type `name`, with elements of this `kind` (NumPy's
+/// type code) and `width` in bytes, may be given under `dtype`.
+///
+/// Arrays of bytes (`uint8`, `int8`) fit any dtype.  Any other array must hold
+/// the values of the dtype: integers or floats of its own type, the parts of a
+/// complex dtype, or the bits of a half-precision one as `uint16`.
+fn array_fits(name: &str, kind: u8, width: usize, dtype: Dtype) -> bool {
+    // By name: other packages have one-byte integer types of fewer bits.
+    matches!(name, "uint8" | "int8")
+        || matches!(
+            (dtype, kind, width),
+            (Dtype::Float16 | Dtype::Bfloat16 | Dtype::Uint16, b'u', 2)
+                | (Dtype::Float32 | Dtype::Complex64, b'f', 4)
+                | (Dtype::Float64 | Dtype::Complex128, b'f', 8)
+                | (Dtype::Int16, b'i', 2)
+                | (Dtype::Int32, b'i', 4)
+                | (Dtype::Int64, b'i', 8)
+                | (Dtype::Uint32, b'u', 4)
+                | (Dtype::Uint64, b'u', 8)
+        )
+}
+
+/// The error for an array that does not [`array_fits`] the `dtype`: it names
+/// both types and the array that the dtype takes.
+fn refused_array(name: &str, width: usize, dtype: Dtype) -> PyErr {
+    let accepted = match dtype {
+        Dtype::Float16 => "a uint16 array of its bits (of a float16 array: a.view(np.uint16))",
+        Dtype::Bfloat16 => "a uint16 array of its bits (of a bfloat16 array: a.view(np.uint16))",
+        Dtype::Float32 => "a float32 array",
+        Dtype::Float64 => "a float64 array",
+        Dtype::Complex64 => {
+            "a float32 array of its parts (of a complex64 array: np.ravel(a).view(np.float32))"
+        }
+        Dtype::Complex128 => {
+            "a float64 array of its parts (of a complex128 array: np.ravel(a).view(np.float64))"
+        }
+        Dtype::Int8 => "an int8 array",
+        Dtype::Int16 => "an int16 array",
+        Dtype::Int32 => "an int32 array",
+        Dtype::Int64 => "an int64 array",
+        Dtype::Uint8 => "a uint8 array",
+        Dtype::Uint16 => "a uint16 array",
+        Dtype::Uint32 => "a uint32 array",
+        Dtype::Uint64 => "a uint64 array",
+        Dtype::Bitmask => "a uint8 array of the packed bits (np.packbits)",
+    };
+    // An array of the dtype's own type that has to be given in another form.
+    if name == dtype.to_string() {
+        return PyValueError::new_err(format!(
+            "data must be a numpy array or bytes that hold what is stored: a '{name}' array is \
+             not taken as it is, dtype '{dtype}' takes {accepted}"
+        ));
+    }
+    let reason = if width == dtype.swap_unit_size() {
+        "are of another type"
+    } else {
+        "have another width"
+    };
+    PyValueError::new_err(format!(
+        "numpy array of dtype '{name}' does not fit the descriptor dtype '{dtype}', whose \
+         elements {reason}: convert the array or correct the descriptor's dtype. '{dtype}' \
+         takes {accepted}; bytes and uint8 or int8 arrays are taken as raw bytes"
+    ))
 }
 
 /// Refuses a buffer (`memoryview`, `array.array`, …) of elements wider than one

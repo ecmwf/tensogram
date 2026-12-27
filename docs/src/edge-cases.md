@@ -280,15 +280,52 @@ Strides are validated for length: `strides.len()` must match `shape.len()`. Non-
 - **Bytes are not converted.** `bytes`, `bytearray`, a `memoryview` of bytes and
   `uint8` or `int8` arrays are stored as they are: they must already be in
   `byte_order`.
-- **Another width than the dtype.** The elements of an array must be as wide as
-  those of the dtype (for a complex dtype, as one part), in either byte order:
-  an `int32` array under dtype `uint8` raises `ValueError`. `uint8` and `int8`
-  arrays are raw bytes and fit any dtype.
+- **Another type than the dtype.** An array's type must fit the dtype, else
+  `ValueError` is raised. See [Array Types and Dtypes](#array-types-and-dtypes).
 - **Buffers of wider elements** (`memoryview`, `array.array`) are refused; they
   would be read as one byte per element. Pass `np.asarray(data)` or
   `bytes(data)`.
 - **Pre-encoded payloads** are bytes: of the NumPy arrays, only a
   one-dimensional `uint8` array is accepted.
+
+## Array Types and Dtypes
+
+Python and TypeScript take an array only under a dtype that its type fits.
+Nothing is converted for you. An `int32` array under dtype `float32` is an
+error: its bits would read back as other numbers. Convert the array, or correct
+the dtype. The rule holds for `encode`, `append` and the streaming encoders.
+
+| dtype | NumPy array | TypeScript typed array |
+|-------|-------------|------------------------|
+| `float16` | `uint16` (the bits) | `Uint16Array` (the bits), `Float16Array` |
+| `bfloat16` | `uint16` (the bits) | `Uint16Array` (the bits) |
+| `float32` | `float32` | `Float32Array` |
+| `float64` | `float64` | `Float64Array` |
+| `complex64` | `float32` (the parts) | `Float32Array` (the parts) |
+| `complex128` | `float64` (the parts) | `Float64Array` (the parts) |
+| `int16`, `int32` | the same | `Int16Array`, `Int32Array` |
+| `int64` | `int64` | `BigInt64Array` |
+| `uint16`, `uint32` | the same | `Uint16Array`, `Uint32Array` |
+| `uint64` | `uint64` | `BigUint64Array` |
+| `int8`, `uint8`, `bitmask` | raw bytes only | raw bytes only |
+
+**Raw bytes fit every dtype.** You say what they are:
+
+- Python: `bytes`, `bytearray`, a `memoryview` of bytes, `uint8` and `int8`
+  arrays.
+- TypeScript: `Uint8Array`, `Int8Array`, `Uint8ClampedArray` and `DataView`.
+
+These are the only exceptions. In particular:
+
+- **Half precision and complex values.** Python does not take `float16`,
+  `bfloat16` (from `ml_dtypes`) or complex arrays as they are. Pass
+  `a.view(np.uint16)` for the first two. Pass `np.ravel(a).view(np.float32)` for
+  `complex64`, and `np.ravel(a).view(np.float64)` for `complex128`.
+- **`bool`** arrays are refused. Use `a.astype(np.uint8)` under `uint8`. For
+  `bitmask`, pack the bits with `np.packbits(a)`.
+- **`datetime64` and `timedelta64`** arrays are refused. Use
+  `a.astype(np.int64)` and keep the unit in the metadata.
+- **Structured, string and object** arrays are refused.
 
 ## Version Constraints
 

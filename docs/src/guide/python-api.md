@@ -61,10 +61,12 @@ such as `>f4`.
 no byte order: they are stored as they are under any dtype, so they must already
 be in `byte_order`.
 
-The elements of any other array must be as wide as those of the dtype (for a
-complex dtype, as one part), else `encode` raises `ValueError`: give `float16`
-and `bfloat16` values as `uint16`, and complex values as a view of their parts,
-`a.view(np.float32)` for `complex64` (complex arrays are not accepted).
+Any other array must hold the values of the dtype, else `encode` raises
+`ValueError`. Nothing is converted: an `int32` array under dtype `float32` is an
+error. Give `float16` and `bfloat16` values as `uint16` (`a.view(np.uint16)`),
+and complex values as their parts, `np.ravel(a).view(np.float32)` for
+`complex64`. Complex, `float16`, `bool` and `datetime64` arrays are not accepted
+as they are. See [Array Types and Dtypes](../edge-cases.md#array-types-and-dtypes).
 
 A `memoryview` or `array.array` of multi-byte elements is refused: it is neither
 bytes nor a NumPy array. Pass `np.asarray(data)`.
