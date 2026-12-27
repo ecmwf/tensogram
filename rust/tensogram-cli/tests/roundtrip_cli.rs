@@ -55,12 +55,16 @@ fn objects_of(path: &Path) -> Vec<(tensogram::DataObjectDescriptor, Vec<u8>)> {
 fn floats(desc: &tensogram::DataObjectDescriptor, bytes: &[u8]) -> Vec<f64> {
     match desc.dtype {
         tensogram::Dtype::Float32 => bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()).into())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c).into())
             .collect(),
         _ => bytes
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect(),
     }
 }

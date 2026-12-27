@@ -356,8 +356,10 @@ fn bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>, SelfTestError> {
         return Err(format!("f32 payload length {} is not a multiple of 4", bytes.len()).into());
     }
     Ok(bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect())
 }
 
@@ -475,10 +477,8 @@ fn check_within(payload: &[u8], expected: &[f64], tolerance: f64) -> Result<(), 
         )
         .into());
     }
-    for (index, (bytes, &want)) in payload.chunks_exact(8).zip(expected).enumerate() {
-        let mut value = [0u8; 8];
-        value.copy_from_slice(bytes);
-        let got = f64::from_ne_bytes(value);
+    for (index, (bytes, &want)) in payload.as_chunks::<8>().0.iter().zip(expected).enumerate() {
+        let got = f64::from_ne_bytes(*bytes);
         // Written so that a NaN fails the comparison.
         let within = (got - want).abs() <= tolerance;
         if !within {

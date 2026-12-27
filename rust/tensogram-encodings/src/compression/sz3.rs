@@ -139,12 +139,16 @@ mod tests {
 
         // Verify within tolerance
         let orig: Vec<f64> = data
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         let dec: Vec<f64> = decompressed
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         for (o, d) in orig.iter().zip(dec.iter()) {
             assert!(
@@ -177,8 +181,10 @@ mod tests {
     fn sz3_decompress_big_endian_output() {
         // Big-endian in, big-endian out.
         let data: Vec<u8> = smooth_data(256)
-            .chunks_exact(8)
-            .flat_map(|c| f64::from_ne_bytes(c.try_into().unwrap()).to_be_bytes())
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .flat_map(|c| f64::from_ne_bytes(*c).to_be_bytes())
             .collect();
         let tol = 1e-4;
         let compressor = Sz3Compressor {
@@ -191,12 +197,16 @@ mod tests {
         assert_eq!(decoded.len(), data.len());
 
         let orig: Vec<f64> = data
-            .chunks_exact(8)
-            .map(|c| f64::from_be_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_be_bytes(*c))
             .collect();
         let dec: Vec<f64> = decoded
-            .chunks_exact(8)
-            .map(|c| f64::from_be_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_be_bytes(*c))
             .collect();
         for (o, d) in orig.iter().zip(dec.iter()) {
             assert!((o - d).abs() <= tol, "orig={o}, dec={d}");

@@ -7126,8 +7126,10 @@ mod tests {
 
         let decoded_bytes = unsafe { slice::from_raw_parts(data_ptr, data_len) };
         let decoded_values: Vec<f32> = decoded_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded_values, values);
 
@@ -7623,8 +7625,10 @@ mod tests {
         assert!(!data_ptr.is_null());
         let decoded_bytes = unsafe { slice::from_raw_parts(data_ptr, data_len) };
         let decoded_values: Vec<f32> = decoded_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded_values, values);
 
@@ -7784,8 +7788,10 @@ mod tests {
 
         let decoded_bytes = unsafe { slice::from_raw_parts(out_buf.data, out_buf.len) };
         let decoded_values: Vec<f32> = decoded_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded_values, [3.0, 4.0, 5.0]);
 
@@ -7831,16 +7837,20 @@ mod tests {
         // First range: [10.0, 20.0]
         let bytes0 = unsafe { slice::from_raw_parts(out_bufs[0].data, out_bufs[0].len) };
         let vals0: Vec<f32> = bytes0
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(vals0, [10.0, 20.0]);
 
         // Second range: [30.0, 40.0]
         let bytes1 = unsafe { slice::from_raw_parts(out_bufs[1].data, out_bufs[1].len) };
         let vals1: Vec<f32> = bytes1
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(vals1, [30.0, 40.0]);
 
@@ -8088,8 +8098,10 @@ mod tests {
         assert!(!dp.is_null());
         let decoded_bytes = unsafe { slice::from_raw_parts(dp, data_len2) };
         let decoded_values: Vec<f32> = decoded_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded_values, values);
 
@@ -8270,8 +8282,10 @@ mod tests {
         let dp = super::tgm_object_data(msg, 0, &mut data_len);
         let decoded_bytes = unsafe { slice::from_raw_parts(dp, data_len) };
         let decoded_values: Vec<f32> = decoded_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded_values, values);
 
@@ -8751,8 +8765,10 @@ mod tests {
         let dp = super::tgm_object_data(msg, 0, &mut dl);
         let decoded_bytes = unsafe { slice::from_raw_parts(dp, dl) };
         let decoded_values: Vec<f32> = decoded_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded_values, values);
 
@@ -9262,16 +9278,20 @@ mod tests {
         let mut dl: usize = 0;
         let dp = super::tgm_object_data(msg, 0, &mut dl);
         let decoded0: Vec<f32> = unsafe { slice::from_raw_parts(dp, dl) }
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded0, vals1);
 
         // Object 1
         let dp1 = super::tgm_object_data(msg, 1, &mut dl);
         let decoded1: Vec<f32> = unsafe { slice::from_raw_parts(dp1, dl) }
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded1, vals2);
 
@@ -9422,8 +9442,10 @@ mod tests {
         let mut dl: usize = 0;
         let dp = super::tgm_object_data(msg, 0, &mut dl);
         let decoded: Vec<f32> = unsafe { slice::from_raw_parts(dp, dl) }
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded, values);
 
@@ -11113,8 +11135,10 @@ mod tests {
         let mut len = 0usize;
         let data = super::tgm_object_data(msg, 0, &mut len);
         let decoded: Vec<f32> = unsafe { slice::from_raw_parts(data, len) }
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded, values);
         super::tgm_message_free(msg);
@@ -11597,8 +11621,10 @@ mod tests {
         let mut len = 0usize;
         let data = super::tgm_object_data(handle, 0, &mut len);
         let out: Vec<f32> = unsafe { slice::from_raw_parts(data, len) }
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         super::tgm_message_free(handle);
         out

@@ -31,12 +31,10 @@ fn f64_values(msg: &[u8]) -> Vec<f64> {
     let (desc, payload) = &objs[0];
     assert_eq!(desc.dtype, tensogram::Dtype::Float64);
     payload
-        .chunks_exact(8)
-        .map(|c| {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(c);
-            f64::from_le_bytes(b)
-        })
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
         .collect()
 }
 

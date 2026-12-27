@@ -53,8 +53,10 @@ fn f64_bytes(values: &[f64]) -> Vec<u8> {
 
 fn decode_f64_vec(bytes: &[u8]) -> Vec<f64> {
     bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect()
 }
 

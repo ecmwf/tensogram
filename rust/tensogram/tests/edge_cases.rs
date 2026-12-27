@@ -1360,8 +1360,10 @@ fn lossy_round_trip(compression: &str, params: &[(&str, ciborium::Value)]) -> Ve
     assert_eq!(objects[0].1.len(), data.len());
     objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect()
 }
 
@@ -1425,8 +1427,10 @@ fn zfp_cross_endian_decode_produces_native_bytes() {
     // Decoded bytes should be native-endian.  Interpret with from_ne_bytes.
     let decoded_values: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert_eq!(decoded_values.len(), 100);
     // ZFP at rate=32 should be very close to the original.
@@ -2850,8 +2854,10 @@ fn float32_negative_zero_roundtrips_bit_exactly() {
     let (_, objects) = encode_roundtrip(&desc, &data);
     let decoded: Vec<f32> = objects[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     for (orig, got) in values.iter().zip(decoded.iter()) {
         assert_eq!(orig.to_bits(), got.to_bits());
@@ -2867,8 +2873,10 @@ fn float64_negative_zero_roundtrips_bit_exactly() {
     let (_, objects) = encode_roundtrip(&desc, &data);
     let decoded: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     for (orig, got) in values.iter().zip(decoded.iter()) {
         assert_eq!(orig.to_bits(), got.to_bits());

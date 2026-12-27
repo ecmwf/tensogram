@@ -55,13 +55,12 @@ fn bytes_f32(values: &[f32], order: ByteOrder) -> Vec<u8> {
 
 fn f64_from(bytes: &[u8], order: ByteOrder) -> Vec<f64> {
     bytes
-        .chunks_exact(8)
-        .map(|c| {
-            let a: [u8; 8] = c.try_into().unwrap();
-            match order {
-                ByteOrder::Big => f64::from_be_bytes(a),
-                ByteOrder::Little => f64::from_le_bytes(a),
-            }
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&a| match order {
+            ByteOrder::Big => f64::from_be_bytes(a),
+            ByteOrder::Little => f64::from_le_bytes(a),
         })
         .collect()
 }

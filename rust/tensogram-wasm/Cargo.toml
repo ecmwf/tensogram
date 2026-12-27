@@ -6,7 +6,6 @@ rust-version = "1.88"
 license = "Apache-2.0"
 description = "WebAssembly bindings for the Tensogram N-tensor message format"
 repository = "https://github.com/ecmwf/tensogram"
-homepage = "https://sites.ecmwf.int/docs/tensogram/main"
 documentation = "https://sites.ecmwf.int/docs/tensogram/main"
 readme = "README.md"
 keywords = ["tensogram", "wasm", "webassembly", "scientific-data", "tensor"]
@@ -38,7 +37,6 @@ serde_json = "1"
 js-sys = "0.3"
 # uuid needs the `js` feature for getrandom in WASM
 uuid = { version = "1", features = ["v4", "js"] }
-getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"

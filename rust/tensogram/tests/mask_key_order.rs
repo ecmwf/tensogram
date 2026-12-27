@@ -85,8 +85,10 @@ fn mask_map_order_only_matters_for_canonical_validation() {
         let (_, ranges) = decode_range(message, 0, &[(0, 4)], &opts).unwrap();
         for output in [&objects[0].1, &one, &ranges[0]] {
             let restored: Vec<_> = output
-                .chunks_exact(8)
-                .map(|bytes| f64::from_ne_bytes(bytes.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|bytes| f64::from_ne_bytes(*bytes))
                 .collect();
             assert!(restored[0].is_nan());
             assert_eq!(restored[1..], values[1..]);

@@ -6,7 +6,7 @@ Status: **proposals for review** (no repo-wide change applied yet).
 
 `cargo fmt --check` results depend on the rustfmt version:
 
-- The environment's `rustfmt 1.96.0` wants to reorder imports and explode some
+- The environment's newer `rustfmt` wants to reorder imports and explode some
   call chains in files that are already committed and (were) CI-clean.
 - Different files disagree in *opposite* directions — some want uppercase-first
   imports, some want lowercase-first — so no single `cargo fmt` run leaves the
@@ -16,7 +16,7 @@ Status: **proposals for review** (no repo-wide change applied yet).
 
 1. **Crates are `edition = "2024"`** (workspace `Cargo.toml` and each member).
 2. rustfmt defaults **`style_edition` to the crate `edition`**. A rustfmt new
-   enough to implement the 2024 style (≈ the environment's `1.96.0`) therefore
+   enough to implement the 2024 style (as the environment's is) therefore
    applies 2024 formatting rules — which changed import sorting (case ordering)
    and chain-width behaviour relative to the 2021 style.
 3. The repo's code was formatted over time by **different rustfmt versions**
@@ -51,7 +51,7 @@ Two independent layers of divergence:
   `metadata.rs` has `a.into_iter().map(..).collect()` on one line (~73 cols)
   that current rustfmt explodes regardless of `style_edition`, because the
   nested-call/`chain_width` heuristic changed between the version that wrote the
-  file and `1.96`.
+  file and the environment's.
 
 Conclusion: **no `rustfmt.toml` setting alone makes the current tree clean** —
 the files are genuinely formatted under different rules. The tree must be

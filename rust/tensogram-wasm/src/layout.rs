@@ -474,7 +474,12 @@ pub fn decode_range_from_frame(
             "ranges length must be a multiple of 2 (flat [offset, count] pairs)",
         )));
     }
-    let range_pairs: Vec<(u64, u64)> = flat.chunks_exact(2).map(|w| (w[0], w[1])).collect();
+    let range_pairs: Vec<(u64, u64)> = flat
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|w| (w[0], w[1]))
+        .collect();
 
     let options = DecodeOptions {
         ..Default::default()

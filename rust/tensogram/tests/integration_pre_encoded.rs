@@ -445,8 +445,10 @@ fn test_encode_pre_encoded_with_szip_decode_range() {
     let (_, full_objects) = decode(&msg2, &DecodeOptions::default()).expect("decode full");
     let full_payload = &full_objects[0].1;
     let full_values: Vec<f64> = full_payload
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().expect("8 bytes")))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert_eq!(full_values.len(), 4096);
 
@@ -455,8 +457,10 @@ fn test_encode_pre_encoded_with_szip_decode_range() {
         decode_range(&msg2, 0, &[(100, 500)], &DecodeOptions::default()).expect("decode_range");
     assert_eq!(parts.len(), 1, "one range → one part");
     let part_values: Vec<f64> = parts[0]
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().expect("8 bytes")))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert_eq!(part_values.len(), 500);
 
@@ -875,8 +879,10 @@ fn test_encode_pre_encoded_2d_array() {
     // big-endian wire format).  Verify the values match, not raw bytes.
     let decoded_values: Vec<f32> = objects[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     assert_eq!(decoded_values, values, "2D payload round-trip values");
 }

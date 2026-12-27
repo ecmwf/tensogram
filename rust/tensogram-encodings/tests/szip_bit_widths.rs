@@ -282,8 +282,8 @@ fn float32_whole_byte_widths_round_trip_with_both_backends() {
                 config.compression_backend = reader;
                 let decoded = decode_pipeline(&written.encoded_bytes, &config, true).unwrap();
                 assert_eq!(decoded.len(), float32_bytes().len(), "{bits} bits");
-                for (value, bytes) in values().iter().zip(decoded.chunks_exact(4)) {
-                    let out = f32::from_ne_bytes(bytes.try_into().unwrap());
+                for (value, bytes) in values().iter().zip(decoded.as_chunks::<4>().0.iter()) {
+                    let out = f32::from_ne_bytes(*bytes);
                     let step = 17.0 / f64::from((1u32 << bits.min(16)) - 1) * 2.0;
                     assert!(
                         (f64::from(out) - value).abs() <= step,

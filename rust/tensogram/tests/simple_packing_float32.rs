@@ -60,16 +60,20 @@ fn f64_bytes(values: &[f64], order: ByteOrder) -> Vec<u8> {
 fn native_f32(bytes: &[u8]) -> Vec<f32> {
     assert!(bytes.len().is_multiple_of(4), "length {}", bytes.len());
     bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect()
 }
 
 fn native_f64(bytes: &[u8]) -> Vec<f64> {
     assert!(bytes.len().is_multiple_of(8), "length {}", bytes.len());
     bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect()
 }
 

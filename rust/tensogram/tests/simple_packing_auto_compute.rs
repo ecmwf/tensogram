@@ -125,8 +125,10 @@ fn s1_auto_compute_roundtrips_within_tolerance() {
     // Values round-trip within 16-bit simple_packing tolerance.
     assert_eq!(payload.len(), values.len() * 8);
     let decoded: Vec<f64> = payload
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     let tolerance = (values.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
         - values.iter().cloned().fold(f64::INFINITY, f64::min))
@@ -607,8 +609,10 @@ fn e3_auto_compute_composes_with_shuffle_and_zstd() {
     assert!(returned_desc.params.contains_key("sp_binary_scale_factor"));
     // Round-trip within 16-bit tolerance.
     let decoded: Vec<f64> = payload
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     let tolerance = (values.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
         - values.iter().cloned().fold(f64::INFINITY, f64::min))
@@ -673,13 +677,17 @@ fn e4_auto_compute_handles_big_endian_descriptor() {
     // platform-native re-encoding from the decoded path).
     let n_payload: Vec<f64> = n_objs[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     let b_payload: Vec<f64> = b_objs[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     for (n, b) in n_payload.iter().zip(b_payload.iter()) {
         assert!((n - b).abs() < 1e-9);

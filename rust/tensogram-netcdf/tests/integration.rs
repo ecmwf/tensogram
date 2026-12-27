@@ -211,8 +211,10 @@ fn multi_dtype_nan_values_in_f64_with_nan() {
     if let Some(idx) = nan_idx {
         let data = &objects[idx].1;
         let floats: Vec<f64> = data
-            .chunks_exact(8)
-            .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| f64::from_le_bytes(*b))
             .collect();
         assert!(
             floats.iter().any(|v: &f64| v.is_nan()),
@@ -944,8 +946,10 @@ fn attr_type_variants_string_scale_factor_returns_raw_data() {
     assert_eq!(objects[idx].0.dtype, Dtype::Int16);
     let values: Vec<i16> = objects[idx]
         .1
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
         .collect();
     assert_eq!(values, vec![1, 2, 3, 4]);
     let Some(ciborium::Value::Map(netcdf)) = meta.base[idx].get("netcdf") else {
@@ -1109,8 +1113,10 @@ fn attr_type_variants_missing_value_replaced_with_nan() {
         .expect("with_missing variable");
     let data = &objects[idx].1;
     let floats: Vec<f64> = data
-        .chunks_exact(8)
-        .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| f64::from_le_bytes(*b))
         .collect();
     let nan_count = floats.iter().filter(|v| v.is_nan()).count();
     assert_eq!(

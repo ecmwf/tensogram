@@ -712,7 +712,7 @@ fn encode_aligned<const N: usize>(
         return Err(PackingError::UnsupportedAlignedWidth(N));
     }
 
-    for (chunk, &v) in out.chunks_exact_mut(N).zip(values) {
+    for (chunk, &v) in out.as_chunks_mut::<N>().0.iter_mut().zip(values) {
         let q = quantise(v, refv, scale, max_packed);
         splat_aligned::<N>(chunk, q);
     }
@@ -1076,7 +1076,7 @@ fn decode_aligned<const N: usize>(
 
     let mut values: Vec<f64> = Vec::new();
     try_reserve_f64(&mut values, num_values)?;
-    for chunk in packed[..num_values * N].chunks_exact(N) {
+    for chunk in packed[..num_values * N].as_chunks::<N>().0 {
         let packed_int = gather_aligned::<N>(chunk);
         values.push(dequantise(packed_int, refv, inv_scale));
     }

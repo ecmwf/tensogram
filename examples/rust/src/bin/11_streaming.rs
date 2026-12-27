@@ -98,8 +98,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (i, (desc, data)) in objects.iter().enumerate() {
         let values: Vec<f32> = data
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         println!("  Object {i}: shape={:?} values={values:?}", desc.shape);
     }

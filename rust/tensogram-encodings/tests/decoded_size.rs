@@ -84,8 +84,10 @@ impl Codec {
             EncodingType::None
         } else {
             let values: Vec<f64> = data
-                .chunks_exact(8)
-                .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| f64::from_ne_bytes(*c))
                 .collect();
             EncodingType::SimplePacking(
                 simple_packing::compute_params(&values, self.packed_bits, 0).unwrap(),

@@ -459,8 +459,7 @@ fn scan_f32(
     masks: &mut MaskSet,
     saw_any: &mut bool,
 ) -> Result<()> {
-    for (i, c) in chunk.chunks_exact(4).enumerate() {
-        let &[b0, b1, b2, b3] = c else { continue };
+    for (i, &[b0, b1, b2, b3]) in chunk.as_chunks::<4>().0.iter().enumerate() {
         let val = match byte_order {
             ByteOrder::Big => f32::from_be_bytes([b0, b1, b2, b3]),
             ByteOrder::Little => f32::from_le_bytes([b0, b1, b2, b3]),
@@ -489,10 +488,7 @@ fn scan_f64(
     masks: &mut MaskSet,
     saw_any: &mut bool,
 ) -> Result<()> {
-    for (i, c) in chunk.chunks_exact(8).enumerate() {
-        let &[b0, b1, b2, b3, b4, b5, b6, b7] = c else {
-            continue;
-        };
+    for (i, &[b0, b1, b2, b3, b4, b5, b6, b7]) in chunk.as_chunks::<8>().0.iter().enumerate() {
         let val = match byte_order {
             ByteOrder::Big => f64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
             ByteOrder::Little => f64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
@@ -568,8 +564,7 @@ fn scan_half(
     saw_any: &mut bool,
     layout: &HalfLayout,
 ) -> Result<()> {
-    for (i, c) in chunk.chunks_exact(2).enumerate() {
-        let &[b0, b1] = c else { continue };
+    for (i, &[b0, b1]) in chunk.as_chunks::<2>().0.iter().enumerate() {
         let bits = match byte_order {
             ByteOrder::Big => u16::from_be_bytes([b0, b1]),
             ByteOrder::Little => u16::from_le_bytes([b0, b1]),
@@ -598,10 +593,7 @@ fn scan_complex64(
     masks: &mut MaskSet,
     saw_any: &mut bool,
 ) -> Result<()> {
-    for (i, c) in chunk.chunks_exact(8).enumerate() {
-        let &[r0, r1, r2, r3, im0, im1, im2, im3] = c else {
-            continue;
-        };
+    for (i, &[r0, r1, r2, r3, im0, im1, im2, im3]) in chunk.as_chunks::<8>().0.iter().enumerate() {
         let (real, imag) = match byte_order {
             ByteOrder::Big => (
                 f32::from_be_bytes([r0, r1, r2, r3]),
@@ -637,7 +629,7 @@ fn scan_complex128(
     masks: &mut MaskSet,
     saw_any: &mut bool,
 ) -> Result<()> {
-    for (i, c) in chunk.chunks_exact(16).enumerate() {
+    for (i, c) in chunk.as_chunks::<16>().0.iter().enumerate() {
         // Destructure the full 16-byte complex128 element so we can
         // parse real and imaginary components independently of byte
         // order.
@@ -658,10 +650,7 @@ fn scan_complex128(
             im5,
             im6,
             im7,
-        ] = c
-        else {
-            continue;
-        };
+        ] = c;
         let (real, imag) = match byte_order {
             ByteOrder::Big => (
                 f64::from_be_bytes([r0, r1, r2, r3, r4, r5, r6, r7]),

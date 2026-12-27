@@ -46,8 +46,10 @@ fn zfp_encode_respects_declared_input_byte_order() {
         let (_, objects) = decode(&message, &DecodeOptions::default()).unwrap();
         objects[0]
             .1
-            .chunks_exact(8)
-            .map(|bytes| f64::from_ne_bytes(bytes.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|bytes| f64::from_ne_bytes(*bytes))
             .collect()
     };
     let be = round_trip(
@@ -98,9 +100,10 @@ fn element_bytes(value: f64, dtype: Dtype, byte_order: ByteOrder) -> Vec<u8> {
 fn element_values(bytes: &[u8], dtype: Dtype, byte_order: ByteOrder) -> Vec<f64> {
     if dtype == Dtype::Float32 {
         bytes
-            .chunks_exact(4)
-            .map(|c| {
-                let a: [u8; 4] = c.try_into().unwrap();
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&a| {
                 f64::from(match byte_order {
                     ByteOrder::Big => f32::from_be_bytes(a),
                     ByteOrder::Little => f32::from_le_bytes(a),
@@ -109,13 +112,12 @@ fn element_values(bytes: &[u8], dtype: Dtype, byte_order: ByteOrder) -> Vec<f64>
             .collect()
     } else {
         bytes
-            .chunks_exact(8)
-            .map(|c| {
-                let a: [u8; 8] = c.try_into().unwrap();
-                match byte_order {
-                    ByteOrder::Big => f64::from_be_bytes(a),
-                    ByteOrder::Little => f64::from_le_bytes(a),
-                }
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&a| match byte_order {
+                ByteOrder::Big => f64::from_be_bytes(a),
+                ByteOrder::Little => f64::from_le_bytes(a),
             })
             .collect()
     }

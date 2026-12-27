@@ -143,8 +143,10 @@ mod tests {
     fn zfp_decompress_big_endian_output() {
         // Big-endian in, big-endian out.
         let data: Vec<u8> = smooth_data(64)
-            .chunks_exact(8)
-            .flat_map(|c| f64::from_ne_bytes(c.try_into().unwrap()).to_be_bytes())
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .flat_map(|c| f64::from_ne_bytes(*c).to_be_bytes())
             .collect();
         let compressor = ZfpCompressor {
             mode: ZfpMode::FixedRate { rate: 24.0 },
@@ -155,9 +157,14 @@ mod tests {
         let decoded = compressor.decompress(&result.data, data.len()).unwrap();
         assert_eq!(decoded.len(), data.len());
 
-        for (input, output) in data.chunks_exact(8).zip(decoded.chunks_exact(8)) {
-            let original = f64::from_be_bytes(input.try_into().unwrap());
-            let v = f64::from_be_bytes(output.try_into().unwrap());
+        for (input, output) in data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(decoded.as_chunks::<8>().0.iter())
+        {
+            let original = f64::from_be_bytes(*input);
+            let v = f64::from_be_bytes(*output);
             assert!((original - v).abs() < 1e-4, "orig={original}, dec={v}");
         }
     }

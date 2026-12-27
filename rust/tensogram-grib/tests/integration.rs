@@ -123,8 +123,10 @@ fn test_2t_round_trip() {
 
     // Spot-check: all values should be finite f64.
     let values: Vec<f64> = raw_bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
         .collect();
     assert!(
         values.iter().all(|v| v.is_finite()),
@@ -182,8 +184,10 @@ fn test_t_pl_round_trip() {
     assert_eq!(raw_bytes.len(), expected_elements * 8);
 
     let values: Vec<f64> = raw_bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
         .collect();
     assert!(values.iter().all(|v| v.is_finite()));
     // 600 hPa temperature: should have values in a reasonable range (180-320 K).
