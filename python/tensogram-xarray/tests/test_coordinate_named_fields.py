@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import warnings
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -278,34 +279,6 @@ class TestTheNameOfACoordinateAndOfAField:
         for ds in datasets:
             np.testing.assert_array_equal(ds["pressure"].values, self.LEVELS)
 
-    @pytest.mark.parametrize("open_", [_single, _merged])
-    def test_drop_variables_takes_the_name_shown(self, tmp_path: Path, open_):
-        msg = _message(
-            [
-                ({"name": "pressure", "dim_names": ["p"]}, self.LEVELS),
-                ({"name": "pressure"}, FIELD),
-            ]
-        )
-        ds = open_(_write(tmp_path / "f.tgm", msg), drop_variables=["pressure_field"])
-        assert list(ds.data_vars) == []
-        np.testing.assert_array_equal(ds["pressure"].values, self.LEVELS)
-
-    def test_dropping_the_file_name_drops_the_field_of_one_message(self, tmp_path: Path, caplog):
-        """``drop_variables`` leaves coordinates alone when one message is opened."""
-        msg = _message(
-            [
-                ({"name": "latitude"}, self.LEVELS),
-                ({"name": "t", "id": "latitude", "dim_names": ["latitude"]}, self.LEVELS),
-            ]
-        )
-        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
-            ds = _single(
-                _write(tmp_path / "f.tgm", msg), variable_key="id", drop_variables=["latitude"]
-            )
-        assert list(ds.coords) == ["latitude"]
-        assert list(ds.data_vars) == []
-        assert not caplog.records
-
     @pytest.mark.parametrize("open_", [_grouped, _merged])
     def test_in_other_messages(self, tmp_path: Path, open_):
         msgs = [
@@ -313,7 +286,117 @@ class TestTheNameOfACoordinateAndOfAField:
             _message([({"name": "pressure"}, FIELD)]),
         ]
         with pytest.warns(DimensionGuessWarning):
-            ds = open_(
-                _write(tmp_path / "f.tgm", *msgs) if False else _write(tmp_path / "g.tgm", *msgs)
-            )
+            ds = open_(_write(tmp_path / "f.tgm", *msgs))
         np.testing.assert_array_equal(ds["pressure_field"].values, FIELD)
+
+
+class TestTheNameOfADimension:
+    """xarray makes a variable named like a dimension a coordinate, so a field
+    with a coordinate name does not take the name of a dimension."""
+
+    HINT: ClassVar[dict] = {"dim_names": ["y", "x"]}
+
+    @pytest.mark.parametrize("open_", [*ONE_DATASET, _grouped])
+    def test_a_field_named_like_a_dimension_stays_data(self, tmp_path: Path, caplog, open_):
+        msg = _message([({"name": "x"}, FIELD), ({"name": "t", **self.HINT}, OTHER)])
+        path = _write(tmp_path / "f.tgm", msg)
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            ds = open_(path)
+        assert list(ds.coords) == []
+        assert sorted(ds.data_vars) == ["t", "x_field"]
+        assert ds["x_field"].dims == ("dim_0", "dim_1")
+        np.testing.assert_array_equal(ds["x_field"].values, FIELD)
+        assert "a dimension has this name" in caplog.text
+        assert "message 0, object 0" in caplog.text
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    def test_its_own_dimension_counts(self, tmp_path: Path, open_):
+        msg = _message([({"name": "pressure"}, FIELD)], extra={"dim_names": {"3": "pressure"}})
+        ds = open_(_write(tmp_path / "f.tgm", msg))
+        assert list(ds.data_vars) == ["pressure_field"]
+        assert ds["pressure_field"].dims == ("dim_0", "pressure")
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    def test_a_renamed_field_does_not_take_one_either(self, tmp_path: Path, open_):
+        levels = np.arange(3.0)
+        msg = _message(
+            [
+                ({"name": "pressure", "dim_names": ["pressure_field"]}, levels),
+                ({"name": "pressure"}, FIELD),
+            ]
+        )
+        path = _write(tmp_path / "f.tgm", msg)
+        with pytest.warns(DimensionGuessWarning):
+            ds = open_(path)
+        assert list(ds.coords) == ["pressure"]
+        assert list(ds.data_vars) == ["pressure_field_field"]
+        np.testing.assert_array_equal(ds["pressure_field_field"].values, FIELD)
+
+    @pytest.mark.parametrize("open_", [_grouped, _merged])
+    def test_a_dimension_of_another_message(self, tmp_path: Path, open_):
+        msgs = [
+            _message(
+                [({"name": "x"}, FIELD + step), ({"name": "t", **self.HINT}, OTHER)], {"s": step}
+            )
+            for step in (0, 6)
+        ]
+        ds = open_(_write(tmp_path / "f.tgm", *msgs))
+        assert sorted(ds.data_vars) == ["t", "x_field"]
+        np.testing.assert_array_equal(ds["x_field"].values, np.stack([FIELD, FIELD + 6]))
+
+    @pytest.mark.parametrize("open_", [_single, _merged])
+    def test_the_name_does_not_depend_on_what_is_dropped(self, tmp_path: Path, open_):
+        msg = _message([({"name": "x"}, FIELD), ({"name": "t", **self.HINT}, OTHER)])
+        ds = open_(_write(tmp_path / "f.tgm", msg), drop_variables=["t"])
+        assert list(ds.data_vars) == ["x_field"]
+
+    @pytest.mark.parametrize("open_", [*ONE_DATASET, _grouped])
+    @pytest.mark.parametrize(
+        ("entry", "kwargs"),
+        [({"name": "station"}, {}), ({"name": "t", "id": "station"}, {"variable_key": "id"})],
+    )
+    def test_other_variables_keep_their_name(self, tmp_path: Path, open_, entry, kwargs):
+        """Without a coordinate name such a variable opened before, as xarray shows it."""
+        msg = _message([({**entry, "dim_names": ["station"]}, np.arange(3.0))])
+        ds = open_(_write(tmp_path / "f.tgm", msg), **kwargs)
+        assert list(ds.variables) == ["station"]
+
+
+class TestDropVariables:
+    """In a file with a field like these, a name means what the Dataset shows."""
+
+    LEVELS = np.array([1000.0, 850.0, 500.0])
+
+    def _file(self, path: Path) -> str:
+        msg = _message(
+            [
+                ({"name": "pressure", "dim_names": ["p"]}, self.LEVELS),
+                ({"name": "pressure"}, FIELD),
+            ]
+        )
+        return _write(path, msg)
+
+    @pytest.mark.parametrize("open_", ONE_DATASET)
+    def test_the_coordinate(self, tmp_path: Path, open_):
+        ds = open_(self._file(tmp_path / "f.tgm"), drop_variables=["pressure"])
+        assert list(ds.coords) == []
+        assert list(ds.data_vars) == ["pressure_field"]
+        np.testing.assert_array_equal(ds["pressure_field"].values, FIELD)
+
+    @pytest.mark.parametrize("open_", ONE_DATASET)
+    def test_the_field(self, tmp_path: Path, open_):
+        ds = open_(self._file(tmp_path / "f.tgm"), drop_variables=["pressure_field"])
+        assert list(ds.coords) == ["pressure"]
+        assert list(ds.data_vars) == []
+
+    @pytest.mark.parametrize("open_", ONE_DATASET)
+    def test_a_coordinate_beside_a_field(self, tmp_path: Path, open_):
+        msg = _message([({"name": "level"}, self.LEVELS), ({"name": "pressure"}, FIELD)])
+        ds = open_(_write(tmp_path / "f.tgm", msg), drop_variables=["level"])
+        assert list(ds.coords) == []
+        assert list(ds.data_vars) == ["pressure"]
+
+    def test_one_message_of_other_files_keeps_its_coordinates(self, tmp_path: Path):
+        msg = _message([({"name": "level"}, self.LEVELS), ({"name": "t"}, self.LEVELS)])
+        ds = _single(_write(tmp_path / "f.tgm", msg), drop_variables=["level", "t"])
+        assert list(ds.coords) == ["level"]

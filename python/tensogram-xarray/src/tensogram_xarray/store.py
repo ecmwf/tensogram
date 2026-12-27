@@ -15,6 +15,7 @@ lazy-loaded data backed by :class:`TensogramBackendArray`.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import threading
@@ -26,18 +27,23 @@ import numpy as np
 import xarray as xr
 from xarray.core import indexing
 
-from tensogram_xarray.array import TensogramBackendArray, _same_values, _supports_range_decode
-from tensogram_xarray.coords import detect_coords
+from tensogram_xarray.array import (
+    TensogramBackendArray,
+    _all_values,
+    _same_values,
+    _supports_range_decode,
+)
+from tensogram_xarray.coords import coordinate_name, detect_coords
 from tensogram_xarray.guesses import LengthGuesses
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
     coord_axes,
     coord_axis_names,
+    data_object_names,
+    data_variable_names,
     describe_objects,
     dim_sizes,
-    name_beside_coords,
     resolve_dims_for_axes,
-    resolve_variable_name,
     strip_structural_keys,
 )
 from tensogram_xarray.scanner import RESERVED_KEY
@@ -329,7 +335,17 @@ class TensogramDataStore:
         extra_dim_names_hint = self._extra_dim_names_hint()
 
         shapes = [tuple(d.shape) for d in self._descriptors]
-        coord_indices, var_indices, coord_dim_names, coord_dims = detect_coords(
+        # The first of the compared stays read, the others come and go.
+        read = functools.lru_cache(maxsize=2)(lambda i: _all_values(self._backend_array(i)))
+        compared_equal: set[int] = set()
+
+        def same_values(first: int, other: int) -> bool:
+            equal = shapes[first] == shapes[other] and _same_values(read(first), read(other))
+            if equal:
+                compared_equal.update((first, other))
+            return equal
+
+        coord_indices, var_indices, coord_dim_names, coord_dims, unshared = detect_coords(
             obj_metas,
             lambda i: coord_axis_names(
                 shapes[i],
@@ -338,6 +354,9 @@ class TensogramDataStore:
                 shapes,
                 user_dim_names=self.dim_names,
             ),
+            self.variable_key,
+            same_values=same_values,
+            file_path=self.file_path,
         )
 
         coord_vars: dict[str, xr.Variable] = {}
@@ -346,26 +365,8 @@ class TensogramDataStore:
         coords_left_out: dict[str, list[int]] = {}
         coord_metas: dict[str, list[dict[str, Any]]] = {}  # of the shown one and its copies
         for ci in coord_indices:
-            desc = self._descriptors[ci]
             dim_name = coord_dim_names[ci]
-            np_dtype = _to_numpy_dtype(desc.dtype)
-            shape = tuple(desc.shape)
-
-            backend_array = TensogramBackendArray(
-                file_path=self.file_path,
-                msg_index=self.msg_index,
-                obj_index=ci,
-                shape=shape,
-                dtype=np_dtype,
-                supports_range=_supports_range_decode(desc),
-                range_threshold=self.range_threshold,
-                lock=self._lock,
-                storage_options=self.storage_options,
-                shared_file=self._file,
-                verify_hash=self.verify_hash,
-            )
-            self._backend_arrays.append(backend_array)
-            lazy_data = indexing.LazilyIndexedArray(backend_array)
+            lazy_data = indexing.LazilyIndexedArray(self._backend_array(ci))
 
             variable = xr.Variable(coord_dims[ci], lazy_data, strip_structural_keys(obj_metas[ci]))
             shown = coord_vars.get(dim_name)
@@ -373,7 +374,10 @@ class TensogramDataStore:
                 coord_vars[dim_name] = variable
                 coord_first[dim_name] = ci
                 coord_metas[dim_name] = [obj_metas[ci]]
-            elif shown.dims == variable.dims and _same_values(shown.values, variable.values):
+            elif shown.dims == variable.dims and (
+                {ci, coord_first[dim_name]} <= compared_equal
+                or _same_values(shown.values, variable.values)
+            ):
                 coord_metas[dim_name].append(obj_metas[ci])
             else:
                 coords_left_out.setdefault(dim_name, []).append(ci)
@@ -388,29 +392,64 @@ class TensogramDataStore:
         dropped = drop_variables or set()
         var_first: dict[str, int] = {}
         vars_left_out: dict[str, list[int]] = {}
-        file_names = {
-            vi: resolve_variable_name(vi, obj_metas[vi], self.variable_key) for vi in var_indices
+
+        def resolve_axes(vi: int) -> tuple[list[tuple[str, bool]], dict[int, str]]:
+            by_length: dict[int, str] = {}
+            dims = resolve_dims_for_axes(
+                tuple(self._descriptors[vi].shape),
+                user_dim_names=self.dim_names,
+                coord_dim_sizes=coord_dim_sizes,
+                per_object_meta=obj_metas[vi],
+                extra_dim_names_hint=extra_dim_names_hint,
+                coord_axes=coord_axes(coord_vars),
+                by_length=by_length,
+            )
+            return dims, by_length
+
+        file_names = dict(
+            zip(
+                var_indices,
+                data_object_names(
+                    [(vi, obj_metas[vi]) for vi in var_indices],
+                    self.variable_key,
+                    by_path={p for p, vi in enumerate(var_indices) if vi in unshared},
+                ),
+                strict=True,
+            )
+        )
+        first_of: dict[str, int] = {}
+        for vi, file_name in file_names.items():
+            first_of.setdefault(file_name, vi)
+        # A variable's name depends on the dimensions of all of them, dropped
+        # ones too.  With dim_names those are the given names.
+        axes = (
+            {}
+            if self.dim_names is not None
+            else {vi: resolve_axes(vi) for vi in first_of.values()}
+        )
+        all_dims = set(coord_dim_sizes).union(
+            self.dim_names or (), (dim for dims, _ in axes.values() for dim, _ in dims)
+        )
+        # A message with such a field has names that a Dataset could not hold
+        # as they are, so drop_variables means the names that it shows.
+        fields = {
+            file_names[vi]
+            for vi in var_indices
+            if coordinate_name(obj_metas[vi], self.variable_key)
         }
-        names_in_use = set(file_names.values())
-        shown_names: dict[str, str] = {}
+        shown_names = data_variable_names(
+            {name: [(self.msg_index, vi)] for name, vi in first_of.items()},
+            fields=fields,
+            coord_names=coord_vars,
+            dim_names=all_dims,
+            file_path=self.file_path,
+            as_is=() if fields else dropped,
+        )
+
         for vi in var_indices:
             desc = self._descriptors[vi]
-            file_name = file_names[vi]
-            if file_name not in shown_names:
-                # Coordinates are not dropped here, so dropping a name takes the
-                # field of that name out whole, also one beside a coordinate.
-                shown_names[file_name] = (
-                    file_name
-                    if file_name in dropped
-                    else name_beside_coords(
-                        file_name,
-                        coord_vars,
-                        names_in_use,
-                        [(self.msg_index, vi)],
-                        self.file_path,
-                    )
-                )
-            var_name = shown_names[file_name]
+            shape = tuple(desc.shape)
+            var_name = shown_names[file_names[vi]]
             # A dropped variable still says which coordinates are in use.  With
             # dim_names nothing is guessed, and its rank may not fit them.
             if var_name in dropped:
@@ -422,39 +461,13 @@ class TensogramDataStore:
             else:
                 var_first[var_name] = vi
 
-            shape = tuple(desc.shape)
-
-            by_length: dict[int, str] = {}
-            dims_with_provenance = resolve_dims_for_axes(
-                shape,
-                user_dim_names=self.dim_names,
-                coord_dim_sizes=coord_dim_sizes,
-                per_object_meta=obj_metas[vi],
-                extra_dim_names_hint=extra_dim_names_hint,
-                coord_axes=coord_axes(coord_vars),
-                by_length=by_length,
-            )
+            dims_with_provenance, by_length = axes[vi] if vi in axes else resolve_axes(vi)
             dims = [dim for dim, _ in dims_with_provenance]
             guesses.add(var_name, shape, dims, by_length, [obj_metas[vi]])
             if var_name in dropped:
                 continue
 
-            np_dtype = _to_numpy_dtype(desc.dtype)
-
-            backend_array = TensogramBackendArray(
-                file_path=self.file_path,
-                msg_index=self.msg_index,
-                obj_index=vi,
-                shape=shape,
-                dtype=np_dtype,
-                supports_range=_supports_range_decode(desc),
-                range_threshold=self.range_threshold,
-                lock=self._lock,
-                storage_options=self.storage_options,
-                shared_file=self._file,
-                verify_hash=self.verify_hash,
-            )
-            self._backend_arrays.append(backend_array)
+            backend_array = self._backend_array(vi)
 
             plans.append(
                 _DataVarPlan(
@@ -479,7 +492,29 @@ class TensogramDataStore:
 
         guesses.warn(self.file_path, [self], dropped)
 
+        if fields:
+            coord_vars = {k: v for k, v in coord_vars.items() if k not in dropped}
+
         return xr.Dataset(data_vars, coords=coord_vars, attrs=dataset_attrs)
+
+    def _backend_array(self, obj_index: int) -> TensogramBackendArray:
+        """A lazy backing array of an object, released by :meth:`close`."""
+        desc = self._descriptors[obj_index]
+        array = TensogramBackendArray(
+            file_path=self.file_path,
+            msg_index=self.msg_index,
+            obj_index=obj_index,
+            shape=tuple(desc.shape),
+            dtype=_to_numpy_dtype(desc.dtype),
+            supports_range=_supports_range_decode(desc),
+            range_threshold=self.range_threshold,
+            lock=self._lock,
+            storage_options=self.storage_options,
+            shared_file=self._file,
+            verify_hash=self.verify_hash,
+        )
+        self._backend_arrays.append(array)
+        return array
 
     def _warn_left_out(self, kind: str, name: str, shown: int, left_out: list[int]) -> None:
         """Warn that objects of one name cannot all be in the Dataset."""

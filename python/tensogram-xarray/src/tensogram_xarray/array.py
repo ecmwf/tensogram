@@ -31,6 +31,7 @@ from itertools import product as iterproduct
 from typing import Any
 
 import numpy as np
+import xarray as xr
 from xarray.backends import BackendArray
 from xarray.core import indexing
 
@@ -73,6 +74,12 @@ def _same_values(a: np.ndarray, b: np.ndarray) -> bool:
         return bool(np.array_equal(a, b, equal_nan=True))
     except TypeError:  # equal_nan needs a numeric dtype
         return bool(np.array_equal(a, b))
+
+
+def _all_values(array: BackendArray) -> np.ndarray:
+    """Every value of a backing array, read now."""
+    dims = tuple(f"axis_{i}" for i in range(len(array.shape)))
+    return xr.Variable(dims, indexing.LazilyIndexedArray(array)).values
 
 
 def _is_contiguous_slice(key: tuple) -> bool:

@@ -19,7 +19,15 @@ import logging
 from collections.abc import Container, Iterable, Mapping, Sequence
 from typing import Any
 
-from tensogram_xarray.coords import CANONICAL_DIM, names_every_axis
+from tensogram_xarray.coords import (
+    CANONICAL_DIM,
+    INTERNAL_KEY_PREFIX,
+    _resolve_dotted,
+    names_every_axis,
+    path_name,
+    stored_path,
+    usable_variable_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +47,12 @@ STRUCTURAL_META_KEYS: frozenset[str] = frozenset({PER_OBJECT_DIM_NAMES_KEY, CHUN
 
 
 def strip_structural_keys(meta: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a copy of *meta* without :data:`STRUCTURAL_META_KEYS`."""
-    return {k: v for k, v in meta.items() if k not in STRUCTURAL_META_KEYS}
+    """*meta* without :data:`STRUCTURAL_META_KEYS` and the internal keys."""
+    return {
+        k: v
+        for k, v in meta.items()
+        if k not in STRUCTURAL_META_KEYS and not k.startswith(INTERNAL_KEY_PREFIX)
+    }
 
 
 def resolve_dim_names(
@@ -296,33 +308,53 @@ def coord_axis_names(
     return names
 
 
-def name_beside_coords(
-    name: str,
+def data_variable_names(
+    objects: Mapping[str, Iterable[tuple[int, int]]],
+    *,
+    fields: Container[str],
     coord_names: Container[str],
-    variable_names: Container[str],
-    objects: Iterable[tuple[int, int]],
+    dim_names: Container[str],
     file_path: str,
-) -> str:
-    """The name of a data variable in a Dataset with coordinates *coord_names*.
+    as_is: Container[str] = (),
+) -> dict[str, str]:
+    """The name in the Dataset of every data variable, by its name in the file.
 
-    A Dataset holds one variable per name, so a data variable named like a
-    coordinate (a 2-d ``pressure`` field beside the 1-d ``pressure``) gets
-    ``_field`` appended, until no coordinate and none of *variable_names* has
-    the name, and a warning says which *objects* it is.
+    *objects* holds, per name in the file, the ``(msg_index, obj_index)`` of
+    its objects.  A Dataset holds one variable per name, so a name that a
+    coordinate has (a 2-d ``pressure`` field beside the 1-d ``pressure``) is
+    not free.  Nor, for one of the *fields* (objects with a coordinate name
+    that are data), is the name of a dimension: xarray would make it a
+    coordinate.  Such a variable gets ``_field`` appended until no coordinate,
+    dimension or variable has the name, and a warning says which objects it
+    is.  All others keep their name, as do those in *as_is*.
     """
-    if name not in coord_names:
-        return name
-    free = f"{name}_field"
-    while free in coord_names or free in variable_names:
-        free += "_field"
-    logger.warning(
-        "variable %r: a coordinate has this name, so this one is %r (%s in %s)",
-        name,
-        free,
-        describe_objects(objects),
-        file_path,
-    )
-    return free
+    shown: dict[str, str] = {}
+    taken = set(objects)
+    for name, found in objects.items():
+        if name in as_is:
+            shown[name] = name
+            continue
+        if name in coord_names:
+            holder = "a coordinate"
+        elif name in fields and name in dim_names:
+            holder = "a dimension"
+        else:
+            shown[name] = name
+            continue
+        free = f"{name}_field"
+        while free in taken or free in coord_names or free in dim_names:
+            free += "_field"
+        taken.add(free)
+        shown[name] = free
+        logger.warning(
+            "variable %r: %s has this name, so this one is %r (%s in %s)",
+            name,
+            holder,
+            free,
+            describe_objects(found),
+            file_path,
+        )
+    return shown
 
 
 def coord_axes(coord_vars: Mapping[str, Any]) -> dict[str, str]:
@@ -371,17 +403,6 @@ def dim_sizes(variables: Mapping[str, Any]) -> dict[str, int]:
     return sizes
 
 
-def _resolve_dotted(meta: dict[str, Any], dotted_key: str) -> Any:
-    """Resolve a dotted key path like ``mars.param`` in a nested dict."""
-    parts = dotted_key.split(".")
-    current: Any = meta
-    for part in parts:
-        if not isinstance(current, dict) or part not in current:
-            return None
-        current = current[part]
-    return current
-
-
 # Dotted-path metadata keys to try for variable naming, in priority order.
 # Must match the priority chain in tensogram-zarr's mapping.py.
 _VARIABLE_NAME_KEYS = [
@@ -402,17 +423,19 @@ def resolve_variable_name(
 
     If *variable_key* is given (e.g. ``"mars.param"``), the value at that
     dotted path in the per-object metadata is used.  Otherwise the function
-    tries ``_VARIABLE_NAME_KEYS`` in priority order, then falls back to a
-    generic ``"object_<index>"`` name.
+    tries ``_VARIABLE_NAME_KEYS`` in priority order, then the last part of the
+    stored path (:func:`~tensogram_xarray.coords.path_name`), then falls back
+    to a generic ``"object_<index>"`` name.
 
-    The priority chain matches ``tensogram-zarr``'s ``resolve_variable_name``
-    so that the same ``.tgm`` file produces consistent variable names
-    regardless of which backend opens it.
+    The priority chain of metadata keys matches ``tensogram-zarr``'s
+    ``resolve_variable_name``.  A file that the Zarr store wrote is read there
+    by its paths, which here name only what the keys do not.
     """
     source = per_object_meta or {}
 
     # Try explicit key first, then the standard priority chain.
-    keys_to_try = [variable_key] if variable_key else []
+    explicit = usable_variable_key(variable_key)
+    keys_to_try = [explicit] if explicit else []
     keys_to_try.extend(_VARIABLE_NAME_KEYS)
 
     for key in keys_to_try:
@@ -420,4 +443,52 @@ def resolve_variable_name(
         if val is not None:
             return str(val)
 
-    return f"object_{obj_index}"
+    name = path_name(source)
+    return f"object_{obj_index}" if name is None else name
+
+
+def data_object_names(
+    objects: Sequence[tuple[int, dict[str, Any]]],
+    variable_key: str | None,
+    by_path: Container[int] = (),
+) -> list[str]:
+    """The name of each data object, given as ``(obj_index, metadata)``.
+
+    That of :func:`resolve_variable_name`, but where objects of one name have
+    different stored paths, one variable would hold only one of them: each
+    takes its path instead, with ``_`` for ``/``, and ``_field`` appended
+    while another object has that name.  So do the objects at the positions
+    *by_path* (the ``unshared`` of :func:`~tensogram_xarray.coords.detect_coords`),
+    unless *variable_key* names them.
+    """
+    names = [resolve_variable_name(i, meta, variable_key) for i, meta in objects]
+    paths = [stored_path(meta) for _, meta in objects]
+
+    paths_of: dict[str, set[str]] = {}
+    for name, path in zip(names, paths):
+        if path is not None:
+            paths_of.setdefault(name, set()).add(path)
+    shared = {name for name, found in paths_of.items() if len(found) > 1}
+
+    key = usable_variable_key(variable_key)
+    takes_path = [
+        path is not None
+        and (
+            name in shared
+            or (position in by_path and (key is None or _resolve_dotted(meta, key) is None))
+        )
+        for position, (name, path, (_, meta)) in enumerate(zip(names, paths, objects))
+    ]
+    taken = {name for name, takes in zip(names, takes_path) if not takes}
+    given: dict[tuple[str, str], str] = {}
+    for position, (name, path) in enumerate(zip(names, paths)):
+        if not takes_path[position]:
+            continue
+        if (name, path) not in given:
+            free = path.replace("/", "_")
+            while free in taken:
+                free += "_field"
+            taken.add(free)
+            given[name, path] = free
+        names[position] = given[name, path]
+    return names

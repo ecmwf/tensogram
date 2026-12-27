@@ -367,7 +367,7 @@ When `variable_key="mars.param"` is used, the `resolve_variable_name()` function
 
 Coordinate detection (`detect_coords`) is case-insensitive: `"LATITUDE"`, `"Lat"`, and `"latitude"` all match the known coordinate name `"latitude"`. The canonical dimension name is always lowercase (e.g. `"latitude"`, not `"LATITUDE"`).
 
-The name alone makes an object a coordinate, whatever its shape: a surface `pressure` field or a field named `level` is one too, and with several dimensions it then needs `dim_names` for all of them, or opening raises `ValueError`. See *Known Coordinate Names* in the xarray guide.
+With one dimension, the name alone makes an object a coordinate. With several, such as a surface `pressure` field or a 2-D `latitude`, it is a coordinate only when every dimension has a name, from `dim_names` in the file or the `dim_names=` argument; else it is a data variable. A data variable does not take the name of a coordinate, nor, for one of these fields, the name of a dimension: it gets `_field` appended (`pressure_field`, `x_field`) and a warning says so. See *Known Coordinate Names* in the xarray guide.
 
 ### Ambiguous Dimension Size Matching
 
@@ -806,7 +806,9 @@ error: framing error: buffer too short ...
 | Stacked objects, or blocks, that name their dimensions differently | `ValueError` naming them |
 | A stacked dimension with the name of another axis or variable | It gets the variable's name as a suffix |
 | A coordinate with other `dim_names` in another message | `ValueError("coordinate ... lies along ...")` |
-| A coordinate name on an object of several dimensions without `dim_names` | `ValueError("... is taken as a coordinate ...")` |
+| A coordinate name on an object of several dimensions, not all of them named | It is a data variable |
+| A data variable with the name of a coordinate, or such a field with the name of a dimension | It gets `_field` appended; a warning names it |
+| Coordinates of one name at different stored paths, with other values or shapes | None is a coordinate: each is a data variable named by its path, and a warning says so |
 | `chunk_offset` blocks with the last one missing | Not detected: the size is taken from the blocks |
 | A coordinate repeated with other values | `ValueError("coordinate ... has other values ...")` |
 

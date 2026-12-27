@@ -33,6 +33,7 @@ from xarray.core import indexing
 from tensogram_xarray.array import (
     StackedBackendArray,
     TensogramBackendArray,
+    _all_values,
     _same_values,
 )
 from tensogram_xarray.chunks import (
@@ -41,7 +42,7 @@ from tensogram_xarray.chunks import (
     _join_chunks,
     _object_reader,
 )
-from tensogram_xarray.coords import detect_coords
+from tensogram_xarray.coords import coordinate_name, detect_coords, stored_path
 from tensogram_xarray.guesses import LengthGuesses
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
@@ -49,12 +50,12 @@ from tensogram_xarray.mapping import (
     bind_hint,
     coord_axes,
     coord_axis_names,
+    data_object_names,
+    data_variable_names,
     describe_objects,
     dim_sizes,
-    name_beside_coords,
     parse_per_object_dim_names,
     resolve_dims_for_axes,
-    resolve_variable_name,
     strip_structural_keys,
 )
 from tensogram_xarray.outer import (
@@ -115,7 +116,7 @@ def open_datasets(
         Once per call, when an axis that nothing names is given a
         coordinate's dimension because the lengths match.
     """
-    datasets, guesses = _open_datasets(
+    datasets, guesses, _ = _open_datasets(
         path,
         dim_names=dim_names,
         variable_key=variable_key,
@@ -135,11 +136,12 @@ def _open_datasets(
     range_threshold: float,
     verify_hash: bool,
     storage_options: dict[str, Any] | None,
-) -> tuple[list[xr.Dataset], LengthGuesses]:
-    """:func:`open_datasets`, and its matches by length for the caller to warn of."""
+) -> tuple[list[xr.Dataset], LengthGuesses, dict[str, str]]:
+    """:func:`open_datasets`, its matches by length for the caller to warn of, and
+    the stored path of every data variable that has one, by its name."""
     file_index = scan_file(path, storage_options=storage_options)
     if not file_index.objects:
-        return [], LengthGuesses({}, {})
+        return [], LengthGuesses({}, {}), {}
 
     import tensogram
 
@@ -167,7 +169,21 @@ def _open_datasets(
     shapes: dict[int, list[tuple[int, ...]]] = defaultdict(list)  # per message
     for a in arrays:
         shapes[a.first.msg_index].append(a.shape)
-    coord_indices, var_indices, coord_dim_map, dims_of = detect_coords(
+    # The first of the compared stays read, the others come and go.
+    read = functools.lru_cache(maxsize=2)(
+        lambda i: _all_values(_backend_array(arrays[i], **backend_kw))
+    )
+    compared_equal: set[int] = set()
+
+    def same_values(first: int, other: int) -> bool:
+        equal = arrays[first].shape == arrays[other].shape and _same_values(
+            read(first), read(other)
+        )
+        if equal:
+            compared_equal.update((first, other))
+        return equal
+
+    coord_indices, var_indices, coord_dim_map, dims_of, unshared = detect_coords(
         [a.meta for a in arrays],
         lambda i: coord_axis_names(
             arrays[i].shape,
@@ -177,9 +193,13 @@ def _open_datasets(
             user_dim_names=dim_names,
             names=arrays[i].hinted_dims,
         ),
+        variable_key,
+        same_values=same_values,
+        file_path=path,
     )
 
     coord_vars: dict[str, xr.Variable] = {}
+    coord_first: dict[str, int] = {}
     coord_values: dict[str, np.ndarray] = {}
     coord_metas: dict[str, list[dict[str, Any]]] = defaultdict(list)  # of all its copies
     for ci in coord_indices:
@@ -206,6 +226,8 @@ def _open_datasets(
                 raise ValueError(msg)
             # A copy (a writer may repeat the coordinates in every message)
             # is skipped; other values for the same coordinate are an error.
+            if {ci, coord_first[name]} <= compared_equal:
+                continue
             if name not in coord_values:
                 coord_values[name] = existing.values
             other = xr.Variable(
@@ -218,6 +240,7 @@ def _open_datasets(
                 )
                 raise ValueError(msg)
             continue
+        coord_first[name] = ci
         coord_vars[name] = xr.Variable(
             dims,
             indexing.LazilyIndexedArray(_backend_array(arr, **backend_kw)),
@@ -231,20 +254,43 @@ def _open_datasets(
 
     # The variables of every group are settled before any outer dimension is
     # named, so that none takes the name of another variable or of its axes.
-    names_in_use = _variable_names([arrays[i] for i in var_indices], variable_key)
+    data_arrays = [arrays[i] for i in var_indices]
+    names = _array_names(
+        data_arrays,
+        variable_key,
+        by_path={p for p, i in enumerate(var_indices) if i in unshared},
+    )
     planned = [
         _plan_group(
             group,
+            names,
             file_path=path,
             coord_vars=coord_vars,
             dim_names=dim_names,
-            variable_key=variable_key,
-            guesses=guesses,
-            names_in_use=names_in_use,
         )
         for group in groups
     ]
-    reserved = _reserved_names([v for variables in planned for v in variables], coord_vars)
+    every_variable = [v for variables in planned for v in variables]
+    _name_variables(
+        every_variable,
+        data_arrays,
+        names,
+        variable_key=variable_key,
+        coord_vars=coord_vars,
+        dim_names=dim_names,
+        file_path=path,
+    )
+    # A name has one path (objects of one name at several take their paths).
+    paths = {
+        v.name: found
+        for v in every_variable
+        for a in v.arrays
+        if (found := stored_path(a.meta)) is not None
+    }
+    for v in every_variable:
+        shown = [a.per_object_meta for a in v.arrays]
+        guesses.add(v.name, v.arrays[0].shape, v.inner_dims, v.by_length, shown)
+    reserved = _reserved_names(every_variable, coord_vars)
 
     datasets: list[xr.Dataset] = []
     for group, variables in zip(groups, planned):
@@ -274,7 +320,7 @@ def _open_datasets(
     for ds in datasets:
         ds.set_close(close)
 
-    return datasets, guesses
+    return datasets, guesses, paths
 
 
 def _release_shared_file(backend_arrays: list[TensogramBackendArray]) -> None:
@@ -470,40 +516,77 @@ class _Variable:
     arrays: list[_Array]
     plan: _OuterPlan
     inner_dims: tuple[str, ...]
+    by_length: dict[int, str]  # the inner axes named by their length alone
 
 
-def _variable_names(arrays: Sequence[_Array], variable_key: str | None) -> set[str]:
-    """The names the file gives the data variables among *arrays*."""
-    return {resolve_variable_name(a.obj_index, a.meta, variable_key) for a in arrays}
+def _array_key(arr: _Array) -> tuple[int, int]:
+    """What tells one logical array of a file from the others."""
+    return (arr.first.msg_index, arr.obj_index)
+
+
+def _array_names(
+    arrays: Sequence[_Array], variable_key: str | None, by_path: Set[int] = frozenset()
+) -> dict[tuple[int, int], str]:
+    """:func:`data_object_names` of *arrays*, every data array of the file."""
+    names = data_object_names([(a.obj_index, a.meta) for a in arrays], variable_key, by_path)
+    return {_array_key(a): name for a, name in zip(arrays, names, strict=True)}
+
+
+def _name_variables(
+    variables: Sequence[_Variable],
+    arrays: Sequence[_Array],
+    names: Mapping[tuple[int, int], str],
+    *,
+    variable_key: str | None,
+    coord_vars: Mapping[str, xr.Variable],
+    dim_names: Sequence[str] | None,
+    file_path: str,
+) -> None:
+    """Give the *variables* their names in the Dataset (:func:`data_variable_names`).
+
+    *arrays* holds every data array of the file, in file order, and *names*
+    their :func:`_array_names`.
+    """
+    objects: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    fields: set[str] = set()
+    for arr in arrays:
+        name = names[_array_key(arr)]
+        objects[name].extend((o.msg_index, o.obj_index) for _, o in arr.parts)
+        if coordinate_name(arr.meta, variable_key):
+            fields.add(name)
+    all_dims = set(dim_sizes(coord_vars)).union(
+        dim_names or (), (dim for v in variables for dim in v.inner_dims)
+    )
+    shown = data_variable_names(
+        objects,
+        fields=fields,
+        coord_names=coord_vars,
+        dim_names=all_dims,
+        file_path=file_path,
+    )
+    for variable in variables:
+        variable.name = shown[variable.name]
 
 
 def _plan_group(
     group: Sequence[_Array],
+    names: Mapping[tuple[int, int], str],
     *,
     file_path: str,
     coord_vars: Mapping[str, xr.Variable],
     dim_names: Sequence[str] | None,
-    variable_key: str | None,
-    guesses: LengthGuesses,
-    names_in_use: Set[str],
 ) -> list[_Variable]:
     """Split a group into variables, and settle each one's stacking and inner dims.
 
-    *names_in_use* holds :func:`_variable_names` of all groups.
+    The variables have their names in the file (*names*, of
+    :func:`_array_names`), see :func:`_name_variables`.
     """
     by_var: dict[str, list[_Array]] = defaultdict(list)
     for arr in group:
-        by_var[resolve_variable_name(arr.obj_index, arr.meta, variable_key)].append(arr)
+        by_var[names[_array_key(arr)]].append(arr)
 
     variables = []
-    for file_name, arrs in by_var.items():
-        var_name = name_beside_coords(
-            file_name,
-            coord_vars,
-            names_in_use,
-            [(o.msg_index, o.obj_index) for a in arrs for _, o in a.parts],
-            file_path,
-        )
+    for var_name, arrs in by_var.items():
         # Storage parameters never tell objects apart: they are not stacked on.
         identities = [a.identity_meta for a in arrs]
         plan = _plan_outer(identities)
@@ -513,16 +596,15 @@ def _plan_group(
             _no_hypercube(var_name, identities, file_path, left_out)
             shown = arrs[:1]
             plan = _OuterPlan([], [()])
-        inner_dims = _resolve_inner_dims(
+        inner_dims, by_length = _resolve_inner_dims(
             var_name,
             arrs,
             stacked=bool(plan.dims),
             user_dim_names=dim_names,
             coord_vars=coord_vars,
             file_path=file_path,
-            guesses=guesses,
         )
-        variables.append(_Variable(var_name, shown, plan, inner_dims))
+        variables.append(_Variable(var_name, shown, plan, inner_dims, by_length))
     return variables
 
 
@@ -573,12 +655,10 @@ def _build_dataset_from_group(
     if variables is None:
         variables = _plan_group(
             group,
+            _array_names(group, variable_key),
             file_path=file_path,
             coord_vars=coord_vars,
             dim_names=dim_names,
-            variable_key=variable_key,
-            guesses=LengthGuesses(coord_vars, {}),  # a group on its own never warns
-            names_in_use=_variable_names(group, variable_key),
         )
     if reserved is None:
         reserved = _reserved_names(variables, coord_vars)
@@ -700,9 +780,8 @@ def _resolve_inner_dims(
     user_dim_names: Sequence[str] | None,
     coord_vars: Mapping[str, xr.Variable],
     file_path: str,
-    guesses: LengthGuesses,
-) -> tuple[str, ...]:
-    """Dimension names of the inner axes of one variable.
+) -> tuple[tuple[str, ...], dict[int, str]]:
+    """Dimension names of the inner axes of one variable, and those by length.
 
     The hints that apply to each array (its own, else its message's) are
     settled first.  Arrays that are *stacked* must not name an axis
@@ -714,7 +793,7 @@ def _resolve_inner_dims(
     drops any name that would collide with an existing coord dim of another
     size — those axes are renamed to ``obj_{i}_dim_{axis}`` to prevent
     ``xr.Dataset`` assembly from raising ``conflicting sizes for
-    dimension ...``.  The variable is noted in *guesses*.
+    dimension ...``.
     """
     inner_shape = arrays[0].shape
     coord_dim_sizes = dim_sizes(coord_vars)
@@ -804,6 +883,4 @@ def _resolve_inner_dims(
             result.append(f"obj_{representative_obj_index}_dim_{axis}")
         else:
             result.append(dim_name)
-    shown = arrays if stacked else arrays[:1]
-    guesses.add(var_name, inner_shape, result, by_length, [a.per_object_meta for a in shown])
-    return tuple(result)
+    return tuple(result), by_length

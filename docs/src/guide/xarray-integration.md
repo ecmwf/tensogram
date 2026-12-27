@@ -58,7 +58,10 @@ When you call `xr.open_dataset("file.tgm", engine="tensogram")`:
    [warning](#the-dimension-guess-warning) where that is a guess; remaining
    axes become `dim_0`, `dim_1`, ...
 4. **Name variables** -- if you provided `variable_key`, the value at that
-   metadata path becomes the variable name.  Otherwise `object_0`, `object_1`, ...
+   metadata path becomes the variable name.  Otherwise the object's `name`,
+   `param` or `shortName`, else the end of its
+   [stored path](#internal-keys-and-stored-paths), else `object_0`,
+   `object_1`, ...
 5. **Wrap data lazily** -- each tensor is backed by a `BackendArray` that
    decodes on demand.  No payload bytes are read until you access `.values`.
 
@@ -185,13 +188,18 @@ The following names are recognized (case-insensitive):
 | `step` | `step` |
 
 The name is the object's `base[i]` entry `name`, else `param`, else
-`mars.param`.  With a name from the table:
+`mars.param`, and for an object that nothing names at all, the last part of
+its [stored path](#internal-keys-and-stored-paths).  With a name from the
+table:
 
 | The object has | It is |
 |---|---|
 | one dimension (or none) | a coordinate |
 | several dimensions, each with a name | a coordinate |
 | several dimensions, not all with a name | a data variable |
+
+(One exception: [coordinates of Zarr groups](#coordinates-of-zarr-groups) that
+differ are data variables.)
 
 So a surface `pressure` field, a field called `level`, `step`, `height` or
 `depth`, or the 2-D `latitude` and `longitude` of a curvilinear grid are
@@ -218,9 +226,64 @@ values differ between messages, `open_datasets()` and `merge_objects=True`
 raise `ValueError`.  To stack such a field, open without `dim_names=` and
 rename its dimensions afterwards (`ds.rename_dims(dim_0="y", dim_1="x")`).
 
-xarray itself lists a variable among the coordinates when a dimension has its
-name: a 2-D `x` field beside a field with a dimension `x` is shown that way.
-Its values and dimensions are unchanged.
+xarray makes a variable a coordinate when a dimension has its name.  So that
+a field stays data, a multi-dimensional object from the table that is a data
+variable does not take the name of a dimension: a 2-D `x` field beside
+`t` on `(y, x)` opens as `x_field`, with a warning.  The dimensions of
+everything opened count, those of dropped variables too.
+
+### Internal keys and stored paths
+
+Metadata keys that begin with `_tensogram_` belong to the tensogram packages.
+They are not attributes, are never a dimension that objects are stacked
+along, and cannot be a `variable_key`.
+
+One of them, `_tensogram_path`, is the path under which the
+[Zarr store](zarr-backend.md#the-path-of-an-array) wrote an array, such as
+`obs/temperature`.  It serves as a name where the other names are not enough:
+
+- An object that nothing else names (it would be `object_<index>`) takes the
+  last part of its path, here `temperature`.  The rules for
+  [coordinate names](#known-coordinate-names) apply to it as to any other, so
+  an array `latitude` is a coordinate.  A `name`, `param`, `shortName` or
+  `variable_key` value comes first, unlike in the Zarr store, which reads by
+  path.
+- Data variables of one name at different paths each take their whole path,
+  with `_` for `/`: `a/t` and `b/t` open as `a_t` and `b_t`.  Where another
+  variable has that name already, `_field` is appended.  The paths of all
+  messages that are opened count.
+- The same path in several messages is one field, stacked by the other keys.
+
+#### Coordinates of Zarr groups
+
+Coordinates of one name at several paths are one coordinate when they have the
+same shape and values.  When they differ, as groups on their own grids do,
+**none of them is a coordinate**: each is a data variable named by its path
+(`a_latitude`, `b_latitude`), and a warning says so.  A Dataset has one
+`latitude`, which would label the other group's data wrongly.  The shapes are
+compared first; values are read only when the shapes match.
+
+For the labels, open each group with `tensogram-zarr`:
+
+```python
+store = TensogramStore("file.tgm")  # message_index= for another message
+xr.open_zarr(store, group="a", consolidated=False)
+```
+
+Where the groups also differ in the size of a dimension, opening one message
+names those axes `obj_<i>_dim_<axis>`, `open_datasets()` returns a Dataset for
+each size, and `merge_objects=True` raises a `ValueError` that lists the
+objects by their paths.
+
+A Dataset has no groups, so three things do not carry over:
+
+- A coordinate that only one group has labels every variable on a dimension of
+  that name, also those of other groups.
+- Equal coordinates along dimensions of different names are not one: opening
+  one message keeps the first, and reading all messages raises `ValueError`.
+- A dimension coordinate whose name is not in the table above, such as
+  `member`, is a data variable: from two groups it is `a_member` and
+  `b_member`, and the dimension has no labels.
 
 ### Two objects of one name
 
@@ -233,12 +296,15 @@ Read those with `tensogram.decode_object()`, or tell data objects apart with
 `open_datasets()` raise `ValueError`.
 
 A data variable named like a coordinate is kept as well, with `_field`
-appended, and a warning says which object it is.  So a 1-D `pressure`
-coordinate and a 2-D `pressure` field without names open as the coordinate
-`pressure` and the variable `pressure_field`.  When one message is opened,
-`drop_variables=["pressure"]` drops the field and leaves the coordinate;
-with `merge_objects=True` it drops the coordinate and leaves
-`pressure_field`.
+appended (again while that name is taken), and a warning says which object it
+is.  So a 1-D `pressure` coordinate and a 2-D `pressure` field without names
+open as the coordinate `pressure` and the variable `pressure_field`.
+
+`drop_variables` takes the names that the Dataset shows: here
+`["pressure"]` drops the coordinate and `["pressure_field"]` the field.  The
+same holds whenever what is opened has a multi-dimensional field from the
+table above.  Otherwise, opening one message keeps its coordinates whatever
+`drop_variables` says, while `merge_objects=True` drops them too.
 
 If no matching coordinate objects are found and no `dim_names` are provided,
 dimensions fall back to `dim_0`, `dim_1`, ... per variable.  When two
