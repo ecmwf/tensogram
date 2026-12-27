@@ -94,7 +94,7 @@ class TestCoordinateNamedFields:
 
         assert list(ds.coords) == []
         assert list(ds.data_vars) == names
-        for name, values in zip(names, fields):
+        for name, values in zip(names, fields, strict=True):
             np.testing.assert_array_equal(ds[name].values, values)
 
 

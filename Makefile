@@ -142,9 +142,11 @@ PY_LINT_PATHS = python/tests/ python/tensogram-xarray/ python/tensogram-zarr/ \
 
 python-lint: ## Run ruff check on Python code
 	$(RUFF) check --config $(RUFF_CFG) $(PY_LINT_PATHS)
+	$(RUFF) check python/tensogram-earthkit/
 
 python-fmt: ## Check Python formatting
 	$(RUFF) format --check --config $(RUFF_CFG) $(PY_LINT_PATHS)
+	$(RUFF) format --check python/tensogram-earthkit/
 
 # ── earthkit-data integration ────────────────────────────────────────────
 
