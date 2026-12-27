@@ -7,9 +7,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed — short addresses of the documentation
 
-- `https://sites.ecmwf.int/docs/tensogram/latest/`, and `/stable/` from the next
-  release on, lead to the documentation. The step that makes them had failed without
-  an error.
+- The documentation workflow now uses the corrected addresses to create `latest/` on
+  pushes to `main` and `stable/` on release tags. It reports an error if the server
+  redirects or rejects the request.
 
 ## [0.25.0] - 2026-12-27
 
