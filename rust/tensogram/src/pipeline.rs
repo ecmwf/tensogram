@@ -66,6 +66,32 @@ use crate::types::DataObjectDescriptor;
 /// through Cargo doc and easy to bump in one place.
 pub const DEFAULT_SIMPLE_PACKING_BITS: u32 = 16;
 
+/// The szip settings used for values that are encoded, when the caller does not
+/// give them: a reference sample interval of 128 blocks, blocks of 16 samples,
+/// and preprocessing (`AEC_DATA_PREPROCESS`).  The encoders and the converters
+/// write them into the object.
+const SZIP_DEFAULTS: [(&str, u64); 3] = [
+    ("szip_rsi", 128),
+    ("szip_block_size", 16),
+    ("szip_flags", 8),
+];
+
+/// Give an szip descriptor each setting of [`SZIP_DEFAULTS`] that it does not
+/// hold.  A setting that it holds is left as it is, also one that is invalid.
+///
+/// Only for values that are about to be encoded: the settings of bytes that are
+/// encoded already say how those were made, so nothing can stand in for them.
+pub(crate) fn fill_szip_defaults(desc: &mut DataObjectDescriptor) {
+    if desc.compression != "szip" {
+        return;
+    }
+    for (key, value) in SZIP_DEFAULTS {
+        desc.params
+            .entry(key.to_string())
+            .or_insert_with(|| CborValue::Integer(value.into()));
+    }
+}
+
 /// Encoding/filter/compression configuration for data objects.
 ///
 /// Defaults to all `"none"` — produces uncompressed raw little-endian
@@ -286,14 +312,12 @@ fn apply_stages(
         }
         "szip" => {
             desc.compression = "szip".to_string();
-            // Sensible szip defaults consistent with the rest of the
-            // codebase (see `tensogram` tests + examples).
-            desc.params
-                .insert("szip_rsi".to_string(), CborValue::Integer(128.into()));
-            desc.params
-                .insert("szip_block_size".to_string(), CborValue::Integer(16.into()));
-            desc.params
-                .insert("szip_flags".to_string(), CborValue::Integer(8.into()));
+            // A converter has no option for these: the defaults replace
+            // whatever the descriptor held.
+            for (key, value) in SZIP_DEFAULTS {
+                desc.params
+                    .insert(key.to_string(), CborValue::Integer(value.into()));
+            }
         }
         other => {
             return Err(format!(
