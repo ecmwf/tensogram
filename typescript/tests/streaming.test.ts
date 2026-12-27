@@ -3,7 +3,7 @@
 // This software is licensed under the terms of the Apache Licence Version 2.0
 // which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   decode,
   decodeStream,
@@ -15,7 +15,12 @@ import {
   type DecodeStreamOptions,
   type StreamDecodeError,
 } from '../src/index.js';
+import { getWbg } from '../src/init.js';
 import { defaultMeta, makeDescriptor } from './helpers.js';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 /**
  * Turn a sequence of byte chunks into a ReadableStream<Uint8Array>.
@@ -233,6 +238,156 @@ base: [
     }
     expect(aborted || frames.length > 0).toBe(true);
     for (const f of frames) f.close();
+  });
+
+  /**
+   * A stream that delivers `chunks` and then neither delivers nor closes.
+   * `waiting` resolves when a `read()` is pending that nothing will answer.
+   */
+  function stallingStream(chunks: readonly Uint8Array[]) {
+    let next = 0;
+    let stall: () => void = () => {};
+    const waiting = new Promise<void>((resolve) => {
+      stall = resolve;
+    });
+    const cancel = vi.fn<(reason: unknown) => void>();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        start(c) {
+          source = c;
+        },
+        pull(c) {
+          if (next < chunks.length) c.enqueue(chunks[next++]);
+          else stall();
+        },
+        cancel,
+      },
+      // `pull` is then called only while a `read()` is pending.
+      { highWaterMark: 0 },
+    );
+    return { stream, waiting, cancel, source: () => source };
+  }
+
+  /** The values of every frame go to `frames`, as they arrive. */
+  async function readAll(
+    stream: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+    frames: number[][],
+  ): Promise<void> {
+    for await (const frame of decodeStream(stream, { signal })) {
+      frames.push(Array.from(frame.data() as Float32Array));
+      frame.close();
+    }
+  }
+
+  function twoMessages(): [Uint8Array, Uint8Array] {
+    const message = (values: number[]): Uint8Array =>
+      encode(defaultMeta(), [
+        { descriptor: makeDescriptor([2], 'float32'), data: new Float32Array(values) },
+      ]);
+    return [message([1, 2]), message([3, 4])];
+  }
+
+  const half = (bytes: Uint8Array): Uint8Array => bytes.subarray(0, bytes.length / 2);
+
+  it.each([
+    ['before anything arrived', () => [], []],
+    ['before the first frame was complete', () => [half(twoMessages()[0])], []],
+    [
+      'between two chunks',
+      () => [twoMessages()[0], half(twoMessages()[1])],
+      [[1, 2]],
+    ],
+    [
+      'at the end of a stream that stays open',
+      () => twoMessages(),
+      [
+        [1, 2],
+        [3, 4],
+      ],
+    ],
+  ])('an abort while a read() waits %s is thrown', async (_when, chunks, expected) => {
+    await init();
+    const free = vi.spyOn(getWbg().StreamingDecoder.prototype, 'free');
+    const source = stallingStream(chunks());
+    const controller = new AbortController();
+    const reason = new Error('the caller gave up');
+    const frames: number[][] = [];
+
+    const reading = readAll(source.stream, controller.signal, frames);
+    await source.waiting;
+    controller.abort(reason);
+
+    await expect(reading).rejects.toBe(reason);
+    expect(frames).toEqual(expected);
+    expect(source.cancel).toHaveBeenCalledWith(reason);
+    expect(source.stream.locked).toBe(false);
+    expect(free).toHaveBeenCalledTimes(1);
+  });
+
+  it('an abort without a reason is thrown as an AbortError', async () => {
+    await init();
+    const source = stallingStream([]);
+    const controller = new AbortController();
+
+    const reading = readAll(source.stream, controller.signal, []);
+    await source.waiting;
+    controller.abort();
+
+    await expect(reading).rejects.toBe(controller.signal.reason);
+    await expect(reading).rejects.toHaveProperty('name', 'AbortError');
+  });
+
+  it('a source that fails on the abort does not hide the abort reason', async () => {
+    await init();
+    const source = stallingStream([]);
+    const controller = new AbortController();
+    const reason = new Error('the caller gave up');
+    // As the body of a `fetch` with the same signal does, but with an error of its own.
+    controller.signal.addEventListener('abort', () => {
+      source.source().error(new TypeError('connection closed'));
+    });
+
+    const reading = readAll(source.stream, controller.signal, []);
+    await source.waiting;
+    controller.abort(reason);
+
+    await expect(reading).rejects.toBe(reason);
+    expect(source.stream.locked).toBe(false);
+  });
+
+  it('a signal that has already aborted is thrown', async () => {
+    await init();
+    const free = vi.spyOn(getWbg().StreamingDecoder.prototype, 'free');
+    const source = stallingStream(twoMessages());
+    const reason = new Error('the caller gave up');
+    const frames: number[][] = [];
+
+    const reading = readAll(source.stream, AbortSignal.abort(reason), frames);
+
+    await expect(reading).rejects.toBe(reason);
+    expect(frames).toEqual([]);
+    expect(source.stream.locked).toBe(false);
+    expect(free).toHaveBeenCalledTimes(1);
+  });
+
+  it('an abort while the caller holds a frame is thrown', async () => {
+    await init();
+    const [first, second] = twoMessages();
+    const source = stallingStream([first, second]);
+    const controller = new AbortController();
+    const reason = new Error('the caller gave up');
+
+    const reading = (async () => {
+      for await (const frame of decodeStream(source.stream, { signal: controller.signal })) {
+        frame.close();
+        controller.abort(reason);
+      }
+    })();
+
+    await expect(reading).rejects.toBe(reason);
+    expect(source.stream.locked).toBe(false);
   });
 
   it('enforces maxBufferBytes', async () => {

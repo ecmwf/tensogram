@@ -5174,8 +5174,15 @@ fn c_ordered<'py>(item: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
 /// [`array_fits`]: nothing is converted, and no values are read as another
 /// type.  Arrays of bytes and `bytes` are taken as they are under any dtype:
 /// the caller says what they are.
+///
+/// Anything else that has no buffer, such as a `list`, holds numbers rather
+/// than bytes, each of which would be read as one byte.  It is taken only under
+/// `uint8`, where the numbers are the values.
 fn extract_payload(item: &Bound<'_, PyAny>, desc: &DataObjectDescriptor) -> PyResult<Vec<u8>> {
     let Ok(array) = item.cast::<PyUntypedArray>() else {
+        if desc.dtype != Dtype::Uint8 && PyMemoryView::from(item).is_err() {
+            return Err(refused_numbers(item, desc.dtype)?);
+        }
         return extract_single_data_item(item);
     };
     let array_type = array.dtype();
@@ -5254,6 +5261,33 @@ fn refused_array(name: &str, width: usize, dtype: Dtype) -> PyErr {
          elements {reason}: convert the array or correct the descriptor's dtype. '{dtype}' \
          takes {accepted}; bytes and uint8 or int8 arrays are taken as raw bytes"
     ))
+}
+
+/// The error for an `item` without a buffer under a `dtype` other than `uint8`:
+/// it names both and how to make an array of the dtype from numbers.
+fn refused_numbers(item: &Bound<'_, PyAny>, dtype: Dtype) -> PyResult<PyErr> {
+    let array = match dtype {
+        Dtype::Float16 => "np.asarray(data, dtype=np.float16).view(np.uint16)",
+        Dtype::Bfloat16 => "np.asarray(data, dtype=ml_dtypes.bfloat16).view(np.uint16)",
+        Dtype::Float32 => "np.asarray(data, dtype=np.float32)",
+        Dtype::Float64 => "np.asarray(data, dtype=np.float64)",
+        Dtype::Complex64 => "np.ravel(np.asarray(data, dtype=np.complex64)).view(np.float32)",
+        Dtype::Complex128 => "np.ravel(np.asarray(data, dtype=np.complex128)).view(np.float64)",
+        Dtype::Int8 => "np.asarray(data, dtype=np.int8)",
+        Dtype::Int16 => "np.asarray(data, dtype=np.int16)",
+        Dtype::Int32 => "np.asarray(data, dtype=np.int32)",
+        Dtype::Int64 => "np.asarray(data, dtype=np.int64)",
+        Dtype::Uint8 => "np.asarray(data, dtype=np.uint8)",
+        Dtype::Uint16 => "np.asarray(data, dtype=np.uint16)",
+        Dtype::Uint32 => "np.asarray(data, dtype=np.uint32)",
+        Dtype::Uint64 => "np.asarray(data, dtype=np.uint64)",
+        Dtype::Bitmask => "np.packbits(data), or bytes that are already packed",
+    };
+    Ok(PyValueError::new_err(format!(
+        "cannot take a '{}' under dtype '{dtype}': only bytes and arrays are taken, as each \
+         number would be stored as one byte; pass {array}",
+        item.get_type().name()?
+    )))
 }
 
 /// Refuses a buffer (`memoryview`, `array.array`, …) of elements wider than one

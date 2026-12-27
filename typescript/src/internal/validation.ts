@@ -143,6 +143,30 @@ export function assertValidMetadata(meta: GlobalMetadata): void {
 }
 
 /**
+ * Assert that `values` is an array of sizes: whole numbers from 0 to
+ * `Number.MAX_SAFE_INTEGER`.  A `bigint` is not one: the descriptor type
+ * allows `number` only.
+ */
+function assertDimensions(values: unknown, field: string): void {
+  if (!Array.isArray(values)) {
+    throw new InvalidArgumentError(`${field} must be an array`);
+  }
+  // `entries()` also visits the holes of a sparse array.
+  for (const [i, value] of (values as unknown[]).entries()) {
+    if (Number.isSafeInteger(value) && (value as number) >= 0) continue;
+    const shown =
+      typeof value === 'bigint'
+        ? `${value}n`
+        : typeof value === 'string'
+          ? JSON.stringify(value)
+          : String(value);
+    throw new InvalidArgumentError(
+      `${field}[${i}] must be a non-negative safe integer, got ${shown}`,
+    );
+  }
+}
+
+/**
  * Assert that `desc` looks like a valid `DataObjectDescriptor`.  When
  * `index` is supplied, error messages prefix the field paths with
  * `objects[i].descriptor.` for extra context — matching the way the
@@ -159,9 +183,8 @@ export function assertValidDescriptor(
   if (typeof desc.type !== 'string') {
     throw new InvalidArgumentError(`${prefix}.type must be a string`);
   }
-  if (!Array.isArray(desc.shape)) {
-    throw new InvalidArgumentError(`${prefix}.shape must be an array`);
-  }
+  assertDimensions(desc.shape, `${prefix}.shape`);
+  assertDimensions(desc.strides, `${prefix}.strides`);
   if (!SUPPORTED_DTYPES.has(desc.dtype)) {
     throw new InvalidArgumentError(
       `${prefix}.dtype=${String(desc.dtype)} is not a recognised dtype`,

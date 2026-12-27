@@ -17,13 +17,11 @@ import {
   decodeObject,
   decodeStream,
   decodeWithMasks,
-  encode,
   MetadataError,
   TensogramFile,
 } from '../src/index.js';
-import type { DataObjectDescriptor } from '../src/index.js';
 import { getWbg } from '../src/init.js';
-import { initOnce, makeDescriptor, rangeFetch } from './helpers.js';
+import { initOnce, largeDimensionMessage, rangeFetch } from './helpers.js';
 
 initOnce();
 afterEach(() => {
@@ -35,13 +33,7 @@ afterEach(() => {
  * decodes, and converting its descriptor throws.
  */
 function unreadableDescriptor(): Uint8Array {
-  const descriptor = {
-    ...makeDescriptor([0], 'float32'),
-    ndim: 2,
-    shape: [2n ** 60n, 0],
-    strides: [0, 1],
-  } as unknown as DataObjectDescriptor;
-  return encode({}, [{ descriptor, data: new Float32Array(0) }]);
+  return largeDimensionMessage('huge_dimension');
 }
 
 /** Count the calls to `free()` on a handle. */

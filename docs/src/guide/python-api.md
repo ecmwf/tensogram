@@ -71,6 +71,10 @@ as they are. See [Array Types and Dtypes](../edge-cases.md#array-types-and-dtype
 A `memoryview` or `array.array` of multi-byte elements is refused: it is neither
 bytes nor a NumPy array. Pass `np.asarray(data)`.
 
+A `list`, `tuple` or `range` holds numbers, not bytes. It is taken only under
+dtype `uint8`. For another dtype make an array first, for example
+`np.asarray(data, dtype=np.float32)`, else `encode` raises `ValueError`.
+
 ### Descriptor keys
 
 Every object in a message is described by a dict. The three required keys define what the tensor looks like; the optional keys control how it is stored on the wire.

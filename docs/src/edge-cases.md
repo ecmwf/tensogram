@@ -261,6 +261,12 @@ Bitmask data is internally packed into `uint8` bytes. Any encoding or compressio
 
 Strides are validated for length: `strides.len()` must match `shape.len()`. Non-contiguous strides (e.g. `shape: [4, 4], strides: [8, 1]`) are accepted — they indicate a view into a larger array and are semantically valid.
 
+## Dimensions in TypeScript
+
+`encode`, `encodePreEncoded`, `append` and the streaming encoder take only whole
+numbers from 0 to `Number.MAX_SAFE_INTEGER` in `shape` and `strides`. A
+`bigint`, a negative number or a fraction raises `InvalidArgumentError`.
+
 ## NumPy Arrays in the Python API
 
 - **Memory layout.** `encode`, `append` and the streaming encoders take the
@@ -326,6 +332,11 @@ These are the only exceptions. In particular:
 - **`datetime64` and `timedelta64`** arrays are refused. Use
   `a.astype(np.int64)` and keep the unit in the metadata.
 - **Structured, string and object** arrays are refused.
+- **Lists of numbers.** In Python a `list`, `tuple`, `range` or other object
+  without a buffer holds numbers, not bytes. It is taken only under `uint8`.
+  Under any other dtype it raises `ValueError`, as each number would be stored
+  as one byte. Make an array first, for example
+  `np.asarray(data, dtype=np.float32)`.
 
 ## Version Constraints
 

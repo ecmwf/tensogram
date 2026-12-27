@@ -100,6 +100,10 @@ values as their parts in a `Float32Array` or `Float64Array`. A `Uint8Array`,
 `Int8Array`, `Uint8ClampedArray` or `DataView` is raw bytes and fits any dtype.
 See [Array Types and Dtypes](../edge-cases.md#array-types-and-dtypes).
 
+**Dimensions.** `shape` and `strides` take whole numbers from 0 to
+`Number.MAX_SAFE_INTEGER`. A `bigint`, a negative number or a fraction is an
+`InvalidArgumentError`.
+
 **Byte order.** A typed array of multi-byte elements is in the host's order. It
 is stored in the descriptor's `byte_order`, converted if needed. Raw bytes are
 stored as they are, so they must already be in that order.
@@ -400,9 +404,10 @@ Key behaviours:
 - **Early break is safe.** Breaking out of the `for await` loop runs
   the generator's `finally` block, which releases the stream reader
   and frees the decoder.
-- **AbortSignal cancels cleanly.** Firing the signal cancels the
-  underlying reader; the generator throws whatever error the signal
-  carries.
+- **An aborted stream never looks complete.** Firing the signal cancels the
+  underlying reader and the generator throws `signal.reason`, also while it
+  waits for the next chunk or for the end of the stream. The reader is released
+  and the decoder is freed.
 
 ## File API
 

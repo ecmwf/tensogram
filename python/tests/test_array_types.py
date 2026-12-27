@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections.abc
 import re
 import sys
 
@@ -262,6 +263,94 @@ def test_raw_bytes_fit_any_dtype(bytes_like, dtype, write):
     message = write(_descriptor(dtype, np.frombuffer(raw, np.uint8)), bytes_like(raw))
 
     assert _stored_bytes(message) == raw
+
+
+# ── Sequences of numbers ─────────────────────────────────────────────────────
+#
+# Without a buffer there are no bytes, only numbers.  Under ``uint8`` those are
+# the values; under another dtype each would be stored as one byte of a value.
+
+
+class _Numbers(collections.abc.Sequence):
+    """A sequence that is neither a ``list`` nor a ``tuple``."""
+
+    def __init__(self, values):
+        self._values = list(values)
+
+    def __getitem__(self, index):
+        return self._values[index]
+
+    def __len__(self):
+        return len(self._values)
+
+
+SEQUENCES = [list, tuple, lambda values: range(values[0], values[-1] + 1), _Numbers]
+SEQUENCE_IDS = ["list", "tuple", "range", "Sequence"]
+
+# What the error advises for a sequence of numbers, by dtype.
+ARRAY_OF_NUMBERS = {
+    "float16": "np.asarray(data, dtype=np.float16).view(np.uint16)",
+    "float32": "np.asarray(data, dtype=np.float32)",
+    "float64": "np.asarray(data, dtype=np.float64)",
+    "complex64": "np.ravel(np.asarray(data, dtype=np.complex64)).view(np.float32)",
+    "complex128": "np.ravel(np.asarray(data, dtype=np.complex128)).view(np.float64)",
+    "int8": "np.asarray(data, dtype=np.int8)",
+    "int16": "np.asarray(data, dtype=np.int16)",
+    "int32": "np.asarray(data, dtype=np.int32)",
+    "int64": "np.asarray(data, dtype=np.int64)",
+    "uint16": "np.asarray(data, dtype=np.uint16)",
+    "uint32": "np.asarray(data, dtype=np.uint32)",
+    "uint64": "np.asarray(data, dtype=np.uint64)",
+    "bitmask": "np.packbits(data)",
+}
+
+
+def _vector(dtype, count):
+    return {"type": "ntensor", "shape": [count], "dtype": dtype}
+
+
+@pytest.mark.parametrize("sequence", SEQUENCES, ids=SEQUENCE_IDS)
+def test_sequence_of_integers_is_taken_under_uint8(sequence, write):
+    message = write(_vector("uint8", 4), sequence([1, 2, 3, 4]))
+
+    _, [(_, decoded)] = tensogram.decode(message)
+    assert decoded.tolist() == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("dtype", [d for d in ACCEPTED if d != "uint8"])
+@pytest.mark.parametrize("sequence", SEQUENCES, ids=SEQUENCE_IDS)
+def test_sequence_of_numbers_is_refused_under_another_dtype(sequence, dtype, write):
+    # As many integers as the dtype has bytes: taken as bytes, they would fit.
+    data = sequence(list(range(1, 17)))
+    count = 128 if dtype == "bitmask" else 16 // WIDTHS[dtype]
+    says = f"a '{type(data).__name__}' under dtype '{dtype}'"
+
+    with pytest.raises(ValueError, match=f"{says}.*np\\."):
+        write(_vector(dtype, count), data)
+
+
+@pytest.mark.parametrize("data", [[1.5, -2.0], [300, -1], [[1, 2]], [], "ab", 7, None])
+def test_other_objects_without_a_buffer_get_the_same_advice(data, write):
+    with pytest.raises(ValueError, match=r"under dtype 'float32'.*np\.asarray"):
+        write(_vector("float32", 2), data)
+
+
+@pytest.mark.parametrize(("dtype", "advice"), ARRAY_OF_NUMBERS.items())
+def test_the_array_that_the_error_advises_is_taken(dtype, advice, write):
+    values = [1, 0, 1, 1, 0, 0, 1, 0]
+    descriptor = _vector(dtype, len(values))
+
+    with pytest.raises(ValueError, match=re.escape(advice)):
+        write(descriptor, values)
+
+    given = eval(advice, {"np": np, "data": values})
+    _, [(_, decoded)] = tensogram.decode(write(descriptor, given))
+    decoded = np.asarray(decoded)
+    if dtype == "bitmask":
+        decoded = np.unpackbits(decoded)
+    elif dtype == "float16":
+        assert decoded.dtype == np.float16
+    assert decoded.tolist() == values
 
 
 def test_ml_dtypes_bfloat16_arrays_are_given_as_their_bits(write):
