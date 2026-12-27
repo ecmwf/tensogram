@@ -7,11 +7,11 @@
 // does it submit to any jurisdiction.
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::path::Path;
 
 use ciborium::Value as CborValue;
-use eccodes::{GribFile, GribMessage};
+use eccodes::GribMessage;
+use eccodes_sys::CODES_MISSING_LONG;
 
 use tensogram::pipeline::{PackingValues, apply_pipeline};
 use tensogram::types::{ByteOrder, DataObjectDescriptor, GlobalMetadata};
@@ -19,8 +19,11 @@ use tensogram::{DataPipeline, Dtype, EncodeOptions, encode};
 
 use crate::area::{RegularLlGeometry, compute_regular_ll_area};
 use crate::error::GribError;
+use crate::input::{path_messages, reader_messages};
+use crate::library;
 use crate::metadata::{
     GribKeySet, extract_all_namespace_keys, extract_mars_keys, extract_reconstruct_keys,
+    read_string,
 };
 
 /// Options for GRIB → Tensogram conversion.
@@ -82,6 +85,10 @@ pub(crate) struct GribExtracted {
 /// produces one or more Tensogram messages depending on
 /// [`ConvertOptions::grouping`].
 ///
+/// A GRIB message of several fields gives one object per field. The path may
+/// name a pipe, such as `/dev/stdin`; its content is then copied into a
+/// temporary file, because ecCodes splits fields only in a file.
+///
 /// MARS keys are stored under `base[i]["mars"]` for each data object —
 /// every `base[i]` entry is self-contained (see `plans/DESIGN.md`, the
 /// v0.6 metadata-major-refactor). The ecCodes `gridType` key is stored
@@ -91,8 +98,8 @@ pub(crate) struct GribExtracted {
 /// (`ls`, `geography`, `time`, `vertical`, `parameter`, `statistics`)
 /// are also stored under `base[i]["grib"]` for each data object.
 pub fn convert_grib_file(path: &Path, options: &ConvertOptions) -> Result<Vec<Vec<u8>>, GribError> {
-    let file = GribFile::open(path)?;
-    let grib_messages = extract_messages(file.messages()?, options.preserve_all_keys)?;
+    library::require_usable()?;
+    let grib_messages = extract_messages(path_messages(path)?, options.preserve_all_keys)?;
     finish_conversion(grib_messages, options)
 }
 
@@ -103,31 +110,36 @@ pub fn convert_grib_file(path: &Path, options: &ConvertOptions) -> Result<Vec<Ve
 /// staging pipelines, and Python bindings where callers already hold the
 /// GRIB bytes (e.g. from `requests.get(...).content` or a `BytesIO` buffer).
 ///
-/// The `buffer` is consumed — messages are decoded one at a time as the
-/// reader yields them.
+/// The buffer is written to a temporary file and read from there, because
+/// ecCodes splits a message of several fields only in a file.
 ///
 /// # Errors
 ///
-/// - [`GribError::EcCodes`] — the buffer is not parseable GRIB, or an
-///   ecCodes call failed during message iteration.
+/// - [`GribError::EcCodes`] — a message cannot be read, or an ecCodes call
+///   failed during message iteration.
+/// - [`GribError::Io`] — the temporary file cannot be written.
+/// - [`GribError::UnsuitableLibrary`] — the ecCodes in use is too old or has
+///   no MEMFS.
 /// - [`GribError::NoMessages`] — the buffer contained zero valid GRIB
 ///   messages (empty buffer, junk, or unrelated format).
-/// - [`GribError::InvalidData`] — a GRIB grid dimension overflowed `u64`
-///   (not reachable on 64-bit targets).
+/// - [`GribError::InvalidData`] — a message holds another number of values
+///   than its grid has points, or a grid dimension overflowed `u64` (not
+///   reachable on 64-bit targets).
 /// - [`GribError::Encode`] — the Tensogram encode stage rejected the
 ///   produced descriptors (e.g. bad pipeline arguments).
 pub fn convert_grib_buffer(
     buffer: Vec<u8>,
     options: &ConvertOptions,
 ) -> Result<Vec<Vec<u8>>, GribError> {
-    let messages = GribFile::messages_from(Cursor::new(buffer));
+    library::require_usable()?;
+    let messages = reader_messages(buffer.as_slice())?;
     let grib_messages = extract_messages(messages, options.preserve_all_keys)?;
     finish_conversion(grib_messages, options)
 }
 
 /// Extract every GRIB message from the stream into our intermediate
-/// [`GribExtracted`] form. Generic over the message source so the
-/// file-path and in-memory entry points share this loop.
+/// [`GribExtracted`] form. The file-path and in-memory entry points share
+/// this loop.
 fn extract_messages(
     messages: impl Iterator<Item = eccodes::Result<GribMessage>>,
     preserve_all_keys: bool,
@@ -140,7 +152,7 @@ fn extract_messages(
 
         // gridType is outside the MARS namespace — read it separately
         // and store as "grid" within the mars key set.
-        let grid_type: Option<String> = msg.get("gridType").ok();
+        let grid_type = read_string(&msg, "gridType");
         if let Some(gt) = &grid_type {
             keys.keys
                 .insert("grid".to_string(), CborValue::Text(gt.clone()));
@@ -192,18 +204,29 @@ fn extract_messages(
 
         let ni: i64 = msg.get("Ni").unwrap_or(0);
         let nj: i64 = msg.get("Nj").unwrap_or(0);
-        let shape =
-            if ni > 0 && nj > 0 {
-                let nj = u64::try_from(nj)
-                    .map_err(|_| GribError::InvalidData("Nj out of u64 range".into()))?;
-                let ni = u64::try_from(ni)
-                    .map_err(|_| GribError::InvalidData("Ni out of u64 range".into()))?;
-                vec![nj, ni] // row-major: [lat, lon]
-            } else {
-                vec![u64::try_from(values.len()).map_err(|_| {
-                    GribError::InvalidData("numberOfPoints out of u64 range".into())
-                })?]
-            };
+        let count = u64::try_from(values.len())
+            .map_err(|_| GribError::InvalidData("numberOfPoints out of u64 range".into()))?;
+        let shape = if ni > 0 && nj > 0 {
+            let nj = u64::try_from(nj)
+                .map_err(|_| GribError::InvalidData("Nj out of u64 range".into()))?;
+            let ni = u64::try_from(ni)
+                .map_err(|_| GribError::InvalidData("Ni out of u64 range".into()))?;
+            // A reduced grid has no `Ni` or no `Nj`: ecCodes gives its missing
+            // value, which is no size to compare with. Encoding refuses the
+            // shape.
+            let reduced = [ni, nj].contains(&u64::from(CODES_MISSING_LONG));
+            if !reduced && nj.checked_mul(ni) != Some(count) {
+                return Err(GribError::InvalidData(format!(
+                    "message {} holds {count} values, but its grid of {nj} x {ni} has {} points: \
+                     the message is damaged or inconsistent",
+                    grib_messages.len() + 1,
+                    u128::from(nj) * u128::from(ni),
+                )));
+            }
+            vec![nj, ni] // row-major: [lat, lon]
+        } else {
+            vec![count]
+        };
 
         grib_messages.push(GribExtracted {
             keys,
@@ -404,11 +427,10 @@ mod tests {
     //! [`convert_grib_file`].
     //!
     //! The two entry points share `extract_messages` + `finish_conversion`
-    //! internally and diverge only at the message source
-    //! (`GribFile::open` vs `GribFile::messages_from`).  `buffer_matches_file`
-    //! locks in decoded-payload equality; the remaining tests exercise
-    //! the buffer path in isolation across grouping modes, flags, and
-    //! error cases.
+    //! internally and diverge only at the message source (the file itself,
+    //! or a temporary copy of the buffer).  `buffer_matches_file` locks in
+    //! decoded-payload equality; the remaining tests exercise the buffer
+    //! path in isolation across grouping modes, flags, and error cases.
 
     use std::path::PathBuf;
 
@@ -424,9 +446,8 @@ mod tests {
     #[test]
     fn buffer_matches_file() {
         // Feed the same GRIB to both entry points and compare the
-        // produced Tensogram bytes. `extract_messages` is generic over
-        // the message source, so any divergence between the two code
-        // paths would surface here.
+        // produced Tensogram bytes: any divergence between the two
+        // sources would surface here.
         let path = testdata("2t.grib2");
         let bytes = std::fs::read(&path).expect("read 2t.grib2");
 

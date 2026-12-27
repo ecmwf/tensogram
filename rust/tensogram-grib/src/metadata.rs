@@ -7,9 +7,11 @@
 // does it submit to any jurisdiction.
 
 use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
 
 use ciborium::Value as CborValue;
 use eccodes::{GribMessage, KeyType};
+use eccodes_sys as sys;
 
 /// Non-mars GRIB namespaces to iterate when `preserve_all_keys` is enabled.
 const GRIB_NAMESPACES: &[&str] = &[
@@ -65,10 +67,43 @@ fn read_key_value(msg: &GribMessage, name: &str) -> Option<KeyValue> {
         KeyType::F64 => msg.get(name).map(KeyValue::FloatArray),
         KeyType::Bytes => msg.get(name).map(KeyValue::Bytes),
         KeyType::Missing => return None,
-        _ => msg.get(name).map(KeyValue::Str),
+        _ => {
+            return read_string(msg, name)
+                .map(KeyValue::Str)
+                .or_else(|| msg.get(name).map(KeyValue::Bytes).ok());
+        }
     };
     // Some keys misreport their native type; raw octets always read.
     read.or_else(|_| msg.get(name).map(KeyValue::Bytes)).ok()
+}
+
+/// Read a string key, or `None` when it cannot be read.
+///
+/// The value is taken up to its NUL. `GribMessage::get::<String>` of the
+/// `eccodes` crate trusts the length that the C library returns, and for some
+/// keys, `expver` among them, that length does not count the NUL: the last
+/// character is then lost.
+pub(crate) fn read_string(msg: &GribMessage, name: &str) -> Option<String> {
+    // Room for the NUL, whether or not the key's length counts it.
+    let mut buffer = vec![0_u8; msg.key(name).string_len().ok()? + 1];
+    let mut length = buffer.len();
+    let name = CString::new(name).ok()?;
+    // SAFETY: the handle lives as long as `msg` is borrowed, `name` is
+    // NUL-terminated, and the library writes at most `length` bytes, which
+    // `buffer` holds.
+    let status = unsafe {
+        sys::codes_get_string(
+            msg.as_raw(),
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &raw mut length,
+        )
+    };
+    if i64::from(status) != i64::from(sys::CODES_SUCCESS) {
+        return None;
+    }
+    let text = CStr::from_bytes_until_nul(&buffer).ok()?;
+    text.to_str().ok().map(str::to_owned)
 }
 
 // ── Namespace extraction ─────────────────────────────────────────────────────
@@ -133,8 +168,9 @@ fn dynamic_to_cbor(val: KeyValue) -> Option<CborValue> {
                 a.into_iter().map(CborValue::Float).collect(),
             ))
         }
-        KeyValue::Bytes(b) => Some(CborValue::Bytes(b)),
-        _ => None, // missing, sentinel, or oversized/non-finite array
+        // No bytes: the raw read of a key that ecCodes failed to compute.
+        KeyValue::Bytes(b) if !b.is_empty() => Some(CborValue::Bytes(b)),
+        _ => None, // missing, sentinel, empty, or oversized/non-finite array
     }
 }
 
@@ -359,5 +395,10 @@ mod tests {
             dynamic_to_cbor(KeyValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF])),
             Some(CborValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF])),
         );
+    }
+
+    #[test]
+    fn empty_bytes_return_none() {
+        assert_eq!(dynamic_to_cbor(KeyValue::Bytes(Vec::new())), None);
     }
 }

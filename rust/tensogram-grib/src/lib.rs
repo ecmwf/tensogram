@@ -14,17 +14,21 @@
 //!
 //! # The ecCodes C library
 //!
-//! The default `vendored` feature builds libeccodes from source (CMake
-//! required). With `system` instead, a preinstalled library is linked:
-//! ```bash
-//! brew install eccodes       # macOS
-//! apt install libeccodes-dev # Debian/Ubuntu
-//! ```
+//! The default feature `vendored` builds ecCodes from source into shared
+//! libraries, with its definitions and samples inside them. The feature
+//! `system`, with the default features off, links an installed ecCodes. The
+//! README says what each needs.
+//!
+//! At the first use the crate asks the library in use for its version and for
+//! MEMFS, and returns [`GribError::UnsuitableLibrary`] when it cannot work
+//! with it.
 
 mod area;
 pub mod converter;
 pub mod error;
 pub mod export;
+mod input;
+mod library;
 pub mod metadata;
 
 pub use converter::{ConvertOptions, Grouping, convert_grib_buffer, convert_grib_file};

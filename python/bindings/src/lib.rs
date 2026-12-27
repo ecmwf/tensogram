@@ -4374,7 +4374,9 @@ fn grib_error_to_pyerr(e: tensogram_grib::GribError) -> PyErr {
         GribError::NoMessages | GribError::InvalidData(_) | GribError::Encode(_) => {
             PyValueError::new_err(e.to_string())
         }
-        GribError::EcCodes(_) => PyRuntimeError::new_err(e.to_string()),
+        GribError::EcCodes(_) | GribError::UnsuitableLibrary(_) => {
+            PyRuntimeError::new_err(e.to_string())
+        }
     }
 }
 

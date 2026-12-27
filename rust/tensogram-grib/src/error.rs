@@ -13,6 +13,11 @@ pub enum GribError {
     #[error("ecCodes error: {0}")]
     EcCodes(#[from] eccodes::Error),
 
+    /// The ecCodes library in use is too old or was built without MEMFS. The
+    /// text says which, and what to do.
+    #[error("unsuitable ecCodes library: {0}")]
+    UnsuitableLibrary(String),
+
     #[error("no GRIB messages found in input")]
     NoMessages,
 

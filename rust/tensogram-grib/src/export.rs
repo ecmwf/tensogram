@@ -28,11 +28,13 @@ use tensogram::types::{ByteOrder, GlobalMetadata};
 use tensogram::{DecodeOptions, Dtype, decode};
 
 use crate::error::GribError;
+use crate::library;
 
 /// ecCodes sample used as the reconstruction template for `regular_ll` surface
 /// fields.  (Only `regular_ll` for now; other geometries select other samples
-/// in a follow-up.)  Resolved by the C library itself — `ECCODES_SAMPLES_PATH`
-/// overrides the compiled-in location, as everywhere else in ecCodes.
+/// in a follow-up.)  Resolved by the C library itself: it looks in
+/// `ECCODES_SAMPLES_PATH` first and then among its own samples, which MEMFS
+/// keeps inside the library.
 const SAMPLE_NAME: &str = "regular_ll_sfc_grib2";
 
 /// Keys set *first*, in this order, because they select templates / sizing /
@@ -61,7 +63,10 @@ const PRIORITY_KEYS: &[&str] = &[
 ///   not `float64`, or an object lacks the `grib_repro` key-set (i.e. was not
 ///   produced by `convert-grib`).
 /// - [`GribError::EcCodes`] — ecCodes rejected a key or failed to encode.
+/// - [`GribError::UnsuitableLibrary`] — the ecCodes in use is too old or has
+///   no MEMFS.
 pub fn to_grib(message: &[u8]) -> Result<Vec<u8>, GribError> {
+    library::require_usable()?;
     let (meta, objects) = decode(message, &DecodeOptions::default())
         .map_err(|e| GribError::InvalidData(format!("decode tensogram message: {e}")))?;
 
