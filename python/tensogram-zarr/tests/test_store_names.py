@@ -21,6 +21,8 @@ from zarr.core.buffer import default_buffer_prototype
 from zarr.core.sync import sync
 
 PATH_KEY = "_tensogram_path"
+DEEPEST = "/".join("a" * 32)  # as many names as a path may have
+LONGEST = "\u00e9" * 512  # as many bytes of UTF-8 as a path may have
 
 
 def _write(path: str, arrays: dict[str, np.ndarray], mode: str = "w", **attributes) -> None:
@@ -302,6 +304,20 @@ def test_key_that_is_no_path_is_an_error(output_path: str, key: str):
         sync(store.set(key, buffer))
 
 
+@pytest.mark.parametrize("name", [DEEPEST, LONGEST], ids=["deepest", "longest"])
+def test_name_at_the_limits_is_kept(output_path: str, name: str):
+    _write(output_path, {name: np.arange(3.0)})
+    _assert_arrays(output_path, {name: np.arange(3.0)})
+
+
+@pytest.mark.parametrize("name", [DEEPEST + "/a", LONGEST + "a"], ids=["deeper", "longer"])
+def test_name_beyond_the_limits_is_an_error(output_path: str, name: str):
+    with TensogramStore(output_path, mode="w") as store:
+        root = zarr.open_group(store=store, mode="w")
+        with pytest.raises(ValueError, match="cannot name an array"):
+            root.create_array(name, data=np.arange(3.0))
+
+
 # -- files of other writers -------------------------------------------------
 
 
@@ -347,3 +363,19 @@ def test_stored_path_that_is_no_path_is_ignored_with_a_warning(
 
     with TensogramStore(output_path) as store:
         assert PATH_KEY not in zarr.open_group(store=store, mode="r")["y"].attrs
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [DEEPEST + "/a", LONGEST + "a", "a/" * 10_000 + "a"],
+    ids=["deeper", "longer", "much-longer"],
+)
+def test_stored_path_beyond_the_limits_is_ignored_with_a_warning(
+    output_path: str, stored: str, caplog: pytest.LogCaptureFixture
+):
+    _foreign_file(output_path, [{PATH_KEY: stored, "name": "y"}])
+
+    with caplog.at_level(logging.WARNING, logger="tensogram_zarr"):
+        assert _values_by_name(output_path) == {"y": 0.0}
+    assert PATH_KEY in caplog.text
+    assert len(caplog.text) < 2000

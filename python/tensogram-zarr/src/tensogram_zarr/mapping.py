@@ -348,20 +348,28 @@ _VARIABLE_NAME_KEYS = [
 # not an attribute of the array.
 ARRAY_PATH_KEY = "_tensogram_path"
 
+# A file may hold any text there, and the store makes a group for every prefix of
+# a path: without limits, one deep path would take memory for its depth squared.
+MAX_PATH_BYTES = 1024  # of UTF-8
+MAX_PATH_NAMES = 32
+
 
 def is_array_path(path: object) -> bool:
     """Whether ``path`` is text that names an array of a Zarr store.
 
     Names separated by ``/``, none of them empty, ``.`` or ``..``, and no
-    backslash, which Zarr reads as ``/``.
+    backslash, which Zarr reads as ``/``; within the limits above.
     """
     if not isinstance(path, str) or "\\" in path:
         return False
     try:
-        path.encode()  # a lone surrogate cannot be written
-    except UnicodeEncodeError:
+        size = len(path.encode())
+    except UnicodeEncodeError:  # a lone surrogate cannot be written
         return False
-    return all(segment not in ("", ".", "..") for segment in path.split("/"))
+    if size > MAX_PATH_BYTES:
+        return False
+    names = path.split("/")
+    return len(names) <= MAX_PATH_NAMES and all(name not in ("", ".", "..") for name in names)
 
 
 def has_metadata_value(per_object_meta: dict[str, Any], dotted_key: str) -> bool:

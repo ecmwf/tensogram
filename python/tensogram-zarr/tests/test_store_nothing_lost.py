@@ -575,3 +575,144 @@ def test_unchanged_attributes_added_by_reading_are_accepted(held_with_parameters
     assert meta.base[0]["units"] == "K"
     assert meta.extra["title"] == "t"
     np.testing.assert_array_equal(arrays["x"], [0, 1, 2])
+
+
+# ── Deleting inside an array ─────────────────────────────────────────────────
+
+
+def _store_values(path: str, message: int = 0) -> dict[str, list]:
+    """The values of every array of a message, under its path in the store."""
+    with TensogramStore(path, message_index=message) as store:
+        root = zarr.open_group(store=store, mode="r")
+        return {
+            name: node[...].tolist()
+            for name, node in root.members(max_depth=None)
+            if isinstance(node, zarr.Array)
+        }
+
+
+def _session(path: str, mode: str) -> tuple[TensogramStore, zarr.Group]:
+    """A store that writes a new file, or one that adds to a file with the array ``old``."""
+    if mode == "a":
+        _write(path, lambda root: root.create_array("old", data=np.zeros(1)))
+    store = TensogramStore(path, mode=mode)
+    return store, zarr.open_group(store=store, mode=mode)
+
+
+def _written_by_session(path: str, mode: str) -> dict[str, list]:
+    return _store_values(path, message=1 if mode == "a" else 0)
+
+
+INSIDE_AN_ARRAY = {
+    "create_group": lambda store, root: root.create_group("g/x/c", overwrite=True),
+    "create_array": lambda store, root: root.create_array(
+        "g/x/c", shape=(2,), dtype="f8", overwrite=True
+    ),
+    "from-the-group": lambda store, root: root["g"].create_group("x/c", overwrite=True),
+    "open_group": lambda store, root: zarr.open_group(store, path="g/x/c", mode="w"),
+    "open_array": lambda store, root: zarr.open_array(store, path="g/x/c", mode="w", shape=(2,)),
+    "create_hierarchy": lambda store, root: list(
+        root.create_hierarchy({"g/x/c": zarr.core.group.GroupMetadata()}, overwrite=True)
+    ),
+    "del": lambda store, root: root.__delitem__("g/x/c"),
+    "delete_dir": lambda store, root: sync(store.delete_dir("g/x/c")),
+}
+
+
+@pytest.mark.parametrize("mode", ["w", "a"])
+@pytest.mark.parametrize("attempt", INSIDE_AN_ARRAY.values(), ids=INSIDE_AN_ARRAY.keys())
+def test_deleting_inside_an_array_is_an_error(output_path: str, attempt, mode: str):
+    store, root = _session(output_path, mode)
+    with store:
+        root.create_array("g/x", data=np.array([1.0, 2.0, 3.0]))
+        with pytest.raises(ValueError, match="inside the array 'g/x'"):
+            attempt(store, root)
+
+    assert _written_by_session(output_path, mode) == {"g/x": [1.0, 2.0, 3.0]}
+
+
+@pytest.mark.parametrize("mode", ["w", "a"])
+def test_deleting_a_part_of_the_chunk_directory_is_an_error(output_path: str, mode: str):
+    store, root = _session(output_path, mode)
+    with store:
+        root.create_array("x", data=np.ones((2, 2)))
+        with pytest.raises(ValueError, match="inside the array 'x'"):
+            del root["x/c/0"]
+
+    assert _written_by_session(output_path, mode) == {"x": [[1.0, 1.0], [1.0, 1.0]]}
+
+
+def test_deleting_inside_an_array_that_the_file_holds_is_an_error(output_path: str):
+    _write(output_path, lambda root: root.create_array("g/x", data=np.arange(3.0)))
+
+    with TensogramStore(output_path, mode="a") as store:
+        root = zarr.open_group(store=store, mode="a")
+        with pytest.raises(ValueError, match="inside the array 'g/x'"):
+            root.create_group("g/x/c", overwrite=True)
+
+    assert _messages(output_path) == 1
+    assert _store_values(output_path) == {"g/x": [0.0, 1.0, 2.0]}
+
+
+@pytest.mark.parametrize("key", ["g/x/c", "g/x/c/zarr.json"])
+def test_deleting_a_key_the_array_does_not_have_keeps_its_values(output_path: str, key: str):
+    with TensogramStore(output_path, mode="w") as store:
+        root = zarr.open_group(store=store, mode="w")
+        root.create_array("g/x", data=np.arange(3.0))
+        sync(store.delete(key))
+
+    assert _store_values(output_path) == {"g/x": [0.0, 1.0, 2.0]}
+
+
+def _write_only_fill_values(root) -> None:
+    root["g/x"][...] = 0.0
+
+
+def _write_values_again(root) -> None:
+    root["g/x"][...] = 0.0
+    root["g/x"][...] = [7.0, 8.0, 9.0]
+
+
+def _replace_by_hierarchy(root) -> None:
+    group = zarr.core.group.GroupMetadata()
+    list(root.create_hierarchy({"g/x": group, "g/x/y": group}, overwrite=True))
+
+
+@pytest.mark.parametrize("mode", ["w", "a"])
+@pytest.mark.parametrize(
+    ("change", "left"),
+    [
+        (_write_only_fill_values, {"g/x": [0.0, 0.0, 0.0]}),
+        (_write_values_again, {"g/x": [7.0, 8.0, 9.0]}),
+        (lambda root: root["g/x"].resize((2,)), {"g/x": [1.0, 2.0]}),
+        (lambda root: root["g/x"].resize((4,)), {"g/x": [1.0, 2.0, 3.0, 0.0]}),
+        (
+            lambda root: root.create_array("g/x", data=np.array([5.0]), overwrite=True),
+            {"g/x": [5.0]},
+        ),
+        (lambda root: root.create_group("g/x", overwrite=True), {}),
+        (_replace_by_hierarchy, {}),
+        (lambda root: root.__delitem__("g/x"), {}),
+        (lambda root: root.__delitem__("g"), {}),
+    ],
+    ids=[
+        "fill",
+        "values",
+        "shrink",
+        "grow",
+        "overwrite",
+        "group",
+        "hierarchy",
+        "delete",
+        "delete-group",
+    ],
+)
+def test_the_whole_array_can_still_be_changed(output_path: str, change, left: dict, mode: str):
+    store, root = _session(output_path, mode)
+    with store:
+        # The chunk leaves room to grow: an array of the file has one chunk.
+        root.create_array("g/x", data=np.array([1.0, 2.0, 3.0]), chunks=(4,))
+        root.create_array("kept", data=np.ones(1))
+        change(root)
+
+    assert _written_by_session(output_path, mode) == {**left, "kept": [1.0]}

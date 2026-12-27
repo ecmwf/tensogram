@@ -165,8 +165,9 @@ assert meta.base[0]["_tensogram_path"] == "obs/temperature"
 Other programs can use the key: read it to find the arrays of the store, or
 write it in `base[i]` to choose where an object appears. A path has no empty
 name (so no leading, trailing or doubled `/`), no `.` or `..`, and no
-backslash. A `_tensogram_path` that is not such a text is ignored with a
-`WARNING` log, and the object is named from its other metadata.
+backslash. It has at most 32 names and 1024 bytes of UTF-8. A
+`_tensogram_path` that is not such a text is ignored with a `WARNING` log, and
+the object is named from its other metadata.
 
 **Older files and readers.** Files without `_tensogram_path`, written by
 `tensogram-zarr` 0.25.0 and earlier or by other writers, are named from their
@@ -243,6 +244,15 @@ those of the file whose attributes were changed (with their values). Group
 attributes are written too, also without arrays. Read it with its
 `message_index`. To change values, write a new file.
 
+An append that fails partway is not undone. When an `xarray`
+`to_zarr(..., mode="a")` holds new variables and ones that the file has, it
+raises, but the new ones can still be added to the file when the store closes
+(a `with` block closes it also on an error). Append only new variables.
+
+Consolidated metadata is not kept, in any mode. `xarray.open_zarr` then reads
+without it, with a `RuntimeWarning`, and raises with `consolidated=True`: pass
+`consolidated=False`.
+
 ### What raises
 
 What the file cannot hold is refused, so that no write is lost without an error:
@@ -251,10 +261,15 @@ What the file cannot hold is refused, so that no write is lost without an error:
   `zarr.create_array` without a name);
 - attributes of a nested group (the file has one group), and the attribute names
   `base`, `extra`, `_extra_` and `_reserved_`;
-- an array name that no path can hold: one with a lone surrogate, or a key with
-  empty names, `.`, `..` or backslashes set on the store directly. Zarr itself
-  turns `a//b`, `/a/` and `a\b` into `a/b`, `a` and `a/b`, and refuses an empty
-  name, `.` and `..`;
+- an array name that no [path](#the-path-of-an-array) can hold: more than 32
+  names or 1024 bytes of UTF-8, a lone surrogate, or a key with empty names,
+  `.`, `..` or backslashes set on the store directly. Zarr itself turns `a//b`,
+  `/a/` and `a\b` into `a/b`, `a` and `a/b`, and refuses an empty name, `.` and
+  `..`;
+- deleting or overwriting anything inside an array, such as
+  `root.create_group("x/c", overwrite=True)` or `del root["x/c"]` where `x` is
+  an array: Zarr would delete the chunks of `x` for it. The whole array can be
+  replaced or deleted;
 - `_tensogram_` names, but for `_tensogram_encoding`, `_tensogram_filter` and
   `_tensogram_compression` on arrays. The others are added when a file is read:
   unchanged they are accepted in mode `"a"`, and you leave them out when you copy

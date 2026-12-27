@@ -47,6 +47,8 @@ import numpy as np
 
 from tensogram_zarr.mapping import (
     ARRAY_PATH_KEY,
+    MAX_PATH_BYTES,
+    MAX_PATH_NAMES,
     build_array_zarr_json,
     build_group_zarr_json,
     deserialize_zarr_json,
@@ -387,7 +389,8 @@ class TensogramStore(ZarrStore):
                 if not is_array_path(var_name):
                     raise ValueError(
                         f"{var_name!r} cannot name an array of the file: it would not be read "
-                        "back under it. Use names separated by '/', none of them empty, '.' or "
+                        f"back under it. Use at most {MAX_PATH_NAMES} names separated by '/', "
+                        f"{MAX_PATH_BYTES} bytes of UTF-8 in all, none of them empty, '.' or "
                         "'..', without backslashes and lone surrogates"
                     )
                 if var_name in self._held_arrays:
@@ -442,6 +445,28 @@ class TensogramStore(ZarrStore):
             self._write_arrays.pop(key[: -len("/zarr.json")], None)
         self._write_chunks.pop(key, None)
         self._dirty = True
+
+    async def delete_dir(self, prefix: str) -> None:
+        """Delete a node and what it holds; nothing from inside an array.
+
+        To overwrite or delete ``x/c``, Zarr deletes that directory before it
+        looks for an array above it: the chunks of ``x`` would be gone.
+        """
+        self._check_writable()
+        self._check_not_closed()
+        await self._ensure_open()
+        array = self._array_above(prefix.rstrip("/"))
+        if array is not None:
+            raise ValueError(
+                f"TensogramStore cannot delete {prefix!r}, which is inside the array {array!r}: "
+                "its values would be lost. An array holds no groups or arrays"
+            )
+        await super().delete_dir(prefix)
+
+    def _array_above(self, path: str) -> str | None:
+        """The array that ``path`` is inside of, ``None`` if it is in none."""
+        arrays = (*self._write_arrays, *self._held_arrays)
+        return next((name for name in arrays if path.startswith(f"{name}/")), None)
 
     def _attributes_of(self, key: str) -> dict[str, Any]:
         """The attributes that the metadata document ``key`` has now."""
@@ -651,7 +676,7 @@ class TensogramStore(ZarrStore):
         if is_array_path(path):
             return path
         _log.warning(
-            "object %d of %r: %s %r is not the path of an array, so the object is named "
+            "object %d of %r: %s %.100r is not the path of an array, so the object is named "
             "from its other metadata",
             index,
             self._path,
