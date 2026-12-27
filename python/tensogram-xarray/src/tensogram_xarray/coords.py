@@ -14,7 +14,9 @@ a coordinate array rather than a data variable, unless it has several
 dimensions and not all of them have a name: then it is a field, and a data
 variable.  Nor are objects of one coordinate name a coordinate when they have
 different stored paths and different values or shapes, as those of Zarr groups
-on their own grids: one coordinate would label the others' data wrongly.
+on their own grids: one coordinate would label the others' data wrongly.  Above
+:data:`MAX_COMPARED_BYTES` their values are not compared, and they are taken to
+differ.
 :func:`detect_coords` is the one place that decides.
 """
 
@@ -72,14 +74,14 @@ assert _canonical_keys == KNOWN_COORD_NAMES, (
 )
 
 
-#: Keys that begin with this are the tensogram packages' own.  They are not
-#: user metadata: no attribute, nothing to stack objects on, no ``variable_key``.
-INTERNAL_KEY_PREFIX = "_tensogram_"
+#: The key of ``base[i]`` under which the Zarr store of ``tensogram-zarr``
+#: writes the path of an array, such as ``obs/temperature``.  It is not user
+#: metadata: no attribute, nothing to stack objects on, no ``variable_key``.
+STORED_PATH_KEY = "_tensogram_path"
 
-#: The internal key of ``base[i]`` under which the Zarr store of
-#: ``tensogram-zarr`` writes the path of an array, such as ``obs/temperature``.
-#: Only the names of objects are read from it.
-STORED_PATH_KEY = f"{INTERNAL_KEY_PREFIX}path"
+#: The most bytes of values that are read to compare the coordinates of one
+#: name between stored paths, together: each is read whole, also in part.
+MAX_COMPARED_BYTES = 256 * 1024 * 1024
 
 
 def stored_path(meta: dict[str, Any]) -> str | None:
@@ -101,8 +103,8 @@ def path_name(meta: dict[str, Any]) -> str | None:
 
 
 def usable_variable_key(variable_key: str | None) -> str | None:
-    """*variable_key*, or ``None`` when it is empty or an internal key."""
-    if not variable_key or variable_key.startswith(INTERNAL_KEY_PREFIX):
+    """*variable_key*, or ``None`` when it is empty or :data:`STORED_PATH_KEY`."""
+    if not variable_key or variable_key == STORED_PATH_KEY:
         return None
     return variable_key
 
@@ -155,6 +157,7 @@ def detect_coords(
     variable_key: str | None = None,
     *,
     same_values: Callable[[int, int], bool] | None = None,
+    layout: Callable[[int], tuple[tuple[int, ...], int]] | None = None,
     file_path: str = "",
 ) -> tuple[list[int], list[int], dict[int, str], dict[int, tuple[str, ...]], set[int]]:
     """Partition data objects into coordinates and variables.
@@ -171,9 +174,11 @@ def detect_coords(
         The ``variable_key`` argument.  It does not classify, but an object it
         names does not go by its stored path.
     same_values
-        Whether the objects at two indices have one shape and the same values.
-        Asked only where coordinates of one name have different stored paths;
-        without it they are not compared.
+        Whether the objects at two indices, of one shape, hold the same values.
+    layout
+        The shape and the bytes of values of the object at an index.  It and
+        *same_values* are asked only where coordinates of one name have
+        different stored paths; without them they are not compared.
     file_path
         The file, for the warning.
 
@@ -215,18 +220,31 @@ def detect_coords(
             coord_dim_names[i] = name
 
     unshared: set[int] = set()
-    if same_values is not None:
+    if same_values is not None and layout is not None:
         at_paths: dict[str, list[int]] = {}
         for i in coord_indices:
             if stored_path(object_metas[i]) is not None:
                 at_paths.setdefault(coord_dim_names[i], []).append(i)
         for name, found in at_paths.items():
             paths = dict.fromkeys(stored_path(object_metas[i]) for i in found)
-            if len(paths) < 2 or all(same_values(found[0], i) for i in found[1:]):
+            if len(paths) < 2:
                 continue
+            # Cheapest first: the shapes, then the size, then the values.
+            shapes, sizes = zip(*(layout(i) for i in found))
+            if len(set(shapes)) > 1:
+                why = "have other shapes"
+            elif sum(sizes) > MAX_COMPARED_BYTES:
+                why = (
+                    f"are too large to compare ({sum(sizes)} bytes, more than "
+                    f"{MAX_COMPARED_BYTES}) and are taken to differ"
+                )
+            elif all(same_values(found[0], i) for i in found[1:]):
+                continue
+            else:
+                why = "have other values"
             unshared.update(found)
             logger.warning(
-                "coordinate %r: %s in %s have other values or shapes, so none of them is a "
+                "coordinate %r: %s in %s %s, so none of them is a "
                 "coordinate: each is a data variable named by its path, without labels. "
                 "For the labels, open each group with tensogram-zarr: "
                 "xarray.open_zarr(tensogram_zarr.TensogramStore(file, message_index=...), "
@@ -234,6 +252,7 @@ def detect_coords(
                 name,
                 ", ".join(paths),
                 file_path,
+                why,
             )
     if unshared:
         coord_indices = [i for i in coord_indices if i not in unshared]

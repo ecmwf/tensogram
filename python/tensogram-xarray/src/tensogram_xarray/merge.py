@@ -176,9 +176,7 @@ def _open_datasets(
     compared_equal: set[int] = set()
 
     def same_values(first: int, other: int) -> bool:
-        equal = arrays[first].shape == arrays[other].shape and _same_values(
-            read(first), read(other)
-        )
+        equal = _same_values(read(first), read(other))
         if equal:
             compared_equal.update((first, other))
         return equal
@@ -195,6 +193,10 @@ def _open_datasets(
         ),
         variable_key,
         same_values=same_values,
+        layout=lambda i: (
+            arrays[i].shape,
+            math.prod(arrays[i].shape) * _to_numpy_dtype(arrays[i].dtype).itemsize,
+        ),
         file_path=path,
     )
 

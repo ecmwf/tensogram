@@ -51,7 +51,7 @@ def _opened(open_, path) -> tuple[dict[str, xr.DataArray], dict[str, xr.DataArra
     coords = {name: var for ds in datasets for name, var in ds.coords.items()}
     for ds in datasets:
         for var in (ds, *ds.variables.values()):
-            assert not [key for key in var.attrs if key.startswith("_tensogram_")]
+            assert "_tensogram_path" not in var.attrs
     return data, coords
 
 
@@ -180,3 +180,29 @@ def test_groups_of_other_sizes_are_not_one_dataset(tmp_path: Path, open_):
     _groups(path, {"a": _on_latitudes([1, 2, 3]), "b": _on_latitudes([4, 5])})
     with pytest.raises(ValueError, match=r"'a/latitude'.*'b/latitude'"):
         open_(path)
+
+
+@pytest.mark.parametrize("open_", OPENERS)
+def test_a_group_without_the_coordinate_of_another(tmp_path: Path, open_):
+    path = str(tmp_path / "f.tgm")
+    other = xr.Dataset({"t": (("latitude",), np.zeros(3))})
+    _groups(path, {"a": _on_latitudes([1, 2, 3]), "b": other})
+    with pytest.warns(DimensionGuessWarning, match="of a/latitude labels 'b_t'"):
+        open_(path)
+
+
+@pytest.mark.parametrize("open_", OPENERS)
+def test_a_coordinate_of_the_root_group_is_shared(tmp_path: Path, open_):
+    path = str(tmp_path / "f.tgm")
+    field = xr.Dataset({"t": (("latitude",), np.zeros(3))})
+    with tensogram_zarr.TensogramStore(path, mode="w") as store:
+        xr.Dataset(coords={"latitude": [1.0, 2, 3]}).to_zarr(
+            store, mode="w", zarr_format=3, consolidated=False
+        )
+        for group in ("a", "b"):
+            field.to_zarr(store, group=group, mode="a", zarr_format=3, consolidated=False)
+
+    data, coords = _opened(open_, path)
+
+    assert sorted(data) == ["a_t", "b_t"]
+    assert list(coords) == ["latitude"]

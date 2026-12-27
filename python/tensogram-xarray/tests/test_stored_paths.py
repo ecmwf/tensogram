@@ -16,14 +16,15 @@ one name.
 from __future__ import annotations
 
 import logging
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pytest
 import tensogram
 import xarray as xr
-from tensogram_xarray import open_datasets
-from tensogram_xarray.array import TensogramBackendArray
+from tensogram_xarray import DimensionGuessWarning, array, coords, open_datasets
+from tensogram_xarray.array import TensogramBackendArray, _same_values
 
 KEY = "_tensogram_path"
 VALUES = np.arange(3.0)
@@ -245,11 +246,11 @@ class TestNotAnAttribute:
                 (_at("g/latitude", name="latitude"), VALUES),
                 (_at("g/t", name="t", dim_names=["latitude"]), VALUES),
             ],
-            extra={"_tensogram_note": "internal", "title": "kept"},
+            extra={KEY: "g", "title": "kept"},
         )
         (ds,) = open_(_write(tmp_path / "f.tgm", msg))
         for attrs in (ds.attrs, ds["latitude"].attrs, ds["t"].attrs):
-            assert not [key for key in attrs if key.startswith("_tensogram_")]
+            assert KEY not in attrs
         assert ds.attrs["title"] == "kept"
         assert ds["t"].attrs["name"] == "t"
 
@@ -291,7 +292,7 @@ class TestCoordinatesThatDifferBetweenPaths:
         assert "coordinate 'latitude'" in said
         assert "a/latitude" in said
         assert "b/latitude" in said
-        assert "other values or shapes" in said
+        assert "have other values" in said
         assert "open_zarr(tensogram_zarr.TensogramStore(" in said
 
     @pytest.mark.parametrize("open_", [_single, _grouped, _single_dask])
@@ -426,3 +427,224 @@ class TestValuesAreReadOnlyWhenNeeded:
         msg = self._latitudes(a=LAT, b=LAT, c=LAT)
         open_(_write(tmp_path / "f.tgm", msg))
         assert sorted(read) == [0, 1, 2]
+
+
+class TestOtherKeysOfTheSamePrefix:
+    """Only ``_tensogram_path`` is hidden: a file with another such key opens as before."""
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    def test_it_is_an_attribute_and_a_variable_key(self, tmp_path: Path, open_):
+        msg = _message(
+            [({"_tensogram_id": "sea", "name": "t"}, VALUES)],
+            extra={"_tensogram_note": "kept"},
+        )
+        path = _write(tmp_path / "f.tgm", msg)
+        (ds,) = open_(path)
+        assert ds["t"].attrs["_tensogram_id"] == "sea"
+        assert ds.attrs.get("_tensogram_note") == "kept"
+        (ds,) = open_(path, variable_key="_tensogram_id")
+        assert list(ds.data_vars) == ["sea"]
+
+    @pytest.mark.parametrize("open_", ALL_MESSAGES)
+    def test_it_tells_objects_apart(self, tmp_path: Path, open_):
+        msgs = [_message([({"name": "t", "_tensogram_run": run}, VALUES + run)]) for run in (1, 2)]
+        (ds,) = open_(_write(tmp_path / "f.tgm", *msgs))
+        assert ds["t"].dims == ("_tensogram_run", "dim_0")
+        assert list(ds["_tensogram_run"].values) == [1, 2]
+
+
+class TestBlocksOfTwoPaths:
+    """``chunk_offset`` joins the blocks of one array: one path, whatever else is equal."""
+
+    @staticmethod
+    def _blocks(name: str, values: np.ndarray, **entry) -> list:
+        return [
+            (_at(f"{name}", chunk_offset=[start], **entry), values[start : start + 2])
+            for start in (0, 2)
+        ]
+
+    @pytest.mark.parametrize("open_", ALL_MESSAGES)
+    def test_each_path_is_joined_by_itself(self, tmp_path: Path, open_):
+        first, second = np.arange(4.0), np.arange(4.0) + 10
+        msg = _message(self._blocks("a/t", first) + self._blocks("b/t", second))
+        datasets = open_(_write(tmp_path / "f.tgm", msg))
+        _assert_values(datasets, {"a_t": first, "b_t": second})
+
+    @pytest.mark.parametrize("open_", ALL_MESSAGES)
+    def test_one_path_does_not_fill_the_gap_of_another(self, tmp_path: Path, open_):
+        msg = _message(
+            [
+                (_at("a/t", chunk_offset=[0]), VALUES),
+                (_at("b/t", chunk_offset=[3]), VALUES + 3),
+            ]
+        )
+        with pytest.raises(ValueError, match="do not tile"):
+            open_(_write(tmp_path / "f.tgm", msg))
+
+
+class TestTooLargeToCompare:
+    """Above a total size the coordinates are not read, and are taken to differ."""
+
+    @pytest.mark.parametrize("open_", [_single, _grouped])
+    def test_they_stay_apart_unread(self, tmp_path: Path, monkeypatch, caplog, open_):
+        monkeypatch.setattr(coords, "MAX_COMPARED_BYTES", 2 * LAT.nbytes - 1)
+        read = TestValuesAreReadOnlyWhenNeeded._reads(monkeypatch)
+        msg = TestValuesAreReadOnlyWhenNeeded._latitudes(a=LAT, b=LAT)
+        with caplog.at_level(logging.WARNING, logger="tensogram_xarray"):
+            datasets = open_(_write(tmp_path / "f.tgm", msg))
+        assert read == []
+        assert _coords(datasets) == set()
+        assert sorted(_data(datasets)) == ["a_latitude", "b_latitude"]
+        assert "too large to compare" in caplog.text
+
+    @pytest.mark.parametrize("open_", [_single, _grouped])
+    def test_up_to_that_size_they_are_compared(self, tmp_path: Path, monkeypatch, open_):
+        monkeypatch.setattr(coords, "MAX_COMPARED_BYTES", 2 * LAT.nbytes)
+        msg = TestValuesAreReadOnlyWhenNeeded._latitudes(a=LAT, b=LAT)
+        assert _coords(open_(_write(tmp_path / "f.tgm", msg))) == {"latitude"}
+
+    @pytest.mark.parametrize("open_", [_single, _grouped])
+    def test_nothing_is_read_after_the_first_difference(self, tmp_path: Path, monkeypatch, open_):
+        read = TestValuesAreReadOnlyWhenNeeded._reads(monkeypatch)
+        msg = TestValuesAreReadOnlyWhenNeeded._latitudes(a=LAT, b=LAT + 1, c=LAT)
+        open_(_write(tmp_path / "f.tgm", msg))
+        assert sorted(read) == [0, 1]
+
+
+class TestValuesAreComparedInSlices:
+    @pytest.mark.parametrize(("differs_at", "slices"), [(0, 1), (5, 3), (None, 5)])
+    def test_up_to_the_first_difference(self, monkeypatch, differs_at, slices):
+        monkeypatch.setattr(array, "_COMPARED_AT_ONCE", 2)
+        first = np.arange(10.0).reshape(2, 5)
+        second = first.copy()
+        if differs_at is not None:
+            second.flat[differs_at] = -1
+        compared: list[int] = []
+        equal = np.array_equal
+
+        def counting(a, b, **kwargs):
+            compared.append(a.size)
+            return equal(a, b, **kwargs)
+
+        monkeypatch.setattr(np, "array_equal", counting)
+        assert _same_values(first, second) is (differs_at is None)
+        assert compared == [2] * slices
+
+    def test_shapes_and_nans(self):
+        nans = np.array([np.nan, 1.0])
+        assert _same_values(nans, nans.copy())
+        assert not _same_values(np.zeros((2, 3)), np.zeros((3, 2)))
+        assert _same_values(np.zeros(0), np.zeros(0))
+
+
+def _lat_of(path: str, values: np.ndarray = LAT) -> tuple:
+    return (_at(path, dim_names=["latitude"]), values)
+
+
+def _on_latitude(path: str, values: np.ndarray = LAT) -> tuple:
+    return (_at(path, dim_names=["latitude"]), values * 10)
+
+
+def _guesses(open_, path: str, **kwargs) -> list[str]:
+    """The texts of the ``DimensionGuessWarning`` of one opening."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        open_(path, **kwargs)
+    return [str(w.message) for w in caught if issubclass(w.category, DimensionGuessWarning)]
+
+
+class TestLabelsOfAnotherGroup:
+    """A group's coordinate labels the fields of a group without one: said once."""
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    def test_a_sibling_group(self, tmp_path: Path, open_):
+        msg = _message([_lat_of("a/latitude"), _on_latitude("a/t"), _on_latitude("b/t")])
+        (said,) = _guesses(open_, _write(tmp_path / "f.tgm", msg))
+        assert "coordinate 'latitude' of a/latitude labels 'b_t'" in said
+        assert "'a_t'" not in said
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    @pytest.mark.parametrize(
+        ("coordinate", "field"),
+        [("latitude", "a/t"), ("a/latitude", "a/t"), ("a/latitude", "a/b/c/t")],
+    )
+    def test_a_coordinate_above_the_field_is_shared(
+        self, tmp_path: Path, open_, coordinate, field
+    ):
+        msg = _message([_lat_of(coordinate), _on_latitude(field)])
+        assert _guesses(open_, _write(tmp_path / "f.tgm", msg)) == []
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    @pytest.mark.parametrize("field", ["t", "ab/t"])
+    def test_what_is_not_below_it(self, tmp_path: Path, open_, field):
+        msg = _message([_lat_of("a/latitude"), _on_latitude(field)])
+        (said,) = _guesses(open_, _write(tmp_path / "f.tgm", msg))
+        assert "labels 't'" in said
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    def test_each_group_with_the_coordinate_counts(self, tmp_path: Path, open_):
+        msg = _message(
+            [
+                _lat_of("a/latitude"),
+                _lat_of("b/latitude"),
+                _on_latitude("a/t"),
+                _on_latitude("b/t"),
+                _on_latitude("c/t"),
+            ]
+        )
+        (said,) = _guesses(open_, _write(tmp_path / "f.tgm", msg))
+        assert "of a/latitude, b/latitude labels 'c_t'" in said
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    def test_a_scalar_coordinate_labels_every_field(self, tmp_path: Path, open_):
+        msg = _message([(_at("a/height"), np.array(2.0)), (_at("b/t", dim_names=["p"]), VALUES)])
+        (said,) = _guesses(open_, _write(tmp_path / "f.tgm", msg))
+        assert "coordinate 'height' of a/height labels 't'" in said
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    def test_a_dimension_coordinate_of_any_name(self, tmp_path: Path, open_):
+        """xarray labels by ``member`` too, a name that is not in the table."""
+        hint = {"dim_names": ["member"]}
+        msg = _message([(_at("a/member", **hint), VALUES), (_at("b/t", **hint), VALUES)])
+        (said,) = _guesses(open_, _write(tmp_path / "f.tgm", msg))
+        assert "coordinate 'member' of a/member labels 't'" in said
+
+    @pytest.mark.parametrize("open_", [_single, _grouped])
+    def test_not_along_another_size(self, tmp_path: Path, open_):
+        msg = _message([_lat_of("a/latitude"), _on_latitude("a/t"), _on_latitude("b/t", LAT[:2])])
+        assert _guesses(open_, _write(tmp_path / "f.tgm", msg)) == []
+
+    @pytest.mark.parametrize("open_", [_single, _merged])
+    @pytest.mark.parametrize("dropped", [["b_t"], ["latitude", "height"]])
+    def test_not_of_what_is_dropped(self, tmp_path: Path, open_, dropped):
+        msg = _message(
+            [
+                _lat_of("a/latitude"),
+                (_at("a/height"), np.array(2.0)),
+                _on_latitude("a/t"),
+                _on_latitude("b/t"),
+                (_at("b/height"), np.array(2.0)),
+                # An unnamed field: a name means what the Dataset shows.
+                (_at("a/pressure"), np.zeros((4, 5))),
+            ]
+        )
+        path = _write(tmp_path / "f.tgm", msg)
+        assert _guesses(open_, path, drop_variables=dropped) == []
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    @pytest.mark.parametrize(
+        "entries",
+        [
+            [({"name": "latitude"}, LAT), _on_latitude("b/t")],
+            [_lat_of("a/latitude"), ({"name": "t", "dim_names": ["latitude"]}, LAT)],
+        ],
+    )
+    def test_not_without_a_path_on_both(self, tmp_path: Path, open_, entries):
+        assert _guesses(open_, _write(tmp_path / "f.tgm", _message(entries))) == []
+
+    @pytest.mark.parametrize("open_", OPENERS)
+    def test_one_warning_with_the_guesses_by_length(self, tmp_path: Path, open_):
+        msg = _message([_lat_of("a/latitude"), _on_latitude("b/t"), (_at("a/u"), LAT)])
+        (said,) = _guesses(open_, _write(tmp_path / "f.tgm", msg))
+        assert "from the length alone" in said
+        assert "labels 't'" in said

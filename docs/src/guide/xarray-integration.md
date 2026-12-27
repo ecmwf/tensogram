@@ -60,7 +60,7 @@ When you call `xr.open_dataset("file.tgm", engine="tensogram")`:
 4. **Name variables** -- if you provided `variable_key`, the value at that
    metadata path becomes the variable name.  Otherwise the object's `name`,
    `param` or `shortName`, else the end of its
-   [stored path](#internal-keys-and-stored-paths), else `object_0`,
+   [stored path](#stored-paths), else `object_0`,
    `object_1`, ...
 5. **Wrap data lazily** -- each tensor is backed by a `BackendArray` that
    decodes on demand.  No payload bytes are read until you access `.values`.
@@ -189,7 +189,7 @@ The following names are recognized (case-insensitive):
 
 The name is the object's `base[i]` entry `name`, else `param`, else
 `mars.param`, and for an object that nothing names at all, the last part of
-its [stored path](#internal-keys-and-stored-paths).  With a name from the
+its [stored path](#stored-paths).  With a name from the
 table:
 
 | The object has | It is |
@@ -232,15 +232,17 @@ variable does not take the name of a dimension: a 2-D `x` field beside
 `t` on `(y, x)` opens as `x_field`, with a warning.  The dimensions of
 everything opened count, those of dropped variables too.
 
-### Internal keys and stored paths
+### Stored paths
 
-Metadata keys that begin with `_tensogram_` belong to the tensogram packages.
-They are not attributes, are never a dimension that objects are stacked
-along, and cannot be a `variable_key`.
-
-One of them, `_tensogram_path`, is the path under which the
+`_tensogram_path` is the path under which the
 [Zarr store](zarr-backend.md#the-path-of-an-array) wrote an array, such as
-`obs/temperature`.  It serves as a name where the other names are not enough:
+`obs/temperature`.  It is not an attribute, never a dimension that objects are
+stacked along, and cannot be a `variable_key`.  Blocks of one array
+([`chunk_offset`](#arrays-split-into-blocks-chunk_offset)) have one path.
+Other metadata keys, also those that begin with `_tensogram_`, are metadata
+like any.
+
+The path serves as a name where the other names are not enough:
 
 - An object that nothing else names (it would be `object_<index>`) takes the
   last part of its path, here `temperature`.  The rules for
@@ -260,8 +262,13 @@ Coordinates of one name at several paths are one coordinate when they have the
 same shape and values.  When they differ, as groups on their own grids do,
 **none of them is a coordinate**: each is a data variable named by its path
 (`a_latitude`, `b_latitude`), and a warning says so.  A Dataset has one
-`latitude`, which would label the other group's data wrongly.  The shapes are
-compared first; values are read only when the shapes match.
+`latitude`, which would label the other group's data wrongly.
+
+The shapes are compared first, which reads nothing.  Values are read only when
+the shapes match: each object whole, up to the first that differs, as a
+partial read of an object fetches all of it anyway.  When the coordinates of
+one name would take more than 256 MiB together, all messages that are opened
+counted, they are not read and are taken to differ, and the warning says so.
 
 For the labels, open each group with `tensogram-zarr`:
 
@@ -275,10 +282,21 @@ names those axes `obj_<i>_dim_<axis>`, `open_datasets()` returns a Dataset for
 each size, and `merge_objects=True` raises a `ValueError` that lists the
 objects by their paths.
 
-A Dataset has no groups, so three things do not carry over:
+A coordinate that only some groups have labels every variable on its
+dimension, also those of other groups: xarray puts it there.  A coordinate of
+the root group, or of a group above the variable, is the normal way to share
+labels.  Any other raises the
+[`DimensionGuessWarning`](#the-dimension-guess-warning), which names the
+coordinate and the variables:
 
-- A coordinate that only one group has labels every variable on a dimension of
-  that name, also those of other groups.
+```text
+DimensionGuessWarning: f.tgm: labels from another group: coordinate
+'latitude' of a/latitude labels 'b_t', whose groups have no such coordinate.
+If they are not theirs, open each group with tensogram-zarr.
+```
+
+A Dataset has no groups, so two more things do not carry over:
+
 - Equal coordinates along dimensions of different names are not one: opening
   one message keeps the first, and reading all messages raises `ValueError`.
 - A dimension coordinate whose name is not in the table above, such as
@@ -399,7 +417,10 @@ import tensogram_xarray
 warnings.filterwarnings("ignore", category=tensogram_xarray.DimensionGuessWarning)
 ```
 
-There is **no warning** when:
+The same warning, still one for each call, also tells of
+[labels from another Zarr group](#coordinates-of-zarr-groups).
+
+A guess by length gives **no warning** when:
 
 - a name says so (the argument or a hint), or the object is itself the
   coordinate;

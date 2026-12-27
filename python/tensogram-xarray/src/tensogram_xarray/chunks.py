@@ -32,7 +32,7 @@ from tensogram_xarray.array import (
     _same_values,
     _supports_range_decode,
 )
-from tensogram_xarray.coords import coordinate_name
+from tensogram_xarray.coords import coordinate_name, stored_path
 from tensogram_xarray.mapping import (
     CHUNK_OFFSET_KEY,
     EXTRA_DIM_NAMES_KEY,
@@ -165,8 +165,8 @@ def _join_chunks(
     """Turn scanned objects into logical arrays, joining blocks of one array.
 
     Objects with a ``chunk_offset`` hint whose dtype, rank, hinted dimension
-    names and remaining metadata (storage parameters aside) are equal are
-    blocks of one array; they are joined when they tile it exactly; blocks
+    names, stored path and remaining metadata (storage parameters aside) are
+    equal are blocks of one array; they are joined when they tile it exactly; blocks
     that do not tile it are an error.  Arrays keep the order of their first
     block in the file.
 
@@ -199,7 +199,10 @@ def _join_chunks(
         if offset is None:
             arrays.append(_Array([((0,) * len(obj.shape), obj)], obj.shape))
             continue
-        key = (obj.dtype, _dim_hint(obj), _make_hashable(obj.identity_meta))
+        # The blocks of one array have one stored path, which is not among the
+        # metadata that tells objects apart.
+        path = stored_path(obj.merged_meta)
+        key = (obj.dtype, _dim_hint(obj), _make_hashable(obj.identity_meta), path)
         if key not in blocks:
             blocks[key] = []
             arrays.append(_Array(blocks[key], ()))  # shape set below

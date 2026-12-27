@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import os
 import threading
 from collections.abc import Sequence
@@ -340,7 +341,7 @@ class TensogramDataStore:
         compared_equal: set[int] = set()
 
         def same_values(first: int, other: int) -> bool:
-            equal = shapes[first] == shapes[other] and _same_values(read(first), read(other))
+            equal = _same_values(read(first), read(other))
             if equal:
                 compared_equal.update((first, other))
             return equal
@@ -356,6 +357,10 @@ class TensogramDataStore:
             ),
             self.variable_key,
             same_values=same_values,
+            layout=lambda i: (
+                shapes[i],
+                math.prod(shapes[i]) * _to_numpy_dtype(self._descriptors[i].dtype).itemsize,
+            ),
             file_path=self.file_path,
         )
 
@@ -490,12 +495,13 @@ class TensogramDataStore:
             lazy_data = indexing.LazilyIndexedArray(plan.backend_array)
             data_vars[plan.var_name] = xr.Variable(dims, lazy_data, plan.var_attrs)
 
-        guesses.warn(self.file_path, [self], dropped)
-
         if fields:
             coord_vars = {k: v for k, v in coord_vars.items() if k not in dropped}
+        ds = xr.Dataset(data_vars, coords=coord_vars, attrs=dataset_attrs)
 
-        return xr.Dataset(data_vars, coords=coord_vars, attrs=dataset_attrs)
+        guesses.warn(self.file_path, [self], dropped, datasets=[ds])
+
+        return ds
 
     def _backend_array(self, obj_index: int) -> TensogramBackendArray:
         """A lazy backing array of an object, released by :meth:`close`."""

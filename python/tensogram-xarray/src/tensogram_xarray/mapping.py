@@ -21,7 +21,7 @@ from typing import Any
 
 from tensogram_xarray.coords import (
     CANONICAL_DIM,
-    INTERNAL_KEY_PREFIX,
+    STORED_PATH_KEY,
     _resolve_dotted,
     names_every_axis,
     path_name,
@@ -47,11 +47,9 @@ STRUCTURAL_META_KEYS: frozenset[str] = frozenset({PER_OBJECT_DIM_NAMES_KEY, CHUN
 
 
 def strip_structural_keys(meta: Mapping[str, Any]) -> dict[str, Any]:
-    """*meta* without :data:`STRUCTURAL_META_KEYS` and the internal keys."""
+    """*meta* without :data:`STRUCTURAL_META_KEYS` and the stored path."""
     return {
-        k: v
-        for k, v in meta.items()
-        if k not in STRUCTURAL_META_KEYS and not k.startswith(INTERNAL_KEY_PREFIX)
+        k: v for k, v in meta.items() if k not in STRUCTURAL_META_KEYS and k != STORED_PATH_KEY
     }
 
 

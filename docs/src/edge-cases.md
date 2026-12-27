@@ -808,7 +808,9 @@ error: framing error: buffer too short ...
 | A coordinate with other `dim_names` in another message | `ValueError("coordinate ... lies along ...")` |
 | A coordinate name on an object of several dimensions, not all of them named | It is a data variable |
 | A data variable with the name of a coordinate, or such a field with the name of a dimension | It gets `_field` appended; a warning names it |
-| Coordinates of one name at different stored paths, with other values or shapes | None is a coordinate: each is a data variable named by its path, and a warning says so |
+| Coordinates of one name at different stored paths, with other values or shapes, or more than 256 MiB to compare | None is a coordinate: each is a data variable named by its path, and a warning says so |
+| A coordinate with a stored path on a variable of a group that has none such, unless it is of the root group or a group above | `DimensionGuessWarning`, one per opening |
+| `chunk_offset` blocks with different stored paths | Blocks of different arrays |
 | `chunk_offset` blocks with the last one missing | Not detected: the size is taken from the blocks |
 | A coordinate repeated with other values | `ValueError("coordinate ... has other values ...")` |
 
