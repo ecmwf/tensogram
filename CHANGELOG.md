@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Documentation
+
+- [Check data from 0.24.0 and earlier](docs/src/guide/files-of-older-releases.md)
+  named too few cases for reading `szip` data in a browser, with Node.js, in
+  Tensoscope or with the pure Rust library: packed 16-bit data and 16-bit or 32-bit
+  integers can be affected too. 0.25.0 reads all of them correctly.
+
 ## [0.25.0] - 2026-12-27
 
 This release corrects errors that stored wrong values, lost data, or returned wrong
@@ -80,7 +87,9 @@ without libaec, or `TENSOGRAM_COMPRESSION_BACKEND=pure`).
 - `szip_flags` with `AEC_PAD_RSI` (32) gave wrong values on reading.
 
 **Intact files that the pure-Rust reader read wrongly** now read correctly:
-some 8-bit and shuffled data written by libaec, and signed 32-bit samples
+some data written by libaec (every binding but TypeScript, and ecCodes): most often
+8-bit and shuffled data, rarely packed 16-bit data and 16-bit or 32-bit integers;
+and signed 32-bit samples
 (`AEC_DATA_SIGNED`) with large steps. Signed samples narrower than their
 container are now sign-extended, as by libaec.
 
