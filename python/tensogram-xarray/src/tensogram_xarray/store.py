@@ -32,9 +32,10 @@ from tensogram_xarray.guesses import LengthGuesses
 from tensogram_xarray.mapping import (
     EXTRA_DIM_NAMES_KEY,
     coord_axes,
-    coord_dims,
+    coord_axis_names,
     describe_objects,
     dim_sizes,
+    name_beside_coords,
     resolve_dims_for_axes,
     resolve_variable_name,
     strip_structural_keys,
@@ -327,10 +328,19 @@ class TensogramDataStore:
         obj_metas = [self._get_per_object_meta(i, d) for i, d in enumerate(self._descriptors)]
         extra_dim_names_hint = self._extra_dim_names_hint()
 
-        coord_indices, var_indices, coord_dim_names = detect_coords(obj_metas)
+        shapes = [tuple(d.shape) for d in self._descriptors]
+        coord_indices, var_indices, coord_dim_names, coord_dims = detect_coords(
+            obj_metas,
+            lambda i: coord_axis_names(
+                shapes[i],
+                obj_metas[i],
+                extra_dim_names_hint,
+                shapes,
+                user_dim_names=self.dim_names,
+            ),
+        )
 
         coord_vars: dict[str, xr.Variable] = {}
-        shapes = [tuple(d.shape) for d in self._descriptors]
         # Per name, the object shown and the others of that name left out.
         coord_first: dict[str, int] = {}
         coords_left_out: dict[str, list[int]] = {}
@@ -357,11 +367,7 @@ class TensogramDataStore:
             self._backend_arrays.append(backend_array)
             lazy_data = indexing.LazilyIndexedArray(backend_array)
 
-            variable = xr.Variable(
-                coord_dims(dim_name, shape, obj_metas[ci], extra_dim_names_hint, shapes),
-                lazy_data,
-                strip_structural_keys(obj_metas[ci]),
-            )
+            variable = xr.Variable(coord_dims[ci], lazy_data, strip_structural_keys(obj_metas[ci]))
             shown = coord_vars.get(dim_name)
             if shown is None:
                 coord_vars[dim_name] = variable
@@ -382,9 +388,29 @@ class TensogramDataStore:
         dropped = drop_variables or set()
         var_first: dict[str, int] = {}
         vars_left_out: dict[str, list[int]] = {}
+        file_names = {
+            vi: resolve_variable_name(vi, obj_metas[vi], self.variable_key) for vi in var_indices
+        }
+        names_in_use = set(file_names.values())
+        shown_names: dict[str, str] = {}
         for vi in var_indices:
             desc = self._descriptors[vi]
-            var_name = resolve_variable_name(vi, obj_metas[vi], self.variable_key)
+            file_name = file_names[vi]
+            if file_name not in shown_names:
+                # Coordinates are not dropped here, so dropping a name takes the
+                # field of that name out whole, also one beside a coordinate.
+                shown_names[file_name] = (
+                    file_name
+                    if file_name in dropped
+                    else name_beside_coords(
+                        file_name,
+                        coord_vars,
+                        names_in_use,
+                        [(self.msg_index, vi)],
+                        self.file_path,
+                    )
+                )
+            var_name = shown_names[file_name]
             # A dropped variable still says which coordinates are in use.  With
             # dim_names nothing is guessed, and its rank may not fit them.
             if var_name in dropped:

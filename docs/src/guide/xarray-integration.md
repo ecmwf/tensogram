@@ -50,7 +50,8 @@ When you call `xr.open_dataset("file.tgm", engine="tensogram")`:
 1. **Read metadata** -- only the CBOR metadata is parsed (no payload decode).
 2. **Detect coordinates** -- data objects whose `name` or `param` matches a
    known coordinate name (`latitude`, `longitude`, `time`, ...) become
-   coordinate arrays.
+   coordinate arrays.  One with several dimensions does so only when all of
+   them [have names](#known-coordinate-names).
 3. **Name dimensions** -- if you provided `dim_names`, those are used.
    Otherwise the names in the file are used.  An axis without a name takes
    the dimension of a coordinate of the same length, with a
@@ -183,23 +184,43 @@ The following names are recognized (case-insensitive):
 | `frequency` | `frequency` |
 | `step` | `step` |
 
-The name alone decides.  It is the object's `base[i]` entry `name`, else
-`param`, else `mars.param`.  An object with a name from the table is a
-coordinate whatever its shape, units or meaning: a surface `pressure` field,
-or a field called `level`, `step`, `height` or `depth`, is a coordinate, not
-a data variable.  `variable_key` does not change that; to keep such a field
-as data, give it a name that is not in the table.
+The name is the object's `base[i]` entry `name`, else `param`, else
+`mars.param`.  With a name from the table:
+
+| The object has | It is |
+|---|---|
+| one dimension (or none) | a coordinate |
+| several dimensions, each with a name | a coordinate |
+| several dimensions, not all with a name | a data variable |
+
+So a surface `pressure` field, a field called `level`, `step`, `height` or
+`depth`, or the 2-D `latitude` and `longitude` of a curvilinear grid are
+data variables when nothing names their dimensions.
+
+A one-dimensional object from the table is a coordinate whatever its units or
+meaning.  `variable_key` does not change that; to keep such a field as data,
+give it a name that is not in the table.
 
 A coordinate lies along these dimensions:
 
 - its own `dim_names` hint, if it has one;
 - else the message's `_extra_["dim_names"]` — the list form only when all
   objects of that rank have one shape, since it names axes by position;
-- else, for one dimension, a dimension of its own name (`latitude`).
+- else, for one dimension, a dimension of its own name (`latitude`);
+- else, for several, the names of the `dim_names=` argument, if it has one
+  per dimension.
 
-A coordinate of several dimensions (the 2-D latitude of a curvilinear grid,
-or a 2-D field named `pressure`) needs a name for every axis from those
-hints.  Without them, opening raises `ValueError`.
+The NetCDF names (`netcdf._dims`) do not count here: they name no dimension.
+
+`dim_names=` therefore makes a multi-dimensional `pressure` a coordinate, not
+a data variable.  A Dataset has one set of values per coordinate, so if those
+values differ between messages, `open_datasets()` and `merge_objects=True`
+raise `ValueError`.  To stack such a field, open without `dim_names=` and
+rename its dimensions afterwards (`ds.rename_dims(dim_0="y", dim_1="x")`).
+
+xarray itself lists a variable among the coordinates when a dimension has its
+name: a 2-D `x` field beside a field with a dimension `x` is shown that way.
+Its values and dimensions are unchanged.
 
 ### Two objects of one name
 
@@ -210,6 +231,14 @@ the first is used and a warning names the others (`message 0, objects 1-2`).
 Read those with `tensogram.decode_object()`, or tell data objects apart with
 `variable_key`.  Coordinates that differ between messages make
 `open_datasets()` raise `ValueError`.
+
+A data variable named like a coordinate is kept as well, with `_field`
+appended, and a warning says which object it is.  So a 1-D `pressure`
+coordinate and a 2-D `pressure` field without names open as the coordinate
+`pressure` and the variable `pressure_field`.  When one message is opened,
+`drop_variables=["pressure"]` drops the field and leaves the coordinate;
+with `merge_objects=True` it drops the coordinate and leaves
+`pressure_field`.
 
 If no matching coordinate objects are found and no `dim_names` are provided,
 dimensions fall back to `dim_0`, `dim_1`, ... per variable.  When two
@@ -291,7 +320,9 @@ To silence it, state the names:
   `base[i]` entry, on fields and coordinates alike (for the stations,
   `["station"]` on all of them), or `_extra_["dim_names"]`;
 - when opening: `dim_names=[...]`.  It names the axes of every data
-  variable, so all of them need that number of axes.
+  variable, so all of them need that number of axes.  It also names a
+  [multi-dimensional object with a coordinate name](#known-coordinate-names)
+  that the file leaves unnamed, and so makes it a coordinate.
 
 Or filter the category:
 

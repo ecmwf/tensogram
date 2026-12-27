@@ -16,10 +16,10 @@ including the per-object ``base[i]["dim_names"]`` opt-in convention.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from typing import Any
 
-from tensogram_xarray.coords import CANONICAL_DIM
+from tensogram_xarray.coords import CANONICAL_DIM, names_every_axis
 
 logger = logging.getLogger(__name__)
 
@@ -257,24 +257,26 @@ def resolve_dims_for_axes(
     return dims
 
 
-def coord_dims(
-    canonical: str,
+def coord_axis_names(
     shape: tuple[int, ...],
     obj_meta: Mapping[str, Any] | None,
     extra_dim_names_hint: Any,
     shapes: Sequence[tuple[int, ...]],
+    *,
+    user_dim_names: Sequence[str] | None,
     names: tuple[str | None, ...] | None = None,
-) -> tuple[str, ...]:
-    """Dimensions of a coordinate object.
+) -> tuple[str | None, ...]:
+    """Per axis of an object with a coordinate name, the dimension it names.
 
     The object's own ``dim_names`` hint wins, so coordinates of
     unstructured points (``latitude`` and ``longitude`` both along
     ``point``) share one dimension.  Else the message's
     ``_extra_["dim_names"]`` applies; its list form names axes by position,
-    so only when all the objects of that rank in the coordinate's message
-    (*shapes* holds every object's) have one shape.  Else a 1-d coordinate
-    is its own dimension, named after it.  *names*, one per axis, are the
-    hinted names when the caller has them from all blocks of the coordinate.
+    so only when all the objects of that rank in the object's message
+    (*shapes* holds every object's) have one shape.  When those leave one of
+    several axes unnamed, *user_dim_names* (the ``dim_names`` argument) names
+    them all, if it has one name per axis.  *names*, one per axis, are the
+    hinted names when the caller has them from all blocks of the object.
     """
     ndim = len(shape)
     if names is None:
@@ -284,15 +286,43 @@ def coord_dims(
     )
     if by_position and any(other != shape for other in shapes if len(other) == ndim):
         names = (None,) * ndim
-    if None not in names and len(set(names)) == ndim:
-        return names
-    if ndim == 1:
-        return (canonical,)
-    msg = (
-        f"{canonical!r} is taken as a coordinate because of its name; it has {ndim} "
-        f"dimensions, so all of them need names in its base[i][{PER_OBJECT_DIM_NAMES_KEY!r}]"
+    if (
+        ndim > 1
+        and not names_every_axis(names)
+        and user_dim_names is not None
+        and len(user_dim_names) == ndim
+    ):
+        return tuple(user_dim_names)
+    return names
+
+
+def name_beside_coords(
+    name: str,
+    coord_names: Container[str],
+    variable_names: Container[str],
+    objects: Iterable[tuple[int, int]],
+    file_path: str,
+) -> str:
+    """The name of a data variable in a Dataset with coordinates *coord_names*.
+
+    A Dataset holds one variable per name, so a data variable named like a
+    coordinate (a 2-d ``pressure`` field beside the 1-d ``pressure``) gets
+    ``_field`` appended, until no coordinate and none of *variable_names* has
+    the name, and a warning says which *objects* it is.
+    """
+    if name not in coord_names:
+        return name
+    free = f"{name}_field"
+    while free in coord_names or free in variable_names:
+        free += "_field"
+    logger.warning(
+        "variable %r: a coordinate has this name, so this one is %r (%s in %s)",
+        name,
+        free,
+        describe_objects(objects),
+        file_path,
     )
-    raise ValueError(msg)
+    return free
 
 
 def coord_axes(coord_vars: Mapping[str, Any]) -> dict[str, str]:

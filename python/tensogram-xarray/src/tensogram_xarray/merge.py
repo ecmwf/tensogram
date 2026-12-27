@@ -48,9 +48,10 @@ from tensogram_xarray.mapping import (
     STRUCTURAL_META_KEYS,
     bind_hint,
     coord_axes,
-    coord_dims,
+    coord_axis_names,
     describe_objects,
     dim_sizes,
+    name_beside_coords,
     parse_per_object_dim_names,
     resolve_dims_for_axes,
     resolve_variable_name,
@@ -163,28 +164,30 @@ def _open_datasets(
         "backend_arrays": all_backend_arrays,
     }
 
-    all_metas = [a.meta for a in arrays]
-    coord_indices, var_indices, coord_dim_map = detect_coords(all_metas)
+    shapes: dict[int, list[tuple[int, ...]]] = defaultdict(list)  # per message
+    for a in arrays:
+        shapes[a.first.msg_index].append(a.shape)
+    coord_indices, var_indices, coord_dim_map, dims_of = detect_coords(
+        [a.meta for a in arrays],
+        lambda i: coord_axis_names(
+            arrays[i].shape,
+            arrays[i].per_object_meta,
+            arrays[i].common_meta.get(EXTRA_DIM_NAMES_KEY),
+            shapes[arrays[i].first.msg_index],
+            user_dim_names=dim_names,
+            names=arrays[i].hinted_dims,
+        ),
+    )
 
     coord_vars: dict[str, xr.Variable] = {}
     coord_values: dict[str, np.ndarray] = {}
     coord_metas: dict[str, list[dict[str, Any]]] = defaultdict(list)  # of all its copies
-    shapes: dict[int, list[tuple[int, ...]]] = defaultdict(list)  # per message
-    for a in arrays:
-        shapes[a.first.msg_index].append(a.shape)
     for ci in coord_indices:
         arr = arrays[ci]
         name = coord_dim_map[ci]
         first = arr.parts[0][1]
         where = f"(msg_index={first.msg_index}, obj_index={first.obj_index})"
-        dims = coord_dims(
-            name,
-            arr.shape,
-            arr.per_object_meta,
-            arr.common_meta.get(EXTRA_DIM_NAMES_KEY),
-            shapes[first.msg_index],
-            names=arr.hinted_dims,
-        )
+        dims = dims_of[ci]
         coord_metas[name].append(arr.per_object_meta)
         if name in coord_vars:
             existing = coord_vars[name]
@@ -228,6 +231,7 @@ def _open_datasets(
 
     # The variables of every group are settled before any outer dimension is
     # named, so that none takes the name of another variable or of its axes.
+    names_in_use = _variable_names([arrays[i] for i in var_indices], variable_key)
     planned = [
         _plan_group(
             group,
@@ -236,6 +240,7 @@ def _open_datasets(
             dim_names=dim_names,
             variable_key=variable_key,
             guesses=guesses,
+            names_in_use=names_in_use,
         )
         for group in groups
     ]
@@ -467,6 +472,11 @@ class _Variable:
     inner_dims: tuple[str, ...]
 
 
+def _variable_names(arrays: Sequence[_Array], variable_key: str | None) -> set[str]:
+    """The names the file gives the data variables among *arrays*."""
+    return {resolve_variable_name(a.obj_index, a.meta, variable_key) for a in arrays}
+
+
 def _plan_group(
     group: Sequence[_Array],
     *,
@@ -475,14 +485,25 @@ def _plan_group(
     dim_names: Sequence[str] | None,
     variable_key: str | None,
     guesses: LengthGuesses,
+    names_in_use: Set[str],
 ) -> list[_Variable]:
-    """Split a group into variables, and settle each one's stacking and inner dims."""
+    """Split a group into variables, and settle each one's stacking and inner dims.
+
+    *names_in_use* holds :func:`_variable_names` of all groups.
+    """
     by_var: dict[str, list[_Array]] = defaultdict(list)
     for arr in group:
         by_var[resolve_variable_name(arr.obj_index, arr.meta, variable_key)].append(arr)
 
     variables = []
-    for var_name, arrs in by_var.items():
+    for file_name, arrs in by_var.items():
+        var_name = name_beside_coords(
+            file_name,
+            coord_vars,
+            names_in_use,
+            [(o.msg_index, o.obj_index) for a in arrs for _, o in a.parts],
+            file_path,
+        )
         # Storage parameters never tell objects apart: they are not stacked on.
         identities = [a.identity_meta for a in arrs]
         plan = _plan_outer(identities)
@@ -557,6 +578,7 @@ def _build_dataset_from_group(
             dim_names=dim_names,
             variable_key=variable_key,
             guesses=LengthGuesses(coord_vars, {}),  # a group on its own never warns
+            names_in_use=_variable_names(group, variable_key),
         )
     if reserved is None:
         reserved = _reserved_names(variables, coord_vars)

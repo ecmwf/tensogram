@@ -17,6 +17,11 @@ import xarray as xr
 from tensogram_xarray.coords import KNOWN_COORD_NAMES, detect_coords
 
 
+def _unnamed_axis(_index: int) -> tuple[None]:
+    """A 1-d object without a dimension name."""
+    return (None,)
+
+
 class TestDetectCoords:
     """Unit tests for the detect_coords function."""
 
@@ -26,39 +31,53 @@ class TestDetectCoords:
             {"name": "longitude"},
             {"name": "temperature"},
         ]
-        coord_idx, var_idx, dim_map = detect_coords(metas)
+        coord_idx, var_idx, dim_map, dims = detect_coords(metas, _unnamed_axis)
         assert coord_idx == [0, 1]
         assert var_idx == [2]
         assert dim_map == {0: "latitude", 1: "longitude"}
+        assert dims == {0: ("latitude",), 1: ("longitude",)}
 
     def test_case_insensitive(self):
         metas = [{"name": "LAT"}, {"name": "LON"}, {"name": "data"}]
-        coord_idx, _var_idx, dim_map = detect_coords(metas)
+        coord_idx, _var_idx, dim_map, _ = detect_coords(metas, _unnamed_axis)
         assert coord_idx == [0, 1]
         assert dim_map == {0: "latitude", 1: "longitude"}
 
     def test_param_key(self):
         metas = [{"param": "time"}, {"param": "temperature"}]
-        coord_idx, var_idx, _ = detect_coords(metas)
+        coord_idx, var_idx, _, _ = detect_coords(metas, _unnamed_axis)
         assert coord_idx == [0]
         assert var_idx == [1]
 
     def test_mars_param_key(self):
         metas = [{"mars": {"param": "level"}}, {"mars": {"param": "wind"}}]
-        coord_idx, var_idx, _ = detect_coords(metas)
+        coord_idx, var_idx, _, _ = detect_coords(metas, _unnamed_axis)
         assert coord_idx == [0]
         assert var_idx == [1]
 
     def test_no_coords(self):
         metas = [{"name": "temp"}, {"name": "wind"}]
-        coord_idx, var_idx, _ = detect_coords(metas)
+        coord_idx, var_idx, _, _ = detect_coords(metas, _unnamed_axis)
         assert coord_idx == []
         assert var_idx == [0, 1]
 
     def test_all_known_names_recognized(self):
         for name in KNOWN_COORD_NAMES:
-            coord_idx, _, _ = detect_coords([{"name": name}])
+            coord_idx, _, _, _ = detect_coords([{"name": name}], _unnamed_axis)
             assert coord_idx == [0], f"Failed for {name}"
+
+    def test_several_axes_need_names_of_their_own(self):
+        metas = [{"name": "pressure"}] * 4
+        axes = [("y", "x"), ("y", None), (None, None), ("y", "y")]
+        coord_idx, var_idx, _, dims = detect_coords(metas, axes.__getitem__)
+        assert coord_idx == [0]
+        assert var_idx == [1, 2, 3]
+        assert dims == {0: ("y", "x")}
+
+    def test_a_scalar_is_a_coordinate(self):
+        coord_idx, _, _, dims = detect_coords([{"name": "time"}], lambda _: ())
+        assert coord_idx == [0]
+        assert dims == {0: ()}
 
 
 class TestCoordIntegration:
