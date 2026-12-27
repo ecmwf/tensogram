@@ -50,14 +50,18 @@ When you call `xr.open_dataset("file.tgm", engine="tensogram")`:
 1. **Read metadata** -- only the CBOR metadata is parsed (no payload decode).
 2. **Detect coordinates** -- data objects whose `name` or `param` matches a
    known coordinate name (`latitude`, `longitude`, `time`, ...) become
-   coordinate arrays.
+   coordinate arrays.  One with several dimensions does so only when all of
+   them [have names](#known-coordinate-names).
 3. **Name dimensions** -- if you provided `dim_names`, those are used.
    Otherwise the names in the file are used.  An axis without a name takes
    the dimension of a coordinate of the same length, with a
    [warning](#the-dimension-guess-warning) where that is a guess; remaining
    axes become `dim_0`, `dim_1`, ...
 4. **Name variables** -- if you provided `variable_key`, the value at that
-   metadata path becomes the variable name.  Otherwise `object_0`, `object_1`, ...
+   metadata path becomes the variable name.  Otherwise the object's `name`,
+   `param` or `shortName`, else the end of its
+   [stored path](#stored-paths), else `object_0`,
+   `object_1`, ...
 5. **Wrap data lazily** -- each tensor is backed by a `BackendArray` that
    decodes on demand.  No payload bytes are read until you access `.values`.
 
@@ -183,23 +187,121 @@ The following names are recognized (case-insensitive):
 | `frequency` | `frequency` |
 | `step` | `step` |
 
-The name alone decides.  It is the object's `base[i]` entry `name`, else
-`param`, else `mars.param`.  An object with a name from the table is a
-coordinate whatever its shape, units or meaning: a surface `pressure` field,
-or a field called `level`, `step`, `height` or `depth`, is a coordinate, not
-a data variable.  `variable_key` does not change that; to keep such a field
-as data, give it a name that is not in the table.
+The name is the object's `base[i]` entry `name`, else `param`, else
+`mars.param`, and for an object that nothing names at all, the last part of
+its [stored path](#stored-paths).  With a name from the
+table:
+
+| The object has | It is |
+|---|---|
+| one dimension (or none) | a coordinate |
+| several dimensions, each with a name | a coordinate |
+| several dimensions, not all with a name | a data variable |
+
+(One exception: [coordinates of Zarr groups](#coordinates-of-zarr-groups) that
+differ are data variables.)
+
+So a surface `pressure` field, a field called `level`, `step`, `height` or
+`depth`, or the 2-D `latitude` and `longitude` of a curvilinear grid are
+data variables when nothing names their dimensions.
+
+A one-dimensional object from the table is a coordinate whatever its units or
+meaning.  `variable_key` does not change that; to keep such a field as data,
+give it a name that is not in the table.
 
 A coordinate lies along these dimensions:
 
 - its own `dim_names` hint, if it has one;
 - else the message's `_extra_["dim_names"]` — the list form only when all
   objects of that rank have one shape, since it names axes by position;
-- else, for one dimension, a dimension of its own name (`latitude`).
+- else, for one dimension, a dimension of its own name (`latitude`);
+- else, for several, the names of the `dim_names=` argument, if it has one
+  per dimension.
 
-A coordinate of several dimensions (the 2-D latitude of a curvilinear grid,
-or a 2-D field named `pressure`) needs a name for every axis from those
-hints.  Without them, opening raises `ValueError`.
+The NetCDF names (`netcdf._dims`) do not count here: they name no dimension.
+
+`dim_names=` therefore makes a multi-dimensional `pressure` a coordinate, not
+a data variable.  A Dataset has one set of values per coordinate, so if those
+values differ between messages, `open_datasets()` and `merge_objects=True`
+raise `ValueError`.  To stack such a field, open without `dim_names=` and
+rename its dimensions afterwards (`ds.rename_dims(dim_0="y", dim_1="x")`).
+
+xarray makes a variable a coordinate when a dimension has its name.  So that
+a field stays data, a multi-dimensional object from the table that is a data
+variable does not take the name of a dimension: a 2-D `x` field beside
+`t` on `(y, x)` opens as `x_field`, with a warning.  The dimensions of
+everything opened count, those of dropped variables too.
+
+### Stored paths
+
+`_tensogram_path` is the path under which the
+[Zarr store](zarr-backend.md#the-path-of-an-array) wrote an array, such as
+`obs/temperature`.  It is not an attribute, never a dimension that objects are
+stacked along, and cannot be a `variable_key`.  Blocks of one array
+([`chunk_offset`](#arrays-split-into-blocks-chunk_offset)) have one path.
+Other metadata keys, also those that begin with `_tensogram_`, are metadata
+like any.
+
+The path serves as a name where the other names are not enough:
+
+- An object that nothing else names (it would be `object_<index>`) takes the
+  last part of its path, here `temperature`.  The rules for
+  [coordinate names](#known-coordinate-names) apply to it as to any other, so
+  an array `latitude` is a coordinate.  A `name`, `param`, `shortName` or
+  `variable_key` value comes first, unlike in the Zarr store, which reads by
+  path.
+- Data variables of one name at different paths each take their whole path,
+  with `_` for `/`: `a/t` and `b/t` open as `a_t` and `b_t`.  Where another
+  variable has that name already, `_field` is appended.  The paths of all
+  messages that are opened count.
+- The same path in several messages is one field, stacked by the other keys.
+
+#### Coordinates of Zarr groups
+
+Coordinates of one name at several paths are one coordinate when they have the
+same type, shape and values.  When they differ, as groups on their own grids do,
+**none of them is a coordinate**: each is a data variable named by its path
+(`a_latitude`, `b_latitude`), and a warning says so.  A Dataset has one
+`latitude`, which would label the other group's data wrongly.
+
+The shapes are compared first, which reads nothing.  Values are read only when
+the shapes match: each object whole, up to the first that differs, as a
+partial read of an object fetches all of it anyway.  When the coordinates of
+one name would take more than 256 MiB together, all messages that are opened
+counted, they are not read and are taken to differ, and the warning says so.
+
+For the labels, open each group with `tensogram-zarr`:
+
+```python
+store = TensogramStore("file.tgm")  # message_index= for another message
+xr.open_zarr(store, group="a", consolidated=False)
+```
+
+Where the groups also differ in the size of a dimension, opening one message
+names those axes `obj_<i>_dim_<axis>`, `open_datasets()` returns a Dataset for
+each size, and `merge_objects=True` raises a `ValueError` that lists the
+objects by their paths.
+
+A coordinate that only some groups have labels every variable on its
+dimension, also those of other groups: xarray puts it there.  A coordinate of
+the root group, or of a group above the variable, is the normal way to share
+labels.  Any other raises the
+[`DimensionGuessWarning`](#the-dimension-guess-warning), which names the
+coordinate and the variables:
+
+```text
+DimensionGuessWarning: f.tgm: labels from another group: coordinate
+'latitude' of a/latitude labels 'b_t', whose groups have no such coordinate.
+If they are not theirs, open each group with tensogram-zarr.
+```
+
+A Dataset has no groups, so two more things do not carry over:
+
+- Equal coordinates along dimensions of different names are not one: opening
+  one message keeps the first, and reading all messages raises `ValueError`.
+- A dimension coordinate whose name is not in the table above, such as
+  `member`, is a data variable: from two groups it is `a_member` and
+  `b_member`, and the dimension has no labels.
 
 ### Two objects of one name
 
@@ -210,6 +312,17 @@ the first is used and a warning names the others (`message 0, objects 1-2`).
 Read those with `tensogram.decode_object()`, or tell data objects apart with
 `variable_key`.  Coordinates that differ between messages make
 `open_datasets()` raise `ValueError`.
+
+A data variable named like a coordinate is kept as well, with `_field`
+appended (again while that name is taken), and a warning says which object it
+is.  So a 1-D `pressure` coordinate and a 2-D `pressure` field without names
+open as the coordinate `pressure` and the variable `pressure_field`.
+
+`drop_variables` takes the names that the Dataset shows: here
+`["pressure"]` drops the coordinate and `["pressure_field"]` the field.  The
+same holds whenever what is opened has a multi-dimensional field from the
+table above.  Otherwise, opening one message keeps its coordinates whatever
+`drop_variables` says, while `merge_objects=True` drops them too.
 
 If no matching coordinate objects are found and no `dim_names` are provided,
 dimensions fall back to `dim_0`, `dim_1`, ... per variable.  When two
@@ -291,7 +404,9 @@ To silence it, state the names:
   `base[i]` entry, on fields and coordinates alike (for the stations,
   `["station"]` on all of them), or `_extra_["dim_names"]`;
 - when opening: `dim_names=[...]`.  It names the axes of every data
-  variable, so all of them need that number of axes.
+  variable, so all of them need that number of axes.  It also names a
+  [multi-dimensional object with a coordinate name](#known-coordinate-names)
+  that the file leaves unnamed, and so makes it a coordinate.
 
 Or filter the category:
 
@@ -302,7 +417,10 @@ import tensogram_xarray
 warnings.filterwarnings("ignore", category=tensogram_xarray.DimensionGuessWarning)
 ```
 
-There is **no warning** when:
+The same warning, still one for each call, also tells of
+[labels from another Zarr group](#coordinates-of-zarr-groups).
+
+A guess by length gives **no warning** when:
 
 - a name says so (the argument or a hint), or the object is itself the
   coordinate;

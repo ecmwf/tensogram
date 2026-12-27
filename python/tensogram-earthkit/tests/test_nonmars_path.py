@@ -80,6 +80,24 @@ class TestXarrayPath:
             data.to_fieldlist()
 
 
+class TestCoordinateNamedFields:
+    def test_fields_without_dimension_names_are_data(self, tmp_path) -> None:
+        """A 2-D ``pressure`` or ``latitude`` with unnamed axes is no coordinate."""
+        path = tmp_path / "surface.tgm"
+        names = ["pressure", "latitude", "t"]
+        fields = [np.arange(6, dtype=np.float64).reshape(2, 3) + 10 * i for i in range(3)]
+        desc = {"type": "ntensor", "shape": [2, 3], "dtype": "float64"}
+        with tensogram.TensogramFile.create(str(path)) as f:
+            f.append({"base": [{"name": n} for n in names]}, [(desc, v) for v in fields])
+
+        ds = ekd.from_source("tensogram", str(path)).to_xarray()
+
+        assert list(ds.coords) == []
+        assert list(ds.data_vars) == names
+        for name, values in zip(names, fields, strict=True):
+            np.testing.assert_array_equal(ds[name].values, values)
+
+
 class TestDimensionGuessWarning:
     def test_points_at_the_call_of_to_xarray(self, tmp_path) -> None:
         """The backend's warning is shown at the user's line, not inside a library."""

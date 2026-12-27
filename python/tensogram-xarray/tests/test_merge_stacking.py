@@ -600,12 +600,14 @@ class TestEveryOmittedObjectIsNamed:
 
 
 class TestCoordinateNames:
-    """An object named ``pressure``, ``level``, … is a coordinate, whatever its shape."""
+    """An object named ``pressure``, ``level``, … with several dimensions is a
+    coordinate when all of them have names."""
 
-    def test_several_dimensions_need_names(self, tmp_path: Path):
+    def test_several_dimensions_without_names_are_data(self, tmp_path: Path):
         msg = _message([({"name": "pressure"}, np.ones((2, 3))), ({"name": "t"}, np.ones((2, 3)))])
-        with pytest.raises(ValueError, match=r"'pressure' is taken as a coordinate.*dim_names"):
-            _single(_write(tmp_path / "f.tgm", msg))
+        ds = _single(_write(tmp_path / "f.tgm", msg))
+        assert list(ds.coords) == []
+        assert list(ds.data_vars) == ["pressure", "t"]
 
     def test_several_named_dimensions(self, tmp_path: Path):
         hint = {"dim_names": ["y", "x"]}

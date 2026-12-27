@@ -117,9 +117,9 @@ class TestStoreWriteReadRoundTrip:
             store._dirty = True
 
         # Read back — written data goes through TGM encode/decode,
-        # object name falls back to "object_0", 2D chunk key is c/0/0
+        # the array keeps its name, 2D chunk key is c/0/0
         with TensogramStore(path, mode="r") as store:
-            chunk_data = store._keys.get("object_0/c/0/0")
+            chunk_data = store._keys.get("field/c/0/0")
             assert chunk_data is not None
             arr = np.frombuffer(chunk_data, dtype=np.float64).reshape(8, 6)
             np.testing.assert_array_almost_equal(arr, data)

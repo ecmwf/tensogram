@@ -32,7 +32,7 @@ from tensogram_xarray.array import (
     _same_values,
     _supports_range_decode,
 )
-from tensogram_xarray.coords import KNOWN_COORD_NAMES
+from tensogram_xarray.coords import coordinate_name, stored_path
 from tensogram_xarray.mapping import (
     CHUNK_OFFSET_KEY,
     EXTRA_DIM_NAMES_KEY,
@@ -165,16 +165,16 @@ def _join_chunks(
     """Turn scanned objects into logical arrays, joining blocks of one array.
 
     Objects with a ``chunk_offset`` hint whose dtype, rank, hinted dimension
-    names and remaining metadata (storage parameters aside) are equal are
-    blocks of one array; they are joined when they tile it exactly; blocks
+    names, stored path and remaining metadata (storage parameters aside) are
+    equal are blocks of one array; they are joined when they tile it exactly; blocks
     that do not tile it are an error.  Arrays keep the order of their first
     block in the file.
 
-    A coordinate block with the offset, shape and values of an earlier one is
-    a copy (a writer may repeat the coordinates in every message, as each
-    message is read on its own): only the first is kept.  *read* gives a
-    block's values; a block whose values differ stays, so its array does not
-    tile and opening fails.
+    A block of an object with a coordinate name that has the offset, shape and
+    values of an earlier one is a copy (a writer may repeat the coordinates in
+    every message, as each message is read on its own): only the first is
+    kept.  *read* gives a block's values; a block whose values differ stays,
+    so its array does not tile and opening fails.
     """
     arrays: list[_Array] = []
     blocks: dict[Any, list[tuple[tuple[int, ...], ObjectInfo]]] = {}
@@ -199,11 +199,14 @@ def _join_chunks(
         if offset is None:
             arrays.append(_Array([((0,) * len(obj.shape), obj)], obj.shape))
             continue
-        key = (obj.dtype, _dim_hint(obj), _make_hashable(obj.identity_meta))
+        # The blocks of one array have one stored path, which is not among the
+        # metadata that tells objects apart.
+        path = stored_path(obj.merged_meta)
+        key = (obj.dtype, _dim_hint(obj), _make_hashable(obj.identity_meta), path)
         if key not in blocks:
             blocks[key] = []
             arrays.append(_Array(blocks[key], ()))  # shape set below
-        if _is_coord(obj) and is_copy(obj, offset, blocks[key]):
+        if coordinate_name(obj.merged_meta) and is_copy(obj, offset, blocks[key]):
             continue
         blocks[key].append((offset, obj))
 
@@ -246,11 +249,6 @@ def _object_reader(shared_file: Any, verify_hash: bool) -> Callable[[ObjectInfo]
         return np.asarray(result["data"])
 
     return read
-
-
-def _is_coord(obj: ObjectInfo) -> bool:
-    name = obj.per_object_meta.get("name")
-    return isinstance(name, str) and name.lower() in KNOWN_COORD_NAMES
 
 
 def _tiles(parts: Sequence[tuple[tuple[int, ...], ObjectInfo]], shape: tuple[int, ...]) -> bool:

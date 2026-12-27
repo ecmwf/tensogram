@@ -43,8 +43,9 @@ Each `.tgm` message maps to a Zarr group:
 zarr.json                     # root group ← GlobalMetadata
 temperature/zarr.json         # array metadata ← DataObjectDescriptor
 temperature/c/0/0             # chunk data ← decoded object payload
-pressure/zarr.json            # another array
-pressure/c/0/0                # its chunk data
+obs/zarr.json                 # a group that a nested array is in
+obs/pressure/zarr.json        # a nested array
+obs/pressure/c/0/0            # its chunk data
 ```
 
 ```mermaid
@@ -63,22 +64,25 @@ graph LR
 Key design decisions:
 
 - Each TGM data object becomes **one Zarr array** with a **single chunk** (chunk shape = array shape)
-- Variable names are resolved from metadata via a default lookup path (`name`, `mars.param`, `param`, `mars.shortName`, `shortName`), or a custom dot-path you supply
+- An array written through the store is read back under the path it was written with
+- Other objects are named from their metadata via a default lookup path (`name`, `mars.param`, `param`, `mars.shortName`, `shortName`), or a custom dot-path you supply
 - TGM encoding metadata is preserved in Zarr array attributes under `_tensogram_*` keys
 - Duplicate variable names get a numeric suffix (`field`, `field_1`)
 
 ## Variable naming
 
-By default, the store tries these metadata paths to name arrays:
+The store names each object by the first of these that it has:
 
-1. `name`
-2. `mars.param`
-3. `param`
-4. `mars.shortName`
-5. `shortName`
-6. Falls back to `object_<index>`
+1. the `variable_key` you supply (see below), if any
+2. `base[i]["_tensogram_path"]`, the [path the array was written under](#the-path-of-an-array)
+3. `name`
+4. `mars.param`
+5. `param`
+6. `mars.shortName`
+7. `shortName`
+8. `object_<index>`
 
-The lookup runs against a **shallow root-key merge** of `meta.base[i]`
+The lookup of items 1 and 3 to 7 runs against a **shallow root-key merge** of `meta.base[i]`
 and `desc.params` (matching the xarray backend's long-standing
 behaviour): for each top-level key, `meta.base[i]` wins if present,
 otherwise `desc.params` fills in.  Nested dicts are *not* deep-merged,
@@ -88,7 +92,9 @@ from the descriptor survives that case.  After merging, the priority
 chain above is applied to the combined dict, so a higher-priority key
 from either source beats a lower-priority one.
 
-You can override with any dot-path, including non-MARS vocabularies:
+You can override with any dot-path, including non-MARS vocabularies.
+It names the objects that have it, also those that have a stored path;
+the others are named as without it:
 
 ```python
 # Weather pipeline using MARS
@@ -122,6 +128,53 @@ surface the correct names in zarr (and xarray); the write-side warning
 exists so the mistake is visible at the time it's made.
 See [issue #67](https://github.com/ecmwf/tensogram/issues/67).
 
+## The path of an array
+
+The store writes the path of every array, such as `temperature` or
+`obs/pressure`, into its `base[i]` entry as `_tensogram_path`: a CBOR text
+string, the names of the groups and of the array separated by `/`. Reading, the
+store puts the array under that path and makes the groups it is in. The path is
+not an attribute of the array. A `name` attribute stays what it is and does not
+rename the array:
+
+```python
+import os
+import tempfile
+
+import numpy as np
+import tensogram
+import zarr
+from tensogram_zarr import TensogramStore
+
+path = os.path.join(tempfile.mkdtemp(), "names.tgm")
+with TensogramStore(path, mode="w") as store:
+    root = zarr.open_group(store=store, mode="w")
+    root.create_array("obs/temperature", data=np.zeros(3), attributes={"name": "t2m"})
+
+with TensogramStore(path) as store:
+    root = zarr.open_group(store=store, mode="r")
+    array = root["obs/temperature"]
+    assert array.attrs["name"] == "t2m"
+    assert "_tensogram_path" not in array.attrs
+
+with tensogram.TensogramFile.open(path) as f:
+    meta, _ = tensogram.decode_descriptors(f.read_message(0))
+assert meta.base[0]["_tensogram_path"] == "obs/temperature"
+```
+
+Other programs can use the key: read it to find the arrays of the store, or
+write it in `base[i]` to choose where an object appears. A path has no empty
+name (so no leading, trailing or doubled `/`), no `.` or `..`, and no
+backslash. It has at most 32 names and 1024 bytes of UTF-8. A
+`_tensogram_path` that is not such a text is ignored with a `WARNING` log, and
+the object is named from its other metadata.
+
+**Older files and readers.** Files without `_tensogram_path`, written by
+`tensogram-zarr` 0.25.0 and earlier or by other writers, are named from their
+metadata. `tensogram-zarr` 0.25.0 reads the values of newer files but does not
+know the key: it names the arrays from their metadata, shows `_tensogram_path`
+as an attribute, and leaves it out when it writes an array again in mode `"a"`.
+
 ## Multi-message files
 
 By default the store reads message 0. Select a different message with `message_index`:
@@ -146,14 +199,14 @@ root.create_array(
     "temperature",
     data=temperature,
     chunks=temperature.shape,
-    attributes={"name": "temperature"},
+    attributes={"units": "K"},
 )
 pressure = np.array([1000, 925, 850, 700], dtype=np.float64)
 root.create_array(
     "pressure",
     data=pressure,
     chunks=pressure.shape,
-    attributes={"name": "pressure", "_tensogram_compression": "zstd"},
+    attributes={"_tensogram_compression": "zstd"},
 )
 
 # Close flushes to .tgm
@@ -170,8 +223,8 @@ closed writes nothing, and can only log an error.
   example `"zstd"` or `"lz4"`.
 - **One chunk per array**: pass `chunks=shape` (or one shard, `shards=shape`).
   Zarr's default chunking splits large arrays.
-- **Names**: give each array a `name` attribute. Without one it is read back as
-  `object_<index>`.
+- **Names**: each array is read back under [its path](#the-path-of-an-array), in
+  its groups. A group without arrays is not kept.
 - **`dimension_names`** are written as the object's `dim_names`, which
   `tensogram-xarray` reads, so `xarray.Dataset.to_zarr` keeps its dimensions.
 
@@ -191,6 +244,15 @@ those of the file whose attributes were changed (with their values). Group
 attributes are written too, also without arrays. Read it with its
 `message_index`. To change values, write a new file.
 
+An append that fails partway is not undone. When an `xarray`
+`to_zarr(..., mode="a")` holds new variables and ones that the file has, it
+raises, but the new ones can still be added to the file when the store closes
+(a `with` block closes it also on an error). Append only new variables.
+
+Consolidated metadata is not kept, in any mode. `xarray.open_zarr` then reads
+without it, with a `RuntimeWarning`, and raises with `consolidated=True`: pass
+`consolidated=False`.
+
 ### What raises
 
 What the file cannot hold is refused, so that no write is lost without an error:
@@ -199,6 +261,17 @@ What the file cannot hold is refused, so that no write is lost without an error:
   `zarr.create_array` without a name);
 - attributes of a nested group (the file has one group), and the attribute names
   `base`, `extra`, `_extra_` and `_reserved_`;
+- an array name that no [path](#the-path-of-an-array) can hold: more than 32
+  names or 1024 bytes of UTF-8, a lone surrogate, or a key with empty names,
+  `.`, `..` or backslashes set on the store directly. Zarr itself turns `a//b`,
+  `/a/` and `a\b` into `a/b`, `a` and `a/b`, and refuses an empty name, `.` and
+  `..`;
+- a group or an array inside an array, such as
+  `root.create_group("x/c", overwrite=True)` where `x` is an array, also through
+  `create_hierarchy`. The values of `x` stay. The whole array can be replaced or
+  deleted. (Inside an array there is nothing to delete: `del root["x/c"]` there
+  deletes nothing and raises nothing, not even `KeyError`, because the store
+  cannot tell it from a deletion that Zarr makes while it replaces `x`);
 - `_tensogram_` names, but for `_tensogram_encoding`, `_tensogram_filter` and
   `_tensogram_compression` on arrays. The others are added when a file is read:
   unchanged they are accepted in mode `"a"`, and you leave them out when you copy
@@ -282,7 +355,7 @@ Use `tensogram-zarr` when you need direct Zarr API access or write support. Use 
 
 ### Variable name sanitization
 
-If a metadata value used as a variable name contains `/` or `\`, those characters are replaced with `_` to prevent spurious directory nesting in the virtual key space. Empty names become `_`.
+If a metadata value used as a variable name contains `/` or `\`, those characters are replaced with `_` to prevent spurious directory nesting in the virtual key space. Empty names become `_`. Only `_tensogram_path` puts an array in a group.
 
 ```
 mars.param = "temperature/surface"  →  variable name "temperature_surface"
@@ -290,7 +363,7 @@ mars.param = "temperature/surface"  →  variable name "temperature_surface"
 
 ### Duplicate variable names
 
-When multiple objects resolve to the same name, suffixes are appended: `field`, `field_1`, `field_2`, etc.
+When multiple objects resolve to the same name, suffixes are appended: `field`, `field_1`, `field_2`, etc. A suffix that another object has as its own name is passed over, so no object hides another: `field`, `field`, `field_1` read as `field`, `field_2`, `field_1`. An object whose name is also the name of a group gets a suffix too. The store itself writes no such files.
 
 ### Zero-object messages
 

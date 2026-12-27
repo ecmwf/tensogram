@@ -31,6 +31,7 @@ from itertools import product as iterproduct
 from typing import Any
 
 import numpy as np
+import xarray as xr
 from xarray.backends import BackendArray
 from xarray.core import indexing
 
@@ -67,12 +68,46 @@ def _supports_range_decode(descriptor: Any) -> bool:
     return True
 
 
+#: How many elements :func:`_same_values` compares at once, which bounds what a
+#: comparison takes beside the two arrays.
+_COMPARED_AT_ONCE = 1 << 20
+
+
 def _same_values(a: np.ndarray, b: np.ndarray) -> bool:
-    """Whether two arrays hold the same values, NaN equal to NaN."""
+    """Whether two arrays have one shape and the same values, NaN equal to NaN.
+
+    Compared a slice at a time, up to the first difference.
+    """
+    a, b = np.asarray(a), np.asarray(b)
+    if a.shape != b.shape:
+        return False
+    a, b = a.reshape(-1), b.reshape(-1)
+    return all(
+        _same_slice(a[start : start + _COMPARED_AT_ONCE], b[start : start + _COMPARED_AT_ONCE])
+        for start in range(0, a.size, _COMPARED_AT_ONCE)
+    )
+
+
+def _same_coordinate(a: np.ndarray, b: np.ndarray) -> bool:
+    """Whether two arrays can be one coordinate: one dtype, shape and values.
+
+    Values of different types are not compared: ``int64`` and ``float64`` would
+    be equal after a rounding conversion.
+    """
+    return a.dtype == b.dtype and _same_values(a, b)
+
+
+def _same_slice(a: np.ndarray, b: np.ndarray) -> bool:
     try:
         return bool(np.array_equal(a, b, equal_nan=True))
     except TypeError:  # equal_nan needs a numeric dtype
         return bool(np.array_equal(a, b))
+
+
+def _all_values(array: BackendArray) -> np.ndarray:
+    """Every value of a backing array, read now."""
+    dims = tuple(f"axis_{i}" for i in range(len(array.shape)))
+    return xr.Variable(dims, indexing.LazilyIndexedArray(array)).values
 
 
 def _is_contiguous_slice(key: tuple) -> bool:

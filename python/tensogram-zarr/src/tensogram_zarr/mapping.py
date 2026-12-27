@@ -343,6 +343,39 @@ _VARIABLE_NAME_KEYS = [
     "shortName",
 ]
 
+# The key of ``base[i]`` that holds the path of the array in the Zarr store, such
+# as ``g/x``.  ``TensogramStore`` writes it and reads the object under it.  It is
+# not an attribute of the array.
+ARRAY_PATH_KEY = "_tensogram_path"
+
+# A file may hold any text there, and the store makes a group for every prefix of
+# a path: without limits, one deep path would take memory for its depth squared.
+MAX_PATH_BYTES = 1024  # of UTF-8
+MAX_PATH_NAMES = 32
+
+
+def is_array_path(path: object) -> bool:
+    """Whether ``path`` is text that names an array of a Zarr store.
+
+    Names separated by ``/``, none of them empty, ``.`` or ``..``, and no
+    backslash, which Zarr reads as ``/``; within the limits above.
+    """
+    if not isinstance(path, str) or "\\" in path:
+        return False
+    try:
+        size = len(path.encode())
+    except UnicodeEncodeError:  # a lone surrogate cannot be written
+        return False
+    if size > MAX_PATH_BYTES:
+        return False
+    names = path.split("/")
+    return len(names) <= MAX_PATH_NAMES and all(name not in ("", ".", "..") for name in names)
+
+
+def has_metadata_value(per_object_meta: dict[str, Any], dotted_key: str) -> bool:
+    """Whether the metadata has a value under a dotted key such as ``mars.param``."""
+    return _dotted_get(per_object_meta, dotted_key) is not None
+
 
 def resolve_variable_name(
     obj_index: int,

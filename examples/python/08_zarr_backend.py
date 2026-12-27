@@ -32,7 +32,7 @@ def create_sample_tgm(path: str) -> None:
     humidity = np.random.rand(10, 20).astype(np.float32)
 
     meta = {
-                "source": "ifs-cycle49r1",
+        "source": "ifs-cycle49r1",
         "base": [
             {
                 "mars": {
@@ -137,12 +137,12 @@ def write_with_zarr(path: str) -> None:
         root = zarr.open_group(store=store, mode="w")
         root.attrs["experiment"] = "zarr-write-demo"
 
-        # One chunk per array. The `name` attribute names it on reading.
+        # One chunk per array. It is read back under its name in the store.
         root.create_array(
             "output",
             data=data,
             chunks=data.shape,
-            attributes={"name": "output", "units": "demo-units"},
+            attributes={"units": "demo-units"},
         )
 
     print(f"Written .tgm file: {path}")
