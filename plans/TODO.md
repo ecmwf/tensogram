@@ -369,10 +369,9 @@ Next (needs a design call — see below):
   `to_netcdf_messages` write to a sibling temp file and `rename` into place on
   success, so a failure never leaves a partial `.nc` and never clobbers an
   existing target.  The CLI no longer needs manual cleanup.
-- [ ] **repo-wide rustfmt skew**: diagnosed in `plans/RUSTFMT_SKEW.md`
+- [x] **repo-wide rustfmt skew**: diagnosed in `plans/RUSTFMT_SKEW.md`
   (edition-2024 crates + floating stable rustfmt → mixed 2021/2024 formatting).
-  Recommended fix (Proposal C: pin toolchain + one-time `cargo fmt --all`) must
-  land as its own PR on `main`, not on a feature branch.
+  Fixed with a pinned toolchain, `rustfmt.toml` and one `cargo fmt --all`.
 
 
 ## Documentation

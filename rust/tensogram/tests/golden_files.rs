@@ -347,12 +347,16 @@ fn test_golden_simple_packing_aligned() {
         );
         let values: Vec<f64> = match dtype {
             Dtype::Float32 => bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_ne_bytes(c.try_into().unwrap()).into())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_ne_bytes(*c).into())
                 .collect(),
             _ => bytes
-                .chunks_exact(8)
-                .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| f64::from_ne_bytes(*c))
                 .collect(),
         };
         assert_eq!(
@@ -497,8 +501,10 @@ fn test_golden_simple_f32() {
     assert_eq!(bytes.len(), 16); // 4 * 4 bytes
     // Decoded bytes are in native byte order (native_byte_order=true default).
     let values: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     assert_eq!(values, vec![1.0, 2.0, 3.0, 4.0]);
 }
@@ -522,8 +528,10 @@ fn test_golden_multi_object() {
     // Decoded bytes are in native byte order.
     let i64_values: Vec<i64> = objects[1]
         .1
-        .chunks_exact(8)
-        .map(|c| i64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| i64::from_ne_bytes(*c))
         .collect();
     assert_eq!(i64_values, vec![100, -200, 300]);
 
@@ -544,8 +552,10 @@ fn test_golden_simple_packing_f32() {
     assert_eq!(desc.shape, vec![2, 4]);
     assert_eq!(desc.encoding, "simple_packing");
     let values: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     assert_eq!(values, PACKED_F32_VALUES);
 
@@ -553,8 +563,10 @@ fn test_golden_simple_packing_f32() {
     let message = framing::decode_message(&data).unwrap();
     let packed: Vec<u16> = message.objects[0]
         .1
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes(c.try_into().unwrap()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_be_bytes(*c))
         .collect();
     assert_eq!(packed, [0, 640, 1600, 4032, 12800, 19840, 26560, 38400]);
 }
@@ -609,15 +621,19 @@ fn test_golden_multi_message() {
     // Decoded bytes are in native byte order.
     let vals1: Vec<f32> = obj1[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     assert_eq!(vals1, vec![1.0, 2.0]);
 
     let vals2: Vec<f32> = obj2[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     assert_eq!(vals2, vec![3.0, 4.0]);
 }

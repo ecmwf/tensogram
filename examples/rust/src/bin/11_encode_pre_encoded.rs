@@ -57,11 +57,11 @@ fn plain_desc(shape: u64, dtype: Dtype, byte_order: ByteOrder) -> DataObjectDesc
 
 fn decode_f64_be(bytes: &[u8]) -> Vec<f64> {
     bytes
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|chunk| {
-            let arr: [u8; 8] = chunk
-                .try_into()
-                .expect("chunks_exact(8) always yields 8-byte slices");
+            let arr = *chunk;
             f64::from_be_bytes(arr)
         })
         .collect()

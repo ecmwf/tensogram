@@ -66,7 +66,7 @@ FROM ${BASE}
 
 # rust-toolchain.toml is the source of truth for the Rust version: the
 # image workflow passes it in, and fails if this default differs.
-ARG RUST_VERSION=1.96.0
+ARG RUST_VERSION=1.100.1
 ARG CARGO_C_VERSION=0.10.21
 # Each SHA-256 belongs to the version above it: change them together.
 ARG RUSTUP_VERSION=1.29.4

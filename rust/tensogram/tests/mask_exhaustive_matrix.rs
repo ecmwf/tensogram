@@ -128,8 +128,10 @@ fn all_mask_methods() -> Vec<(&'static str, MaskMethod)> {
 /// Non-finite comparison is kind-based (NaN == NaN; +Inf == +Inf).
 fn assert_f64_matches(got: &[u8], expected: &[f64], label: &str) {
     let got: Vec<f64> = got
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert_eq!(
         got.len(),
@@ -290,8 +292,10 @@ fn f64_simple_packing_with_nan_round_trip() {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let got: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert!(got[5].is_nan());
     assert!(got[20].is_nan());
@@ -449,7 +453,9 @@ fn c64_input_shapes() -> Vec<(&'static str, Vec<(f32, f32)>)> {
 /// components (documented lossy behaviour, §7.1).
 fn assert_c64_matches(got_bytes: &[u8], original: &[(f32, f32)], label: &str) {
     let got: Vec<(f32, f32)> = got_bytes
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| {
             let r = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
             let i = f32::from_ne_bytes([c[4], c[5], c[6], c[7]]);
@@ -550,8 +556,10 @@ fn f32_with_nan_round_trip_sampled() {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let got: Vec<f32> = objects[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     assert_eq!(got[0], 1.0);
     assert!(got[1].is_nan());
@@ -577,7 +585,9 @@ fn f16_with_nan_round_trip_sampled() {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let got: Vec<u16> = objects[0]
         .1
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_ne_bytes([c[0], c[1]]))
         .collect();
     assert_eq!(got[0], 0x3C00); // 1.0 finite
@@ -605,7 +615,9 @@ fn bf16_with_nan_round_trip_sampled() {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let got: Vec<u16> = objects[0]
         .1
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_ne_bytes([c[0], c[1]]))
         .collect();
     assert_eq!(got[0], 0x3F80); // 1.0
@@ -633,8 +645,10 @@ fn c128_with_nan_round_trip_sampled() {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let got: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert_eq!(got[0], 1.0);
     assert_eq!(got[1], 2.0);

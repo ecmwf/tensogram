@@ -159,8 +159,10 @@ fn allow_nan_default_decode_restores_canonical_nan() {
     assert_eq!(objects.len(), 1);
     let decoded = &objects[0].1;
     let got: Vec<f64> = decoded
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert_eq!(got[0], 1.0);
     assert!(got[1].is_nan(), "element 1 should restore to NaN");
@@ -400,8 +402,10 @@ fn complex64_nan_restored_to_both_components() {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let f: Vec<f32> = objects[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     // Element 0 (real, imag) = (NaN, NaN)
     assert!(f[0].is_nan());
@@ -438,8 +442,10 @@ fn allow_nan_and_allow_inf_f32_end_to_end_restores_all_kinds() {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let got: Vec<f32> = objects[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     assert_eq!(got[0], 1.0);
     assert!(got[1].is_nan());
@@ -481,8 +487,10 @@ fn streaming_allow_nan_produces_equivalent_frame() {
     let (_, streamed_objects) = decode(&streamed, &decode_opts).unwrap();
     let check = |bytes: &[u8]| {
         let got: Vec<f64> = bytes
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         assert_eq!(got[0], 1.0);
         assert!(got[1].is_nan());
@@ -561,8 +569,10 @@ fn all_nan_payload_round_trips() {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let got: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert!(
         got.iter().all(|v| v.is_nan()),

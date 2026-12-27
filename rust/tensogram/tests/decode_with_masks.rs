@@ -139,8 +139,10 @@ fn round_trip_with_method(method: MaskMethod) {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let got: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     for (i, v) in got.iter().enumerate() {
         if [10, 50, 100].contains(&i) {
@@ -242,8 +244,10 @@ fn large_sparse_nan_payload_round_trips() {
     let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
     let got: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     for (i, &v) in got.iter().enumerate() {
         let expected_nan = (i >= 17) && ((i - 17) % 97 == 0);
@@ -271,8 +275,10 @@ fn decode_object_restores_nan() {
 
     let (_, _, decoded) = decode_object(&msg, 0, &DecodeOptions::default()).unwrap();
     let got: Vec<f64> = decoded
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert_eq!(got[0], 1.0);
     assert!(got[1].is_nan());

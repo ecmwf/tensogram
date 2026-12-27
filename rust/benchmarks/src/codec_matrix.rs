@@ -343,7 +343,7 @@ pub fn run_codec_matrix(
     let mut failures = Vec::new();
 
     for (i, case) in cases.iter().enumerate() {
-        eprint!("  [{:2}/{}] {:<35}", i + 1, total_cases, &case.name);
+        eprint!("  [{:2}/{}] {:<35}", i + 1, total_cases, case.name);
         match run_case(
             case,
             &data_bytes,

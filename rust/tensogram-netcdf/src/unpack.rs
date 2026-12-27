@@ -369,11 +369,7 @@ pub(crate) fn elements<const N: usize, T>(
     bytes: &[u8],
     from: fn([u8; N]) -> T,
 ) -> impl Iterator<Item = T> + Clone {
-    bytes.chunks_exact(N).map(move |chunk| {
-        let mut element = [0u8; N];
-        element.copy_from_slice(chunk);
-        from(element)
-    })
+    bytes.as_chunks::<N>().0.iter().copied().map(from)
 }
 
 /// Why `simple_packing` would damage the float values in `data`, the payload of

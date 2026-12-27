@@ -70,13 +70,17 @@ impl Object {
         match self.desc.dtype {
             Dtype::Float32 => self
                 .data
-                .chunks_exact(4)
-                .map(|b| f64::from(f32::from_le_bytes(b.try_into().expect("4 bytes"))))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f64::from(f32::from_le_bytes(*b)))
                 .collect(),
             Dtype::Float64 => self
                 .data
-                .chunks_exact(8)
-                .map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes")))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| f64::from_le_bytes(*b))
                 .collect(),
             other => panic!("{}: not a float object but {other}", self.name),
         }

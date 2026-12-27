@@ -716,8 +716,10 @@ fn decode_range_from_frame_restores_non_finite_masks() {
     assert_eq!(parts.len(), 1);
     // The range covers elements [1.0, NaN, 3.0, Inf].
     let decoded: Vec<f64> = parts[0]
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert_eq!(decoded[0], 1.0);
     assert!(decoded[1].is_nan(), "NaN must be restored");
@@ -734,8 +736,10 @@ fn decode_range_from_frame_restores_non_finite_masks() {
     };
     let (_, parts_no) = decode_range_from_frame(&frame, &[(0, 4)], &opts_no_restore).unwrap();
     let decoded_no: Vec<f64> = parts_no[0]
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     assert_eq!(decoded_no[0], 1.0);
     assert_eq!(decoded_no[1], 0.0, "NaN should be 0.0 when restore is off");

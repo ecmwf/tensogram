@@ -48,7 +48,6 @@ blosc2 = { version = "0.2", default-features = false, features = ["zstd", "zlib"
 blosc2-sys = { package = "blosc2-rs-sys", version = "0.1" }
 zfp-sys-cc = "0.2"
 tensogram-sz3 = { path = "rust/tensogram-sz3", version = "=0.25.0" }
-tensogram-sz3-sys = { path = "rust/tensogram-sz3-sys", version = "=0.25.0" }
 proptest = "1"
 rayon = "1"
 

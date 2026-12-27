@@ -1579,8 +1579,10 @@ mod tests {
         let (msg, _) = encode_nan_inf_object(false);
         let (_, _desc, decoded) = decode_object(&msg, 0, &DecodeOptions::default()).unwrap();
         let vals: Vec<f64> = decoded
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         assert_eq!(vals[0], 1.0);
         assert!(vals[1].is_nan(), "NaN must be restored");
@@ -1596,8 +1598,10 @@ mod tests {
         let frame = extract_object_frame(&msg, 0);
         let (_desc, decoded) = decode_object_from_frame(&frame, &DecodeOptions::default()).unwrap();
         let vals: Vec<f64> = decoded
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         assert!(vals[1].is_nan());
         assert!(vals[3].is_infinite() && vals[3] > 0.0);
@@ -1668,8 +1672,10 @@ mod tests {
             decode_range_from_frame(&frame, &[(0, 5)], &DecodeOptions::default()).unwrap();
         assert!(ret_desc.masks.is_some());
         let vals: Vec<f64> = parts[0]
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         assert!(vals[1].is_nan());
         assert!(vals[3].is_infinite() && vals[3] > 0.0);
@@ -1684,8 +1690,10 @@ mod tests {
             decode_range(&msg, 0, &[(0, 5)], &DecodeOptions::default()).unwrap();
         assert!(ret_desc.masks.is_some());
         let vals: Vec<f64> = parts[0]
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         assert!(vals[1].is_nan());
         assert!(vals[3].is_infinite() && vals[3] > 0.0);
@@ -1781,8 +1789,10 @@ mod tests {
         // restore is forced off, so NaN/Inf positions are 0.0.
         let vals: Vec<f64> = objs[0]
             .payload
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         assert_eq!(
             vals[1], 0.0,

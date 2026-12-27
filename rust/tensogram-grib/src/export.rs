@@ -146,12 +146,10 @@ fn payload_to_f64(dtype: Dtype, order: ByteOrder, bytes: &[u8]) -> Result<Vec<f6
         )));
     }
     let mut out = Vec::with_capacity(bytes.len() / 8);
-    for chunk in bytes.chunks_exact(8) {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(chunk);
+    for &chunk in bytes.as_chunks::<8>().0 {
         out.push(match order {
-            ByteOrder::Little => f64::from_le_bytes(b),
-            ByteOrder::Big => f64::from_be_bytes(b),
+            ByteOrder::Little => f64::from_le_bytes(chunk),
+            ByteOrder::Big => f64::from_be_bytes(chunk),
         });
     }
     Ok(out)

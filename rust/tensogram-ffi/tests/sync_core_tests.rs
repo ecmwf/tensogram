@@ -1650,8 +1650,8 @@ fn packed_field() -> Vec<f32> {
 /// of `expected`: the field spans less than 2^6, so the step is at most 2^-10.
 fn assert_f32_values(bytes: &[u8], expected: &[f32]) {
     assert_eq!(bytes.len(), expected.len() * 4);
-    for (i, (chunk, want)) in bytes.chunks_exact(4).zip(expected).enumerate() {
-        let got = f32::from_ne_bytes(chunk.try_into().unwrap());
+    for (i, (chunk, want)) in bytes.as_chunks::<4>().0.iter().zip(expected).enumerate() {
+        let got = f32::from_ne_bytes(*chunk);
         assert!(
             (got - want).abs() <= 2.0f32.powi(-10),
             "element {i}: {got} != {want}"
@@ -1779,13 +1779,17 @@ fn szip_meta(dtype: &str) -> CString {
 fn assert_szip_values(dtype: &str, bytes: &[u8], first: usize, count: usize) {
     let got: Vec<f64> = if dtype == "float32" {
         bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()).into())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c).into())
             .collect()
     } else {
         bytes
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect()
     };
     assert_eq!(got.len(), count, "{dtype}");

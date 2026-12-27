@@ -13,7 +13,7 @@
 # ── Pinned versions (edit here to bump) ─────────────────────────
 # rust-toolchain.toml is the source of truth for the Rust version: the
 # image workflow passes it in, and fails if this default differs.
-ARG RUST_VERSION=1.96.0
+ARG RUST_VERSION=1.100.1
 ARG UV_VERSION=0.13.15
 # Each SHA-256 belongs to the version above it: change them together.
 ARG SCCACHE_VERSION=0.10.0

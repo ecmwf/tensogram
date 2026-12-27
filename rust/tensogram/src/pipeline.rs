@@ -495,8 +495,8 @@ mod tests {
         )
         .unwrap();
         let (_, objects) = crate::decode(&message, &Default::default()).unwrap();
-        for (&value, bytes) in narrow.iter().zip(objects[0].1.chunks_exact(4)) {
-            let out = f32::from_ne_bytes(bytes.try_into().unwrap());
+        for (&value, bytes) in narrow.iter().zip(objects[0].1.as_chunks::<4>().0) {
+            let out = f32::from_ne_bytes(*bytes);
             assert!((value - out).abs() < 0.001, "{value} -> {out}");
         }
     }

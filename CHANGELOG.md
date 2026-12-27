@@ -11,6 +11,48 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   pushes to `main` and `stable/` on release tags. It reports an error if the server
   redirects or rejects the request.
 
+### Fixed — fields and names in xarray
+
+- A field with two or more dimensions named like a coordinate (`pressure`, `level`,
+  `latitude`, …) opens as a data variable when its dimensions have no names, instead
+  of raising `ValueError`. With names for all dimensions (in the file or through
+  `dim_names=`) it stays a coordinate. A data variable with the name of a coordinate,
+  or such a field with the name of a dimension, gets `_field` appended, with a
+  warning.
+- Files written by the Zarr store open with their array names. An object with no other
+  name takes the last part of `_tensogram_path`, and data variables of one name at
+  different paths take their whole path (`a_t`, `b_t`). Coordinates that differ
+  between Zarr groups, or are too large to compare (over 256 MiB), are data variables
+  named by their path, with a warning. A `DimensionGuessWarning` says when one group's
+  coordinate labels another group's field. `_tensogram_path` is not shown as an
+  attribute or used to stack objects.
+
+### Fixed — names and values in tensogram-zarr
+
+- An array written through `TensogramStore` is read back under its path in the store,
+  in its groups. Before, an array without a `name` attribute came back as
+  `object_<index>`, so `xarray.Dataset.to_zarr` renamed variables and coordinates. The
+  path is stored in `base[i]["_tensogram_path"]`; the `name` attribute is kept but no
+  longer renames an array written by the store. Files without the key are read as
+  before.
+- Creating a group or an array inside an array, such as `create_group("g/x/c",
+  overwrite=True)` where `g/x` is an array, no longer destroys that array's values.
+  Zarr deleted its chunks before it rejected the call, so the file got fill values,
+  and `create_hierarchy(overwrite=True)` even reported success. Now the values stay
+  and the call raises; `del root["g/x/c"]` there deletes nothing.
+- In mode `"a"`, new values for a nested array that the file already holds are
+  refused. A duplicate-name suffix no longer hides another object. A stored path is
+  limited to 32 names and 1024 bytes of UTF-8.
+
+### Changed — Rust 1.100.1
+
+- The project is built and linted with Rust 1.100.1. The oldest supported Rust is
+  still 1.88.
+- The `homepage` field is gone from the manifests of `tensogram-cli`,
+  `tensogram-grib`, `tensogram-netcdf` and `tensogram-wasm`; it repeated
+  `documentation`.
+- `tensogram-wasm` no longer depends on `getrandom` 0.2, which it did not use.
+
 ### Documentation
 
 - [Check data from 0.24.0 and earlier](docs/src/guide/files-of-older-releases.md)

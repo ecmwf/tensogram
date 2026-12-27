@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "CLI for inspecting, converting, and manipulating Tensogram .tgm files"
 documentation = "https://sites.ecmwf.int/docs/tensogram/main"
 readme = "README.md"

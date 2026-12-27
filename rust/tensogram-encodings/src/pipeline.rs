@@ -1611,7 +1611,7 @@ pub(crate) fn try_clone_bytes(src: &[u8]) -> Result<Vec<u8>, PipelineError> {
 /// them.
 pub(crate) fn bytes_to_f64(data: &[u8], byte_order: ByteOrder) -> Result<Vec<f64>, PipelineError> {
     // Reject partial trailing bytes rather than silently truncating —
-    // `chunks_exact(8)` would otherwise drop them, which on the encode
+    // `as_chunks` would otherwise leave them out, which on the encode
     // side (simple_packing) would feed a truncated value stream into
     // the encoder without any error.
     if !data.len().is_multiple_of(8) {
@@ -1628,12 +1628,10 @@ pub(crate) fn bytes_to_f64(data: &[u8], byte_order: ByteOrder) -> Result<Vec<f64
             n.saturating_mul(std::mem::size_of::<f64>()),
         ))
     })?;
-    for chunk in data.chunks_exact(8) {
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(chunk);
+    for &chunk in data.as_chunks::<8>().0 {
         out.push(match byte_order {
-            ByteOrder::Big => f64::from_be_bytes(arr),
-            ByteOrder::Little => f64::from_le_bytes(arr),
+            ByteOrder::Big => f64::from_be_bytes(chunk),
+            ByteOrder::Little => f64::from_le_bytes(chunk),
         });
     }
     Ok(out)
@@ -1655,12 +1653,10 @@ fn f32_bytes_to_f64(data: &[u8], byte_order: ByteOrder) -> Result<Vec<f64>, Pipe
             n.saturating_mul(std::mem::size_of::<f64>()),
         ))
     })?;
-    for chunk in data.chunks_exact(4) {
-        let mut arr = [0u8; 4];
-        arr.copy_from_slice(chunk);
+    for &chunk in data.as_chunks::<4>().0 {
         out.push(f64::from(match byte_order {
-            ByteOrder::Big => f32::from_be_bytes(arr),
-            ByteOrder::Little => f32::from_le_bytes(arr),
+            ByteOrder::Big => f32::from_be_bytes(chunk),
+            ByteOrder::Little => f32::from_le_bytes(chunk),
         }));
     }
     Ok(out)
@@ -2023,8 +2019,10 @@ mod tests {
         // Decode with native_byte_order=true: result should be native f64.
         let native_decoded = decode_pipeline(&result.encoded_bytes, &config, true).unwrap();
         let decoded_values: Vec<f64> = native_decoded
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         for (orig, dec) in values.iter().zip(decoded_values.iter()) {
             assert!((orig - dec).abs() < 1.0, "orig={orig}, dec={dec}");
@@ -2033,8 +2031,10 @@ mod tests {
         // Decode with native_byte_order=false: result should be big-endian f64.
         let wire_decoded = decode_pipeline(&result.encoded_bytes, &config, false).unwrap();
         let wire_values: Vec<f64> = wire_decoded
-            .chunks_exact(8)
-            .map(|c| f64::from_be_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_be_bytes(*c))
             .collect();
         for (orig, dec) in values.iter().zip(wire_values.iter()) {
             assert!((orig - dec).abs() < 1.0, "orig={orig}, dec={dec}");
@@ -2927,8 +2927,10 @@ mod tests {
         let out = decode_range_pipeline(&payload, &cfg, &[], 8, 10, false)
             .expect("simple_packing range decode must succeed");
         let decoded: Vec<f64> = out
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
             .collect();
         assert_eq!(decoded.len(), 10);
         for (i, v) in decoded.iter().enumerate() {
@@ -2962,8 +2964,10 @@ mod tests {
         let out = decode_range_pipeline(&payload, &cfg, &[], 0, 5, true)
             .expect("native-order simple_packing range decode must succeed");
         let decoded: Vec<f64> = out
-            .chunks_exact(8)
-            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_ne_bytes(*c))
             .collect();
         for (i, v) in decoded.iter().enumerate() {
             assert!((v - (500.0 + i as f64)).abs() < 1.0, "elem {i}: {v}");
@@ -2993,8 +2997,10 @@ mod tests {
         let out = decode_range_pipeline(&data, &cfg, &[], 1, 2, true)
             .expect("native-order none range decode must succeed");
         let decoded: Vec<u32> = out
-            .chunks_exact(4)
-            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_ne_bytes(*c))
             .collect();
         assert_eq!(decoded, vec![0x0506_0708, 0x090A_0B0C]);
     }
@@ -3203,8 +3209,10 @@ mod tests {
             let result = encode_pipeline(&data, &config).unwrap();
             let decoded = decode_pipeline(&result.encoded_bytes, &config, false).unwrap();
             let decoded_values: Vec<f64> = decoded
-                .chunks_exact(8)
-                .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| f64::from_ne_bytes(*c))
                 .collect();
             assert_eq!(decoded_values.len(), values.len());
         }

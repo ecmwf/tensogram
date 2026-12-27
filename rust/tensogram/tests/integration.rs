@@ -329,8 +329,10 @@ fn test_simple_packing_round_trip() {
     // Decoded values should be f64 bytes
     let decoded_values: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     assert_eq!(decoded_values.len(), 100);
@@ -587,8 +589,10 @@ fn test_cross_endian_round_trip() {
     let (_, objects_be) = decode(&encoded_be, &DecodeOptions::default()).unwrap();
     let decoded_be_values: Vec<f64> = objects_be[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     for (orig, dec) in values.iter().zip(decoded_be_values.iter()) {
         assert!(
@@ -616,8 +620,10 @@ fn test_cross_endian_round_trip() {
     let (_, objects_le) = decode(&encoded_le, &DecodeOptions::default()).unwrap();
     let decoded_le_values: Vec<f64> = objects_le[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     for (orig, dec) in values.iter().zip(decoded_le_values.iter()) {
         assert!(
@@ -680,8 +686,10 @@ fn test_decode_range_cross_endian_native() {
     let (_, parts) =
         decode_range(&encoded, 0, &[(5, 5)], &DecodeOptions::default()).expect("decode_range");
     let part_values: Vec<f32> = parts[0]
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     assert_eq!(part_values.len(), 5);
     for (orig, dec) in values[5..10].iter().zip(part_values.iter()) {
@@ -722,8 +730,10 @@ fn test_decode_range_wire_byte_order_opt_out() {
     let (_, parts) = decode_range(&encoded, 0, &[(5, 5)], &wire_opts).expect("decode_range");
     // Wire bytes should be big-endian
     let wire_values: Vec<f32> = parts[0]
-        .chunks_exact(4)
-        .map(|c| f32::from_be_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_be_bytes(*c))
         .collect();
     for (orig, dec) in values[5..10].iter().zip(wire_values.iter()) {
         assert_eq!(*orig, *dec, "wire-order decode_range mismatch");
@@ -960,8 +970,10 @@ fn test_szip_simple_packing_round_trip() {
 
     let decoded_values: Vec<f64> = objects_meta[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     assert_eq!(decoded_values.len(), 4096);
@@ -984,8 +996,10 @@ fn test_szip_simple_packing_decode_range_vs_full() {
     let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
     let full_values: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     // Partial decode: elements 100..600 (500 elements)
@@ -997,8 +1011,10 @@ fn test_szip_simple_packing_decode_range_vs_full() {
 
     let partial_bytes: Vec<u8> = partial_parts.into_iter().flatten().collect();
     let partial_values: Vec<f64> = partial_bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     assert_eq!(partial_values.len(), 500);
@@ -1023,8 +1039,10 @@ fn test_szip_simple_packing_decode_range_first_elements() {
     let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
     let full_values: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     // First 10 elements
@@ -1034,8 +1052,10 @@ fn test_szip_simple_packing_decode_range_first_elements() {
 
     let partial_bytes: Vec<u8> = partial_parts.into_iter().flatten().collect();
     let partial_values: Vec<f64> = partial_bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     assert_eq!(partial_values.len(), 10);
@@ -1060,8 +1080,10 @@ fn test_szip_simple_packing_decode_range_last_elements() {
     let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
     let full_values: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     // Last 50 elements
@@ -1071,8 +1093,10 @@ fn test_szip_simple_packing_decode_range_last_elements() {
 
     let partial_bytes: Vec<u8> = partial_parts.into_iter().flatten().collect();
     let partial_values: Vec<f64> = partial_bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     assert_eq!(partial_values.len(), 50);
@@ -1260,8 +1284,10 @@ fn test_szip_multi_object_mixed_compression() {
 
     let decoded_values: Vec<f64> = objects[1]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     for (orig, dec) in values.iter().zip(decoded_values.iter()) {
         assert!((orig - dec).abs() < 0.01);
@@ -1299,8 +1325,10 @@ fn test_szip_decode_range_multiple_ranges() {
     let (_, objects) = decode(&encoded, &DecodeOptions::default()).unwrap();
     let full_values: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     // Two disjoint ranges: [10..20) and [3000..3050)
@@ -1321,8 +1349,10 @@ fn test_szip_decode_range_multiple_ranges() {
 
     // Verify part 0 values match range [10..20)
     let part0_values: Vec<f64> = partial_parts[0]
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     for (full, partial) in full_values[10..20].iter().zip(part0_values.iter()) {
         assert!((full - partial).abs() < 1e-10);
@@ -1330,8 +1360,10 @@ fn test_szip_decode_range_multiple_ranges() {
 
     // Verify part 1 values match range [3000..3050)
     let part1_values: Vec<f64> = partial_parts[1]
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
     for (full, partial) in full_values[3000..3050].iter().zip(part1_values.iter()) {
         assert!((full - partial).abs() < 1e-10);

@@ -123,8 +123,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (_meta, objects) = decode(&message, &DecodeOptions::default())?;
     let decoded: Vec<f64> = objects[0]
         .1
-        .chunks_exact(8)
-        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
         .collect();
 
     // ── 6. Measure precision loss ──────────────────────────────────────────────
@@ -172,8 +174,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (_meta, objects) = decode(&message, &DecodeOptions::default())?;
     let decoded: Vec<f32> = objects[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     let max_err = narrow
         .iter()

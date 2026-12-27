@@ -269,9 +269,15 @@ fn float64_is_still_accepted() {
         .unwrap();
         let (_, decoded) = decode(&message, &DecodeOptions::default()).unwrap();
         assert_eq!(decoded[0].1.len(), data.len());
-        for (a, b) in decoded[0].1.chunks_exact(8).zip(data.chunks_exact(8)) {
-            let a = f64::from_ne_bytes(a.try_into().unwrap());
-            let b = f64::from_ne_bytes(b.try_into().unwrap());
+        for (a, b) in decoded[0]
+            .1
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(data.as_chunks::<8>().0.iter())
+        {
+            let a = f64::from_ne_bytes(*a);
+            let b = f64::from_ne_bytes(*b);
             assert!((a - b).abs() <= 1e-6, "{codec}: got {a}, want {b}");
         }
     }

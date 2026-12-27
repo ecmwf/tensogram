@@ -113,11 +113,13 @@ pub fn compute_fidelity(original_bytes: &[u8], decoded_bytes: &[u8], is_lossy: b
     let mut sum_sq_error: f64 = 0.0;
 
     for (orig_chunk, dec_chunk) in original_bytes
-        .chunks_exact(8)
-        .zip(decoded_bytes.chunks_exact(8))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(decoded_bytes.as_chunks::<8>().0)
     {
-        let orig = f64::from_le_bytes(orig_chunk.try_into().unwrap_or([0; 8]));
-        let dec = f64::from_le_bytes(dec_chunk.try_into().unwrap_or([0; 8]));
+        let orig = f64::from_le_bytes(*orig_chunk);
+        let dec = f64::from_le_bytes(*dec_chunk);
         let err = (orig - dec).abs();
         max_abs_error = max_abs_error.max(err);
         sum_abs_error += err;

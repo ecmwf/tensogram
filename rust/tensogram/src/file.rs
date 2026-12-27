@@ -795,10 +795,13 @@ impl TensogramFile {
 
     pub fn is_remote(&self) -> bool {
         #[cfg(feature = "remote")]
-        if matches!(self.backend, Backend::Remote(_)) {
-            return true;
+        {
+            matches!(self.backend, Backend::Remote(_))
         }
-        false
+        #[cfg(not(feature = "remote"))]
+        {
+            false
+        }
     }
 
     // ── Async API (requires `async` feature) ─────────────────────────────
