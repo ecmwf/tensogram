@@ -143,6 +143,7 @@ jobs:
           merge-multiple: true
 
       - name: Publish to ecmwf-sites
+        id: upload
         uses: ecmwf/reusable-workflows/ecmwf-sites-upload@1b2660645194b2bbebbe6f010fe8339e85faa137 # main, 2026-12-17
         with:
           token: ${{ secrets.ECMWF_SITES_DOCS_TENSOGRAM_TOKEN }}
@@ -156,16 +157,28 @@ jobs:
         env:
           SITES_TOKEN: ${{ secrets.ECMWF_SITES_DOCS_TENSOGRAM_TOKEN }}
         # The token goes to curl on standard input, so that it is not part of
-        # any command line.
+        # any command line. The answer is not printed, as it could repeat it.
+        shell: bash
         run: |
-          printf 'Authorization: Bearer %s\n' "$SITES_TOKEN" |
-            curl --fail-with-body -X PUT \
-              -H @- \
-              -H "Accept: application/json" \
-              -d "{\"target\": \"/${PUBLISH_ID}\"}" \
-              "https://sites.ecmwf.int/docs/tensogram/s/api/v2/symlinks//${SOFTLINK}?force=true"
+          # A redirect is no success: `curl --fail` accepts it, and no link is made.
+          status="$(
+            printf 'Authorization: Bearer %s\n' "$SITES_TOKEN" |
+              curl -sS -X PUT \
+                -H @- \
+                -H "Accept: application/json" \
+                -H "Content-Type: application/json" \
+                -d "{\"target\": \"/${PUBLISH_ID}\"}" \
+                -o /dev/null \
+                -w '%{http_code}' \
+                "https://sites.ecmwf.int/docs/tensogram/s/api/v2/symlinks/${SOFTLINK}?force=true"
+          )"
+          case "$status" in
+            2??) echo "${SOFTLINK} -> ${PUBLISH_ID} (HTTP ${status})" ;;
+            *) echo "::error::Creating the link ${SOFTLINK} failed with HTTP ${status}"; exit 1 ;;
+          esac
 
       - name: Update version selectors for tags
+        if: ${{ !cancelled() && steps.upload.outcome == 'success' }}
         uses: ecmwf/reusable-workflows/generate-version-selector@1b2660645194b2bbebbe6f010fe8339e85faa137 # main, 2026-12-17
         with:
           path: ""

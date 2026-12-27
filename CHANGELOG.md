@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — short addresses of the documentation
+
+- The documentation workflow now uses the corrected addresses to create `latest/` on
+  pushes to `main` and `stable/` on release tags. It reports an error if the server
+  redirects or rejects the request.
+
 ### Documentation
 
 - [Check data from 0.24.0 and earlier](docs/src/guide/files-of-older-releases.md)
