@@ -259,7 +259,7 @@ The path serves as a name where the other names are not enough:
 #### Coordinates of Zarr groups
 
 Coordinates of one name at several paths are one coordinate when they have the
-same shape and values.  When they differ, as groups on their own grids do,
+same type, shape and values.  When they differ, as groups on their own grids do,
 **none of them is a coordinate**: each is a data variable named by its path
 (`a_latitude`, `b_latitude`), and a warning says so.  A Dataset has one
 `latitude`, which would label the other group's data wrongly.

@@ -34,6 +34,7 @@ from tensogram_xarray.array import (
     StackedBackendArray,
     TensogramBackendArray,
     _all_values,
+    _same_coordinate,
     _same_values,
 )
 from tensogram_xarray.chunks import (
@@ -176,7 +177,7 @@ def _open_datasets(
     compared_equal: set[int] = set()
 
     def same_values(first: int, other: int) -> bool:
-        equal = _same_values(read(first), read(other))
+        equal = _same_coordinate(read(first), read(other))
         if equal:
             compared_equal.update((first, other))
         return equal

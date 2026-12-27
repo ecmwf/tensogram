@@ -334,6 +334,18 @@ class TestCoordinatesThatDifferBetweenPaths:
         assert not caplog.records
 
     @pytest.mark.parametrize("open_", OPENERS)
+    def test_types_that_round_are_not_equal(self, tmp_path: Path, open_):
+        """As ``float64`` the second integer is the first number."""
+        as_float = np.array([1.7e18, 1.8e18])
+        as_int = np.array([1_700_000_000_000_000_001, 1_800_000_000_000_000_000])
+        assert _same_values(as_float, as_int)
+        hint = {"dim_names": ["time"]}
+        msg = _message([(_at("a/time", **hint), as_float), (_at("b/time", **hint), as_int)])
+        datasets = open_(_write(tmp_path / "f.tgm", msg))
+        assert _coords(datasets) == set()
+        _assert_values(datasets, {"a_time": as_float, "b_time": as_int})
+
+    @pytest.mark.parametrize("open_", OPENERS)
     def test_other_coordinates_stay(self, tmp_path: Path, open_):
         hint = {"dim_names": ["longitude"]}
         msg = _message(

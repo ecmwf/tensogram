@@ -88,6 +88,15 @@ def _same_values(a: np.ndarray, b: np.ndarray) -> bool:
     )
 
 
+def _same_coordinate(a: np.ndarray, b: np.ndarray) -> bool:
+    """Whether two arrays can be one coordinate: one dtype, shape and values.
+
+    Values of different types are not compared: ``int64`` and ``float64`` would
+    be equal after a rounding conversion.
+    """
+    return a.dtype == b.dtype and _same_values(a, b)
+
+
 def _same_slice(a: np.ndarray, b: np.ndarray) -> bool:
     try:
         return bool(np.array_equal(a, b, equal_nan=True))
