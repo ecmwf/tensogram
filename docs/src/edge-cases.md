@@ -292,7 +292,9 @@ an `ndim` that is not the length of `shape`.
 - **Other buffers** (`memoryview`, `array.array`, `ctypes` arrays) are taken
   only if their elements are plain bytes: format `B`, `b` or `c`. Wider elements
   would be read as one byte each, and a `bool` view would turn every nonzero
-  byte into 1. Both are refused. Pass `np.asarray(data)` or `bytes(data)`.
+  byte into 1. Both are refused. Pass wider elements as `np.asarray(data)`. For
+  one-byte elements of another format, such as `bool`, pass `bytes(data)` to
+  store the bytes as they are.
 - **Pre-encoded payloads** are bytes: a buffer of plain bytes, or a
   one-dimensional `uint8` array. Other NumPy arrays and lists of numbers are
   refused, also under `uint8`.
@@ -335,18 +337,21 @@ the dtype. The rule holds for `encode`, `append` and the streaming encoders.
 These are the only exceptions. In particular:
 
 - **Half precision and complex values.** Python does not take `float16`,
-  `bfloat16` (from `ml_dtypes`) or complex arrays as they are. Make the array
-  native, then view it: a view alone reads other values from an array in the
-  other byte order.
-  - `float16`: `a.astype(np.float16).view(np.uint16)`
-  - `bfloat16`: `a.astype(ml_dtypes.bfloat16).view(np.uint16)`
+  `bfloat16` (from `ml_dtypes`) or complex arrays as they are. Fill masked
+  places, make the array native, then view it:
+  - `float16`: `np.ma.filled(a, np.nan).astype(np.float16).view(np.uint16)`
+  - `bfloat16`: `np.ma.filled(a, np.nan).astype(ml_dtypes.bfloat16).view(np.uint16)`
   - `complex64`: `np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32)`
   - `complex128`: `np.ravel(np.ma.filled(a, np.nan).astype(np.complex128)).view(np.float64)`
 
-  `np.ma.filled` returns an ordinary array as it is. A masked array of complex
-  values cannot be viewed as its parts.
+  `np.ma.filled` returns an ordinary array as it is. If values are masked, they
+  become NaN, so pass `allow_nan=True`. A view alone would keep the mask, or
+  fail for a masked complex array. From an array in the other byte order it
+  would also read other values.
 - **`bool`** arrays are refused. Use `a.astype(np.uint8)` under `uint8`. For
-  `bitmask`, pack the bits with `np.packbits(a)`.
+  `bitmask`, pack the bits with `np.packbits(np.ma.filled(a, value))`, where
+  `value` is the bit for masked places. `np.packbits(a)` alone would pack what
+  lies below a mask.
 - **`datetime64` and `timedelta64`** arrays are refused. Use
   `a.astype(np.int64)` and keep the unit in the metadata.
 - **Structured, string and object** arrays are refused.

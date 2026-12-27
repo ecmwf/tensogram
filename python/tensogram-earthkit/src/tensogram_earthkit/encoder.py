@@ -74,6 +74,36 @@ def _compute_strides(shape: tuple[int, ...]) -> list[int]:
     return strides
 
 
+def _field_values(field: Any) -> Any:
+    """The values of *field*, as the field holds them.
+
+    The ``to_numpy`` of an earthkit Field drops the mask of a masked array;
+    ``to_array(copy=False)`` does not.
+    """
+    to_array = getattr(field, "to_array", None)
+    if to_array is not None:
+        values = to_array(copy=False)
+        if isinstance(values, np.ndarray) or hasattr(values, "compute"):
+            return values
+    # No Field, or the array of another library, which ``to_numpy`` converts.
+    return field.to_numpy()
+
+
+def _array_to_encode(values: Any) -> np.ndarray:
+    """*values* as the NumPy array to hand to tensogram, a mask kept.
+
+    A Dask array is computed here, once: ``np.asarray`` on it, as xarray's
+    ``.values`` does, drops the mask of its masked chunks.  tensogram refuses
+    a masked value, rather than store what lies below the mask.
+
+    The array is C-contiguous, so the descriptor strides match the raw bytes
+    that the encoder writes.
+    """
+    if hasattr(values, "compute"):
+        values = values.compute()
+    return np.asanyarray(values, order="C")
+
+
 def _make_descriptor(arr: np.ndarray) -> dict[str, Any]:
     """Build a minimal tensogram DataObjectDescriptor dict for *arr*.
 
@@ -220,11 +250,8 @@ class TensogramEncoder(Encoder):
 
         for ds in datasets:
             for name, var in ds.data_vars.items():
-                # Force C-contiguous so the descriptor strides match
-                # the raw bytes the encoder will write.  Non-contiguous
-                # arrays (transposed / sliced views) would otherwise
-                # round-trip to garbage.
-                arr = np.ascontiguousarray(var.values)
+                # ``var.data``, not ``var.values``: see ``_array_to_encode``.
+                arr = _array_to_encode(var.data)
                 descriptors.append(_make_descriptor(arr))
                 arrays.append(arr)
                 # Stash the xarray variable name so it round-trips.
@@ -252,18 +279,12 @@ class TensogramEncoder(Encoder):
         arrays: list[np.ndarray] = []
         base: list[dict[str, Any]] = []
         for field in fields:
-            # ``asanyarray`` keeps the mask of a masked array, which
-            # tensogram refuses to drop.
-            arr = np.asanyarray(field.to_numpy())
-            # If to_numpy returned a flat vector, restore the 2-D shape
-            # from the field's own shape attribute so consumers see the
-            # grid properly.
+            arr = _array_to_encode(_field_values(field))
+            # A flat vector gets the 2-D shape back from the field's own
+            # shape attribute, so consumers see the grid properly.
             target_shape = tuple(getattr(field, "shape", arr.shape))
             if arr.shape != target_shape and arr.size == int(np.prod(target_shape)):
-                arr = arr.reshape(target_shape)
-            # Force C-contiguous so the descriptor strides match the
-            # raw bytes the encoder will write (see _encode_xarray).
-            arr = np.asanyarray(arr, order="C")
+                arr = np.asanyarray(arr.reshape(target_shape), order="C")
             descriptors.append(_make_descriptor(arr))
             arrays.append(arr)
             base.append(field_to_base_entry(field))

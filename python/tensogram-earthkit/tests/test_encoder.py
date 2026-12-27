@@ -34,6 +34,8 @@ import entrypoints
 import numpy as np
 import pytest
 import tensogram
+import xarray as xr
+from earthkit.data import Field
 from earthkit.data.encoders import EncoderMaker, create_encoder
 
 from tensogram_earthkit import TensogramEncoder
@@ -239,6 +241,69 @@ class TestMaskedValues:
 
         _, [(_, stored)] = tensogram.decode(message)
         np.testing.assert_array_equal(stored, [[1.0, 2.0], [3.0, 4.0]])
+
+
+def _lazily(values: np.ndarray, loads: list):
+    """``values`` as a Dask array of one chunk; ``loads`` counts its computing."""
+    dask = pytest.importorskip("dask")
+    da = pytest.importorskip("dask.array")
+
+    def load():
+        loads.append(1)
+        return values
+
+    return da.from_delayed(dask.delayed(load)(), shape=values.shape, dtype=values.dtype)
+
+
+def _as_field(values):
+    return [Field.from_components(values=values)]
+
+
+def _as_dataset(values):
+    return xr.Dataset({"t": (("y", "x"), values)})
+
+
+AS_ENCODER_INPUT = {"field": _as_field, "xarray": _as_dataset}
+
+
+@pytest.mark.parametrize("wrap", AS_ENCODER_INPUT.values(), ids=AS_ENCODER_INPUT.keys())
+class TestArraysThatEarthkitHolds:
+    """Values that reach the encoder through an earthkit Field or xarray."""
+
+    def test_masked_dask_values_are_refused_and_computed_once(self, wrap) -> None:
+        loads = []
+        values = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[0, 1], [0, 0]])
+
+        with pytest.raises(ValueError, match="1 masked value"):
+            TensogramEncoder().encode(data=wrap(_lazily(values, loads)))
+
+        assert loads == [1]
+
+    def test_dask_values_are_stored_and_computed_once(self, wrap) -> None:
+        loads = []
+        values = np.array([[1.0, 2.0], [3.0, 4.0]])
+
+        encoded = TensogramEncoder().encode(data=wrap(_lazily(values, loads)))
+
+        _, [(_, stored)] = tensogram.decode(encoded.to_bytes())
+        np.testing.assert_array_equal(stored, values)
+        assert loads == [1]
+
+
+def test_masked_values_of_a_field_are_refused() -> None:
+    values = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[0, 1], [0, 0]])
+
+    with pytest.raises(ValueError, match="1 masked value"):
+        TensogramEncoder().encode(data=_as_field(values))
+
+
+def test_a_masked_chunk_beside_a_plain_one_is_refused() -> None:
+    da = pytest.importorskip("dask.array")
+    masked = _lazily(np.ma.array([[1.0, 999.0]], mask=[[0, 1]]), [])
+    values = da.concatenate([masked, da.from_array(np.array([[3.0, 4.0]]))])
+
+    with pytest.raises(ValueError, match="1 masked value"):
+        TensogramEncoder().encode(data=_as_dataset(values))
 
 
 class TestErrors:

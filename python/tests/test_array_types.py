@@ -62,13 +62,17 @@ ACCEPTED = {
 }
 
 # Arrays of the dtype's own type that have to be given in another form, and the
-# form that the error names.  It first makes the array native, as a view of
-# bytes in the other order would read other values.
+# form that the error names.  It fills masked places, which a view keeps or
+# cannot take, and makes the array native, as a view of bytes in the other
+# order would read other values.
 OWN_TYPE_FORMS = {
-    "float16": "a.astype(np.float16).view(np.uint16)",
+    "float16": "np.ma.filled(a, np.nan).astype(np.float16).view(np.uint16)",
     "complex64": "np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32)",
     "complex128": "np.ravel(np.ma.filled(a, np.nan).astype(np.complex128)).view(np.float64)",
 }
+BFLOAT16_FORM = "np.ma.filled(a, np.nan).astype(ml_dtypes.bfloat16).view(np.uint16)"
+# The option that the NaN of the masked places needs.
+NAN_OPTION = "with allow_nan=True if values are masked"
 
 COUNT = 16
 
@@ -211,7 +215,8 @@ def test_other_array_type_is_refused(dtype, array_type, write):
 def test_array_of_the_own_type_that_needs_another_form(dtype, form, order, write):
     values = ARRAY_TYPES[dtype]()
     data = values.astype(values.dtype.newbyteorder(order))
-    says = f"a '{dtype}' array is not taken as it is, dtype '{dtype}' takes .*{re.escape(form)}"
+    says = f"a '{dtype}' array is not taken as it is, dtype '{dtype}' takes "
+    says += f".*{re.escape(form)}, {NAN_OPTION}"
 
     with pytest.raises(ValueError, match=says):
         write(_descriptor(dtype, data), data)
@@ -220,6 +225,58 @@ def test_array_of_the_own_type_that_needs_another_form(dtype, form, order, write
     given = eval(form, {"np": np, "a": data})
     _, [(_, decoded)] = tensogram.decode(write(_descriptor(dtype, data), given))
     assert np.array_equal(decoded, values)
+
+
+@pytest.mark.parametrize("order", ["<", ">"])
+@pytest.mark.parametrize("dtype", [*OWN_TYPE_FORMS, "bfloat16"])
+def test_the_advised_form_takes_a_masked_array(dtype, order):
+    names = {"np": np}
+    if dtype == "bfloat16":
+        names["ml_dtypes"] = pytest.importorskip("ml_dtypes")
+        values = np.array([1.5, -2.0, 3.25, 8.0], dtype=names["ml_dtypes"].bfloat16)
+        form = BFLOAT16_FORM
+    else:
+        values = np.array([1.5, -2.0, 3.25, 8.0], dtype=dtype)
+        form = OWN_TYPE_FORMS[dtype]
+    mask = [False, True, False, False]
+    a = np.ma.array(values.astype(values.dtype.newbyteorder(order)), mask=mask)
+    descriptor = _vector(dtype, 4)
+
+    with pytest.raises(ValueError, match=f"{re.escape(form)}, {NAN_OPTION}"):
+        tensogram.encode({}, [(descriptor, a)])
+    given = eval(form, names | {"a": a})
+    with pytest.raises(ValueError, match="NaN"):
+        tensogram.encode({}, [(descriptor, given)])
+
+    message = tensogram.encode({}, [(descriptor, given)], allow_nan=True)
+
+    _, [(_, decoded)] = tensogram.decode(message)
+    assert np.isnan(np.asarray(decoded)).tolist() == mask
+    assert np.asarray(decoded)[~np.array(mask)].tobytes() == values[~np.array(mask)].tobytes()
+
+
+@pytest.mark.parametrize(
+    "a",
+    [
+        np.array([True, False, True, True]),
+        np.ma.array([True, True, False, True], mask=[0, 1, 0, 0]),
+    ],
+    ids=["plain", "masked"],
+)
+def test_the_advised_packing_of_bits_takes_masked_flags(a, write):
+    advice = "np.packbits(np.ma.filled(a, value))"
+
+    with pytest.raises(ValueError, match=re.escape(advice)):
+        write(_vector("bitmask", 4), a)
+
+    given = eval(advice, {"np": np, "a": a, "value": False})
+    _, [(_, decoded)] = tensogram.decode(write(_vector("bitmask", 4), given))
+    assert np.unpackbits(decoded, count=4).tolist() == [
+        1,
+        0,
+        0 if np.ma.is_masked(a) else 1,
+        1,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -363,16 +420,14 @@ def test_ml_dtypes_bfloat16_arrays_are_given_as_their_bits(order, write):
     ml_dtypes = pytest.importorskip("ml_dtypes")
     values = np.array([1.5, -2.0, 3.25, 8.0], dtype=ml_dtypes.bfloat16)
     data = values.astype(values.dtype.newbyteorder(order))
-    form = "a.astype(ml_dtypes.bfloat16).view(np.uint16)"
-
-    says = f"a 'bfloat16' array is not taken as it is.*{re.escape(form)}"
+    says = f"a 'bfloat16' array is not taken as it is.*{re.escape(BFLOAT16_FORM)}"
     with pytest.raises(ValueError, match=says):
         write(_descriptor("bfloat16", data), data)
     for dtype in ["float16", "uint16", "int16"]:
         with pytest.raises(ValueError, match=f"'bfloat16' does not fit .*'{dtype}'"):
             write(_descriptor(dtype, data), data)
 
-    bits = eval(form, {"np": np, "ml_dtypes": ml_dtypes, "a": data})
+    bits = eval(BFLOAT16_FORM, {"np": np, "ml_dtypes": ml_dtypes, "a": data})
     _, [(_, decoded)] = tensogram.decode(write(_descriptor("bfloat16", bits), bits))
     assert np.asarray(decoded).tobytes() == values.tobytes()
 
@@ -453,8 +508,19 @@ OTHER_BUFFERS = {
 @pytest.mark.parametrize("dtype", ["uint8", "float32"])
 @pytest.mark.parametrize("data", OTHER_BUFFERS.values(), ids=OTHER_BUFFERS.keys())
 def test_buffer_of_another_format_is_refused(data, dtype, write_any):
-    with pytest.raises(ValueError, match=r"buffer of format '[^']*' as bytes"):
+    says = r"buffer of format '[^']*' as bytes; .* as they are, pass bytes\(data\)$"
+    with pytest.raises(ValueError, match=says):
         write_any(_vector(dtype, 8 // WIDTHS[dtype]), data())
+
+
+@pytest.mark.parametrize("data", OTHER_BUFFERS.values(), ids=OTHER_BUFFERS.keys())
+def test_the_advised_bytes_of_a_buffer_are_taken(data, write_any):
+    given = eval("bytes(data)", {"data": data()})
+
+    # An integer dtype: as floats these bytes may hold a NaN.
+    message = write_any(_vector("uint32", 2), given)
+
+    assert _stored_bytes(message) == memoryview(data()).tobytes()
 
 
 # ── Pre-encoded payloads are bytes ───────────────────────────────────────────
