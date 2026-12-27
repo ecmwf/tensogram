@@ -231,7 +231,9 @@ Valid range: **0 to 64**. More than 64 bits is rejected. Zero bits is accepted â
 ### With szip
 
 `szip` compresses packed smooth fields well, and takes every bit count up to 32,
-so choose the bit count that your precision needs. For 100,000 values of a
+so choose the bit count that your precision needs. The bit count is all you have
+to give: the szip settings have
+[defaults](compression.md#default-settings). For 100,000 values of a
 smooth field (`szip_rsi` 128, `szip_block_size` 16), in bytes:
 
 | bits_per_value | Packed | Packed, then szip |
