@@ -158,12 +158,23 @@ jobs:
         # The token goes to curl on standard input, so that it is not part of
         # any command line.
         run: |
-          printf 'Authorization: Bearer %s\n' "$SITES_TOKEN" |
-            curl --fail-with-body -X PUT \
-              -H @- \
-              -H "Accept: application/json" \
-              -d "{\"target\": \"/${PUBLISH_ID}\"}" \
-              "https://sites.ecmwf.int/docs/tensogram/s/api/v2/symlinks//${SOFTLINK}?force=true"
+          # A redirect is no success: `curl --fail` accepts it, and no link is made.
+          status="$(
+            printf 'Authorization: Bearer %s\n' "$SITES_TOKEN" |
+              curl -sS -X PUT \
+                -H @- \
+                -H "Accept: application/json" \
+                -d "{\"target\": \"/${PUBLISH_ID}\"}" \
+                -o "$RUNNER_TEMP/softlink-response" \
+                -w '%{http_code}' \
+                "https://sites.ecmwf.int/docs/tensogram/s/api/v2/symlinks/${SOFTLINK}?force=true"
+          )"
+          cat "$RUNNER_TEMP/softlink-response"
+          echo
+          case "$status" in
+            2??) echo "${SOFTLINK} -> ${PUBLISH_ID} (HTTP ${status})" ;;
+            *) echo "::error::Creating the link ${SOFTLINK} failed with HTTP ${status}"; exit 1 ;;
+          esac
 
       - name: Update version selectors for tags
         uses: ecmwf/reusable-workflows/generate-version-selector@1b2660645194b2bbebbe6f010fe8339e85faa137 # main, 2026-12-17

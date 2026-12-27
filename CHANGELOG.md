@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — short addresses of the documentation
+
+- `https://sites.ecmwf.int/docs/tensogram/latest/`, and `/stable/` from the next
+  release on, lead to the documentation. The step that makes them had failed without
+  an error.
+
 ## [0.25.0] - 2026-12-27
 
 This release corrects errors that stored wrong values, lost data, or returned wrong
