@@ -1,6 +1,10 @@
 # Rustfmt version skew — diagnosis and proposals
 
-Status: **proposals for review** (no repo-wide change applied yet).
+Status: **done, kept as a record.** Proposal C is applied: `rust-toolchain.toml`
+pins the toolchain, `rustfmt.toml` sets `style_edition = "2024"`, and
+`make rust-fmt` checks all crates. The versions named in the proposals below are
+those of the time of writing. The current ones are in `rust-toolchain.toml` and
+in `rust-version` in `Cargo.toml`.
 
 ## Symptom
 
