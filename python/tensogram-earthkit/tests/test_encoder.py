@@ -33,6 +33,7 @@ import earthkit.data as ekd
 import entrypoints
 import numpy as np
 import pytest
+import tensogram
 from earthkit.data.encoders import EncoderMaker, create_encoder
 
 from tensogram_earthkit import TensogramEncoder
@@ -206,6 +207,38 @@ class TestXarrayEncoder:
         assert len(restored.data_vars) == len(ds.data_vars)
         for name in ds.data_vars:
             np.testing.assert_array_equal(restored[name].values, ds[name].values, err_msg=name)
+
+
+class _ArrayField:
+    """A field of shape (2, 2) whose ``to_numpy`` gives the array as it is."""
+
+    shape = (2, 2)
+
+    def __init__(self, values: np.ndarray) -> None:
+        self._values = values
+
+    def to_numpy(self) -> np.ndarray:
+        return self._values
+
+    def get(self, key, default=None):
+        return default
+
+
+class TestMaskedValues:
+    @pytest.mark.parametrize("shape", [(2, 2), (4,)], ids=["grid", "flat"])
+    def test_masked_values_are_refused(self, shape) -> None:
+        values = np.ma.array([1.0, 999.0, 3.0, 4.0], mask=[0, 1, 0, 0]).reshape(shape)
+
+        with pytest.raises(ValueError, match="1 masked value"):
+            TensogramEncoder().encode(data=[_ArrayField(values)])
+
+    def test_a_masked_array_without_a_masked_value_is_stored(self) -> None:
+        values = np.ma.array([[1.0, 2.0], [3.0, 4.0]], mask=False)
+
+        message = TensogramEncoder().encode(data=[_ArrayField(values)]).to_bytes()
+
+        _, [(_, stored)] = tensogram.decode(message)
+        np.testing.assert_array_equal(stored, [[1.0, 2.0], [3.0, 4.0]])
 
 
 class TestErrors:

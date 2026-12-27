@@ -102,7 +102,7 @@ See [Array Types and Dtypes](../edge-cases.md#array-types-and-dtypes).
 
 **Dimensions.** `shape` and `strides` take whole numbers from 0 to
 `Number.MAX_SAFE_INTEGER`. A `bigint`, a negative number or a fraction is an
-`InvalidArgumentError`.
+`InvalidArgumentError`. `ndim` must be the length of `shape`.
 
 **Byte order.** A typed array of multi-byte elements is in the host's order. It
 is stored in the descriptor's `byte_order`, converted if needed. Raw bytes are

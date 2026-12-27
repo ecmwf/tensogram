@@ -63,13 +63,23 @@ be in `byte_order`.
 
 Any other array must hold the values of the dtype, else `encode` raises
 `ValueError`. Nothing is converted: an `int32` array under dtype `float32` is an
-error. Give `float16` and `bfloat16` values as `uint16` (`a.view(np.uint16)`),
-and complex values as their parts, `np.ravel(a).view(np.float32)` for
-`complex64`. Complex, `float16`, `bool` and `datetime64` arrays are not accepted
-as they are. See [Array Types and Dtypes](../edge-cases.md#array-types-and-dtypes).
+error. Give `float16` and `bfloat16` values as `uint16`, and complex values as
+their parts. Make the array native before you view it, so that the values are
+also right for an array in the other byte order:
+`a.astype(np.float16).view(np.uint16)`, or
+`np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32)`. Complex, `float16`, `bool`
+and `datetime64` arrays are not accepted as they are. See
+[Array Types and Dtypes](../edge-cases.md#array-types-and-dtypes).
 
-A `memoryview` or `array.array` of multi-byte elements is refused: it is neither
-bytes nor a NumPy array. Pass `np.asarray(data)`.
+A `memoryview`, `array.array` or other buffer is taken only if its elements are
+plain bytes (format `B`, `b` or `c`). One of multi-byte elements or of `bool` is
+refused. Pass `np.asarray(data)`.
+
+**Masked arrays.** What lies below the mask of a `numpy.ma` array is never
+stored. With `allow_nan=True` the masked values of float data are stored as NaN.
+Any other masked value raises `ValueError`; pass `np.ma.filled(a, value)` with a
+value of your choice. An array without a masked value is stored as any other.
+See [NumPy masked arrays](nan-inf-handling.md#numpy-masked-arrays).
 
 A `list`, `tuple` or `range` holds numbers, not bytes. It is taken only under
 dtype `uint8`. For another dtype make an array first, for example
@@ -221,8 +231,9 @@ If you already have compressed/packed payloads (e.g. from another system), use `
 msg = tensogram.encode_pre_encoded(meta, [(desc, pre_compressed_bytes)])
 ```
 
-A payload is `bytes`, `bytearray` or a one-dimensional `uint8` array. Other
-NumPy arrays are refused.
+A payload is bytes: `bytes`, `bytearray`, another buffer of plain bytes such as
+a `memoryview`, or a one-dimensional `uint8` array. Other NumPy arrays and lists
+of numbers are refused.
 
 See [Pre-Encoded Data API](encode-pre-encoded.md) for details.
 

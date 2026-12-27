@@ -154,16 +154,16 @@ function assertDimensions(values: unknown, field: string): void {
   // `entries()` also visits the holes of a sparse array.
   for (const [i, value] of (values as unknown[]).entries()) {
     if (Number.isSafeInteger(value) && (value as number) >= 0) continue;
-    const shown =
-      typeof value === 'bigint'
-        ? `${value}n`
-        : typeof value === 'string'
-          ? JSON.stringify(value)
-          : String(value);
     throw new InvalidArgumentError(
-      `${field}[${i}] must be a non-negative safe integer, got ${shown}`,
+      `${field}[${i}] must be a non-negative safe integer, got ${shownValue(value)}`,
     );
   }
+}
+
+/** `value` as error messages give it, which tells `2n` and `"2"` from `2`. */
+function shownValue(value: unknown): string {
+  if (typeof value === 'bigint') return `${value}n`;
+  return typeof value === 'string' ? JSON.stringify(value) : String(value);
 }
 
 /**
@@ -185,6 +185,15 @@ export function assertValidDescriptor(
   }
   assertDimensions(desc.shape, `${prefix}.shape`);
   assertDimensions(desc.strides, `${prefix}.strides`);
+  // The core compares `ndim` in the 32 bits of the WASM `usize`, so it would
+  // take a larger one too.  A missing `ndim` is left to the core, which asks
+  // for it.
+  const rank = desc.shape.length;
+  if (desc.ndim !== undefined && desc.ndim !== rank) {
+    throw new InvalidArgumentError(
+      `${prefix}.ndim must be ${rank}, the length of shape, got ${shownValue(desc.ndim)}`,
+    );
+  }
   if (!SUPPORTED_DTYPES.has(desc.dtype)) {
     throw new InvalidArgumentError(
       `${prefix}.dtype=${String(desc.dtype)} is not a recognised dtype`,
@@ -236,11 +245,19 @@ const DTYPE_ARRAYS: Record<Dtype, { names: readonly string[]; advice: string }> 
 /**
  * Called on a view, gives the name of its typed array type (also for a
  * subclass, or an array of another realm), and `undefined` for a `DataView`.
+ * A view's own properties, such as `BYTES_PER_ELEMENT`, may say otherwise.
  */
 const typedArrayNameOf = Object.getOwnPropertyDescriptor(
   Object.getPrototypeOf(Uint8Array.prototype) as object,
   Symbol.toStringTag,
 )!.get!;
+
+/** The typed arrays of one-byte elements, whose bytes any dtype takes. */
+const BYTE_ARRAYS: ReadonlySet<string> = new Set([
+  'Uint8Array',
+  'Int8Array',
+  'Uint8ClampedArray',
+]);
 
 /**
  * The payload of one object handed to the encoder: the bytes of `data`, those
@@ -256,22 +273,21 @@ export function toPayloadView(
   descriptor: DataObjectDescriptor,
 ): Uint8Array {
   const bytes = toUint8View(data);
-  const width = (data as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
-  if (width === 1) return bytes;
+  const name = typedArrayNameOf.call(data) as string | undefined;
+  if (name === undefined || BYTE_ARRAYS.has(name)) return bytes;
   const { dtype } = descriptor;
-  const name = typedArrayNameOf.call(data) as string;
   const { names, advice } = DTYPE_ARRAYS[dtype];
-  // For a complex dtype, the width of one part, which is what is swapped.
-  const unit = DTYPE_BYTE_WIDTH[dtype] / (dtype.startsWith('complex') ? 2 : 1);
   if (!names.includes(name)) {
-    const reason = width === unit ? 'are of another type' : 'have another width';
     throw new InvalidArgumentError(
-      `${name} does not fit dtype '${dtype}', whose elements ${reason}: convert the ` +
-        `array or correct the descriptor's dtype. '${dtype}' takes ${advice}; a ` +
-        `Uint8Array, Int8Array or DataView is taken as raw bytes`,
+      `${name} does not fit dtype '${dtype}': convert the array or correct the ` +
+        `descriptor's dtype. '${dtype}' takes ${advice}; a Uint8Array, Int8Array ` +
+        `or DataView is taken as raw bytes`,
     );
   }
   if ((descriptor.byte_order === 'little') === HOST_LITTLE_ENDIAN) return bytes;
+  // The elements of an array that the dtype takes are as wide as its own, for a
+  // complex dtype as one part.
+  const width = DTYPE_BYTE_WIDTH[dtype] / (dtype.startsWith('complex') ? 2 : 1);
   const swapped = bytes.slice();
   for (let start = 0; start < swapped.length; start += width) {
     swapped.subarray(start, start + width).reverse();

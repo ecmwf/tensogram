@@ -184,7 +184,9 @@ class TensogramOutput(Output):
             ("latitude", state["latitudes"]),
             ("longitude", state["longitudes"]),
         ]:
-            arr = np.asarray(coord_arr, dtype=np.float64)
+            # ``asanyarray`` keeps the mask of a masked array, which
+            # tensogram refuses to drop.
+            arr = np.asanyarray(coord_arr, dtype=np.float64)
             global_meta["base"].append(
                 {
                     "name": _COORD_NAME_MAP[coord_name],
@@ -306,7 +308,7 @@ class TensogramOutput(Output):
     # ------------------------------------------------------------------
 
     def _prepare_array(self, values: np.ndarray) -> np.ndarray:
-        arr = np.ascontiguousarray(values, dtype=self._numpy_dtype)
+        arr = np.asanyarray(values, dtype=self._numpy_dtype, order="C")
         if self.encoding == "simple_packing" and not (
             arr.dtype == np.float32 and _has_new_packing()
         ):
@@ -365,7 +367,8 @@ class TensogramOutput(Output):
         first_grib = group[0][2]
 
         arrays = [self._prepare_array(item[3]) for item in group]
-        stacked = np.column_stack(arrays)
+        # ``np.column_stack`` would drop the masks.
+        stacked = np.ma.column_stack(arrays)
 
         mars = {
             **mars_extra,

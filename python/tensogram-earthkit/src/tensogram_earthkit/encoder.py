@@ -252,7 +252,9 @@ class TensogramEncoder(Encoder):
         arrays: list[np.ndarray] = []
         base: list[dict[str, Any]] = []
         for field in fields:
-            arr = np.asarray(field.to_numpy())
+            # ``asanyarray`` keeps the mask of a masked array, which
+            # tensogram refuses to drop.
+            arr = np.asanyarray(field.to_numpy())
             # If to_numpy returned a flat vector, restore the 2-D shape
             # from the field's own shape attribute so consumers see the
             # grid properly.
@@ -261,7 +263,7 @@ class TensogramEncoder(Encoder):
                 arr = arr.reshape(target_shape)
             # Force C-contiguous so the descriptor strides match the
             # raw bytes the encoder will write (see _encode_xarray).
-            arr = np.ascontiguousarray(arr)
+            arr = np.asanyarray(arr, order="C")
             descriptors.append(_make_descriptor(arr))
             arrays.append(arr)
             base.append(field_to_base_entry(field))

@@ -44,6 +44,52 @@ aggressively (hybrid Roaring containers by default) and keeps the
 missing-data semantics visible to the decoder.  Sentinel values
 throw that information away.
 
+## NumPy masked arrays
+
+In Python, a `numpy.ma` array can be passed as it is. What lies below its mask
+is never stored. `encode`, `append` and the streaming encoders do this:
+
+| The array | What happens |
+|---|---|
+| Floats (`float32`, `float64`, and complex values given as float parts), with `allow_nan=True` | Masked values are stored as NaN, as for `np.ma.filled(a, np.nan)`. They come back as NaN. Your array is not changed. |
+| Anything else with a masked value: floats without `allow_nan`, integers, the `uint16` bits of half precision, raw bytes, pre-encoded data | `ValueError`. The error says how many values are masked. |
+| No masked value | Stored as any other array. |
+
+`np.ma.filled` returns an ordinary array as it is, so the same line works for
+masked arrays and for ordinary ones.
+
+```python
+import numpy as np
+import tensogram
+
+# The value below the mask (here a fill value) is not stored.
+data = np.ma.array([280.0, 9.969e36, 282.0], mask=[False, True, False])
+floats = {"type": "ntensor", "shape": [3], "dtype": "float64"}
+
+msg = tensogram.encode({}, [(floats, data)], allow_nan=True)
+decoded = tensogram.decode(msg).objects[0][1]
+assert np.isnan(decoded[1])
+assert decoded[0] == 280.0
+
+# Integers have no NaN: choose a value for the masked places.
+counts = np.ma.array([3, 0, 5], mask=[False, True, False], dtype=np.int32)
+integers = {"type": "ntensor", "shape": [3], "dtype": "int32"}
+
+msg = tensogram.encode({}, [(integers, np.ma.filled(counts, -1))])
+assert tensogram.decode(msg).objects[0][1].tolist() == [3, -1, 5]
+
+# simple_packing cannot compute its parameters from data with NaN, masked or
+# not. Give it those of the other values.
+params = tensogram.compute_packing_params(np.ma.compressed(data), 16, 0)
+packed = {**floats, "encoding": "simple_packing", "compression": "zstd", **params}
+msg = tensogram.encode({}, [(packed, data)], allow_nan=True)
+assert np.isnan(tensogram.decode(msg).objects[0][1][1])
+```
+
+A view of the data that you make yourself, such as `a.data` or
+`memoryview(a.data)`, is stored as it is. `compute_packing_params` also refuses
+masked values: pass `np.ma.compressed(a)`.
+
 ## Cross-language opt-in
 
 ### Rust

@@ -162,6 +162,28 @@ def test_write_and_read_local(tmp_path):
             np.testing.assert_allclose(field_arr, states[i]["fields"][name], rtol=1e-6)
 
 
+@pytest.mark.parametrize("masked", ["t_850", "latitudes"])
+@pytest.mark.parametrize("stacked", [False, True], ids=["flat", "stacked"])
+def test_masked_values_are_refused(tmp_path, stacked, masked):
+    """A masked value is never stored as what lies below the mask."""
+    names = ["t_500", "t_850"]
+    context = _make_context(names)
+    context.checkpoint.typed_variables = {
+        name: _make_variable(param="t", levtype="pl", level=level)
+        for name, level in zip(names, [500, 850], strict=True)
+    }
+    output = TensogramOutput(context, str(tmp_path / "f.tgm"), stack_pressure_levels=stacked)
+    state = _make_state(field_names=names)
+    values = state["latitudes"] if masked == "latitudes" else state["fields"][masked]
+    target = state if masked == "latitudes" else state["fields"]
+    target[masked] = np.ma.array(values, mask=np.arange(N_GRID) == 3)
+
+    output.open(state)
+    with pytest.raises(ValueError, match="masked value"):
+        output.write_step(state)
+    output.close()
+
+
 def test_variable_filter(tmp_path):
     """Only the selected variable and coordinates are written."""
     path = tmp_path / "filtered.tgm"

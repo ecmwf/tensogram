@@ -265,7 +265,8 @@ Strides are validated for length: `strides.len()` must match `shape.len()`. Non-
 
 `encode`, `encodePreEncoded`, `append` and the streaming encoder take only whole
 numbers from 0 to `Number.MAX_SAFE_INTEGER` in `shape` and `strides`. A
-`bigint`, a negative number or a fraction raises `InvalidArgumentError`.
+`bigint`, a negative number or a fraction raises `InvalidArgumentError`. So does
+an `ndim` that is not the length of `shape`.
 
 ## NumPy Arrays in the Python API
 
@@ -288,11 +289,21 @@ numbers from 0 to `Number.MAX_SAFE_INTEGER` in `shape` and `strides`. A
   `byte_order`.
 - **Another type than the dtype.** An array's type must fit the dtype, else
   `ValueError` is raised. See [Array Types and Dtypes](#array-types-and-dtypes).
-- **Buffers of wider elements** (`memoryview`, `array.array`) are refused; they
-  would be read as one byte per element. Pass `np.asarray(data)` or
-  `bytes(data)`.
-- **Pre-encoded payloads** are bytes: of the NumPy arrays, only a
-  one-dimensional `uint8` array is accepted.
+- **Other buffers** (`memoryview`, `array.array`, `ctypes` arrays) are taken
+  only if their elements are plain bytes: format `B`, `b` or `c`. Wider elements
+  would be read as one byte each, and a `bool` view would turn every nonzero
+  byte into 1. Both are refused. Pass `np.asarray(data)` or `bytes(data)`.
+- **Pre-encoded payloads** are bytes: a buffer of plain bytes, or a
+  one-dimensional `uint8` array. Other NumPy arrays and lists of numbers are
+  refused, also under `uint8`.
+- **Masked arrays** (`numpy.ma`). What lies below a mask is never stored. With
+  `allow_nan=True` the masked values of float data are stored as NaN; any other
+  masked value raises `ValueError`, also in `encode_pre_encoded` and
+  `compute_packing_params`. See
+  [NumPy masked arrays](guide/nan-inf-handling.md#numpy-masked-arrays).
+  zarr-python fails when a whole chunk is assigned a masked array. When you
+  assign one to a part of a chunk, zarr itself drops the mask before Tensogram
+  sees the data: use `np.ma.filled` first.
 
 ## Array Types and Dtypes
 
@@ -324,9 +335,16 @@ the dtype. The rule holds for `encode`, `append` and the streaming encoders.
 These are the only exceptions. In particular:
 
 - **Half precision and complex values.** Python does not take `float16`,
-  `bfloat16` (from `ml_dtypes`) or complex arrays as they are. Pass
-  `a.view(np.uint16)` for the first two. Pass `np.ravel(a).view(np.float32)` for
-  `complex64`, and `np.ravel(a).view(np.float64)` for `complex128`.
+  `bfloat16` (from `ml_dtypes`) or complex arrays as they are. Make the array
+  native, then view it: a view alone reads other values from an array in the
+  other byte order.
+  - `float16`: `a.astype(np.float16).view(np.uint16)`
+  - `bfloat16`: `a.astype(ml_dtypes.bfloat16).view(np.uint16)`
+  - `complex64`: `np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32)`
+  - `complex128`: `np.ravel(np.ma.filled(a, np.nan).astype(np.complex128)).view(np.float64)`
+
+  `np.ma.filled` returns an ordinary array as it is. A masked array of complex
+  values cannot be viewed as its parts.
 - **`bool`** arrays are refused. Use `a.astype(np.uint8)` under `uint8`. For
   `bitmask`, pack the bits with `np.packbits(a)`.
 - **`datetime64` and `timedelta64`** arrays are refused. Use

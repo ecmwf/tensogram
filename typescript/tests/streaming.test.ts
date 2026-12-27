@@ -326,6 +326,53 @@ base: [
     expect(free).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['nothing arrived', () => [], 0],
+    ['every message arrived', () => twoMessages(), 2],
+  ])(
+    'an abort just after the stream closed, when %s, is thrown',
+    async (_when, chunks, count) => {
+      await init();
+      const source = stallingStream(chunks());
+      const controller = new AbortController();
+      const reason = new Error('the caller gave up');
+      const frames: number[][] = [];
+
+      const reading = readAll(source.stream, controller.signal, frames);
+      await source.waiting;
+      // The pending `read()` ends as `done`, and the signal fires before the
+      // generator goes on, while it still holds the reader.
+      source.source().close();
+      queueMicrotask(() => controller.abort(reason));
+
+      await expect(reading).rejects.toBe(reason);
+      expect(frames).toHaveLength(count);
+      expect(source.stream.locked).toBe(false);
+    },
+  );
+
+  it('an abort between two buffered frames is thrown before the second', async () => {
+    await init();
+    const free = vi.spyOn(getWbg().StreamingDecoder.prototype, 'free');
+    const [first, second] = twoMessages();
+    const both = new Uint8Array(first.length + second.length);
+    both.set(first);
+    both.set(second, first.length);
+    const source = stallingStream([both]);
+    const controller = new AbortController();
+    const reason = new Error('the caller gave up');
+    const frames = decodeStream(source.stream, { signal: controller.signal });
+
+    const one = await frames.next();
+    expect(Array.from(one.value!.data() as Float32Array)).toEqual([1, 2]);
+    one.value!.close();
+    controller.abort(reason);
+
+    await expect(frames.next()).rejects.toBe(reason);
+    expect(source.stream.locked).toBe(false);
+    expect(free).toHaveBeenCalledTimes(1);
+  });
+
   it('an abort without a reason is thrown as an AbortError', async () => {
     await init();
     const source = stallingStream([]);
