@@ -26,8 +26,8 @@ below. It cannot know which values you meant to store.
 5. Did you open files with **several messages** in xarray or earthkit?
 6. Did you set **`byte_order`** yourself?
 7. Did you import **NetCDF** variables with `scale_factor` or `add_offset`?
-8. Did you read `szip` data in a **browser** or with Node.js (the npm package), or
-   look at it in **Tensoscope**?
+8. Did you read `szip` data in a **browser**, with Node.js (the npm package), in
+   **Tensoscope** or with the **pure Rust library**?
 
 If every answer is no, look at the rarer cases and at the table of reading errors
 below.
@@ -75,7 +75,7 @@ damaged file by a sound copy.
 | Opened several messages as one xarray Dataset (`merge_objects=True`), or used `to_xarray()` of earthkit | only the first message or the first Dataset |
 | Opened objects with the same name, or with dimension names that did not agree, in xarray | objects missing, or a wrong coordinate |
 | Opened objects in xarray whose distinguishing keys changed together (an index and its label), or messages that repeat a coordinate with other values | objects missing, or the first coordinate used for all |
-| Read `szip` data with the npm package, in Tensoscope or with the pure Rust library, when another language or ecCodes had written them | some wrong values: up to 2 in 100 in our tests, most often in 8-bit and shuffled data, rarely in packed 16-bit data and in 16-bit or 32-bit integers. After the `shuffle` filter, single values can be wrong by any amount; in the other cases the error was below a tenth of the range of the field. Signed samples can be wrong too |
+| Read `szip` data with the npm package, in Tensoscope or with the pure Rust library | Some values could be wrong, especially in 8-bit and shuffled data. Packed 16-bit data and plain 16-bit or 32-bit integers can also be affected. In our tests, up to 2.1 % of the values were wrong; a user reported up to 1.18 % for packed 16-bit fields. With `shuffle`, single errors could be far larger than the range of the field; without it, the largest error we measured was 7.2 % of that range. Signed samples can also be affected |
 | Looked at fields in Tensoscope | the picture or the value of another field, level or step could stay |
 | Read parts of remote data with NaN or Inf | zero instead of NaN or Inf |
 | Used `verify_hash` with ranges, object iterators, masked data or lazy xarray reads | not checked: damage could go unnoticed |
