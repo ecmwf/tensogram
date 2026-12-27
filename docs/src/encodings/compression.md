@@ -50,7 +50,7 @@ The offsets are needed for partial reads only. Where the array is present, every
 |---|---|---|---|
 | `szip_rsi` | uint | 128 | Reference sample interval, in blocks: 1 to 4096 |
 | `szip_block_size` | uint | 16 | Samples per block: 8, 16, 32 or 64; with `AEC_NOT_ENFORCE` (64) in `szip_flags`, any even number from 2 to 64 |
-| `szip_flags` | uint | 8 (`AEC_DATA_PREPROCESS`) | AEC encoding flags |
+| `szip_flags` | uint | 8 (`AEC_DATA_PREPROCESS`) | AEC encoding flags, as stored. For [some objects the stream needs more](#reading-the-stream-with-libaec) |
 | `szip_block_offsets` | array of uint | computed | Bit offsets of RSI block boundaries |
 
 #### Default settings
@@ -83,9 +83,38 @@ assert stored.params["szip_flags"] == 8
 - Releases up to 0.25.0 have no defaults: there you give all three when you
   encode.
 
-> **Important**: libaec encodes integers only. For floating-point data, use either:
+> **Floating-point data**: libaec codes integers. An unencoded `float32`,
+> `float16` or `bfloat16` object goes to it with the bits of each value read as
+> one integer. That is lossless, but how much it gains depends on the data.
+> `float64` cannot go this way. To compress better, or to compress `float64`,
+> use either:
 > - `simple_packing` → `szip` (lossy quantization to integers, then compress)
-> - `shuffle` → `szip` (byte rearrangement, then compress as uint8)
+> - `shuffle` → `szip` (lossless byte rearrangement, then compress as uint8)
+>
+> Unencoded, unfiltered values of more than one byte are read least significant
+> byte first. For `byte_order` `big`, add `AEC_DATA_MSB` (4) to `szip_flags`
+> (so 12 instead of 8), or they hardly compress.
+
+#### Reading the stream with libaec
+
+You need this only if you decompress a payload yourself. The stored parameters
+are not all that libaec needs: `szip_rsi` and `szip_block_size` are used as they
+are, and the rest follows from the object's `encoding`, `filter` and `dtype`.
+
+| `encoding` | `filter` | `bits_per_sample` | `flags` |
+|---|---|---|---|
+| `none` | `none` | 8, 16 or 32: the bits of one element | `szip_flags` |
+| `none` | `shuffle` | 8 | `szip_flags` |
+| `simple_packing`, `simple_packing_aligned` | `none` or `shuffle` | `sp_bits_per_value` | `szip_flags`, plus `AEC_DATA_MSB` (4), plus `AEC_DATA_3BYTE` (2) from 17 to 24 bits |
+
+- With only the stored `szip_flags`, a packed object of 9 bits or more gives
+  other bytes.
+- Each sample comes out in `ceil(bits_per_sample / 8)` bytes.
+- The result is what szip was given: the elements in the object's `byte_order`,
+  the shuffled bytes, or the packed values, most significant byte first. Then
+  undo the filter and the encoding.
+- Where the object has `masks`, the stream ends where the first mask starts.
+- At 0 bits there is no stream.
 
 #### What szip takes
 

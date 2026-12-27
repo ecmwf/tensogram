@@ -130,7 +130,8 @@ use tensogram::{
 };
 
 fn main() -> Result<(), tensogram::TensogramError> {
-    // simple_packing needs the number of bits. The szip settings have defaults.
+    // simple_packing needs the number of bits.
+    // szip has defaults since 0.26.0. Before, set szip_rsi 128, szip_block_size 16, szip_flags 8.
     let params = BTreeMap::from([("sp_bits_per_value".into(), Value::Integer(16.into()))]);
     let desc = DataObjectDescriptor {
         obj_type: "ntensor".into(), ndim: 2,
@@ -162,6 +163,7 @@ data = np.random.randn(100, 200).astype(np.float32)
 # The "product" key below is an example namespace — the library is
 # vocabulary-agnostic, so any application-defined keys work the same way.
 # The descriptor dict is strictly for tensor shape/dtype and encoding parameters.
+# szip has defaults since 0.26.0. Before, set szip_rsi 128, szip_block_size 16, szip_flags 8.
 msg = tensogram.encode(
     {"version": 3, "base": [{"product": {"name": "temperature", "units": "K"}}]},
     [({"type": "ntensor", "shape": [100, 200], "dtype": "float32",
