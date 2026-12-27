@@ -385,6 +385,7 @@ class TensogramStore(ZarrStore):
         elif key.endswith("/zarr.json"):
             var_name = key[: -len("/zarr.json")]
             meta = deserialize_zarr_json(data)
+            self._check_no_array_in_the_way(var_name, meta.get("node_type"))
             if meta.get("node_type") == "array":
                 if not is_array_path(var_name):
                     raise ValueError(
@@ -447,26 +448,42 @@ class TensogramStore(ZarrStore):
         self._dirty = True
 
     async def delete_dir(self, prefix: str) -> None:
-        """Delete a node and what it holds; nothing from inside an array.
+        """Delete a node and what it holds; inside an array there is nothing to delete.
 
         To overwrite or delete ``x/c``, Zarr deletes that directory before it
-        looks for an array above it: the chunks of ``x`` would be gone.
+        looks for an array above it.  Under an array are only its chunks, so
+        nothing is done: they stay.  It is not an error, because Zarr also does
+        this while it replaces ``x`` itself by a group with a child ``c``.
         """
         self._check_writable()
         self._check_not_closed()
         await self._ensure_open()
-        array = self._array_above(prefix.rstrip("/"))
-        if array is not None:
-            raise ValueError(
-                f"TensogramStore cannot delete {prefix!r}, which is inside the array {array!r}: "
-                "its values would be lost. An array holds no groups or arrays"
-            )
-        await super().delete_dir(prefix)
+        if self._array_above(prefix.rstrip("/")) is None:
+            await super().delete_dir(prefix)
 
     def _array_above(self, path: str) -> str | None:
         """The array that ``path`` is inside of, ``None`` if it is in none."""
         arrays = (*self._write_arrays, *self._held_arrays)
         return next((name for name in arrays if path.startswith(f"{name}/")), None)
+
+    def _check_no_array_in_the_way(self, path: str, node_type: str | None) -> None:
+        """Refuse a node inside an array, and a group written over one.
+
+        Zarr refuses both in most calls, but ``create_hierarchy(overwrite=True)``
+        does them for a new node under an array.  An array that is replaced is
+        deleted before anything is written in its place.
+        """
+        array = self._array_above(path)
+        if array is not None:
+            raise ValueError(
+                f"TensogramStore cannot create {path!r}, which is inside the array {array!r}: "
+                "an array holds no groups or arrays"
+            )
+        if node_type != "array" and (path in self._write_arrays or path in self._held_arrays):
+            raise ValueError(
+                f"TensogramStore cannot create a group at {path!r}, which is an array. To "
+                "replace the array, create the group with overwrite=True"
+            )
 
     def _attributes_of(self, key: str) -> dict[str, Any]:
         """The attributes that the metadata document ``key`` has now."""

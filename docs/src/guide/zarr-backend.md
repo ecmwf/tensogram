@@ -266,10 +266,12 @@ What the file cannot hold is refused, so that no write is lost without an error:
   `.`, `..` or backslashes set on the store directly. Zarr itself turns `a//b`,
   `/a/` and `a\b` into `a/b`, `a` and `a/b`, and refuses an empty name, `.` and
   `..`;
-- deleting or overwriting anything inside an array, such as
-  `root.create_group("x/c", overwrite=True)` or `del root["x/c"]` where `x` is
-  an array: Zarr would delete the chunks of `x` for it. The whole array can be
-  replaced or deleted;
+- a group or an array inside an array, such as
+  `root.create_group("x/c", overwrite=True)` where `x` is an array, also through
+  `create_hierarchy`. The values of `x` stay. The whole array can be replaced or
+  deleted. (Inside an array there is nothing to delete: `del root["x/c"]` there
+  deletes nothing and raises nothing, not even `KeyError`, because the store
+  cannot tell it from a deletion that Zarr makes while it replaces `x`);
 - `_tensogram_` names, but for `_tensogram_encoding`, `_tensogram_filter` and
   `_tensogram_compression` on arrays. The others are added when a file is read:
   unchanged they are accepted in mode `"a"`, and you leave them out when you copy
