@@ -148,8 +148,8 @@ describe('simple_packing of float32 data', () => {
   it('decodes to float32 with masks beside the values', () => {
     const values = field();
     values[7] = NaN;
-    // NaN is stored in the mask and 0 takes its place, so the parameters are
-    // computed with 0 there.  (Auto-computed parameters refuse NaN.)
+    // NaN is stored in the mask and 0 takes its place.  Parameters that are
+    // given, here computed with 0 there, are used as they are.
     const params = simplePackingComputeParams(
       values.map((v) => (Number.isNaN(v) ? 0 : v)),
       16,

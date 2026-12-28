@@ -81,7 +81,8 @@ pub struct EncodeOptions {
     /// section of the data-object frame (wire type 9
     /// `NTensorFrame`, see `plans/WIRE_FORMAT.md` §6.5).  When
     /// `false` (the default) any NaN in the input is a hard encode
-    /// error.
+    /// error.  `simple_packing` parameters that the encoder computes are
+    /// those of the other values (this and `allow_inf`).
     pub allow_nan: bool,
     /// When `true`, `+Inf` AND `-Inf` values are substituted with
     /// `0.0` and recorded in per-sign bitmasks (see `allow_nan`).
@@ -240,7 +241,8 @@ pub(crate) fn validate_object(desc: &DataObjectDescriptor, data_len: usize) -> R
             "obj_type must not be empty".to_string(),
         ));
     }
-    if desc.ndim as usize != desc.shape.len() {
+    // Compared as u64: a usize of 32 bits would drop the upper bits of `ndim`.
+    if desc.ndim != desc.shape.len() as u64 {
         return Err(TensogramError::Metadata(format!(
             "ndim {} does not match shape.len() {}",
             desc.ndim,
@@ -408,17 +410,13 @@ fn encode_one_object(
     // this — the bytes are opaque, the user must have supplied complete
     // params.
     //
-    // Use the ORIGINAL `data` (pre-substitute), not `pipeline_input`:
-    // when `allow_nan` / `allow_inf` are on, NaN / Inf get replaced
-    // with `0.0` and any auto-compute over the substituted bytes
-    // would derive a `sp_reference_value` distorted by those zeros
-    // (silent precision loss).  Using the original data makes
-    // `simple_packing::compute_params` surface non-finite inputs as a
-    // clear `PackingError`, telling the user to either supply explicit
-    // params or pre-substitute their data.
+    // The params are computed from the ORIGINAL `data`, not from
+    // `pipeline_input`: the `0.0` that stands for a masked value there
+    // would widen the range of the values, and so cost precision.  The
+    // mask set says that `data` has values to leave out.
     let mut final_desc = desc.clone();
     if matches!(mode, EncodeMode::Raw) {
-        complete_params(&mut final_desc, data)?;
+        complete_params(&mut final_desc, data, &mask_set)?;
     }
 
     let mut config = build_pipeline_config_with_backend(
@@ -1370,10 +1368,15 @@ fn extract_simple_packing_params(
 /// `simple_packing` computes from the values.
 ///
 /// Every encoder of values calls this before it builds the pipeline.  The
-/// writers of bytes that are already encoded do not.
-pub(crate) fn complete_params(desc: &mut DataObjectDescriptor, data_bytes: &[u8]) -> Result<()> {
+/// writers of bytes that are already encoded do not.  `masks` is what
+/// [`substitute_and_mask::substitute_and_mask`] found in `data_bytes`.
+pub(crate) fn complete_params(
+    desc: &mut DataObjectDescriptor,
+    data_bytes: &[u8],
+    masks: &MaskSet,
+) -> Result<()> {
     crate::pipeline::fill_szip_defaults(desc);
-    resolve_simple_packing_params(desc, data_bytes)
+    resolve_simple_packing_params(desc, data_bytes, masks)
 }
 
 /// Auto-compute the reference / binary-scale params for a
@@ -1412,9 +1415,15 @@ pub(crate) fn complete_params(desc: &mut DataObjectDescriptor, data_bytes: &[u8]
 /// * The data must hold exactly the elements of the descriptor's shape.
 ///   Data of the other float width would otherwise be packed into a message
 ///   that cannot be read back.
+/// * NaN and ±Inf that `masks` records are left out: the params are those of
+///   the other values, as if the data held no others.  Without any other
+///   value the reference value and the binary scale factor are 0.  The
+///   masked positions are packed as `0.0` is, limited to the packed range.
+///   Data without masks must be finite.
 pub(crate) fn resolve_simple_packing_params(
     desc: &mut DataObjectDescriptor,
     data_bytes: &[u8],
+    masks: &MaskSet,
 ) -> Result<()> {
     if !matches!(
         desc.encoding.as_str(),
@@ -1499,7 +1508,12 @@ pub(crate) fn resolve_simple_packing_params(
         TensogramError::Metadata("sp_decimal_scale_factor out of i32 range".to_string())
     })?;
 
-    let values = bytes_as_f64_vec(data_bytes, desc.dtype, desc.byte_order)?;
+    let mut values = bytes_as_f64_vec(data_bytes, desc.dtype, desc.byte_order)?;
+    // With masks, the values that are not finite are the masked ones: any
+    // other was refused when the masks were made.
+    if !masks.is_empty() {
+        values.retain(|v| v.is_finite());
+    }
     let params = simple_packing::compute_params(&values, bits_per_value, decimal_scale_factor)
         .map_err(|e| TensogramError::Encoding(e.to_string()))?;
 
@@ -3873,7 +3887,7 @@ mod tests {
     #[test]
     fn resolve_simple_packing_params_noop_for_non_simple_packing() {
         let mut desc = float64_desc("none", BTreeMap::new());
-        resolve_simple_packing_params(&mut desc, &[0u8; 8]).unwrap();
+        resolve_simple_packing_params(&mut desc, &[0u8; 8], &MaskSet::empty(0)).unwrap();
         // No params added for encoding=none.
         assert!(desc.params.is_empty());
     }
@@ -3894,7 +3908,7 @@ mod tests {
         let mut desc = float64_desc("simple_packing", params);
         desc.shape = vec![4];
         let data: Vec<u8> = (0..4).flat_map(|i| (i as f64).to_le_bytes()).collect();
-        let err = resolve_simple_packing_params(&mut desc, &data).unwrap_err();
+        let err = resolve_simple_packing_params(&mut desc, &data, &MaskSet::empty(0)).unwrap_err();
         match err {
             TensogramError::Metadata(msg) => {
                 assert!(msg.contains("sp_decimal_scale_factor"), "msg: {msg}")
@@ -3913,7 +3927,7 @@ mod tests {
         let mut desc = float64_desc("simple_packing", params);
         desc.shape = vec![8];
         let data: Vec<u8> = (0..8).flat_map(|i| (i as f64).to_le_bytes()).collect();
-        resolve_simple_packing_params(&mut desc, &data).unwrap();
+        resolve_simple_packing_params(&mut desc, &data, &MaskSet::empty(0)).unwrap();
         assert!(desc.params.contains_key("sp_reference_value"));
         assert!(desc.params.contains_key("sp_binary_scale_factor"));
         assert!(desc.params.contains_key("sp_decimal_scale_factor"));
@@ -3937,7 +3951,7 @@ mod tests {
             ciborium::Value::Integer(16i64.into()),
         );
         let mut desc = float64_desc("simple_packing", params);
-        resolve_simple_packing_params(&mut desc, &[0u8; 8]).unwrap();
+        resolve_simple_packing_params(&mut desc, &[0u8; 8], &MaskSet::empty(0)).unwrap();
         assert_eq!(
             desc.params.get("sp_decimal_scale_factor"),
             Some(&ciborium::Value::Integer(0i64.into()))
@@ -3957,7 +3971,8 @@ mod tests {
             ciborium::Value::Integer(16i64.into()),
         );
         let mut desc = float64_desc("simple_packing", params);
-        let err = resolve_simple_packing_params(&mut desc, &[0u8; 8]).unwrap_err();
+        let err =
+            resolve_simple_packing_params(&mut desc, &[0u8; 8], &MaskSet::empty(0)).unwrap_err();
         match err {
             TensogramError::Metadata(msg) => {
                 assert!(msg.contains("simple_packing"), "msg: {msg}")
@@ -4439,7 +4454,8 @@ mod tests {
         );
         let mut desc = float64_desc("simple_packing", params);
         desc.dtype = Dtype::Int32;
-        let err = resolve_simple_packing_params(&mut desc, &[0u8; 4]).unwrap_err();
+        let err =
+            resolve_simple_packing_params(&mut desc, &[0u8; 4], &MaskSet::empty(0)).unwrap_err();
         match err {
             TensogramError::Encoding(msg) => {
                 assert!(
@@ -4456,7 +4472,8 @@ mod tests {
         // simple_packing with no sp_bits_per_value at all must error.
         let desc_params = BTreeMap::new();
         let mut desc = float64_desc("simple_packing", desc_params);
-        let err = resolve_simple_packing_params(&mut desc, &[0u8; 8]).unwrap_err();
+        let err =
+            resolve_simple_packing_params(&mut desc, &[0u8; 8], &MaskSet::empty(0)).unwrap_err();
         match err {
             TensogramError::Metadata(msg) => {
                 assert!(msg.contains("sp_bits_per_value"), "msg: {msg}")
@@ -4479,7 +4496,7 @@ mod tests {
         let mut data = Vec::new();
         data.extend_from_slice(&f64::NAN.to_le_bytes());
         data.extend_from_slice(&1.0f64.to_le_bytes());
-        let err = resolve_simple_packing_params(&mut desc, &data).unwrap_err();
+        let err = resolve_simple_packing_params(&mut desc, &data, &MaskSet::empty(0)).unwrap_err();
         assert!(matches!(err, TensogramError::Encoding(_)));
     }
 

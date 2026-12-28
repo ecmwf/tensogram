@@ -162,26 +162,17 @@ flowchart TD
 
 ## Limitations and Edge Cases
 
-### NaN and ±Infinity are Rejected
+### NaN and ±Infinity
 
-`compute_params()` and `encode()` return an error if the data
-contains any NaN or ±Infinity values. Simple packing has no
-representation for non-finite numbers (unlike IEEE 754 floats), and
-feeding `Inf` through the range / scale-factor derivation would
-produce an `i32::MAX`-saturated `sp_binary_scale_factor` that silently
-decodes to `NaN` everywhere. Both are errors at the codec entry:
+Simple packing has no number for NaN or ±Infinity, so `encode()` refuses them
+by default. With `allow_nan=true` / `allow_inf=true` it stores their positions
+in a bitmask and computes the parameters from the other values: see
+[Missing values and `simple_packing`](../guide/nan-inf-handling.md#missing-values-and-simple_packing).
+
+`compute_params()`, which you call yourself, always refuses them:
 
 - NaN → `PackingError::NanValue(index)`
 - +Inf / -Inf → `PackingError::InfiniteValue(index)`
-
-Remove or replace non-finite values before encoding.  If you want
-to preserve them, opt in to the NaN / Inf bitmask companion via
-`allow_nan=true` / `allow_inf=true` — see
-[NaN / Inf Handling](../guide/nan-inf-handling.md) for the full
-semantics.  With `encoding="none"` nothing else is needed.  With
-simple packing, give the parameters yourself, computed with `0.0` in
-the place of the non-finite values: parameters that the encoder
-computes refuse them, even with these options.
 
 ```rust
 // Both rejected:

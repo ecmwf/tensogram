@@ -162,26 +162,107 @@ def test_write_and_read_local(tmp_path):
             np.testing.assert_allclose(field_arr, states[i]["fields"][name], rtol=1e-6)
 
 
-@pytest.mark.parametrize("masked", ["t_850", "latitudes"])
-@pytest.mark.parametrize("stacked", [False, True], ids=["flat", "stacked"])
-def test_masked_values_are_refused(tmp_path, stacked, masked):
-    """A masked value is never stored as what lies below the mask."""
-    names = ["t_500", "t_850"]
-    context = _make_context(names)
+def _gaps_output(tmp_path, names, **kwargs):
+    """An output for pressure-level fields named ``names``."""
+    context = kwargs.pop("context", None) or _make_context(names)
     context.checkpoint.typed_variables = {
         name: _make_variable(param="t", levtype="pl", level=level)
         for name, level in zip(names, [500, 850], strict=True)
     }
-    output = TensogramOutput(context, str(tmp_path / "f.tgm"), stack_pressure_levels=stacked)
-    state = _make_state(field_names=names)
-    values = state["latitudes"] if masked == "latitudes" else state["fields"][masked]
-    target = state if masked == "latitudes" else state["fields"]
-    target[masked] = np.ma.array(values, mask=np.arange(N_GRID) == 3)
+    return TensogramOutput(context, str(tmp_path / "gaps.tgm"), **kwargs)
 
+
+def _state_with_gaps(names, masked):
+    """A state with a NaN in the first field and a gap in ``masked``."""
+    state = _make_state(field_names=names)
+    state["fields"][names[0]][7] = np.nan
+    target = state if masked == "latitudes" else state["fields"]
+    target[masked] = np.ma.array(target[masked], mask=np.arange(N_GRID) == 3)
+    return state
+
+
+def _write(output, state):
     output.open(state)
-    with pytest.raises(ValueError, match="masked value"):
+    try:
         output.write_step(state)
-    output.close()
+    finally:
+        output.close()
+
+
+@pytest.mark.parametrize("masked", ["t_850", "latitudes"])
+@pytest.mark.parametrize("stacked", [False, True], ids=["flat", "stacked"])
+@pytest.mark.parametrize("encoding", ["none", "simple_packing"])
+def test_nan_and_masked_values_come_back_as_nan(tmp_path, stacked, masked, encoding):
+    names = ["t_500", "t_850"]
+    state = _state_with_gaps(names, masked)
+    expected = {name: np.ma.filled(state["fields"][name], np.nan) for name in names}
+    latitudes = np.ma.filled(state["latitudes"], np.nan)
+    output = _gaps_output(
+        tmp_path, names, stack_pressure_levels=stacked, encoding=encoding, bits=16
+    )
+
+    _write(output, state)
+
+    message = (tmp_path / "gaps.tgm").read_bytes()
+    _, objects = tensogram.decode(message)
+    arrays = [array for _, array in objects]
+    np.testing.assert_array_equal(arrays[0], latitudes)
+    fields = np.column_stack(arrays[2:]) if not stacked else arrays[2]
+    wanted = np.column_stack([expected[name] for name in names])
+    # 16 bits over a range below 1: steps of 2**-15 at most.
+    tolerance = 0 if encoding == "none" else 2.0**-15
+    np.testing.assert_allclose(fields, wanted, rtol=0, atol=tolerance)
+
+
+@pytest.mark.parametrize("masked", ["t_850", "latitudes"])
+@pytest.mark.parametrize("stacked", [False, True], ids=["flat", "stacked"])
+def test_without_allow_nan_gaps_are_refused(tmp_path, stacked, masked):
+    """A masked value is never stored as what lies below the mask."""
+    names = ["t_500", "t_850"]
+    state = _state_with_gaps(names, masked)
+    state["fields"]["t_500"][7] = 0.5
+    output = _gaps_output(tmp_path, names, stack_pressure_levels=stacked, allow_nan=False)
+
+    with pytest.raises(ValueError, match="NaN at element"):
+        _write(output, state)
+
+
+@pytest.mark.parametrize(
+    ("allow_nans", "option", "accepted"),
+    [
+        (None, None, True),
+        (True, None, True),
+        (False, None, False),
+        (False, True, True),
+        (True, False, False),
+    ],
+)
+def test_the_run_decides_unless_the_option_is_given(tmp_path, allow_nans, option, accepted):
+    names = ["t_500", "t_850"]
+    context = _make_context(names)
+    context.allow_nans = allow_nans
+    options = {} if option is None else {"allow_nan": option}
+    output = _gaps_output(tmp_path, names, context=context, **options)
+    state = _state_with_gaps(names, "t_850")
+
+    if accepted:
+        _write(output, state)
+        _, objects = tensogram.decode((tmp_path / "gaps.tgm").read_bytes())
+        assert np.isnan(objects[-1][1][3])
+    else:
+        with pytest.raises(ValueError, match="NaN at element"):
+            _write(output, state)
+
+
+def test_the_option_comes_from_the_run_configuration(tmp_path):
+    from anemoi.inference.outputs import create_output
+
+    config = {"tensogram": {"path": str(tmp_path / "c.tgm"), "allow_nan": False}}
+
+    output = create_output(_make_context(), config)
+
+    assert type(output).__name__ == "TensogramOutput"
+    assert output.allow_nan is False
 
 
 def test_variable_filter(tmp_path):

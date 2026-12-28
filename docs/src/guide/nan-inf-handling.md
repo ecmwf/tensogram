@@ -78,10 +78,8 @@ integers = {"type": "ntensor", "shape": [3], "dtype": "int32"}
 msg = tensogram.encode({}, [(integers, np.ma.filled(counts, -1))])
 assert tensogram.decode(msg).objects[0][1].tolist() == [3, -1, 5]
 
-# simple_packing cannot compute its parameters from data with NaN, masked or
-# not. Give it those of the other values.
-params = tensogram.compute_packing_params(np.ma.compressed(data), 16, 0)
-packed = {**floats, "encoding": "simple_packing", "compression": "zstd", **params}
+# simple_packing computes its parameters from the values that are not missing.
+packed = {**floats, "encoding": "simple_packing", "sp_bits_per_value": 16}
 msg = tensogram.encode({}, [(packed, data)], allow_nan=True)
 assert np.isnan(tensogram.decode(msg).objects[0][1][1])
 ```
@@ -89,6 +87,28 @@ assert np.isnan(tensogram.decode(msg).objects[0][1][1])
 A view of the data that you make yourself, such as `a.data` or
 `memoryview(a.data)`, is stored as it is. `compute_packing_params` also refuses
 masked values: pass `np.ma.compressed(a)`.
+
+## Missing values and `simple_packing`
+
+With `allow_nan` / `allow_inf` the encoder computes `sp_reference_value` and
+`sp_binary_scale_factor` from the other values, in every language and for every
+compression. The parameters are those of the array without the missing values,
+so these cost no precision.
+
+- Each option lets only its own values through. Without it, the error names
+  the first such element.
+- With no value left (all missing, or no elements) the reference value and the
+  binary scale factor are 0, and every element reads back as it was.
+- A missing position is packed as `0.0` is, limited to the packed range. The
+  mask puts NaN or ±Inf back, so you see that number only with
+  `restore_non_finite=False` or `decode_with_masks`. It is the value of the
+  packing grid nearest to `0.0`, and not always `0.0`: for values that are all
+  above zero it is the reference value.
+- Parameters that you give are used as they are.
+- `compute_packing_params` and its equals in the other languages refuse NaN and
+  ±Inf: give them the other values only.
+- Release 0.25.0 reads these messages. To write them, it needs parameters that
+  you give.
 
 ## Cross-language opt-in
 
@@ -176,8 +196,8 @@ line's `--allow-nan` and `--allow-inf`:
 `convert_grib_buffer` takes the same arguments as `convert_grib`. In Rust, set
 `allow_nan` / `allow_inf` in `ConvertOptions::encode_options`.
 
-`simple_packing` has no value for NaN or ±Inf, and no option of the importers
-changes that:
+The importers compute the packing parameters from all the values, and no option
+of theirs changes that:
 
 - the GRIB importer then fails with an error; use `encoding="none"` for such
   data;
