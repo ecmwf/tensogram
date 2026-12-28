@@ -43,13 +43,18 @@ WIDTHS = {
 # The NumPy types that a dtype accepts, besides the arrays of bytes, which any
 # dtype accepts.
 BYTE_TYPES = ["uint8", "int8"]
+# On some platforms, such as macOS on Apple silicon, `long double` is a
+# `double`: NumPy's `longdouble` arrays then hold `float64` values.
+FLOAT64_TYPES = ["float64"]
+if np.dtype(np.longdouble).itemsize == np.dtype(np.float64).itemsize:
+    FLOAT64_TYPES.append("longdouble")
 ACCEPTED = {
     "float16": ["uint16"],
     "bfloat16": ["uint16"],
     "float32": ["float32"],
-    "float64": ["float64"],
+    "float64": FLOAT64_TYPES,
     "complex64": ["float32"],
-    "complex128": ["float64"],
+    "complex128": FLOAT64_TYPES,
     "int8": [],
     "int16": ["int16"],
     "int32": ["int32"],

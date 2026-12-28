@@ -30,6 +30,7 @@ from importlib.metadata import entry_points, version
 from pathlib import Path
 
 import earthkit.data as ekd
+import eccodes
 import entrypoints
 import numpy as np
 import pytest
@@ -39,6 +40,7 @@ from earthkit.data import Field
 from earthkit.data.encoders import EncoderMaker, create_encoder
 
 from tensogram_earthkit import TensogramEncoder
+from tensogram_earthkit.encoder import _xarray_field_data
 
 
 class TestEncoderEntryPoint:
@@ -226,13 +228,27 @@ class _ArrayField:
         return default
 
 
+def _stored(message: bytes) -> np.ndarray:
+    """The values of the one object of *message*."""
+    _, [(_, stored)] = tensogram.decode(message)
+    return stored
+
+
 class TestMaskedValues:
     @pytest.mark.parametrize("shape", [(2, 2), (4,)], ids=["grid", "flat"])
-    def test_masked_values_are_refused(self, shape) -> None:
+    def test_masked_values_are_stored_as_nan(self, shape) -> None:
+        values = np.ma.array([1.0, 999.0, 3.0, 4.0], mask=[0, 1, 0, 0]).reshape(shape)
+
+        encoded = TensogramEncoder().encode(data=[_ArrayField(values)])
+
+        np.testing.assert_array_equal(_stored(encoded.to_bytes()), [[1.0, np.nan], [3.0, 4.0]])
+
+    @pytest.mark.parametrize("shape", [(2, 2), (4,)], ids=["grid", "flat"])
+    def test_masked_values_are_refused_without_allow_nan(self, shape) -> None:
         values = np.ma.array([1.0, 999.0, 3.0, 4.0], mask=[0, 1, 0, 0]).reshape(shape)
 
         with pytest.raises(ValueError, match="1 masked value"):
-            TensogramEncoder().encode(data=[_ArrayField(values)])
+            TensogramEncoder(allow_nan=False).encode(data=[_ArrayField(values)])
 
     def test_a_masked_array_without_a_masked_value_is_stored(self) -> None:
         values = np.ma.array([[1.0, 2.0], [3.0, 4.0]], mask=False)
@@ -260,24 +276,76 @@ def _as_field(values):
 
 
 def _as_dataset(values):
-    return xr.Dataset({"t": (("y", "x"), values)})
+    return xr.Dataset(
+        {"t": (("latitude", "longitude"), values)},
+        coords={"latitude": [10.0, 0.0], "longitude": [0.0, 10.0]},
+    )
 
 
-AS_ENCODER_INPUT = {"field": _as_field, "xarray": _as_dataset}
+def _as_fields_of_a_dataset(values):
+    return ekd.from_object(_as_dataset(values)).to_fieldlist()
+
+
+def _as_field_of_a_dataset(values):
+    return _as_fields_of_a_dataset(values)[0]
+
+
+AS_ENCODER_INPUT = {
+    "field": _as_field,
+    "xarray": _as_dataset,
+    "field of a dataset": _as_field_of_a_dataset,
+    "fields of a dataset": _as_fields_of_a_dataset,
+}
 
 
 @pytest.mark.parametrize("wrap", AS_ENCODER_INPUT.values(), ids=AS_ENCODER_INPUT.keys())
 class TestArraysThatEarthkitHolds:
     """Values that reach the encoder through an earthkit Field or xarray."""
 
-    def test_masked_dask_values_are_refused_and_computed_once(self, wrap) -> None:
+    def test_masked_dask_values_are_stored_as_nan_and_computed_once(self, wrap) -> None:
+        loads = []
+        values = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[0, 1], [0, 0]])
+
+        encoded = TensogramEncoder().encode(data=wrap(_lazily(values, loads)))
+
+        np.testing.assert_array_equal(_stored(encoded.to_bytes()), [[1.0, np.nan], [3.0, 4.0]])
+        assert loads == [1]
+
+    def test_masked_dask_values_are_refused_without_allow_nan(self, wrap) -> None:
         loads = []
         values = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[0, 1], [0, 0]])
 
         with pytest.raises(ValueError, match="1 masked value"):
-            TensogramEncoder().encode(data=wrap(_lazily(values, loads)))
+            TensogramEncoder(allow_nan=False).encode(data=wrap(_lazily(values, loads)))
 
         assert loads == [1]
+
+    def test_masked_integers_are_refused(self, wrap) -> None:
+        values = np.ma.array([[1, 999], [3, 4]], mask=[[0, 1], [0, 0]], dtype=np.int32)
+
+        with pytest.raises(ValueError, match=r"np\.ma\.filled"):
+            TensogramEncoder().encode(data=wrap(_lazily(values, [])))
+
+    def test_nan_is_stored(self, wrap) -> None:
+        values = np.array([[1.0, np.nan], [3.0, 4.0]])
+
+        encoded = TensogramEncoder().encode(data=wrap(values.copy()))
+
+        np.testing.assert_array_equal(_stored(encoded.to_bytes()), values)
+
+    def test_nan_is_refused_without_allow_nan(self, wrap) -> None:
+        values = np.array([[1.0, np.nan], [3.0, 4.0]])
+
+        with pytest.raises(ValueError, match="NaN"):
+            TensogramEncoder(allow_nan=False).encode(data=wrap(values.copy()))
+        with pytest.raises(ValueError, match="NaN"):
+            TensogramEncoder().encode(data=wrap(values.copy()), allow_nan=False)
+
+    def test_infinity_is_not_a_missing_value(self, wrap) -> None:
+        values = np.array([[1.0, np.inf], [3.0, 4.0]])
+
+        with pytest.raises(ValueError, match=r"(?i)inf"):
+            TensogramEncoder().encode(data=wrap(values))
 
     def test_dask_values_are_stored_and_computed_once(self, wrap) -> None:
         loads = []
@@ -290,20 +358,221 @@ class TestArraysThatEarthkitHolds:
         assert loads == [1]
 
 
-def test_masked_values_of_a_field_are_refused() -> None:
+def test_masked_values_of_a_field_are_refused_without_allow_nan() -> None:
     values = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[0, 1], [0, 0]])
 
     with pytest.raises(ValueError, match="1 masked value"):
-        TensogramEncoder().encode(data=_as_field(values))
+        TensogramEncoder(allow_nan=False).encode(data=_as_field(values))
 
 
-def test_a_masked_chunk_beside_a_plain_one_is_refused() -> None:
+@pytest.mark.parametrize("wrap", [_as_dataset, _as_field_of_a_dataset], ids=["xarray", "field"])
+def test_a_masked_chunk_beside_a_plain_one_keeps_its_mask(wrap) -> None:
     da = pytest.importorskip("dask.array")
     masked = _lazily(np.ma.array([[1.0, 999.0]], mask=[[0, 1]]), [])
     values = da.concatenate([masked, da.from_array(np.array([[3.0, 4.0]]))])
 
-    with pytest.raises(ValueError, match="1 masked value"):
-        TensogramEncoder().encode(data=_as_dataset(values))
+    encoded = TensogramEncoder().encode(data=wrap(values))
+
+    np.testing.assert_array_equal(_stored(encoded.to_bytes()), [[1.0, np.nan], [3.0, 4.0]])
+
+
+class TestFieldsOfAnXarrayDataset:
+    """earthkit-data reads such a field with ``.values``, which drops the mask.
+
+    The encoder reads the DataArray behind the field instead, through private
+    parts of earthkit-data.  A release that changes them must fail here.
+    """
+
+    def test_the_data_behind_the_field_is_found(self) -> None:
+        values = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[0, 1], [0, 0]])
+        field = _as_field_of_a_dataset(_lazily(values, []))
+
+        data = _xarray_field_data(field)
+
+        assert data is not None, (
+            f"earthkit-data {version('earthkit-data')} no longer holds a field of an xarray "
+            "dataset as tensogram_earthkit.encoder._xarray_field_data reads it"
+        )
+        np.testing.assert_array_equal(np.ma.getmaskarray(data.compute()), values.mask)
+
+    def test_another_field_has_no_dataset_behind_it(self) -> None:
+        (field,) = _as_field(np.array([[1.0, 2.0], [3.0, 4.0]]))
+
+        assert _xarray_field_data(field) is None
+
+
+_WITH_NAN = np.array([[1.0, np.nan], [3.0, 4.0]])
+
+
+def _write_through_a_field(path: str, **options) -> None:
+    field = _as_field_of_a_dataset(_WITH_NAN.copy())
+    field.to_target("file", path, encoder="tensogram", **options)
+
+
+def _write_through_a_fieldlist(path: str, **options) -> None:
+    fields = _as_fields_of_a_dataset(_WITH_NAN.copy())
+    fields.to_target("file", path, encoder="tensogram", **options)
+
+
+def _write_fields_to_a_target(path: str, **options) -> None:
+    fields = _as_fields_of_a_dataset(_WITH_NAN.copy())
+    ekd.to_target("file", path, data=fields, encoder="tensogram", **options)
+
+
+def _write_a_dataset_to_a_target(path: str, **options) -> None:
+    dataset = _as_dataset(_WITH_NAN.copy())
+    ekd.to_target("file", path, data=dataset, encoder="tensogram", **options)
+
+
+def _write_with_the_encoder_object(path: str, **options) -> None:
+    fields = _as_fields_of_a_dataset(_WITH_NAN.copy())
+    ekd.to_target("file", path, data=fields, encoder=TensogramEncoder(), **options)
+
+
+def _write_through_a_target_object(path: str, **options) -> None:
+    with ekd.create_target("file", path, encoder="tensogram") as target:
+        target.write(_as_fields_of_a_dataset(_WITH_NAN.copy()), **options)
+
+
+WAYS_TO_WRITE = [
+    _write_through_a_field,
+    _write_through_a_fieldlist,
+    _write_fields_to_a_target,
+    _write_a_dataset_to_a_target,
+    _write_with_the_encoder_object,
+    _write_through_a_target_object,
+]
+
+
+@pytest.mark.parametrize("write", WAYS_TO_WRITE)
+class TestOptionsThroughEarthkit:
+    def test_missing_values_are_written(self, write, tmp_path) -> None:
+        path = tmp_path / "out.tgm"
+
+        write(str(path))
+
+        np.testing.assert_array_equal(_stored(path.read_bytes()), _WITH_NAN)
+
+    def test_allow_nan_false_refuses_nan(self, write, tmp_path) -> None:
+        with pytest.raises(ValueError, match="NaN"):
+            write(str(tmp_path / "out.tgm"), allow_nan=False)
+
+    def test_a_misspelled_option_is_refused(self, write, tmp_path) -> None:
+        with pytest.raises(TypeError, match="allow_nans"):
+            write(str(tmp_path / "out.tgm"), allow_nans=False)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"check_nans": True},
+        {"values": np.zeros((2, 2))},
+        {"template": object()},
+        {"metadata": {"param": "2t"}},
+    ],
+    ids=lambda option: next(iter(option)),
+)
+def test_an_option_that_the_encoder_does_not_use_is_refused(option, tmp_path) -> None:
+    fields = _as_fields_of_a_dataset(_WITH_NAN.copy())
+
+    with pytest.raises(TypeError, match=next(iter(option))):
+        ekd.to_target(
+            "file", str(tmp_path / "out.tgm"), data=fields, encoder="tensogram", **option
+        )
+
+
+def test_the_encoder_refuses_a_misspelled_argument() -> None:
+    with pytest.raises(TypeError, match="allow_nans"):
+        TensogramEncoder(allow_nans=False)
+
+
+def test_missing_values_of_a_dataset_are_read_back(tmp_path) -> None:
+    path = str(tmp_path / "out.tgm")
+    ekd.to_target("file", path, data=_as_dataset(_WITH_NAN.copy()), encoder="tensogram")
+
+    restored = ekd.from_source("tensogram", path).to_xarray()["t"]
+
+    np.testing.assert_array_equal(restored[0].values, _WITH_NAN[0])
+    np.testing.assert_array_equal(restored.values, _WITH_NAN)
+
+
+_MISSING_IN_GRIB = [(0, 1), (1, 2)]
+
+
+@pytest.fixture
+def grib_with_a_bitmap(tmp_path) -> str:
+    """A GRIB field of 3 x 4 points of which two are missing."""
+    path = tmp_path / "bitmap.grib2"
+    handle = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    keys = {
+        "Ni": 4,
+        "Nj": 3,
+        "latitudeOfFirstGridPointInDegrees": 10.0,
+        "latitudeOfLastGridPointInDegrees": -10.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 30.0,
+        "iDirectionIncrementInDegrees": 10.0,
+        "jDirectionIncrementInDegrees": 10.0,
+        "shortName": "2t",
+        "dataDate": 20250101,
+        "bitmapPresent": 1,
+        "missingValue": 9999.0,
+    }
+    for key, value in keys.items():
+        eccodes.codes_set(handle, key, value)
+    values = 280.0 + np.arange(12.0)
+    values[[1, 6]] = 9999.0
+    eccodes.codes_set_values(handle, values)
+    with open(path, "wb") as file:
+        eccodes.codes_write(handle, file)
+    eccodes.codes_release(handle)
+    return str(path)
+
+
+def _missing(values: np.ndarray) -> list[tuple[int, ...]]:
+    return [tuple(int(i) for i in place) for place in np.argwhere(np.isnan(values))]
+
+
+class TestGribWithABitmap:
+    def test_to_tensogram_and_back_to_grib(self, grib_with_a_bitmap, tmp_path) -> None:
+        source = ekd.from_source("file", grib_with_a_bitmap).to_fieldlist()
+        assert _missing(source[0].to_numpy()) == _MISSING_IN_GRIB
+        path = str(tmp_path / "out.tgm")
+
+        source.to_target("file", path, encoder="tensogram")
+        (restored,) = ekd.from_source("tensogram", path).to_fieldlist()
+
+        np.testing.assert_allclose(restored.to_numpy(), source[0].to_numpy())
+        assert _missing(restored.to_numpy()) == _MISSING_IN_GRIB
+        lazy = ekd.from_source("tensogram", path).to_xarray()
+        (name,) = lazy.data_vars
+        assert _missing(lazy[name].values.reshape(3, 4)) == _MISSING_IN_GRIB
+
+        grib = str(tmp_path / "back.grib2")
+        ekd.to_target(
+            "file",
+            grib,
+            encoder="grib",
+            values=restored.to_numpy(),
+            template=source[0],
+            check_nans=True,
+        )
+
+        with open(grib, "rb") as file:
+            handle = eccodes.codes_grib_new_from_file(file)
+            assert eccodes.codes_get(handle, "bitmapPresent") == 1
+            assert eccodes.codes_get(handle, "numberOfMissing") == len(_MISSING_IN_GRIB)
+            eccodes.codes_release(handle)
+        (again,) = ekd.from_source("file", grib).to_fieldlist()
+        assert _missing(again.to_numpy()) == _MISSING_IN_GRIB
+
+    def test_allow_nan_false_refuses_a_grib_source(self, grib_with_a_bitmap, tmp_path) -> None:
+        source = ekd.from_source("file", grib_with_a_bitmap)
+
+        with pytest.raises(ValueError, match="NaN"):
+            source.to_target(
+                "file", str(tmp_path / "out.tgm"), encoder="tensogram", allow_nan=False
+            )
 
 
 class TestErrors:

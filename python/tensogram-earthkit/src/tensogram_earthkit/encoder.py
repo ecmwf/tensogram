@@ -74,17 +74,44 @@ def _compute_strides(shape: tuple[int, ...]) -> list[int]:
     return strides
 
 
+def _xarray_field_data(field: Any) -> Any:
+    """The array of the DataArray behind a field of an xarray dataset, else ``None``.
+
+    earthkit-data reads such a field with ``.values``, which computes a Dask
+    array and drops the mask of its masked chunks, and it has no public way to
+    the DataArray.  ``_components`` and ``XArrayData.selection`` are private to
+    it: only this function reads them, and only when exactly that structure is
+    there.  A test fails when a release of earthkit-data changes it.
+    """
+    try:
+        from earthkit.data.field.xarray.data import XArrayData
+    except ImportError:
+        return None
+
+    import xarray as xr
+
+    components = getattr(field, "_components", None)
+    if not isinstance(components, dict):
+        return None
+    handler = components.get("data")
+    if type(handler) is not XArrayData:
+        return None
+    selection = getattr(handler, "selection", None)
+    return selection.data if isinstance(selection, xr.DataArray) else None
+
+
 def _field_values(field: Any) -> Any:
     """The values of *field*, as the field holds them.
 
-    The ``to_numpy`` of an earthkit Field drops the mask of a masked array;
-    ``to_array(copy=False)`` does not.
+    The ``to_numpy`` of an earthkit Field drops the mask of a masked array.
+    ``to_array(copy=False)`` does not, except for a field of an xarray dataset,
+    whose DataArray is read instead.
     """
-    to_array = getattr(field, "to_array", None)
-    if to_array is not None:
-        values = to_array(copy=False)
-        if isinstance(values, np.ndarray) or hasattr(values, "compute"):
-            return values
+    values = _xarray_field_data(field)
+    if values is None and hasattr(field, "to_array"):
+        values = field.to_array(copy=False)
+    if isinstance(values, np.ndarray) or hasattr(values, "compute"):
+        return values
     # No Field, or the array of another library, which ``to_numpy`` converts.
     return field.to_numpy()
 
@@ -93,8 +120,8 @@ def _array_to_encode(values: Any) -> np.ndarray:
     """*values* as the NumPy array to hand to tensogram, a mask kept.
 
     A Dask array is computed here, once: ``np.asarray`` on it, as xarray's
-    ``.values`` does, drops the mask of its masked chunks.  tensogram refuses
-    a masked value, rather than store what lies below the mask.
+    ``.values`` does, drops the mask of its masked chunks.  tensogram stores a
+    masked value as a missing one or refuses it, never what lies below.
 
     The array is C-contiguous, so the descriptor strides match the raw bytes
     that the encoder writes.
@@ -156,9 +183,41 @@ class TensogramEncodedData(EncodedData):
 
 
 class TensogramEncoder(Encoder):
-    """Encode earthkit data to a tensogram message."""
+    """Encode earthkit data to a tensogram message.
 
-    def encode(self, data: Any = None, target: Any = None, **kwargs: Any) -> EncodedData:
+    In earthkit-data NaN stands for a missing value, so ``allow_nan`` is on by
+    default: a NaN or masked value is recorded in a mask, and reading the
+    message gives NaN there.  ``allow_nan=False`` refuses both.  It is an
+    option of the encoder and of a single call, and the only one.
+    """
+
+    def __init__(
+        self, *, template: Any = None, metadata: dict | None = None, allow_nan: bool = True
+    ) -> None:
+        super().__init__(template=template, metadata=metadata)
+        self.allow_nan = allow_nan
+
+    def encode(
+        self,
+        data: Any = None,
+        target: Any = None,
+        *,
+        template: Any = None,
+        allow_nan: bool | None = None,
+        **unknown: Any,
+    ) -> EncodedData:
+        # earthkit-data passes ``target`` and ``template=None`` by itself, and
+        # its targets give every encoder an empty ``metadata``.  Anything else
+        # was asked for by the caller and must not be ignored without a word.
+        if template is not None or self.template is not None:
+            unknown["template"] = template
+        if self.metadata:
+            unknown["metadata"] = self.metadata
+        if unknown:
+            raise TypeError(
+                f"the tensogram encoder does not take {', '.join(sorted(unknown))}; "
+                "its only option is allow_nan"
+            )
         if data is None:
             raise ValueError("tensogram encoder requires a data object to encode")
 
@@ -168,7 +227,7 @@ class TensogramEncoder(Encoder):
         import xarray as xr
 
         if isinstance(data, (xr.Dataset, xr.DataArray)):
-            return self._encode_xarray(data, **kwargs)
+            return self._encode_xarray(data, allow_nan=allow_nan)
 
         # Double-dispatch through the wrapper machinery the same way
         # NetCDFEncoder does — this lets the encoder accept arbitrary
@@ -177,8 +236,8 @@ class TensogramEncoder(Encoder):
 
         data = from_object(data)
         if hasattr(data, "_encode"):
-            return data._encode(self, target=target, **kwargs)
-        return self._encode(data, target=target, **kwargs)
+            return data._encode(self, target=target, allow_nan=allow_nan)
+        return self._encode(data, target=target, allow_nan=allow_nan)
 
     def _encode(self, data: Any, *, target: Any = None, **kwargs: Any) -> EncodedData:
         """Generic double-dispatch entry point.
@@ -206,13 +265,15 @@ class TensogramEncoder(Encoder):
             "Dataset / DataArray"
         )
 
-    def _encode_field(self, field: Any, *, target: Any = None, **_kwargs: Any) -> EncodedData:
-        return self._encode_fieldlist_like([field])
+    def _encode_field(
+        self, field: Any, *, target: Any = None, allow_nan: bool | None = None, **_kwargs: Any
+    ) -> EncodedData:
+        return self._encode_fieldlist_like([field], allow_nan=allow_nan)
 
     def _encode_fieldlist(
-        self, fieldlist: Any, *, target: Any = None, **_kwargs: Any
+        self, fieldlist: Any, *, target: Any = None, allow_nan: bool | None = None, **_kwargs: Any
     ) -> EncodedData:
-        return self._encode_fieldlist_like(list(fieldlist))
+        return self._encode_fieldlist_like(list(fieldlist), allow_nan=allow_nan)
 
     def _encode_featurelist(
         self, featurelist: Any, *, target: Any = None, **_kwargs: Any
@@ -228,7 +289,9 @@ class TensogramEncoder(Encoder):
             "supported inputs are earthkit FieldList / Field and xarray Dataset / DataArray"
         )
 
-    def _encode_xarray(self, data: Any, *, target: Any = None, **_kwargs: Any) -> EncodedData:
+    def _encode_xarray(
+        self, data: Any, *, target: Any = None, allow_nan: bool | None = None, **_kwargs: Any
+    ) -> EncodedData:
         import xarray as xr
 
         if isinstance(data, xr.DataArray):
@@ -244,38 +307,46 @@ class TensogramEncoder(Encoder):
         else:  # pragma: no cover - guarded at call site
             raise TypeError(f"expected xarray.Dataset/DataArray, got {type(data)}")
 
-        descriptors: list[dict[str, Any]] = []
         arrays: list[np.ndarray] = []
         base: list[dict[str, Any]] = []
 
         for ds in datasets:
             for name, var in ds.data_vars.items():
                 # ``var.data``, not ``var.values``: see ``_array_to_encode``.
-                arr = _array_to_encode(var.data)
-                descriptors.append(_make_descriptor(arr))
-                arrays.append(arr)
+                arrays.append(_array_to_encode(var.data))
                 # Stash the xarray variable name so it round-trips.
                 entry: dict[str, Any] = {"name": str(name)}
                 if var.attrs:
                     entry["_extra_"] = {k: str(v) for k, v in var.attrs.items()}
                 base.append(entry)
 
-        if not descriptors:
+        if not arrays:
             raise ValueError("cannot encode an xarray object with no data variables")
 
-        meta = {"base": base, "_extra_": {"encoder": "tensogram-earthkit"}}
-        import tensogram
-
-        buf = tensogram.encode(meta, list(zip(descriptors, arrays, strict=True)))
-        return TensogramEncodedData(buf)
+        return self._message(base, arrays, allow_nan)
 
     # -- helpers ---------------------------------------------------------------
 
-    def _encode_fieldlist_like(self, fields: list[Any]) -> EncodedData:
+    def _message(
+        self, base: list[dict[str, Any]], arrays: list[np.ndarray], allow_nan: bool | None
+    ) -> EncodedData:
+        """One message with *arrays*; ``None`` takes the encoder's ``allow_nan``."""
+        import tensogram
+
+        meta = {"base": base, "_extra_": {"encoder": "tensogram-earthkit"}}
+        buf = tensogram.encode(
+            meta,
+            [(_make_descriptor(arr), arr) for arr in arrays],
+            allow_nan=self.allow_nan if allow_nan is None else allow_nan,
+        )
+        return TensogramEncodedData(buf)
+
+    def _encode_fieldlist_like(
+        self, fields: list[Any], *, allow_nan: bool | None = None
+    ) -> EncodedData:
         if not fields:
             raise ValueError("cannot encode an empty FieldList")
 
-        descriptors: list[dict[str, Any]] = []
         arrays: list[np.ndarray] = []
         base: list[dict[str, Any]] = []
         for field in fields:
@@ -285,15 +356,10 @@ class TensogramEncoder(Encoder):
             target_shape = tuple(getattr(field, "shape", arr.shape))
             if arr.shape != target_shape and arr.size == int(np.prod(target_shape)):
                 arr = np.asanyarray(arr.reshape(target_shape), order="C")
-            descriptors.append(_make_descriptor(arr))
             arrays.append(arr)
             base.append(field_to_base_entry(field))
 
-        meta = {"base": base, "_extra_": {"encoder": "tensogram-earthkit"}}
-        import tensogram
-
-        buf = tensogram.encode(meta, list(zip(descriptors, arrays, strict=True)))
-        return TensogramEncodedData(buf)
+        return self._message(base, arrays, allow_nan)
 
 
 def register_encoder() -> None:
