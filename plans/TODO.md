@@ -423,6 +423,14 @@ Next (needs a design call — see below):
     partial decoding, and define how a `float32` stream is told apart from the
     refused data that older releases wrote with a `float32` descriptor.
 
+- [ ] **c-blosc2 3.x**: `blosc2-rs-sys` 0.1.7, the newest version of that crate,
+    always builds c-blosc2 2.23.1. 3.10.1 has the corrections for wrong blocks
+    in partial reads (3.5.0) and for a crash in `blosc2_schunk_from_buffer`
+    (3.0.0). Our reader works around both (`compression/blosc2.rs`,
+    `blosc2_frame.rs`). Move to a crate that brings 3.x when there is one, and
+    check that old files still read the same. A chunk of zeros whose size is no
+    multiple of the item size is still not readable in 3.10.1.
+
 ## Viewer
 
 - [ ] Wire LevelSelector into the UI for 3D pressure-level fields
