@@ -25,7 +25,8 @@ vendored = [
     "eccodes-sys/memfs",
     "eccodes-sys/png",
 ]
-# Link an installed ecCodes. It must be 2.46.0 or newer, with MEMFS.
+# Link an installed ecCodes. It must be 2.46.0 or newer, with MEMFS and
+# threads.
 system = ["eccodes/system", "eccodes-sys/system"]
 
 [dependencies]
@@ -36,7 +37,7 @@ eccodes = { version = "2.50.2", default-features = false, features = ["aec", "ra
 # A direct dependency for the `memfs` and `png` features, which `eccodes` does
 # not pass on.
 eccodes-sys = { version = "2.50.2", default-features = false }
-# `dlsym`, to ask an installed ecCodes about MEMFS: older releases have no
+# `dlsym`, to ask an installed ecCodes what it was built with: older releases have no
 # function for it, so it cannot be linked.
 libc = "0.2"
 # A pipe or a buffer is read through a file: see `src/input.rs`.

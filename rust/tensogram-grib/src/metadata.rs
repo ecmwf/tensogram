@@ -241,6 +241,8 @@ const KEYS_OF_NO_NAMESPACE: &[(&str, i64)] = &[
     ("bitmapPresent", 0),
     // Whether every second row runs backwards.
     ("alternativeRowScanning", 0),
+    // The floats of IEEE packing: 1 is single, 2 double precision.
+    ("precision", 1),
 ];
 
 /// The shape of the Earth of the samples.  Edition 1 has no such key.
@@ -267,12 +269,114 @@ pub(crate) const LAYER_KEYS: &[&str] = &[
 /// The code of a surface that is not there.
 const NO_SURFACE: i64 = 255;
 
+/// The type, scale factor and scaled value of the two surfaces of edition 2.
+const SURFACES: [[&str; 3]; 2] = [
+    [
+        "typeOfFirstFixedSurface",
+        "scaleFactorOfFirstFixedSurface",
+        "scaledValueOfFirstFixedSurface",
+    ],
+    [
+        "typeOfSecondFixedSurface",
+        "scaleFactorOfSecondFixedSurface",
+        "scaledValueOfSecondFixedSurface",
+    ],
+];
+
+/// Coded keys of which a derived key can say less: a level is a whole number, a
+/// time has no seconds, and a parameter without a `paramId` has no number.  A
+/// group is stored, whole, when the message that `to-grib` would rebuild from
+/// the other keys says something else with it.
+const CODED_GROUPS_2: &[&[&str]] = &[
+    &["discipline", "parameterCategory", "parameterNumber"],
+    &SURFACES[0],
+    &SURFACES[1],
+    &["hour", "minute", "second"],
+    &["indicatorOfUnitOfTimeRange", "forecastTime"],
+];
+
+/// The same for edition 1.
+const CODED_GROUPS_1: &[&[&str]] = &[
+    &["table2Version", "indicatorOfParameter"],
+    &["indicatorOfTypeOfLevel"],
+    &["hour", "minute"],
+    &[
+        "indicatorOfUnitOfTimeRange",
+        "P1",
+        "P2",
+        "timeRangeIndicator",
+    ],
+    &[
+        "numberIncludedInAverage",
+        "numberMissingFromAveragesOrAccumulations",
+    ],
+];
+
+pub(crate) fn coded_groups(edition: i64) -> &'static [&'static [&'static str]] {
+    match edition {
+        1 => CODED_GROUPS_1,
+        _ => CODED_GROUPS_2,
+    }
+}
+
+/// Whether a surface of this type has a value: the ground, the cloud base, the
+/// mean sea level and the like are where they are.
+fn has_value(surface: i64) -> bool {
+    !matches!(surface, 1..=10 | 101 | 255)
+}
+
+/// A surface as a reader takes it: its type, and its value where the type has
+/// one.  One value can be coded with several scale factors.
+fn surface(msg: &GribMessage, [kind, factor, scaled]: [&str; 3]) -> (Option<i64>, Option<f64>) {
+    let kind = msg.get::<i64>(kind).ok();
+    let number = |key| match read_coded(msg, key)? {
+        CborValue::Integer(number) => i32::try_from(number).ok(),
+        _ => None,
+    };
+    let value = kind
+        .filter(|&kind| has_value(kind))
+        .and_then(|_| Some((number(factor)?, number(scaled)?)))
+        .map(|(factor, scaled)| {
+            // Division by a power of ten rounds once, multiplication by its
+            // inverse twice.
+            let power = 10f64.powi(factor.saturating_abs());
+            if factor < 0 {
+                f64::from(scaled) * power
+            } else {
+                f64::from(scaled) / power
+            }
+        });
+    (kind, value)
+}
+
+/// Whether two messages say the same with the keys of a group.
+pub(crate) fn says_the_same(a: &GribMessage, b: &GribMessage, group: &[&str]) -> bool {
+    match SURFACES.iter().find(|keys| group == keys.as_slice()) {
+        Some(&keys) => surface(a, keys) == surface(b, keys),
+        None => group
+            .iter()
+            .all(|key| read_coded(a, key) == read_coded(b, key)),
+    }
+}
+
 /// The `missingValue` of a message that nothing else was set on.
 pub(crate) const USUAL_MISSING_VALUE: f64 = 9999.0;
 
-/// Stored, as 0, for a message whose bitmap marks no point while one of its
-/// values is [`USUAL_MISSING_VALUE`].
-pub(crate) const NOTHING_MISSING_KEY: &str = "numberOfMissing";
+/// The number of missing points, stored for a message with a bitmap: `to-grib`
+/// tells by it that the missing points are the NaN ones.  Without it they are
+/// those that hold [`USUAL_MISSING_VALUE`], as in the messages of tensogram
+/// 0.25.0.
+pub(crate) const MISSING_COUNT_KEY: &str = "numberOfMissing";
+
+/// A value outside the range of these, to stand for missing points: no value of
+/// the field is taken for it.
+pub(crate) fn value_outside(values: &[f64]) -> f64 {
+    let largest = values
+        .iter()
+        .filter(|value| value.is_finite())
+        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    (2.0 * largest + USUAL_MISSING_VALUE).min(f64::MAX)
+}
 
 /// The key of the product definition template.
 pub(crate) const TEMPLATE_KEY: &str = "productDefinitionTemplateNumber";

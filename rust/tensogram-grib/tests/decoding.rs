@@ -12,8 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ciborium::Value as CborValue;
-use tensogram_grib::{ConvertOptions, convert_grib_file};
+use tensogram_grib::{ConvertOptions, GribError, convert_grib_file};
 
 fn testdata(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -77,21 +76,21 @@ fn string_key_keeps_its_last_character() {
     );
 }
 
-/// A key that ecCodes fails to compute, as the statistics of a field with a
-/// damaged bitmap, is left out rather than stored empty.
+/// The bitmap of `lsm_bitmap.grib2` holds 1,528 bits for 1,038,240 points.
+/// ecCodes reads on into the data and finds points there, so the message is
+/// refused before anything of it is decoded.
 #[test]
-fn key_that_cannot_be_read_is_left_out() {
-    let options = ConvertOptions {
-        preserve_all_keys: true,
-        ..ConvertOptions::default()
-    };
-    let messages = convert_grib_file(&testdata("lsm_bitmap.grib2"), &options)
-        .expect("convert lsm_bitmap.grib2");
-    let meta = tensogram::decode_metadata(&messages[0]).expect("decode metadata");
-    let namespaces = meta.base[0]["grib"].as_map().expect("grib map");
-    for (name, keys) in namespaces {
-        for (key, value) in keys.as_map().expect("namespace map") {
-            assert_ne!(value, &CborValue::Bytes(Vec::new()), "{name:?} {key:?}");
+fn field_with_a_damaged_bitmap_is_refused() {
+    for preserve_all_keys in [false, true] {
+        let options = ConvertOptions {
+            preserve_all_keys,
+            ..ConvertOptions::default()
+        };
+        match convert_grib_file(&testdata("lsm_bitmap.grib2"), &options) {
+            Err(GribError::InvalidData(text)) => {
+                assert!(text.contains("1528 bits for 1038240 points"), "{text}")
+            }
+            other => panic!("expected InvalidData, got {other:?}"),
         }
     }
 }

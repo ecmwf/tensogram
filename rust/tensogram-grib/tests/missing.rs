@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use ciborium::Value as CborValue;
 use tensogram::{DataObjectDescriptor, DecodeOptions, EncodeOptions, GlobalMetadata};
 use tensogram_grib::{
-    ConvertOptions, DataPipeline, Grouping, convert_grib_buffer, convert_grib_file, to_grib,
+    ConvertOptions, DataPipeline, GribError, Grouping, convert_grib_buffer, convert_grib_file,
+    to_grib,
 };
 
 /// Fixtures with the values 0, 1, 2 and so on, and every seventh point from the
@@ -137,16 +138,53 @@ fn value_9999_is_not_a_missing_point() {
     assert_same(&found, wanted, "bitmap_full_9999");
 }
 
-/// The bitmap of `lsm_bitmap.grib2` is shorter than its grid.  What ecCodes
-/// reads as missing there is missing here too, not a number.
+/// ecCodes does not compare the bitmap with the grid: it reads past a short one
+/// into the data, and takes what it finds there for points.
 #[test]
-fn missing_points_of_a_damaged_bitmap_are_nan() {
-    let found = values(&convert("lsm_bitmap.grib2"));
-    assert!(found.iter().any(|v| v.is_nan()), "no missing point");
-    assert!(
-        found.iter().all(|&v| v != 9999.0),
-        "9999 in a land-sea mask"
-    );
+fn message_with_a_bitmap_that_does_not_fit_is_refused() {
+    let short = "its bitmap holds 248 bits for 496 points";
+    let count = "its bitmap marks 424 points and its data section codes 425 values";
+    for (name, why) in [
+        ("short_bitmap.grib2", short),
+        ("short_bitmap.grib1", short),
+        ("wrong_count.grib2", count),
+        ("predetermined_bitmap.grib2", "bitmap 5 of its centre"),
+    ] {
+        match convert_grib_file(&testdata(name), &ConvertOptions::default()) {
+            Err(GribError::InvalidData(text)) => {
+                assert!(
+                    text.contains("message 1") && text.contains(why),
+                    "{name}: {text}"
+                );
+            }
+            other => panic!("{name}: expected InvalidData, got {other:?}"),
+        }
+    }
+}
+
+/// A field may take over the bitmap of the field before it.
+#[test]
+fn field_with_the_bitmap_of_the_field_before_it_has_the_same_missing_points() {
+    let path = testdata("multi_field_bitmap.grib2");
+    let messages = convert_grib_file(&path, &ConvertOptions::default()).expect("convert");
+    let (_, objects) = decode(&messages[0]);
+    assert_eq!(objects.len(), 2);
+    for (_, payload) in &objects {
+        assert_same(&floats(payload), every_seventh(496), "multi_field_bitmap");
+    }
+}
+
+/// A value that packing rounds to 9999 is a value under a bitmap too.
+#[test]
+fn to_grib_keeps_a_value_that_packs_to_9999() {
+    let message = with_values(&convert("two_bits.grib2"), |values| values[1] = 9999.25);
+    let grib = to_grib(&message).expect("to_grib");
+    assert_eq!(marked_in_bitmap(&grib), Some(71));
+    let back = convert_grib_buffer(grib, &ConvertOptions::default()).expect("convert");
+    let found = values(&back[0]);
+    // Two bits give steps of one.
+    assert_eq!(found[1], 9999.0);
+    assert!(found[3].is_nan() && !found[0].is_nan());
 }
 
 #[test]
@@ -164,26 +202,33 @@ fn only_fields_with_missing_points_carry_a_mask() {
     assert_eq!(masked, [false, true, false]);
 }
 
-/// The statistics that ecCodes computes leave out the missing points, as before.
+/// The statistics that ecCodes computes leave out the missing points, and only
+/// them: a value of 9999 counts.
 #[test]
 fn statistics_leave_out_the_missing_points() {
     let options = ConvertOptions {
         preserve_all_keys: true,
         ..ConvertOptions::default()
     };
-    let messages = convert_grib_file(&testdata("small_bitmap.grib2"), &options).expect("convert");
-    let (meta, _) = decode(&messages[0]);
-    let section = |map: &CborValue, name: &str| {
-        map.as_map()
-            .expect("map")
-            .iter()
-            .find(|(k, _)| k.as_text() == Some(name))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| panic!("no {name}"))
-    };
-    let statistics = section(&meta.base[0]["grib"], "statistics");
-    assert_eq!(section(&statistics, "max").as_float(), Some(495.0));
-    assert_eq!(section(&statistics, "min").as_float(), Some(0.0));
+    for (name, min, max) in [
+        ("small_bitmap.grib2", 0.0, 495.0),
+        ("missing_and_9999.grib2", 1.0, 9999.0),
+        ("bitmap_full_9999.grib2", 1.0, 9999.0),
+    ] {
+        let messages = convert_grib_file(&testdata(name), &options).expect(name);
+        let (meta, _) = decode(&messages[0]);
+        let section = |map: &CborValue, key: &str| {
+            map.as_map()
+                .expect("map")
+                .iter()
+                .find(|(k, _)| k.as_text() == Some(key))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("{name}: no {key}"))
+        };
+        let statistics = section(&meta.base[0]["grib"], "statistics");
+        assert_eq!(section(&statistics, "max").as_float(), Some(max), "{name}");
+        assert_eq!(section(&statistics, "min").as_float(), Some(min), "{name}");
+    }
 }
 
 #[test]
@@ -220,6 +265,18 @@ fn to_grib_gives_back_the_bitmap_of_a_message_that_holds_9999() {
             *value = 9999.0;
         }
     });
+    // That release stored no number of missing points.
+    let (mut meta, objects) = decode(&message);
+    let Some(CborValue::Map(keys)) = meta.base[0].get_mut("grib_repro") else {
+        panic!("grib_repro map");
+    };
+    keys.retain(|(k, _)| k.as_text() != Some("numberOfMissing"));
+    meta.base[0].remove("_reserved_");
+    meta.reserved.clear();
+    let (descriptor, payload) = &objects[0];
+    let message = tensogram::encode(&meta, &[(descriptor, payload)], &EncodeOptions::default())
+        .expect("encode");
+
     let grib = to_grib(&message).expect("to_grib");
     assert_eq!(marked_in_bitmap(&grib), Some(71));
     let back = convert_grib_buffer(grib, &ConvertOptions::default()).expect("convert");

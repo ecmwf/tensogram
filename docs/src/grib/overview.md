@@ -88,8 +88,9 @@ feature `grib-system` **instead of** `grib` (with both, the build stops):
 CMAKE_PREFIX_PATH=/opt/ecmwf cargo install tensogram-cli --features grib-system
 ```
 
-The installed ecCodes must be 2.46.0 or newer, built with MEMFS
-(`-DENABLE_MEMFS=ON`), and CMake must find it and eckit 2.0.7 or newer. The
+The installed ecCodes must be 2.46.0 or newer, built with MEMFS and with
+threads (`-DENABLE_MEMFS=ON -DENABLE_ECCODES_THREADS=ON`; ecCodes leaves both
+off), and CMake must find it and eckit 2.0.7 or newer. The
 ecCodes of Debian cannot be used. The
 [crate's README](https://github.com/ecmwf/tensogram/blob/main/rust/tensogram-grib/README.md)
 has the details.
@@ -164,7 +165,10 @@ number of points of each row is in `base[i]["grib_repro"]["pl"]`, and in
 for each field of an O1280 grid.
 
 A message is refused with `GribError::InvalidData` when it holds another number
-of values than its grid has points.
+of values than its grid has points. It is also refused when its bitmap is shorter
+than the grid, marks another number of points than the data section holds values
+for, or is a bitmap that the originating centre keeps outside the message.
+ecCodes itself reads such a message without an error.
 
 ## Missing Points
 
@@ -270,18 +274,27 @@ A time interval must have one time range. Other templates, such as percentiles
 For GRIB 1, the ECMWF local definition 1 is rebuilt, with the ensemble member.
 A message with another local definition is refused.
 
+Some keys that ecCodes derives say less than a message does: a level of 3.5 m
+reads as 4, a time has no seconds, and a parameter that ecCodes has no name for
+has the `paramId` 0. The import therefore also stores the coded keys, such as
+the scale factor and value of a surface, where they are needed (see
+[Metadata Mapping](metadata-mapping.md#keys-for-to-grib)).
+
 Each rebuilt message is read back before it is returned. It is refused with
 `GribError::InvalidData` when its parameter, product, date, time, step, grid,
 level or values are not those of the field it was made from. The values are
-compared up to what the packing of the message loses.
+compared up to what the packing of the message promises: one step of packed
+integers, and the precision of IEEE floats, which stays single or double as in
+the source.
 
 **Not every GRIB key is kept.** Keys that the import does not store come from
 the ecCodes sample, without an error. The values, and what the checks above
 name, do not depend on them.
 
 A file converted by release 0.25.0 or earlier does not hold the keys of the
-ensemble and probability products: such fields come back as single forecasts,
-without an error. Convert the GRIB file again.
+ensemble and probability products, nor the coded keys: ensemble and probability
+fields come back as single forecasts, and a level of 3.5 m as 4 m, without an
+error. Convert the GRIB file again.
 
 ## See also
 

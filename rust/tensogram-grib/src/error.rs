@@ -17,8 +17,8 @@ pub enum GribError {
     #[error("ecCodes error: {0}{hint}", hint = definitions_hint(|name| std::env::var_os(name)))]
     EcCodes(#[from] eccodes::Error),
 
-    /// The ecCodes library in use is too old or was built without MEMFS. The
-    /// text says which, and what to do.
+    /// The ecCodes library in use is too old or was built without MEMFS or
+    /// threads. The text says which, and what to do.
     #[error("unsuitable ecCodes library: {0}")]
     UnsuitableLibrary(String),
 
