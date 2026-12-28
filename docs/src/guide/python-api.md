@@ -588,6 +588,14 @@ or `len(f)`, to discover the message count without blocking the event loop.
 | Many concurrent remote reads | `asyncio.gather` on one `AsyncTensogramFile` |
 | Same data from many messages | `file_decode_range_batch` or `file_decode_object_batch` |
 
+### At the end of the program
+
+A program may end while asynchronous calls are still running: it does not wait
+for them. With CPython before 3.14, join your own threads that use tensogram
+before the program ends. A daemon thread that is still inside a call, or in an
+event loop that runs tensogram futures, can be stopped by Python in a way that
+aborts the process.
+
 ## Validation
 
 Two functions check whether messages and files are well-formed without consuming the data. See also the [CLI reference](../cli/validate.md).

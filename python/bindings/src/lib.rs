@@ -3340,6 +3340,269 @@ fn py_validate_buffer(
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// Awaitables of the asynchronous functions, and interpreter shutdown
+// ---------------------------------------------------------------------------
+
+/// How every asynchronous function returns its awaitable.
+///
+/// A Rust future ends on a thread of the Tokio runtime, which attaches to
+/// Python to hand the result to the event loop.  The loop can go on, and the
+/// program end, before that thread is done.  CPython before 3.14 ends a thread
+/// that asks for the GIL of a finalising interpreter with `pthread_exit`, and
+/// the process aborts when this unwinds through Rust frames.  Therefore:
+///
+/// - a future works on Rust values only: its result or error becomes a Python
+///   object while it is delivered, the only time its thread attaches;
+/// - the deliveries under way are counted, and interpreter shutdown waits for
+///   them and lets no new one begin.  A future that is still running, or was
+///   cancelled, is not waited for.
+#[cfg(feature = "async")]
+mod asyncio_bridge {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+    use pyo3::IntoPyObjectExt;
+    use pyo3::prelude::*;
+    use pyo3_async_runtimes::{TaskLocals, generic, tokio as shared};
+    use tensogram_lib::TensogramError;
+    use tokio::task::{JoinError, JoinHandle};
+
+    struct State {
+        /// Shutdown has begun: no result is delivered any more.
+        shutting_down: bool,
+        /// [`ExitHook`] is registered with `atexit`.
+        hooked: bool,
+        /// Threads that shutdown waits for: see [`Busy`].
+        busy: usize,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        shutting_down: false,
+        hooked: false,
+        busy: 0,
+    });
+    static IDLE: Condvar = Condvar::new();
+    /// The process that registered the hook.  A forked child inherits the
+    /// state above, but none of the threads that are counted in it.
+    static PROCESS: AtomicU32 = AtomicU32::new(0);
+
+    /// Never held while a thread attaches to Python.
+    fn state() -> MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// While one of these lives, interpreter shutdown waits.
+    struct Busy;
+
+    impl Busy {
+        /// For a thread that runs `future_into_py`, which calls Python code
+        /// and so can lose the GIL in the middle: a daemon thread at exit.
+        fn starting() -> Self {
+            state().busy += 1;
+            Busy
+        }
+
+        /// For a delivery; `None` once shutdown has begun.
+        fn delivering() -> Option<Self> {
+            let mut state = state();
+            if state.shutting_down {
+                return None;
+            }
+            state.busy += 1;
+            Some(Busy)
+        }
+    }
+
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            let mut state = state();
+            state.busy -= 1;
+            if state.busy == 0 {
+                IDLE.notify_all();
+            }
+        }
+    }
+
+    /// The Tokio runtime of `pyo3-async-runtimes`, with the deliveries counted:
+    /// it runs each of them as a blocking task.
+    struct CountedDelivery;
+
+    impl generic::Runtime for CountedDelivery {
+        type JoinError = JoinError;
+        type JoinHandle = JoinHandle<()>;
+
+        fn spawn<F>(future: F) -> Self::JoinHandle
+        where
+            F: Future<Output = ()> + Send + 'static,
+        {
+            shared::get_runtime().spawn(future)
+        }
+
+        fn spawn_blocking<F>(deliver: F) -> Self::JoinHandle
+        where
+            F: FnOnce() + Send + 'static,
+        {
+            shared::get_runtime().spawn_blocking(move || {
+                // A delivery that is not run is dropped unattached: PyO3
+                // then leaves its Python references alone.
+                if let Some(_busy) = Busy::delivering() {
+                    deliver();
+                }
+            })
+        }
+    }
+
+    impl generic::ContextExt for CountedDelivery {
+        fn scope<F, R>(_: TaskLocals, future: F) -> Pin<Box<dyn Future<Output = R> + Send>>
+        where
+            F: Future<Output = R> + Send + 'static,
+        {
+            // No future here awaits a Python awaitable, so none needs the
+            // event loop as a task-local value.
+            Box::pin(future)
+        }
+
+        fn get_task_locals() -> Option<TaskLocals> {
+            None
+        }
+    }
+
+    /// Why a future failed, before it is a Python exception.
+    pub(super) enum Failure {
+        Core(TensogramError),
+        Python(PyErr),
+    }
+
+    impl From<TensogramError> for Failure {
+        fn from(error: TensogramError) -> Self {
+            Failure::Core(error)
+        }
+    }
+
+    impl From<PyErr> for Failure {
+        fn from(error: PyErr) -> Self {
+            Failure::Python(error)
+        }
+    }
+
+    /// A result that needs Python to be built.
+    pub(super) struct Later<C>(C);
+
+    /// `convert` runs while the result is delivered.
+    pub(super) fn later<C>(convert: C) -> Later<C>
+    where
+        C: FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send + 'static,
+    {
+        Later(convert)
+    }
+
+    impl<'py, C> IntoPyObject<'py> for Later<C>
+    where
+        C: FnOnce(Python<'_>) -> PyResult<Py<PyAny>>,
+    {
+        type Target = PyAny;
+        type Output = Bound<'py, PyAny>;
+        type Error = PyErr;
+
+        fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+            (self.0)(py).map(|object| object.into_bound(py))
+        }
+    }
+
+    /// An `asyncio` future of the running loop for the outcome of `future`.
+    pub(super) fn future_into_py<'py, F, T>(
+        py: Python<'py>,
+        future: F,
+    ) -> PyResult<Bound<'py, PyAny>>
+    where
+        F: Future<Output = Result<T, Failure>> + Send + 'static,
+        T: for<'a> IntoPyObject<'a> + Send + 'static,
+    {
+        let _busy = Busy::starting();
+        hook_into_exit(py)?;
+        let locals = shared::get_current_locals(py)?;
+        generic::future_into_py_with_locals::<CountedDelivery, _, _>(py, locals, async move {
+            let outcome = future.await;
+            Ok(later(move |py| match outcome {
+                Ok(value) => value.into_py_any(py),
+                Err(Failure::Core(error)) => Err(super::to_py_err(error)),
+                Err(Failure::Python(error)) => Err(error),
+            }))
+        })
+    }
+
+    /// The object that `atexit` holds for us.  It acts when it is released,
+    /// not when it is called: `atexit` releases its functions once all of them
+    /// have run, and before CPython marks the interpreter as finalising.  So
+    /// every exit function can still await, whenever it was registered.
+    #[pyclass]
+    struct ExitHook;
+
+    #[pymethods]
+    impl ExitHook {
+        fn __call__(&self) {}
+    }
+
+    impl Drop for ExitHook {
+        fn drop(&mut self) {
+            Python::attach(hook_released);
+        }
+    }
+
+    /// Registers [`ExitHook`]: at import, and again if the program released
+    /// it itself (`atexit._clear()`, `atexit._run_exitfuncs()`).
+    pub(super) fn hook_into_exit(py: Python<'_>) -> PyResult<()> {
+        {
+            let mut state = state();
+            if state.hooked || state.shutting_down {
+                return Ok(());
+            }
+            state.hooked = true;
+        }
+        PROCESS.store(std::process::id(), Ordering::Relaxed);
+        let registered = Bound::new(py, ExitHook).and_then(|hook| {
+            py.import("atexit")?.call_method1("register", (hook,))?;
+            Ok(())
+        });
+        if registered.is_err() {
+            state().hooked = false;
+        }
+        registered
+    }
+
+    fn hook_released(py: Python<'_>) {
+        if PROCESS.load(Ordering::Relaxed) != std::process::id() {
+            return;
+        }
+        // At shutdown no Python code is running on this thread.
+        let by_the_program = py
+            .import("sys")
+            .and_then(|sys| sys.call_method0("_getframe"))
+            .is_ok();
+        if by_the_program {
+            state().hooked = false;
+            return;
+        }
+        state().shutting_down = true;
+        loop {
+            py.detach(|| {
+                let mut state = state();
+                while state.busy > 0 {
+                    state = IDLE.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+            });
+            // Attached again, so a count of zero stays zero with a GIL: no
+            // other thread can enter `future_into_py` from here on.
+            if state().busy == 0 {
+                break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PyAsyncTensogramFile — async wrapper around TensogramFile
 // ---------------------------------------------------------------------------
 
@@ -3384,10 +3647,8 @@ impl PyAsyncTensogramFile {
     ) -> PyResult<Bound<'py, PyAny>> {
         let scan_opts = scan_opts_for(bidirectional);
         let source = source.to_string();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let file = TensogramFile::open_source_async(&source, scan_opts)
-                .await
-                .map_err(to_py_err)?;
+        asyncio_bridge::future_into_py(py, async move {
+            let file = TensogramFile::open_source_async(&source, scan_opts).await?;
             let is_remote = file.is_remote();
             let source_str = file.source();
             let wrapped = PyAsyncTensogramFile {
@@ -3396,7 +3657,9 @@ impl PyAsyncTensogramFile {
                 cached_is_remote: is_remote,
                 cached_message_count: Arc::new(std::sync::OnceLock::new()),
             };
-            Python::attach(|py| Ok(wrapped.into_pyobject(py)?.into_any().unbind()))
+            Ok(asyncio_bridge::later(move |py| {
+                Ok(wrapped.into_pyobject(py)?.into_any().unbind())
+            }))
         })
     }
 
@@ -3427,10 +3690,8 @@ impl PyAsyncTensogramFile {
         let opts = parse_storage_options(storage_options)?;
         let scan_opts = scan_opts_for(bidirectional);
         let source = source.to_string();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let file = TensogramFile::open_remote_async(&source, &opts, scan_opts)
-                .await
-                .map_err(to_py_err)?;
+        asyncio_bridge::future_into_py(py, async move {
+            let file = TensogramFile::open_remote_async(&source, &opts, scan_opts).await?;
             let is_remote = file.is_remote();
             let source_str = file.source();
             let wrapped = PyAsyncTensogramFile {
@@ -3439,7 +3700,9 @@ impl PyAsyncTensogramFile {
                 cached_is_remote: is_remote,
                 cached_message_count: Arc::new(std::sync::OnceLock::new()),
             };
-            Python::attach(|py| Ok(wrapped.into_pyobject(py)?.into_any().unbind()))
+            Ok(asyncio_bridge::later(move |py| {
+                Ok(wrapped.into_pyobject(py)?.into_any().unbind())
+            }))
         })
     }
 
@@ -3472,16 +3735,13 @@ impl PyAsyncTensogramFile {
             ..Default::default()
         };
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (global_meta, data_objects) = file
-                .decode_message_async(index, &options)
-                .await
-                .map_err(to_py_err)?;
-            Python::attach(|py| {
+        asyncio_bridge::future_into_py(py, async move {
+            let (global_meta, data_objects) = file.decode_message_async(index, &options).await?;
+            Ok(asyncio_bridge::later(move |py| {
                 let result_list = data_objects_to_python(py, &data_objects)?;
                 let msg = pack_message(py, PyMetadata { inner: global_meta }, result_list)?;
                 Ok(msg)
-            })
+            }))
         })
     }
 
@@ -3493,17 +3753,14 @@ impl PyAsyncTensogramFile {
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let meta = file
-                .decode_metadata_async(msg_index)
-                .await
-                .map_err(to_py_err)?;
-            Python::attach(|py| {
+        asyncio_bridge::future_into_py(py, async move {
+            let meta = file.decode_metadata_async(msg_index).await?;
+            Ok(asyncio_bridge::later(move |py| {
                 Ok(PyMetadata { inner: meta }
                     .into_pyobject(py)?
                     .into_any()
                     .unbind())
-            })
+            }))
         })
     }
 
@@ -3515,12 +3772,9 @@ impl PyAsyncTensogramFile {
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (meta, descriptors) = file
-                .decode_descriptors_async(msg_index)
-                .await
-                .map_err(to_py_err)?;
-            Python::attach(|py| {
+        asyncio_bridge::future_into_py(py, async move {
+            let (meta, descriptors) = file.decode_descriptors_async(msg_index).await?;
+            Ok(asyncio_bridge::later(move |py| {
                 let desc_list: Vec<Py<PyAny>> = descriptors
                     .iter()
                     .map(|d| {
@@ -3534,7 +3788,7 @@ impl PyAsyncTensogramFile {
                 result.set_item("metadata", PyMetadata { inner: meta }.into_pyobject(py)?)?;
                 result.set_item("descriptors", PyList::new(py, desc_list)?)?;
                 Ok(result.into_any().unbind())
-            })
+            }))
         })
     }
 
@@ -3564,12 +3818,11 @@ impl PyAsyncTensogramFile {
             ..Default::default()
         };
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let (meta, desc, data) = file
                 .decode_object_async(msg_index, obj_index, &options)
-                .await
-                .map_err(to_py_err)?;
-            Python::attach(|py| {
+                .await?;
+            Ok(asyncio_bridge::later(move |py| {
                 let arr = bytes_to_numpy(py, &desc, &data)?;
                 let py_desc = PyDataObjectDescriptor { inner: desc }
                     .into_pyobject(py)?
@@ -3580,7 +3833,7 @@ impl PyAsyncTensogramFile {
                 result.set_item("descriptor", py_desc)?;
                 result.set_item("data", arr)?;
                 Ok(result.into_any().unbind())
-            })
+            }))
         })
     }
 
@@ -3589,9 +3842,11 @@ impl PyAsyncTensogramFile {
     /// Raw wire-format bytes for the message at *index* (async).
     fn read_message<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let bytes = file.read_message_async(index).await.map_err(to_py_err)?;
-            Python::attach(|py| Ok(PyBytes::new(py, &bytes).into_any().unbind()))
+        asyncio_bridge::future_into_py(py, async move {
+            let bytes = file.read_message_async(index).await?;
+            Ok(asyncio_bridge::later(move |py| {
+                Ok(PyBytes::new(py, &bytes).into_any().unbind())
+            }))
         })
     }
 
@@ -3600,12 +3855,12 @@ impl PyAsyncTensogramFile {
     /// Number of messages in the file (async, lazy scan on first call).
     fn message_count<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         if let Some(&count) = self.cached_message_count.get() {
-            return pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(count) });
+            return asyncio_bridge::future_into_py(py, async move { Ok(count) });
         }
         let file = Arc::clone(&self.file);
         let cache = Arc::clone(&self.cached_message_count);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let count = file.message_count_async().await.map_err(to_py_err)?;
+        asyncio_bridge::future_into_py(py, async move {
+            let count = file.message_count_async().await?;
             let _ = cache.set(count);
             Ok(count)
         })
@@ -3628,10 +3883,8 @@ impl PyAsyncTensogramFile {
         msg_indices: Vec<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            file.prefetch_layouts_async(&msg_indices)
-                .await
-                .map_err(to_py_err)?;
+        asyncio_bridge::future_into_py(py, async move {
+            file.prefetch_layouts_async(&msg_indices).await?;
             Ok(())
         })
     }
@@ -3664,13 +3917,14 @@ impl PyAsyncTensogramFile {
         };
         let ranges_for_result = ranges.clone();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let (desc, parts) = file
                 .decode_range_async(msg_index, obj_index, &ranges, &options)
-                .await
-                .map_err(to_py_err)?;
+                .await?;
             let dtype = desc.dtype;
-            Python::attach(|py| build_range_result(py, dtype, parts, &ranges_for_result, join))
+            Ok(asyncio_bridge::later(move |py| {
+                build_range_result(py, dtype, parts, &ranges_for_result, join)
+            }))
         })
     }
 
@@ -3698,13 +3952,12 @@ impl PyAsyncTensogramFile {
             ..Default::default()
         };
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let batch = file
                 .decode_object_batch_async(&msg_indices, obj_index, &options)
-                .await
-                .map_err(to_py_err)?;
+                .await?;
 
-            Python::attach(|py| {
+            Ok(asyncio_bridge::later(move |py| {
                 let py_results: Vec<PyObject> = batch
                     .into_iter()
                     .map(|(meta, desc, data)| {
@@ -3722,7 +3975,7 @@ impl PyAsyncTensogramFile {
                     })
                     .collect::<PyResult<_>>()?;
                 Ok(PyList::new(py, py_results)?.into_any().unbind())
-            })
+            }))
         })
     }
 
@@ -3753,13 +4006,12 @@ impl PyAsyncTensogramFile {
         };
         let ranges_for_result = ranges.clone();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let batch = file
                 .decode_range_batch_async(&msg_indices, obj_index, &ranges, &options)
-                .await
-                .map_err(to_py_err)?;
+                .await?;
 
-            Python::attach(|py| {
+            Ok(asyncio_bridge::later(move |py| {
                 let py_results: Vec<PyObject> = batch
                     .into_iter()
                     .map(|(desc, parts)| {
@@ -3767,7 +4019,7 @@ impl PyAsyncTensogramFile {
                     })
                     .collect::<PyResult<_>>()?;
                 Ok(PyList::new(py, py_results)?.into_any().unbind())
-            })
+            }))
         })
     }
 
@@ -3775,21 +4027,21 @@ impl PyAsyncTensogramFile {
     fn messages<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let file = Arc::clone(&self.file);
         let cache = Arc::clone(&self.cached_message_count);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let count = file.message_count_async().await.map_err(to_py_err)?;
+        asyncio_bridge::future_into_py(py, async move {
+            let count = file.message_count_async().await?;
             let _ = cache.set(count);
             let mut raw_msgs = Vec::with_capacity(count);
             for i in 0..count {
-                let bytes = file.read_message_async(i).await.map_err(to_py_err)?;
+                let bytes = file.read_message_async(i).await?;
                 raw_msgs.push(bytes);
             }
-            Python::attach(|py| {
+            Ok(asyncio_bridge::later(move |py| {
                 let items: Vec<PyObject> = raw_msgs
                     .iter()
                     .map(|m| PyBytes::new(py, m).into_any().unbind())
                     .collect();
                 Ok(PyList::new(py, items)?.into_any().unbind())
-            })
+            }))
         })
     }
 
@@ -3797,7 +4049,7 @@ impl PyAsyncTensogramFile {
 
     fn __aenter__<'py>(slf: Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let obj = slf.unbind();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(obj) })
+        asyncio_bridge::future_into_py(py, async move { Ok(obj) })
     }
 
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
@@ -3808,7 +4060,7 @@ impl PyAsyncTensogramFile {
         _exc_val: Option<&Bound<'_, pyo3::PyAny>>,
         _exc_tb: Option<&Bound<'_, pyo3::PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(false) })
+        asyncio_bridge::future_into_py(py, async move { Ok(false) })
     }
 
     // ── __len__ (cached after first access via OnceLock) ───────────────
@@ -3862,19 +4114,13 @@ impl PyAsyncTensogramFileIter {
         }
         let file = Arc::clone(&self.file);
         let options = DecodeOptions::default();
-        Ok(Some(pyo3_async_runtimes::tokio::future_into_py(
-            py,
-            async move {
-                let (meta, objects) = file
-                    .decode_message_async(idx, &options)
-                    .await
-                    .map_err(to_py_err)?;
-                Python::attach(|py| {
-                    let result_list = data_objects_to_python(py, &objects)?;
-                    pack_message(py, PyMetadata { inner: meta }, result_list)
-                })
-            },
-        )?))
+        Ok(Some(asyncio_bridge::future_into_py(py, async move {
+            let (meta, objects) = file.decode_message_async(idx, &options).await?;
+            Ok(asyncio_bridge::later(move |py| {
+                let result_list = data_objects_to_python(py, &objects)?;
+                pack_message(py, PyMetadata { inner: meta }, result_list)
+            }))
+        })?))
     }
 
     fn __len__(&self) -> usize {
@@ -4007,18 +4253,19 @@ impl PyAsyncStreamingEncoder {
             aggregate_hash,
             compression_backend,
         )?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let enc = AsyncStreamingEncoder::new(
                 std::io::Cursor::new(Vec::new()),
                 &global_meta,
                 &options,
             )
-            .await
-            .map_err(to_py_err)?;
+            .await?;
             let wrapped = PyAsyncStreamingEncoder {
                 inner: Arc::new(tokio::sync::Mutex::new(Some(enc))),
             };
-            Python::attach(|py| Ok(wrapped.into_pyobject(py)?.into_any().unbind()))
+            Ok(asyncio_bridge::later(move |py| {
+                Ok(wrapped.into_pyobject(py)?.into_any().unbind())
+            }))
         })
     }
 
@@ -4034,12 +4281,12 @@ impl PyAsyncStreamingEncoder {
         let desc = dict_to_data_object_descriptor(descriptor)?;
         let bytes = extract_payload(data, &desc)?;
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             let enc = guard
                 .as_mut()
                 .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
-            enc.write_object(&desc, &bytes).await.map_err(to_py_err)?;
+            enc.write_object(&desc, &bytes).await?;
             Ok(())
         })
     }
@@ -4057,14 +4304,12 @@ impl PyAsyncStreamingEncoder {
         let desc = dict_to_data_object_descriptor(descriptor)?;
         let bytes = extract_pre_encoded_item(data, "write_object_pre_encoded")?;
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             let enc = guard
                 .as_mut()
                 .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
-            enc.write_object_pre_encoded(&desc, &bytes)
-                .await
-                .map_err(to_py_err)?;
+            enc.write_object_pre_encoded(&desc, &bytes).await?;
             Ok(())
         })
     }
@@ -4087,12 +4332,12 @@ impl PyAsyncStreamingEncoder {
         };
         let map = py_dict_to_btree(metadata.as_any(), &path)?;
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             let enc = guard
                 .as_mut()
                 .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
-            enc.write_preceder(map).await.map_err(to_py_err)?;
+            enc.write_preceder(map).await?;
             Ok(())
         })
     }
@@ -4105,14 +4350,16 @@ impl PyAsyncStreamingEncoder {
     /// ``RuntimeError``.
     fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             let enc = guard
                 .take()
                 .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
-            let cursor = enc.finish().await.map_err(to_py_err)?;
+            let cursor = enc.finish().await?;
             let bytes = cursor.into_inner();
-            Python::attach(|py| Ok(PyBytes::new(py, &bytes).into_any().unbind()))
+            Ok(asyncio_bridge::later(move |py| {
+                Ok(PyBytes::new(py, &bytes).into_any().unbind())
+            }))
         })
     }
 
@@ -4125,14 +4372,16 @@ impl PyAsyncStreamingEncoder {
     /// raise ``RuntimeError``.
     fn finish_backfilled<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             let enc = guard
                 .take()
                 .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
-            let cursor = enc.finish_with_backfill().await.map_err(to_py_err)?;
+            let cursor = enc.finish_with_backfill().await?;
             let bytes = cursor.into_inner();
-            Python::attach(|py| Ok(PyBytes::new(py, &bytes).into_any().unbind()))
+            Ok(asyncio_bridge::later(move |py| {
+                Ok(PyBytes::new(py, &bytes).into_any().unbind())
+            }))
         })
     }
 
@@ -4936,6 +5185,8 @@ fn tensogram(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAsyncTensogramFileIter>()?;
     #[cfg(feature = "async")]
     m.add_class::<PyAsyncStreamingEncoder>()?;
+    #[cfg(feature = "async")]
+    asyncio_bridge::hook_into_exit(m.py())?;
 
     // Feature-flag probes for Python consumers. Useful for tests and for
     // branching behaviour in notebooks / examples so they can skip cleanly
