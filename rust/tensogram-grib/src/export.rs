@@ -35,8 +35,7 @@ use crate::error::GribError;
 use crate::library;
 use crate::metadata::{
     LAYER_KEYS, MISSING_COUNT_KEY, PRODUCT_TEMPLATES, TEMPLATE_KEY, USUAL_MISSING_VALUE,
-    coded_groups, product_keys, read_cbor, read_code, read_coded, read_string, says_the_same,
-    value_outside,
+    coded_groups, product_keys, read_cbor, read_coded, read_string, says_the_same, value_outside,
 };
 
 /// The grids that can be rebuilt, each with the ecCodes sample it starts
@@ -507,7 +506,7 @@ fn check_keys(
         return Err(not_kept(TEMPLATE_KEY));
     }
     let named = CHECKED_KEYS.iter().map(|&key| (key, read_cbor(msg, key)));
-    let of_layer = LAYER_KEYS.iter().map(|&key| (key, read_code(msg, key)));
+    let of_layer = LAYER_KEYS.iter().map(|&key| (key, read_coded(msg, key)));
     let coded = coded_groups(edition)
         .iter()
         .flat_map(|group| group.iter())

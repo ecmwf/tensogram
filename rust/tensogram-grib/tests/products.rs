@@ -35,6 +35,7 @@ const PRODUCTS: &[&str] = &[
     "accumulation.grib1",
     // Each says more than its derived keys do.
     "level_3m5.grib2",
+    "lake_bottom.grib2",
     "seconds.grib2",
     "minutes.grib2",
     "local_parameter.grib2",

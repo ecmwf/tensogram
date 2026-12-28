@@ -78,6 +78,8 @@ Fields with missing points, again every seventh point from the fourth:
 Messages that say more than their derived keys do:
 
 - ``level_3m5.grib2``: 3.5 m above ground.
+- ``lake_bottom.grib2``: a layer down to the bottom of a lake, whose value is
+  coded as missing.
 - ``seconds.grib2``: a reference time of 12:30:45.
 - ``minutes.grib2``: a forecast of 90 minutes, coded in minutes.
 - ``local_parameter.grib2`` and ``.grib1``: parameters that ecCodes has no
@@ -395,6 +397,7 @@ def coded_identities(work):
         "scaledValueOfFirstFixedSurface": 35,
     }
     message("level_3m5.grib2", height)
+    message("lake_bottom.grib2", {"typeOfLevel": '"lakeBottom"'})
     message("seconds.grib2", {"hour": 12, "minute": 30, "second": 45})
     minutes = {"indicatorOfUnitOfTimeRange": 0, "forecastTime": 90}
     message("minutes.grib2", minutes)
