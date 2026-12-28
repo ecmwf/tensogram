@@ -580,3 +580,32 @@ class TestErrors:
         enc = create_encoder("tensogram")
         with pytest.raises(ValueError, match="requires a data object"):
             enc.encode(data=None)
+
+
+def test_the_path_of_a_file_pattern_is_an_option_of_the_target(tmp_path) -> None:
+    (field, *_) = _as_fields_of_a_dataset(_WITH_NAN.copy())
+
+    field.to_target("file-pattern", path=str(tmp_path / "out.tgm"), encoder="tensogram")
+
+    assert (tmp_path / "out.tgm").stat().st_size > 0
+    with pytest.raises(TypeError, match="paths"):
+        field.to_target("file-pattern", str(tmp_path / "out.tgm"), paths="x", encoder="tensogram")
+
+
+@pytest.mark.parametrize("metadata", [None, {}])
+def test_empty_metadata_is_no_option(metadata) -> None:
+    fields = _as_fields_of_a_dataset(_WITH_NAN.copy())
+
+    assert TensogramEncoder().encode(fields, metadata=metadata).to_bytes()
+
+
+@pytest.mark.parametrize("wrap", [lambda array: array, lambda array: array.variable])
+def test_a_field_made_from_an_xarray_object_keeps_its_mask(wrap) -> None:
+    masked = np.ma.masked_array([[1.0, 999.0], [3.0, 4.0]], mask=[[0, 1], [0, 0]])
+    array = xr.DataArray(_lazily(masked, []), dims=("latitude", "longitude"))
+    field = Field.from_components(values=wrap(array))
+
+    message = TensogramEncoder().encode(field).to_bytes()
+
+    _, [(_, stored)] = tensogram.decode(message)
+    np.testing.assert_array_equal(stored, [[1.0, np.nan], [3.0, 4.0]])

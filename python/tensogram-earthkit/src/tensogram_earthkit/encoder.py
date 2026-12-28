@@ -22,6 +22,7 @@ and ``to_file``.
 
 from __future__ import annotations
 
+import inspect
 import warnings
 from importlib.metadata import version
 from typing import Any
@@ -119,13 +120,18 @@ def _field_values(field: Any) -> Any:
 def _array_to_encode(values: Any) -> np.ndarray:
     """*values* as the NumPy array to hand to tensogram, a mask kept.
 
-    A Dask array is computed here, once: ``np.asarray`` on it, as xarray's
+    An xarray object gives its data: made into an array itself, it loses the
+    mask.  A Dask array is computed here, once: ``np.asarray`` on it, as xarray's
     ``.values`` does, drops the mask of its masked chunks.  tensogram stores a
     masked value as a missing one or refuses it, never what lies below.
 
     The array is C-contiguous, so the descriptor strides match the raw bytes
     that the encoder writes.
     """
+    import xarray as xr
+
+    if isinstance(values, (xr.DataArray, xr.Variable)):
+        values = values.data
     if hasattr(values, "compute"):
         values = values.compute()
     return np.asanyarray(values, order="C")
@@ -203,16 +209,21 @@ class TensogramEncoder(Encoder):
         target: Any = None,
         *,
         template: Any = None,
+        metadata: dict | None = None,
         allow_nan: bool | None = None,
-        **unknown: Any,
+        **options: Any,
     ) -> EncodedData:
-        # earthkit-data passes ``target`` and ``template=None`` by itself, and
-        # its targets give every encoder an empty ``metadata``.  Anything else
-        # was asked for by the caller and must not be ignored without a word.
+        # earthkit-data passes ``target`` and ``template=None`` by itself, its
+        # targets give every encoder an empty ``metadata``, and some options of
+        # the target (``path`` of "file-pattern") reach the encoder too.
+        # Anything else was asked for by the caller and must not be ignored
+        # without a word.
+        own = inspect.signature(type(target).__init__).parameters if target is not None else ()
+        unknown = {name for name in options if name not in own}
         if template is not None or self.template is not None:
-            unknown["template"] = template
-        if self.metadata:
-            unknown["metadata"] = self.metadata
+            unknown.add("template")
+        if metadata or self.metadata:
+            unknown.add("metadata")
         if unknown:
             raise TypeError(
                 f"the tensogram encoder does not take {', '.join(sorted(unknown))}; "
