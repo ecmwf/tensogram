@@ -307,3 +307,35 @@ TEST(AsyncCallback, OpenRemoteFileUrlRoundTrip) {
     std::filesystem::remove(path);
 }
 #endif  // TENSOGRAM_ASYNC_REMOTE
+
+TEST(AsyncCallback, StreamingEncoderFooterMetadata) {
+    auto path = make_temp_path(".tgm");
+    auto create_fut = as_future<tac::async_streaming_encoder>([&](auto cb) {
+        tac::async_streaming_encoder::create(
+            path.string(), R"json({"status":"provisional"})json", std::move(cb));
+    });
+    auto cr = create_fut.get();
+    ASSERT_TRUE(cr.ok()) << cr.message();
+    auto enc = cr.take();
+
+    auto refused = as_future<void>([&](auto cb) {
+        enc.set_footer_metadata(R"json({"_extra_":{}})json", std::move(cb));
+    }).get();
+    EXPECT_FALSE(refused.ok());
+
+    auto set = as_future<void>([&](auto cb) {
+        enc.set_footer_metadata(R"json({"status":"complete"})json", std::move(cb));
+    }).get();
+    ASSERT_TRUE(set.ok()) << set.message();
+
+    auto fin = as_future<void>([&](auto cb) { enc.finish(std::move(cb)); }).get();
+    ASSERT_TRUE(fin.ok()) << fin.message();
+
+    std::ifstream is(path.string(), std::ios::binary);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(is)),
+                                    std::istreambuf_iterator<char>());
+    auto msg = tensogram::decode(bytes.data(), bytes.size());
+    EXPECT_EQ(msg.get_metadata().get_string("status"), "complete");
+
+    std::filesystem::remove(path);
+}

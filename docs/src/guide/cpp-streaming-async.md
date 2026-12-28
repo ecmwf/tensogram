@@ -77,6 +77,11 @@ Notes and edge cases:
   [the rule](../format/wire-format.md#preceder-metadata-frame)). Use
   `write_preceder(...)` to add your own keys to the next one. It only
   holds them: they go out with the object.
+- **Message metadata known at the end.** `set_footer_metadata(json)`
+  adds keys to the footer metadata frame, for facts known only once the
+  fields are written. A key given here replaces the one passed to
+  `create`. Call it any time before `finish`, and wait for it first. See
+  [the rules](../format/wire-format.md#metadata-known-at-the-end-of-a-stream).
 - **Backend.** In v1 the streaming **encoder** writes to a **local
   file** only. The shared filesystem (Lustre, GPFS, WekaFS, BeeGFS) is
   the supported producer sink. Object-store *write* is out of scope;

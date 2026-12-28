@@ -137,6 +137,33 @@ auto params = tensogram::compute_simple_packing_params(values, /*bits_per_value=
 `std::vector` or a pointer and a count, and gives the same parameters for the
 same values. See `examples/cpp/03_simple_packing.cpp`.
 
+## Streaming encoder
+
+`streaming_encoder` writes a message to a file progressively: preamble
+and header metadata on construction, one data-object frame per
+`write_object`, footer frames and postamble on `finish()`.
+
+Facts known only once the objects are written — which requested
+parameters actually had data, an observed range, a final status — go
+into the footer metadata frame:
+
+```cpp
+tensogram::streaming_encoder enc(path, R"({"status":"provisional"})");
+enc.write_object(descriptor_json, data, len);
+enc.set_footer_metadata(R"({"status":"complete","written":1})");
+enc.finish();
+```
+
+A key given here replaces the one of the constructor's `metadata_json`,
+and readers of the finished message get the new value. The keys
+`_reserved_`, `base`, `_extra_` and `extra` throw
+`tensogram::metadata_error`. The async wrappers have the same operation:
+with a callback, as an awaitable (coroutine) and as a `std::future<void>`
+(see [C++ Async API](cpp-async.md)). Wait for it before you call
+`finish`. Full rules:
+[Metadata known at the end of a stream](../format/wire-format.md#metadata-known-at-the-end-of-a-stream).
+See `examples/cpp/27_footer_metadata.cpp`.
+
 ## Iterators
 
 See [Iterators](iterators.md#c-api) for buffer, file, and object iterator usage.
