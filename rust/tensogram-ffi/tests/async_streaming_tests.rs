@@ -1291,3 +1291,41 @@ fn async_streaming_writes_reject_lengths_over_isize_max() {
     }
     tgm_async_streaming_encoder_free(enc);
 }
+
+fn set_footer_metadata(enc: *mut TgmAsyncStreamingEncoder, metadata: &str) -> TgmError {
+    let metadata = cstring(metadata);
+    run(|task| {
+        tgm_async_streaming_encoder_set_footer_metadata(
+            enc,
+            metadata.as_ptr(),
+            ptr::null_mut(),
+            0,
+            task,
+        )
+    })
+}
+
+#[test]
+fn async_streaming_encoder_footer_metadata_keeps_large_integers_and_refuses_section_names() {
+    let path = temp_path();
+    let enc = create(&path);
+    for key in ["_reserved_", "base", "_extra_", "extra"] {
+        let json = format!(r#"{{"kept_out":1,"{key}":{{}}}}"#);
+        assert!(matches!(
+            set_footer_metadata(enc, &json),
+            TgmError::Metadata
+        ));
+    }
+    assert!(matches!(
+        set_footer_metadata(enc, r#"{"big":18446744073709551615,"version":7}"#),
+        TgmError::Ok
+    ));
+    assert!(matches!(finish(enc), TgmError::Ok));
+    tgm_async_streaming_encoder_free(enc);
+
+    let wire = std::fs::read(&path).unwrap();
+    let meta = tensogram::decode_metadata(&wire).unwrap();
+    assert_eq!(meta.extra["big"], ciborium::Value::from(u64::MAX));
+    assert_eq!(meta.extra["version"], ciborium::Value::from(7));
+    assert!(!meta.extra.contains_key("kept_out"));
+}

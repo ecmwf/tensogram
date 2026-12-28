@@ -30,6 +30,7 @@ C++17 interface over the C FFI.
 | `24_async_cancellation.cpp` | Cancellation tokens and timeouts (callback frontend) |
 | `25_async_decode_object_range.cpp` | Async single-object + partial-range decode, `path()`, and the pull-model task handle (`ready()`/`cancel()`/`join()`) |
 | `26_frame_walker.cpp` | Lazy `frames()` walk + `read_message_header()` envelope, borrowed frame payloads, `encode_options::aggregate_hash` / `codec_backend`, typed `dtype_enum()`, and `is_remote_url()` |
+| `27_footer_metadata.cpp` | Message metadata known only at the end of a stream (`set_footer_metadata`) |
 
 ### Async examples (19–25)
 

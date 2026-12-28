@@ -248,3 +248,19 @@ async def test_repr() -> None:
     assert "AsyncStreamingEncoder" in repr(enc)
     await enc.write_object(_DESCRIPTOR, _PAYLOAD)
     assert "objects=1" in repr(enc)
+
+
+@pytest.mark.asyncio
+async def test_set_footer_metadata_overrides_the_header_value() -> None:
+    enc = await tensogram.AsyncStreamingEncoder.create({"status": "provisional"})
+    await enc.write_object(_DESCRIPTOR, _PAYLOAD)
+    with pytest.raises(ValueError, match="'_extra_'"):
+        await enc.set_footer_metadata({"_extra_": {}})
+    await enc.set_footer_metadata({"status": "complete", "big": 2**64 - 1})
+    msg = await enc.finish()
+
+    extra = tensogram.decode_metadata(msg).extra
+    assert extra["status"] == "complete"
+    assert extra["big"] == 2**64 - 1
+    with pytest.raises(RuntimeError, match="already finished"):
+        await enc.set_footer_metadata({"status": "late"})

@@ -98,6 +98,10 @@ if(TENSOGRAM_FORTRAN_EXAMPLES)
   add_executable(fortran_frame_walker
     ${CMAKE_CURRENT_SOURCE_DIR}/../examples/fortran/frame_walker.f90)
   target_link_libraries(fortran_frame_walker PRIVATE tensogram_f)
+
+  add_executable(fortran_footer_metadata
+    ${CMAKE_CURRENT_SOURCE_DIR}/../examples/fortran/footer_metadata.f90)
+  target_link_libraries(fortran_footer_metadata PRIVATE tensogram_f)
 endif()
 
 if(TENSOGRAM_FORTRAN_TESTS)
@@ -113,7 +117,7 @@ if(TENSOGRAM_FORTRAN_TESTS)
   # Run the examples as smoke tests when they are built — otherwise they are
   # only compile-checked, never executed. Each must exit 0.
   if(TENSOGRAM_FORTRAN_EXAMPLES)
-    foreach(ex fortran_encode_decode fortran_simple_packing fortran_file_api fortran_streaming fortran_validate fortran_masks fortran_frame_walker)
+    foreach(ex fortran_encode_decode fortran_simple_packing fortran_file_api fortran_streaming fortran_validate fortran_masks fortran_frame_walker fortran_footer_metadata)
       add_test(NAME smoke_${ex} COMMAND ${ex})
     endforeach()
   endif()

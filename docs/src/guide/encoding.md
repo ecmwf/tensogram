@@ -160,6 +160,44 @@ let message = encode(
 
 Each descriptor independently specifies its own encoding, compression, dtype, and byte order. Objects are stored in the order you pass them.
 
+## Progressive Encoding and Late Metadata
+
+`StreamingEncoder` writes frames to any `io::Write` sink as they are
+produced, rather than buffering a whole message (see
+`examples/rust/src/bin/11_streaming.rs`). The header metadata frame is
+written before any object exists, so the encoder writes a footer metadata
+frame when the message is finished, and readers use that one.
+
+`set_footer_metadata` puts facts into it that are known only at the end:
+which requested parameters had data, a value range, a final status.
+
+```rust
+use std::collections::BTreeMap;
+use ciborium::Value;
+use tensogram::streaming::StreamingEncoder;
+
+let header = GlobalMetadata {
+    extra: BTreeMap::from([(
+        "status".to_string(),
+        Value::Text("provisional".to_string()),
+    )]),
+    ..Default::default()
+};
+let mut enc = StreamingEncoder::new(Vec::new(), &header, &EncodeOptions::default())?;
+enc.write_object(&desc, &raw)?;
+enc.set_footer_metadata(BTreeMap::from([(
+    "status".to_string(),
+    Value::Text("complete".to_string()),
+)]))?;
+let message = enc.finish()?;
+```
+
+`AsyncStreamingEncoder` has the same method. A key given here replaces the
+header's value; the keys `_reserved_`, `base`, `_extra_` and `extra` are
+refused. All rules are in
+[Metadata known at the end of a stream](../format/wire-format.md#metadata-known-at-the-end-of-a-stream).
+A runnable producer is `examples/rust/src/bin/20_footer_metadata.rs`.
+
 ## Error Conditions
 
 | Error | Cause |

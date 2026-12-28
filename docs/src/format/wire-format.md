@@ -53,7 +53,8 @@ Readers use the footer one, both for a full decode and for
 `decode_metadata()`. The header one is used only while the footer one
 has not been written yet. A message with both frames has its index in
 the footer: both together with a header index are invalid, and
-`tensogram validate` reports an error.
+`tensogram validate` reports an error. See
+[Metadata known at the end of a stream](#metadata-known-at-the-end-of-a-stream).
 
 Writers put the footer frames in the order hash, index, metadata.
 Readers accept any order; streams of version 0.24.0 and earlier have the
@@ -272,6 +273,41 @@ A preceder written by a streaming encoder holds `_reserved_.tensor` (`ndim`, `sh
 ```
 
 **Merge on decode:** Preceder keys override footer `base[i]` keys on conflict. Footer-only keys (e.g., auto-populated `_reserved_.tensor` with ndim, shape, strides, dtype) are preserved. The consumer sees a unified `GlobalMetadata.base` — the preceder/footer distinction is transparent.
+
+## Metadata known at the end of a stream
+
+The header of a streamed message is written before any object exists.
+Some facts are known only at the end: which of the requested parameters
+had data, a value range, a final status. The streaming encoders in every
+language take them with `set_footer_metadata` (`setFooterMetadata` in
+TypeScript) and write them into the footer metadata frame:
+
+```python
+import numpy as np
+import tensogram
+
+enc = tensogram.StreamingEncoder({"status": "provisional", "requested": ["2t", "tp"]})
+enc.write_object({"type": "ntensor", "shape": [4], "dtype": "float32"}, np.zeros(4, np.float32))
+enc.set_footer_metadata({"status": "complete", "written": ["2t"]})
+message = enc.finish()
+
+assert tensogram.decode(message).metadata.extra["status"] == "complete"
+assert tensogram.decode_metadata(message).extra["status"] == "complete"
+```
+
+- A key given here replaces the header's value of the same name. A nested
+  map is replaced as a whole. There is no way to remove a header key.
+- The footer frame is the complete message metadata, not a difference: it
+  holds the header's keys too.
+- Readers of a finished message get the footer values. The header values
+  show only while a stream is unfinished, so a provisional value must not
+  mislead.
+- The call can come at any point before the message is finished. Repeated
+  calls add up; a repeated key takes the later value. After
+  `finish_and_reset` the next message starts with none.
+- The keys `_reserved_`, `base`, `_extra_` and `extra` name sections of the
+  metadata and are refused. A refused call adds nothing. `version` is an
+  ordinary key.
 
 ## Postamble (24 bytes)
 

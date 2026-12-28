@@ -429,6 +429,36 @@ argument. `TGM_AGGREGATE_HASH_POLICY_HEADER` and `..._BOTH` are
 `TGM_ERROR_ENCODING`, because a streaming writer emits its header before
 any data object exists.
 
+## Streaming encoder
+
+`tgm_streaming_encoder_create` writes a message to a file
+progressively: preamble and header metadata on create, one data-object
+frame per `tgm_streaming_encoder_write`, footer frames and postamble on
+`tgm_streaming_encoder_finish`.
+
+Facts known only once the objects are written — which requested
+parameters actually had data, an observed range, a final status — go
+into the footer metadata frame:
+
+```c
+tgm_streaming_encoder_t *enc = NULL;
+tgm_streaming_encoder_create(path, "{\"status\":\"provisional\"}",
+                             "xxh3", 0, &enc);
+tgm_streaming_encoder_write(enc, descriptor_json, data, len);
+tgm_streaming_encoder_set_footer_metadata(enc, "{\"status\":\"complete\"}");
+tgm_streaming_encoder_finish(enc);
+tgm_streaming_encoder_free(enc);
+```
+
+A key given here replaces the one passed to `_create`, and readers of the
+finished message get the new value. The keys `_reserved_`, `base`,
+`_extra_` and `extra` are refused with `TGM_ERROR_METADATA`. The async
+encoder has `tgm_async_streaming_encoder_set_footer_metadata`, which
+returns a task: join it before you call a finish function. Full rules:
+[Metadata known at the end of a stream](../format/wire-format.md#metadata-known-at-the-end-of-a-stream).
+
+Integers in any metadata JSON are stored exactly from -2^63 to 2^64-1.
+
 ## Memory ownership
 
 - Handles returned by `tgm_*` constructors (e.g. `tgm_decode` returns

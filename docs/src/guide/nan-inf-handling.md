@@ -246,6 +246,14 @@ preservation, pre-encode your payload and use
 entirely.  See [plans/WIRE_FORMAT.md §6.5.4](https://github.com/ecmwf/tensogram/blob/main/plans/WIRE_FORMAT.md)
 for the normative spec.
 
+## Encoding values again
+
+A descriptor that was read from a message carries the `masks` of that
+message. When values are encoded, the encoder drops them and writes the
+masks of the data it is given, so you can decode, replace the NaN and
+encode with the same descriptor. `encode_pre_encoded` is different: its
+bytes and masks stay as you give them.
+
 ## Mask compression methods
 
 Six methods are available per-kind:

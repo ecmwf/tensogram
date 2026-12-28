@@ -395,6 +395,21 @@ On the encoder side:
 - `finish()` and `finish_and_reset()` error, before writing anything, if the message metadata has more `base` entries than objects were written. After a refused `finish_and_reset()` the encoder still takes the missing objects. A refused `finish()` consumes the encoder.
 - If an object write fails part-way, or an async write to an output is cut off, the output ends inside the object and every later call errors. Python's async encoder writes to memory, so a cancelled call cuts nothing off.
 
+## Footer Metadata Supplied at Finish Time
+
+`set_footer_metadata` adds message-level keys to the footer metadata
+frame (see [the rules](format/wire-format.md#metadata-known-at-the-end-of-a-stream)).
+
+- **The header value shows only while a stream is unfinished.** Every
+  reader of a finished message, `decode_metadata()` too, gets the footer
+  value.
+- **`_reserved_`, `base`, `_extra_` and `extra` are refused.** Stored as
+  annotations they would sit one level deeper than their names say.
+- **The keys belong to one message.** `finish_and_reset()` clears them.
+- **A call with no keys changes nothing** in the metadata. Two messages
+  still differ in their provenance (`uuid`, `time`).
+- **Async encoders:** wait for the call before you call a finish method.
+
 ## File Concatenation
 
 Tensogram is a message format, not a file format. Multiple `.tgm` files can be concatenated:
