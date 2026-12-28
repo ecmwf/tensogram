@@ -36,7 +36,7 @@ using test_helpers::TempFile;
 namespace {
 
 const char* const kDescriptor =
-    R"({"type":"ndarray","ndim":1,"shape":[4],"strides":[4],"dtype":"float32",)"
+    R"({"type":"ndarray","ndim":1,"shape":[4],"strides":[1],"dtype":"float32",)"
     R"("byte_order":"little","encoding":"none","filter":"none","compression":"none"})";
 
 const std::vector<float>& sample_values() {
@@ -204,7 +204,7 @@ TEST(EncodeOptionsTest, EveryCodecBackendRoundTripsLosslessly) {
     // The compressed bytes may differ between implementations; the decoded
     // payload must not.
     const std::string json =
-        R"({"descriptors":[{"type":"ndarray","ndim":1,"shape":[64],"strides":[4],)"
+        R"({"descriptors":[{"type":"ndarray","ndim":1,"shape":[64],"strides":[1],)"
         R"("dtype":"float32","byte_order":"little","encoding":"none","filter":"none",)"
         R"("compression":"zstd"}]})";
     std::vector<float> values(64);
@@ -343,7 +343,7 @@ TEST(EncodeOptionsTest, PreEncodedRejectsOptionsItCannotHonour) {
     // dropping them would produce a message that contradicts what the caller
     // asked for, so this reports the mismatch instead.
     const std::string json =
-        R"({"descriptors":[{"type":"ndarray","ndim":1,"shape":[4],"strides":[4],)"
+        R"({"descriptors":[{"type":"ndarray","ndim":1,"shape":[4],"strides":[1],)"
         R"("dtype":"float32","byte_order":"little","encoding":"none","filter":"none",)"
         R"("compression":"none"}]})";
 

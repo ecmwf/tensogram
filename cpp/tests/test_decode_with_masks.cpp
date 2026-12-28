@@ -30,7 +30,7 @@ std::string f32_descriptor_json(std::size_t n) {
     const std::string ns = std::to_string(n);
     return std::string(R"({"version":3,"descriptors":[{)")
         + R"("type":"ndarray","ndim":1,)"
-        + "\"shape\":[" + ns + "],\"strides\":[4],"
+        + "\"shape\":[" + ns + "],\"strides\":[1],"
         + R"("dtype":"float32","byte_order":"little",)"
         + R"("encoding":"none","filter":"none","compression":"none"}]})";
 }

@@ -32,7 +32,7 @@ def main() -> None:
         "type": "ndarray",
         "ndim": 1,
         "shape": [1024],
-        "strides": [8],
+        "strides": [1],
         "dtype": "float64",
         "byte_order": "little",
         "encoding": "none",

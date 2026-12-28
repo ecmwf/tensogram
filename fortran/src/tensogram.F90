@@ -161,6 +161,7 @@ module tensogram
    public :: TGM_COMPRESSION_BACKEND_AUTO, TGM_COMPRESSION_BACKEND_FFI,       &
              TGM_COMPRESSION_BACKEND_PURE
    public :: tensogram_strerror, tensogram_last_error, tensogram_check
+   public :: tensogram_last_error_object_index
    public :: TGM_ERROR_OK, TGM_ERROR_FRAMING, TGM_ERROR_METADATA,            &
              TGM_ERROR_ENCODING, TGM_ERROR_COMPRESSION, TGM_ERROR_OBJECT,    &
              TGM_ERROR_IO, TGM_ERROR_HASH_MISMATCH, TGM_ERROR_INVALID_ARG,   &
@@ -698,6 +699,12 @@ module tensogram
       function c_tgm_last_error() bind(C, name="tgm_last_error") result(p)
          import :: c_ptr
          type(c_ptr) :: p
+      end function
+
+      function c_tgm_last_error_object_index() &
+            bind(C, name="tgm_last_error_object_index") result(n)
+         import :: c_int64_t
+         integer(c_int64_t) :: n
       end function
 
       function c_tgm_error_string(err) bind(C, name="tgm_error_string") result(p)
@@ -1975,6 +1982,16 @@ contains
       character(len=:), allocatable :: msg
       msg = cptr_to_fstr(c_tgm_last_error())
    end function tensogram_last_error
+
+   !> The number of the object that the last error is about, counted from 1
+   !> as in the other calls: the object whose hash is missing
+   !> (TGM_ERROR_MISSING_HASH) or wrong (TGM_ERROR_HASH_MISMATCH). 0 when the
+   !> error is not about one object. Read it right after the failing call,
+   !> like tensogram_last_error().
+   function tensogram_last_error_object_index() result(n)
+      integer :: n
+      n = int(c_tgm_last_error_object_index()) + 1
+   end function tensogram_last_error_object_index
 
    !> Convenience guard: a no-op on `TGM_ERROR_OK`; otherwise print `context`
    !> plus the error detail to stderr and `error stop`. Prefer inspecting the

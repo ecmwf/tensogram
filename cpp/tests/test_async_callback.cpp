@@ -339,3 +339,49 @@ TEST(AsyncCallback, StreamingEncoderFooterMetadata) {
 
     std::filesystem::remove(path);
 }
+
+TEST(AsyncCallback, StringsWithANulByteAreRefused) {
+    auto path = make_temp_path(".tgm");
+    const std::string nul("\0x", 2);
+    auto refused = [](const auto& outcome) {
+        return !outcome.ok() && outcome.code() == TGM_ERROR_INVALID_ARG;
+    };
+
+    auto create = [&](const std::string& p, const std::string& meta) {
+        return as_future<tac::async_streaming_encoder>([&](auto cb) {
+            tac::async_streaming_encoder::create(p, meta, std::move(cb));
+        }).get();
+    };
+    EXPECT_TRUE(refused(create(path.string() + nul, "{}")));
+    EXPECT_TRUE(refused(create(path.string(), "{}" + nul)));
+    EXPECT_FALSE(std::filesystem::exists(path));
+    auto cr = create(path.string(), "{}");
+    ASSERT_TRUE(cr.ok()) << cr.message();
+    auto enc = cr.take();
+
+    const std::uint8_t byte = 1;
+    EXPECT_TRUE(refused(as_future<void>([&](auto cb) {
+        enc.write_preceder("{}" + nul, std::move(cb));
+    }).get()));
+    EXPECT_TRUE(refused(as_future<void>([&](auto cb) {
+        enc.set_footer_metadata("{}" + nul, std::move(cb));
+    }).get()));
+    EXPECT_TRUE(refused(as_future<void>([&](auto cb) {
+        enc.write_object("{}" + nul, &byte, 1, std::move(cb));
+    }).get()));
+    EXPECT_TRUE(refused(as_future<void>([&](auto cb) {
+        enc.write_pre_encoded("{}" + nul, &byte, 1, std::move(cb));
+    }).get()));
+
+    EXPECT_TRUE(refused(as_future<tac::async_file>([&](auto cb) {
+        tac::async_file::open(path.string() + nul, std::move(cb));
+    }).get()));
+    EXPECT_TRUE(refused(as_future<tac::async_file>([&](auto cb) {
+        tac::async_file::open_remote("file:///x" + nul, {}, false, std::move(cb));
+    }).get()));
+    EXPECT_TRUE(refused(as_future<tac::async_file>([&](auto cb) {
+        tac::async_file::open_remote("file:///x", {{"key", "v" + nul}}, false, std::move(cb));
+    }).get()));
+
+    std::filesystem::remove(path);
+}

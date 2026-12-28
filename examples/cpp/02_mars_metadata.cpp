@@ -40,7 +40,7 @@ int main() {
             "type": "ntensor",
             "ndim": 2,
             "shape": [721, 1440],
-            "strides": [5760, 4],
+            "strides": [1440, 1],
             "dtype": "float32",
             "encoding": "none",
             "filter": "none",

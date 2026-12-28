@@ -35,13 +35,7 @@ static std::string descriptor_json(std::size_t count,
                                    const std::string& byte_order = "little") {
     return R"({"type":"ndarray","ndim":1,"shape":[)" +
            std::to_string(count) +
-           R"(],"strides":[)" +
-           std::to_string(dtype == "float64" ? 8
-                          : dtype == "int64" ? 8
-                          : dtype == "int32" ? 4
-                          : dtype == "uint8" ? 1
-                          : 4) +
-           R"(],"dtype":")" + dtype +
+           R"(],"strides":[1],"dtype":")" + dtype +
            R"(","byte_order":")" + byte_order +
            R"(","encoding":"none","filter":"none","compression":"none"})";
 }
@@ -61,7 +55,7 @@ static std::string simple_packing_json(std::size_t count,
                                        int bits_per_value) {
     return R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[)" +
            std::to_string(count) +
-           R"(],"strides":[8],"dtype":"float64","byte_order":"little",)"
+           R"(],"strides":[1],"dtype":"float64","byte_order":"little",)"
            R"("encoding":"simple_packing","filter":"none","compression":"none",)"
            R"("sp_reference_value":)" + std::to_string(reference_value) +
            R"(,"sp_binary_scale_factor":)" + std::to_string(binary_scale_factor) +
@@ -210,10 +204,10 @@ TEST(EncodePreEncodedTest, MultipleObjects) {
     std::vector<float> b = {10.0f, 20.0f};
 
     std::string json = R"({"version":3,"descriptors":[)"
-        R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[4],)"
+        R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[1],)"
         R"("dtype":"float32","byte_order":"little",)"
         R"("encoding":"none","filter":"none","compression":"none"},)"
-        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[4],)"
+        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[1],)"
         R"("dtype":"float32","byte_order":"little",)"
         R"("encoding":"none","filter":"none","compression":"none"}]})";
 
@@ -247,7 +241,7 @@ TEST(EncodePreEncodedTest, MultipleObjects) {
 
 TEST(EncodePreEncodedTest, RejectsUnknownEncoding) {
     std::string json = R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[4],)"
-        R"("strides":[4],"dtype":"float32","byte_order":"little",)"
+        R"("strides":[1],"dtype":"float32","byte_order":"little",)"
         R"("encoding":"bogus","filter":"none","compression":"none"}]})";
 
     std::vector<std::uint8_t> data(16, 0);
@@ -286,7 +280,7 @@ TEST(EncodePreEncodedTest, StreamingMixedMode) {
 
         // Object 0: normal encode
         std::vector<float> a = {1.0f, 2.0f, 3.0f};
-        std::string desc_a = R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[4],)"
+        std::string desc_a = R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[1],)"
             R"("dtype":"float32","byte_order":"little","encoding":"none",)"
             R"("filter":"none","compression":"none"})";
         enc.write_object(desc_a,
@@ -295,7 +289,7 @@ TEST(EncodePreEncodedTest, StreamingMixedMode) {
 
         // Object 1: pre-encoded (raw bytes, encoding=none)
         std::vector<float> b = {10.0f, 20.0f};
-        std::string desc_b = R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[4],)"
+        std::string desc_b = R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[1],)"
             R"("dtype":"float32","byte_order":"little","encoding":"none",)"
             R"("filter":"none","compression":"none"})";
         enc.write_object_pre_encoded(desc_b,
@@ -386,7 +380,7 @@ TEST(EncodePreEncodedTest, RoundTrip2D) {
     // 2D array [2, 3] of float32 (24 bytes)
     std::string json =
         R"({"version":3,"descriptors":[{"type":"ndarray","ndim":2,"shape":[2,3],)"
-        R"("strides":[12,4],"dtype":"float32","byte_order":"little",)"
+        R"("strides":[3,1],"dtype":"float32","byte_order":"little",)"
         R"("encoding":"none","filter":"none","compression":"none"}]})";
 
     std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};

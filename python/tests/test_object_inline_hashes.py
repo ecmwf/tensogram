@@ -9,8 +9,7 @@
 """Tests for ``tensogram.object_inline_hashes()``.
 
 In v3 the per-object integrity digest lives in the data-object frame's inline
-footer slot (``plans/WIRE_FORMAT.md`` §2.4), not in the CBOR descriptor, so
-``DataObjectDescriptor.hash`` always returns ``None``.
+footer slot (``plans/WIRE_FORMAT.md`` §2.4), not in the CBOR descriptor.
 ``tensogram.object_inline_hashes(buf)`` reads the slots: it mirrors the Rust
 core ``data_object_inline_hashes`` walker and returns one entry per data
 object.
@@ -111,13 +110,10 @@ def test_streaming_encoder_message_exposes_inline_hashes() -> None:
     assert len(hashes[0]) == 16
 
 
-def test_descriptor_hash_getter_still_none() -> None:
-    # The deprecated `.hash` getter stays a documented `None` stub (the
-    # descriptor cannot reach the footer slot); the docstring now points
-    # at `object_inline_hashes`.
+def test_descriptor_hash_is_the_inline_hash() -> None:
     msg = _encode(_PAYLOAD)
     descriptor, _ = tensogram.decode(msg).objects[0]
-    assert descriptor.hash is None
+    assert descriptor.hash == {"type": "xxh3", "value": tensogram.object_inline_hashes(msg)[0]}
 
 
 def test_invalid_buffer_raises() -> None:

@@ -51,7 +51,7 @@ std::filesystem::path make_sample_file() {
         ("tensogram_example_25_" + std::to_string(std::random_device{}()) + ".tgm");
     const std::string meta = R"({
         "descriptors": [
-            {"type":"ntensor","ndim":1,"shape":[4],"strides":[4],
+            {"type":"ntensor","ndim":1,"shape":[4],"strides":[1],
              "dtype":"float32","encoding":"none","filter":"none","compression":"none"},
             {"type":"ntensor","ndim":1,"shape":[64],"strides":[1],
              "dtype":"uint8","encoding":"none","filter":"none","compression":"none"}

@@ -40,8 +40,9 @@ pub mod validate;
 pub mod wire;
 
 pub use decode::{
-    DecodeOptions, DecodedMaskSet, DecodedObjectWithMasks, decode, decode_descriptors,
-    decode_metadata, decode_object, decode_range, decode_range_from_payload, decode_with_masks,
+    DecodeOptions, DecodedMaskSet, DecodedObjectWithMasks, DescriptorWithHash, ObjectWithHash,
+    decode, decode_descriptors, decode_metadata, decode_object, decode_range,
+    decode_range_from_payload, decode_with_masks,
 };
 pub use dtype::Dtype;
 pub use encode::{AggregateHashPolicy, EncodeOptions, encode, encode_pre_encoded};

@@ -102,7 +102,7 @@ static const char *err_or(const char *s) { return s ? s : "(null)"; }
 int main(void) {
     const char *meta_json =
         "{\"descriptors\":[{\"type\":\"ntensor\",\"ndim\":1,"
-        "\"shape\":[4],\"strides\":[4],\"dtype\":\"float32\","
+        "\"shape\":[4],\"strides\":[1],\"dtype\":\"float32\","
         "\"byte_order\":\"little\",\"encoding\":\"none\","
         "\"filter\":\"none\",\"compression\":\"none\"}]}";
 
@@ -156,10 +156,10 @@ int main(void) {
     // accessors read each object directly, no CBOR reader required.
     const char *meta_json2 =
         "{\"descriptors\":["
-        "{\"type\":\"ntensor\",\"ndim\":1,\"shape\":[2],\"strides\":[4],"
+        "{\"type\":\"ntensor\",\"ndim\":1,\"shape\":[2],\"strides\":[1],"
         "\"dtype\":\"float32\",\"byte_order\":\"little\",\"encoding\":\"none\","
         "\"filter\":\"none\",\"compression\":\"none\"},"
-        "{\"type\":\"ntensor\",\"ndim\":1,\"shape\":[2],\"strides\":[4],"
+        "{\"type\":\"ntensor\",\"ndim\":1,\"shape\":[2],\"strides\":[1],"
         "\"dtype\":\"float32\",\"byte_order\":\"little\",\"encoding\":\"none\","
         "\"filter\":\"none\",\"compression\":\"none\"}],"
         "\"base\":["

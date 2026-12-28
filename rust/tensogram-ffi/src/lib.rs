@@ -30,6 +30,10 @@
 //!   merges tensor info and encoding pipeline info into a single object:
 //!   `type`, `ndim`, `shape`, `strides`, `dtype`, `byte_order`, `encoding`,
 //!   `filter`, `compression`. Additional keys are stored as params.
+//!   `strides` are in elements, not bytes.
+//! - The data of each object is one flat buffer, row-major (C order) for its
+//!   `shape`, with its bytes already in `byte_order`: the library does not
+//!   convert them.
 //! - `"base"` (array, optional): per-object application metadata.
 //! - Any other top-level keys (e.g. `"mars"`) are stored under the
 //!   message-level `_extra_` map.  The CBOR metadata frame is free-form —
@@ -765,6 +769,60 @@ struct EncodeJson {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// `serde_json::from_str` for metadata and descriptor JSON.
+///
+/// An integer literal that fits neither `i64` nor `u64` is refused: serde_json
+/// would make a float of it, which no longer is the number that was given.  A
+/// literal with a `.` or an exponent is a float and stays one.
+pub(crate) fn from_json_str<'a, T: serde::Deserialize<'a>>(json: &'a str) -> serde_json::Result<T> {
+    if let Some(literal) = integer_out_of_range(json) {
+        return Err(serde::de::Error::custom(format!(
+            "integer {literal} is outside the range from {} to {}",
+            i64::MIN,
+            u64::MAX
+        )));
+    }
+    serde_json::from_str(json)
+}
+
+/// The first integer literal of `json`, outside its strings, that fits neither
+/// `i64` nor `u64`.
+fn integer_out_of_range(json: &str) -> Option<&str> {
+    let bytes = json.as_bytes();
+    let mut at = 0;
+    let mut in_string = false;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if in_string {
+            match byte {
+                b'\\' => at += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b'-' || byte.is_ascii_digit() {
+            let length = bytes[at..]
+                .iter()
+                .take_while(|b| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+                .count();
+            let number = &json[at..at + length];
+            let digits = number.strip_prefix('-').unwrap_or(number);
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && number.parse::<i64>().is_err()
+                && number.parse::<u64>().is_err()
+            {
+                return Some(number);
+            }
+            at += length;
+            continue;
+        }
+        at += 1;
+    }
+    None
+}
+
 /// Convert a `serde_json::Value` to a `ciborium::Value` for storage in
 /// `GlobalMetadata::extra`.
 pub(crate) fn json_to_cbor(v: serde_json::Value) -> ciborium::Value {
@@ -809,8 +867,8 @@ pub(crate) fn json_to_cbor(v: serde_json::Value) -> ciborium::Value {
 fn parse_encode_json(
     json_str: &str,
 ) -> Result<(GlobalMetadata, Vec<DataObjectDescriptor>), String> {
-    let parsed: EncodeJson = serde_json::from_str(json_str)
-        .map_err(|e| format!("failed to parse metadata JSON: {e}"))?;
+    let parsed: EncodeJson =
+        from_json_str(json_str).map_err(|e| format!("failed to parse metadata JSON: {e}"))?;
 
     let cbor_base: Vec<BTreeMap<String, ciborium::Value>> = parsed
         .base
@@ -1157,6 +1215,9 @@ unsafe fn parse_encode_args<'a>(
 /// [`TgmEncodeMaskOptions`] pointer (`allow_nan` / `allow_inf`) to
 /// opt into NaN / Inf substitution with bitmask companion frames;
 /// this entry point always uses the default reject policy.
+///
+/// Each data buffer is row-major (C order) for the `shape` of its descriptor,
+/// with its bytes already in `byte_order`; `strides` are in elements.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_encode(
     metadata_json: *const c_char,
@@ -2635,7 +2696,8 @@ pub extern "C" fn tgm_object_shape(msg: *const TgmMessage, index: usize) -> *con
     }
 }
 
-/// Returns a pointer to the strides array. Length is `tgm_object_ndim()`.
+/// Returns a pointer to the strides array, in elements (not bytes). Length is
+/// `tgm_object_ndim()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_object_strides(msg: *const TgmMessage, index: usize) -> *const u64 {
     unsafe {
@@ -6184,6 +6246,142 @@ mod tests {
         let val = serde_json::json!({"key": "value"});
         let cbor = json_to_cbor(val);
         assert!(matches!(cbor, ciborium::Value::Map(_)));
+    }
+
+    #[test]
+    fn integer_literals_outside_64_bits_are_refused() {
+        for literal in [
+            "18446744073709551616",
+            "18446744073709551617",
+            "-9223372036854775809",
+        ] {
+            for json in [
+                format!(r#"{{"a":{literal}}}"#),
+                format!(r#"{{"a":[1,{{"b":[{literal}]}}]}}"#),
+            ] {
+                let error = from_json_str::<serde_json::Value>(&json)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(literal), "{error}");
+            }
+        }
+        for json in [
+            r#"[18446744073709551615,-9223372036854775808,0,-0]"#,
+            r#"[18446744073709551617.0,1e30,-2E+40,0.5]"#,
+            r#"{"18446744073709551617":"\"18446744073709551617"}"#,
+        ] {
+            from_json_str::<serde_json::Value>(json).unwrap();
+        }
+    }
+
+    /// Every synchronous call that takes metadata or descriptor JSON.
+    #[test]
+    fn ffi_calls_refuse_integer_literals_outside_64_bits() {
+        let too_large = "18446744073709551617";
+        let descriptor = |extra: &str| {
+            format!(
+                r#"{{"type":"ntensor","ndim":1,"shape":[1],"strides":[1],"dtype":"uint8","byte_order":"little","encoding":"none","filter":"none","compression":"none"{extra}}}"#
+            )
+        };
+        let bad_descriptor = CString::new(descriptor(&format!(r#","x":{too_large}"#))).unwrap();
+        let bad_metadata = CString::new(format!(r#"{{"x":{too_large}}}"#)).unwrap();
+        let bad_message = CString::new(format!(
+            r#"{{"x":{too_large},"descriptors":[{}]}}"#,
+            descriptor("")
+        ))
+        .unwrap();
+        let refused = |err: super::TgmError| {
+            assert!(matches!(err, super::TgmError::Metadata), "{err:?}");
+            let message = unsafe { CStr::from_ptr(super::tgm_last_error()) }
+                .to_str()
+                .unwrap();
+            assert!(message.contains(too_large), "{message}");
+        };
+
+        let byte = 1u8;
+        let data = [&byte as *const u8];
+        let lens = [1usize];
+        let mut out = super::TgmBytes {
+            data: ptr::null_mut(),
+            len: 0,
+        };
+        refused(super::tgm_encode(
+            bad_message.as_ptr(),
+            data.as_ptr(),
+            lens.as_ptr(),
+            1,
+            ptr::null(),
+            0,
+            &mut out,
+        ));
+        refused(super::tgm_encode_pre_encoded(
+            bad_message.as_ptr(),
+            data.as_ptr(),
+            lens.as_ptr(),
+            1,
+            ptr::null(),
+            0,
+            &mut out,
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().join("big.tgm").to_str().unwrap()).unwrap();
+        let mut file: *mut super::TgmFile = ptr::null_mut();
+        assert!(matches!(
+            super::tgm_file_create(path.as_ptr(), &mut file),
+            super::TgmError::Ok
+        ));
+        refused(super::tgm_file_append(
+            file,
+            bad_message.as_ptr(),
+            data.as_ptr(),
+            lens.as_ptr(),
+            1,
+            ptr::null(),
+            0,
+        ));
+        super::tgm_file_close(file);
+
+        let mut enc: *mut super::TgmStreamingEncoder = ptr::null_mut();
+        refused(super::tgm_streaming_encoder_create(
+            path.as_ptr(),
+            bad_metadata.as_ptr(),
+            ptr::null(),
+            0,
+            &mut enc,
+        ));
+        let empty = CString::new("{}").unwrap();
+        assert!(matches!(
+            super::tgm_streaming_encoder_create(
+                path.as_ptr(),
+                empty.as_ptr(),
+                ptr::null(),
+                0,
+                &mut enc
+            ),
+            super::TgmError::Ok
+        ));
+        refused(super::tgm_streaming_encoder_write_preceder(
+            enc,
+            bad_metadata.as_ptr(),
+        ));
+        refused(super::tgm_streaming_encoder_set_footer_metadata(
+            enc,
+            bad_metadata.as_ptr(),
+        ));
+        refused(super::tgm_streaming_encoder_write(
+            enc,
+            bad_descriptor.as_ptr(),
+            &byte,
+            1,
+        ));
+        refused(super::tgm_streaming_encoder_write_pre_encoded(
+            enc,
+            bad_descriptor.as_ptr(),
+            &byte,
+            1,
+        ));
+        super::tgm_streaming_encoder_free(enc);
     }
 
     #[test]
@@ -12704,8 +12902,8 @@ struct StreamingEncodeJson {
 
 /// Parse metadata JSON for the streaming encoder (no "descriptors" key).
 pub(crate) fn parse_streaming_metadata_json(json_str: &str) -> Result<GlobalMetadata, String> {
-    let parsed: StreamingEncodeJson = serde_json::from_str(json_str)
-        .map_err(|e| format!("failed to parse metadata JSON: {e}"))?;
+    let parsed: StreamingEncodeJson =
+        from_json_str(json_str).map_err(|e| format!("failed to parse metadata JSON: {e}"))?;
 
     let cbor_base: Vec<BTreeMap<String, ciborium::Value>> = parsed
         .base
@@ -12859,20 +13057,20 @@ pub extern "C" fn tgm_streaming_encoder_write_preceder(
         }
     };
 
-    let map: BTreeMap<String, ciborium::Value> =
-        match serde_json::from_str::<serde_json::Value>(json_str) {
-            Ok(serde_json::Value::Object(obj)) => {
-                obj.into_iter().map(|(k, v)| (k, json_to_cbor(v))).collect()
-            }
-            Ok(_) => {
-                set_last_error("metadata_json must be a JSON object");
-                return TgmError::Metadata;
-            }
-            Err(e) => {
-                set_last_error(&format!("failed to parse metadata JSON: {e}"));
-                return TgmError::Metadata;
-            }
-        };
+    let map: BTreeMap<String, ciborium::Value> = match from_json_str::<serde_json::Value>(json_str)
+    {
+        Ok(serde_json::Value::Object(obj)) => {
+            obj.into_iter().map(|(k, v)| (k, json_to_cbor(v))).collect()
+        }
+        Ok(_) => {
+            set_last_error("metadata_json must be a JSON object");
+            return TgmError::Metadata;
+        }
+        Err(e) => {
+            set_last_error(&format!("failed to parse metadata JSON: {e}"));
+            return TgmError::Metadata;
+        }
+    };
 
     let encoder = unsafe { &mut *enc };
     match encoder.inner.as_mut() {
@@ -12926,20 +13124,20 @@ pub extern "C" fn tgm_streaming_encoder_set_footer_metadata(
         }
     };
 
-    let map: BTreeMap<String, ciborium::Value> =
-        match serde_json::from_str::<serde_json::Value>(json_str) {
-            Ok(serde_json::Value::Object(obj)) => {
-                obj.into_iter().map(|(k, v)| (k, json_to_cbor(v))).collect()
-            }
-            Ok(_) => {
-                set_last_error("metadata_json must be a JSON object");
-                return TgmError::Metadata;
-            }
-            Err(e) => {
-                set_last_error(&format!("failed to parse metadata JSON: {e}"));
-                return TgmError::Metadata;
-            }
-        };
+    let map: BTreeMap<String, ciborium::Value> = match from_json_str::<serde_json::Value>(json_str)
+    {
+        Ok(serde_json::Value::Object(obj)) => {
+            obj.into_iter().map(|(k, v)| (k, json_to_cbor(v))).collect()
+        }
+        Ok(_) => {
+            set_last_error("metadata_json must be a JSON object");
+            return TgmError::Metadata;
+        }
+        Err(e) => {
+            set_last_error(&format!("failed to parse metadata JSON: {e}"));
+            return TgmError::Metadata;
+        }
+    };
 
     let encoder = unsafe { &mut *enc };
     match encoder.inner.as_mut() {
@@ -12987,7 +13185,7 @@ pub extern "C" fn tgm_streaming_encoder_write(
         }
     };
 
-    let descriptor: DataObjectDescriptor = match serde_json::from_str(json_str) {
+    let descriptor: DataObjectDescriptor = match from_json_str(json_str) {
         Ok(d) => d,
         Err(e) => {
             set_last_error(&format!("failed to parse descriptor JSON: {e}"));
@@ -13056,7 +13254,7 @@ pub extern "C" fn tgm_streaming_encoder_write_pre_encoded(
         }
     };
 
-    let descriptor: DataObjectDescriptor = match serde_json::from_str(json_str) {
+    let descriptor: DataObjectDescriptor = match from_json_str(json_str) {
         Ok(d) => d,
         Err(e) => {
             set_last_error(&format!("failed to parse descriptor JSON: {e}"));

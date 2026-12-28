@@ -22,7 +22,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use url::Url;
 
-use crate::decode::DecodeOptions;
+use crate::decode::{DecodeOptions, DescriptorWithHash, ObjectWithHash};
 use crate::error::{Result, TensogramError};
 use crate::framing;
 use crate::metadata;
@@ -1651,7 +1651,7 @@ impl RemoteBackend {
     pub(crate) fn read_descriptors(
         &self,
         msg_idx: usize,
-    ) -> Result<(GlobalMetadata, Vec<DataObjectDescriptor>)> {
+    ) -> Result<(GlobalMetadata, Vec<DescriptorWithHash>)> {
         let layout = {
             let mut state = self
                 .state
@@ -1690,7 +1690,7 @@ impl RemoteBackend {
             Ok((meta, descriptors))
         } else {
             let msg_bytes = self.read_message(msg_idx)?;
-            crate::decode::decode_descriptors(&msg_bytes)
+            crate::decode::decode_descriptors_with_hashes(&msg_bytes)
         }
     }
 
@@ -1707,7 +1707,7 @@ impl RemoteBackend {
         msg_length: u64,
         frame_offset_in_msg: u64,
         frame_length: u64,
-    ) -> Result<DataObjectDescriptor> {
+    ) -> Result<(DataObjectDescriptor, Option<u64>)> {
         const DESCRIPTOR_PREFIX_THRESHOLD: u64 = 64 * 1024;
 
         let range =
@@ -1717,7 +1717,7 @@ impl RemoteBackend {
             let frame_bytes = self.get_range(range.clone())?;
             let (desc, _payload, _mask_region, _consumed) =
                 framing::decode_data_object_frame(&frame_bytes)?;
-            return Ok(desc);
+            return Ok((desc, framing::frame_inline_hash(&frame_bytes)?));
         }
 
         let frame_start = range.start;
@@ -1760,6 +1760,8 @@ impl RemoteBackend {
             )));
         }
 
+        let hash = framing::inline_hash(crate::wire::read_u64_be(&footer_bytes, 8));
+
         let cbor_after = fh.flags & DataObjectFlags::CBOR_AFTER_PAYLOAD != 0;
         let cbor_start = frame_start
             .checked_add(cbor_offset)
@@ -1772,7 +1774,7 @@ impl RemoteBackend {
                 ));
             }
             let cbor_bytes = self.get_range(cbor_start..footer_start)?;
-            metadata::cbor_to_object_descriptor(&cbor_bytes)
+            Ok((metadata::cbor_to_object_descriptor(&cbor_bytes)?, hash))
         } else {
             if cbor_start >= footer_start {
                 return Err(TensogramError::Remote(
@@ -1785,7 +1787,7 @@ impl RemoteBackend {
                 let read_end = (cbor_start + prefix_size).min(footer_start);
                 let prefix_bytes = self.get_range(cbor_start..read_end)?;
                 match metadata::cbor_to_object_descriptor(&prefix_bytes) {
-                    Ok(desc) => return Ok(desc),
+                    Ok(desc) => return Ok((desc, hash)),
                     Err(_) if prefix_size < max_cbor_len => {
                         prefix_size = (prefix_size * 2).min(max_cbor_len);
                     }
@@ -1800,7 +1802,7 @@ impl RemoteBackend {
         msg_idx: usize,
         obj_idx: usize,
         options: &DecodeOptions,
-    ) -> Result<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)> {
+    ) -> Result<ObjectWithHash> {
         let layout = {
             let mut state = self
                 .state
@@ -1836,11 +1838,16 @@ impl RemoteBackend {
             let (desc, decoded) = crate::decode::decode_object_from_frame(&frame_bytes, options)
                 .map_err(|e| crate::error::with_object_index(e, obj_idx))?;
 
-            Ok((meta, desc, decoded))
+            Ok((
+                meta,
+                desc,
+                decoded,
+                framing::frame_inline_hash(&frame_bytes)?,
+            ))
         } else {
             // No index — fall back to full message download
             let msg_bytes = self.read_message(msg_idx)?;
-            crate::decode::decode_object(&msg_bytes, obj_idx, options)
+            crate::decode::decode_object_with_hash(&msg_bytes, obj_idx, options)
         }
     }
 
@@ -1898,7 +1905,7 @@ impl RemoteBackend {
         msg_indices: &[usize],
         obj_idx: usize,
         options: &DecodeOptions,
-    ) -> Result<Vec<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)>> {
+    ) -> Result<Vec<ObjectWithHash>> {
         let mut byte_ranges = Vec::with_capacity(msg_indices.len());
         let mut metas = Vec::with_capacity(msg_indices.len());
         {
@@ -1943,7 +1950,12 @@ impl RemoteBackend {
             // so the failure names the offending object.
             let (desc, decoded) = crate::decode::decode_object_from_frame(frame_bytes, options)
                 .map_err(|e| crate::error::with_object_index(e, obj_idx))?;
-            results.push((meta, desc, decoded));
+            results.push((
+                meta,
+                desc,
+                decoded,
+                framing::frame_inline_hash(frame_bytes)?,
+            ));
         }
         Ok(results)
     }
@@ -2990,7 +3002,7 @@ impl RemoteBackend {
     pub(crate) async fn read_descriptors_async(
         &self,
         msg_idx: usize,
-    ) -> Result<(GlobalMetadata, Vec<DataObjectDescriptor>)> {
+    ) -> Result<(GlobalMetadata, Vec<DescriptorWithHash>)> {
         self.ensure_layout_eager_async(msg_idx).await?;
         let layout = {
             let state = self.lock_state()?;
@@ -3028,7 +3040,7 @@ impl RemoteBackend {
             Ok((meta, descriptors))
         } else {
             let msg_bytes = self.read_message_async(msg_idx).await?;
-            crate::decode::decode_descriptors(&msg_bytes)
+            crate::decode::decode_descriptors_with_hashes(&msg_bytes)
         }
     }
 
@@ -3038,7 +3050,7 @@ impl RemoteBackend {
         msg_length: u64,
         frame_offset_in_msg: u64,
         frame_length: u64,
-    ) -> Result<DataObjectDescriptor> {
+    ) -> Result<(DataObjectDescriptor, Option<u64>)> {
         const DESCRIPTOR_PREFIX_THRESHOLD: u64 = 64 * 1024;
 
         let range =
@@ -3048,7 +3060,7 @@ impl RemoteBackend {
             let frame_bytes = self.get_range_async(range.clone()).await?;
             let (desc, _payload, _mask_region, _consumed) =
                 framing::decode_data_object_frame(&frame_bytes)?;
-            return Ok(desc);
+            return Ok((desc, framing::frame_inline_hash(&frame_bytes)?));
         }
 
         let frame_start = range.start;
@@ -3092,6 +3104,8 @@ impl RemoteBackend {
             )));
         }
 
+        let hash = framing::inline_hash(crate::wire::read_u64_be(&footer_bytes, 8));
+
         let cbor_after = fh.flags & DataObjectFlags::CBOR_AFTER_PAYLOAD != 0;
         let cbor_start = frame_start
             .checked_add(cbor_offset)
@@ -3104,7 +3118,7 @@ impl RemoteBackend {
                 ));
             }
             let cbor_bytes = self.get_range_async(cbor_start..footer_start).await?;
-            metadata::cbor_to_object_descriptor(&cbor_bytes)
+            Ok((metadata::cbor_to_object_descriptor(&cbor_bytes)?, hash))
         } else {
             if cbor_start >= footer_start {
                 return Err(TensogramError::Remote(
@@ -3117,7 +3131,7 @@ impl RemoteBackend {
                 let read_end = (cbor_start + prefix_size).min(footer_start);
                 let prefix_bytes = self.get_range_async(cbor_start..read_end).await?;
                 match metadata::cbor_to_object_descriptor(&prefix_bytes) {
-                    Ok(desc) => return Ok(desc),
+                    Ok(desc) => return Ok((desc, hash)),
                     Err(_) if prefix_size < max_cbor_len => {
                         prefix_size = (prefix_size * 2).min(max_cbor_len);
                     }
@@ -3132,7 +3146,7 @@ impl RemoteBackend {
         msg_idx: usize,
         obj_idx: usize,
         options: &DecodeOptions,
-    ) -> Result<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)> {
+    ) -> Result<ObjectWithHash> {
         self.ensure_layout_eager_async(msg_idx).await?;
         let layout = {
             let state = self.lock_state()?;
@@ -3159,10 +3173,15 @@ impl RemoteBackend {
             // verification dispatch on the indexed fast path.
             let (desc, decoded) = crate::decode::decode_object_from_frame(&frame_bytes, options)
                 .map_err(|e| crate::error::with_object_index(e, obj_idx))?;
-            Ok((meta, desc, decoded))
+            Ok((
+                meta,
+                desc,
+                decoded,
+                framing::frame_inline_hash(&frame_bytes)?,
+            ))
         } else {
             let msg_bytes = self.read_message_async(msg_idx).await?;
-            crate::decode::decode_object(&msg_bytes, obj_idx, options)
+            crate::decode::decode_object_with_hash(&msg_bytes, obj_idx, options)
         }
     }
 
@@ -3319,7 +3338,7 @@ impl RemoteBackend {
         msg_indices: &[usize],
         obj_idx: usize,
         options: &DecodeOptions,
-    ) -> Result<Vec<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)>> {
+    ) -> Result<Vec<ObjectWithHash>> {
         self.ensure_all_layouts_batch_async(msg_indices).await?;
 
         let mut byte_ranges = Vec::with_capacity(msg_indices.len());
@@ -3359,7 +3378,12 @@ impl RemoteBackend {
             // See `read_object_batch` (sync) for the rationale.
             let (desc, decoded) = crate::decode::decode_object_from_frame(frame_bytes, options)
                 .map_err(|e| crate::error::with_object_index(e, obj_idx))?;
-            results.push((meta, desc, decoded));
+            results.push((
+                meta,
+                desc,
+                decoded,
+                framing::frame_inline_hash(frame_bytes)?,
+            ));
         }
         Ok(results)
     }
@@ -4525,10 +4549,10 @@ mod bidir_http_tests {
 
         let (_m, descs) = backend.read_descriptors(0).expect("read_descriptors");
         assert_eq!(descs.len(), 1);
-        assert_eq!(descs[0].dtype, Dtype::Float32);
+        assert_eq!(descs[0].0.dtype, Dtype::Float32);
 
         let opts = crate::DecodeOptions::default();
-        let (_m, desc, decoded) = backend.read_object(0, 0, &opts).expect("read_object");
+        let (_m, desc, decoded, _hash) = backend.read_object(0, 0, &opts).expect("read_object");
         assert_eq!(desc.shape, vec![4]);
         assert_eq!(decoded.len(), 4 * 4); // 4 × float32
 
@@ -4585,7 +4609,7 @@ mod bidir_http_tests {
         assert_eq!(descs.len(), 1);
 
         let opts = crate::DecodeOptions::default();
-        let (_m, _d, decoded) = backend
+        let (_m, _d, decoded, _hash) = backend
             .read_object_async(0, 0, &opts)
             .await
             .expect("read_object_async");
@@ -5166,7 +5190,7 @@ mod inmem_tests {
             .read_descriptors(0)
             .expect("read_descriptors large frame");
         assert_eq!(descs.len(), 1);
-        assert_eq!(descs[0].shape, vec![n]);
+        assert_eq!(descs[0].0.shape, vec![n]);
     }
 
     fn one_desc(shape: Vec<u64>) -> DataObjectDescriptor {
@@ -5228,7 +5252,7 @@ mod inmem_tests {
         let got = backend
             .read_descriptor_only(0, frame_len, 0, frame_len)
             .expect("descriptor via prefix loop");
-        assert_eq!(got.shape, vec![20_000]);
+        assert_eq!(got.0.shape, vec![20_000]);
     }
 
     #[test]
@@ -5244,7 +5268,7 @@ mod inmem_tests {
         let got = backend
             .read_descriptor_only(0, frame_len, 0, frame_len)
             .expect("descriptor cbor-after");
-        assert_eq!(got.shape, vec![20_000]);
+        assert_eq!(got.0.shape, vec![20_000]);
     }
 
     #[test]
@@ -5899,7 +5923,7 @@ mod inmem_async_tests {
             .expect("descriptors");
         assert_eq!(descs.len(), 1);
 
-        let (_m, _d, decoded) = backend
+        let (_m, _d, decoded, _hash) = backend
             .read_object_async(0, 0, &opts)
             .await
             .expect("read_object_async");
@@ -5968,7 +5992,7 @@ mod inmem_async_tests {
             .await
             .expect("descriptors");
         assert_eq!(descs.len(), 1);
-        assert_eq!(descs[0].shape, vec![n]);
+        assert_eq!(descs[0].0.shape, vec![n]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6041,7 +6065,7 @@ mod inmem_async_tests {
             .read_descriptor_only_async(0, frame_len, 0, frame_len)
             .await
             .expect("descriptor via prefix loop");
-        assert_eq!(got.shape, vec![20_000]);
+        assert_eq!(got.0.shape, vec![20_000]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6056,7 +6080,7 @@ mod inmem_async_tests {
             .read_descriptor_only_async(0, frame_len, 0, frame_len)
             .await
             .expect("descriptor cbor-after");
-        assert_eq!(got.shape, vec![20_000]);
+        assert_eq!(got.0.shape, vec![20_000]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

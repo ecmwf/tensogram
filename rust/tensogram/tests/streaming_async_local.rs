@@ -362,6 +362,7 @@ async fn assert_unusable(mut enc: AsyncStreamingEncoder<Sink>, sink: &Sink) {
     assert_refused(enc.write_preceder(entry()).await);
     assert_refused(enc.write_object(&desc, &finite_values()).await);
     assert_refused(enc.write_object_pre_encoded(&desc, &finite_values()).await);
+    assert_refused(enc.set_footer_metadata(entry()));
     assert_refused(enc.finish().await);
     assert_eq!(sink.len(), length);
 }

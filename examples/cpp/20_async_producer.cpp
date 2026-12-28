@@ -52,9 +52,9 @@ int main() {
         auto enc = co_await tco::async_streaming_encoder::create(
             path_str, R"({"base":[]})");
 
-        // Byte strides, row-major: inner dim = sizeof(float), outer = NY*4.
+        // Row-major, strides in elements: 1 along the last dimension, NY along the first.
         const std::string desc = R"({
-            "type":"ntensor","ndim":2,"shape":[16,16],"strides":[64,4],
+            "type":"ntensor","ndim":2,"shape":[16,16],"strides":[16,1],
             "dtype":"float32","encoding":"none","filter":"none",
             "compression":"none","params":{}
         })";

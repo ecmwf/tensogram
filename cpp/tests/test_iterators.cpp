@@ -154,8 +154,8 @@ TEST(IteratorTest, ObjectIteratorSingleObject) {
 TEST(IteratorTest, ObjectIteratorMultiObject) {
     // Build a 2-object message
     std::string json = R"({"version":3,"descriptors":[)"
-        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"},)"
-        R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[8],"dtype":"float64","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
+        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"},)"
+        R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[1],"dtype":"float64","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
 
     std::vector<float> f_values = {1.0f, 2.0f};
     std::vector<double> d_values = {10.0, 20.0, 30.0};
@@ -191,8 +191,8 @@ TEST(IteratorTest, ObjectIteratorMultiObject) {
 TEST(IteratorTest, MessageRangeBasedFor) {
     // Multi-object message
     std::string json = R"({"version":3,"descriptors":[)"
-        R"({"type":"ndarray","ndim":1,"shape":[1],"strides":[4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"},)"
-        R"({"type":"ndarray","ndim":1,"shape":[1],"strides":[4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
+        R"({"type":"ndarray","ndim":1,"shape":[1],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"},)"
+        R"({"type":"ndarray","ndim":1,"shape":[1],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
 
     std::vector<float> v1 = {42.0f};
     std::vector<float> v2 = {99.0f};

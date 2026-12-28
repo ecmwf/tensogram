@@ -309,3 +309,32 @@ describe('Phase 1 — encode wrapper', () => {
     rb.close();
   });
 });
+
+describe('array layout', () => {
+  it('puts the elements of a [2, 3] array row-major, with strides in elements', async () => {
+    await init();
+    const values = [
+      [10, 11, 12],
+      [20, 21, 22],
+    ];
+    const msg = encode(defaultMeta(), [
+      { descriptor: makeDescriptor([2, 3], 'float32'), data: Float32Array.from(values.flat()) },
+    ]);
+    const decoded = decode(msg);
+    try {
+      const { shape, strides } = decoded.objects[0].descriptor;
+      expect(shape).toEqual([2, 3]);
+      expect(strides).toEqual([3, 1]);
+      // A reader finds element (i, j) `i * strides[0] + j * strides[1]`
+      // elements into the data.
+      const data = decoded.objects[0].data() as Float32Array;
+      for (let i = 0; i < 2; i++) {
+        for (let j = 0; j < 3; j++) {
+          expect(data[i * strides[0] + j * strides[1]]).toBe(values[i][j]);
+        }
+      }
+    } finally {
+      decoded.close();
+    }
+  });
+});

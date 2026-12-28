@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <vector>
 
@@ -35,8 +36,7 @@ std::string dtype_json(const std::string& dtype, std::size_t elem_size,
 {
     return R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[)" +
            std::to_string(count) +
-           R"(],"strides":[)" + std::to_string(elem_size) +
-           R"(],"dtype":")" + dtype +
+           R"(],"strides":[1],"dtype":")" + dtype +
            R"(","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
 }
 
@@ -256,7 +256,7 @@ TEST(EdgeCaseTest, Uint64RoundTrip) {
 
 TEST(EdgeCaseTest, BigEndianRoundTrip) {
     // Encode as big-endian.  Decode returns native-endian by default.
-    std::string json = R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[2],"strides":[4],"dtype":"float32","byte_order":"big","encoding":"none","filter":"none","compression":"none"}]})";
+    std::string json = R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[2],"strides":[1],"dtype":"float32","byte_order":"big","encoding":"none","filter":"none","compression":"none"}]})";
 
     // Provide big-endian bytes for 1.0f and 2.0f
     // IEEE 754 big-endian: 1.0f = 3F800000, 2.0f = 40000000
@@ -354,8 +354,8 @@ TEST(EdgeCaseTest, HashMismatchDetection) {
 
 TEST(EdgeCaseTest, MultiObjectMixedDtypes) {
     std::string json = R"({"version":3,"descriptors":[)"
-        R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"},)"
-        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[4],"dtype":"int32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
+        R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"},)"
+        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[1],"dtype":"int32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
 
     std::vector<float> floats = {1.0f, 2.0f, 3.0f};
     std::vector<std::int32_t> ints = {42, -7};
@@ -426,4 +426,42 @@ TEST(EdgeCaseTest, DecodeRangeJoinedWithNoRangesYieldsNoBytes) {
     auto encoded = test_helpers::encode_simple_f32({1.0f, 2.0f, 3.0f});
     EXPECT_TRUE(
         tensogram::decode_range_joined(encoded.data(), encoded.size(), 0, {}).empty());
+}
+
+// ---------------------------------------------------------------------------
+// A string with a NUL byte would be cut on its way to C: it is refused
+// ---------------------------------------------------------------------------
+
+TEST(EdgeCaseTest, StringsWithANulByteAreRefused) {
+    TempFile tmp;
+    const std::string nul("\0x", 2);
+    const std::string path = tmp.path;
+    const std::string descriptor =
+        R"({"type":"ntensor","ndim":1,"shape":[1],"strides":[1],"dtype":"uint8",)"
+        R"("byte_order":"little","encoding":"none","filter":"none","compression":"none"})";
+    const std::string message = R"({"descriptors":[)" + descriptor + "]}";
+    const std::uint8_t byte = 1;
+    const std::vector<std::pair<const std::uint8_t*, std::size_t>> objects = {{&byte, 1}};
+    using refused = tensogram::invalid_arg_error;
+
+    EXPECT_THROW((void)tensogram::encode(message + nul, objects), refused);
+    EXPECT_THROW((void)tensogram::encode_pre_encoded(message + nul, objects), refused);
+
+    EXPECT_THROW((void)tensogram::file::create(path + nul), refused);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    auto f = tensogram::file::create(path);
+    EXPECT_THROW(f.append(message + nul, objects), refused);
+    EXPECT_EQ(f.message_count(), 0u);
+    EXPECT_THROW((void)tensogram::file::open(path + nul), refused);
+    EXPECT_THROW((void)tensogram::scan_file(path + nul), refused);
+    EXPECT_THROW((void)tensogram::scan_file_with_options(path + nul, {}), refused);
+
+    EXPECT_THROW(tensogram::streaming_encoder(path + nul, "{}"), refused);
+    EXPECT_THROW(tensogram::streaming_encoder(path, "{}" + nul), refused);
+    tensogram::streaming_encoder enc(path, "{}");
+    EXPECT_THROW(enc.write_preceder("{}" + nul), refused);
+    EXPECT_THROW(enc.set_footer_metadata("{}" + nul), refused);
+    EXPECT_THROW(enc.write_object(descriptor + nul, &byte, 1), refused);
+    EXPECT_THROW(enc.write_object_pre_encoded(descriptor + nul, &byte, 1), refused);
+    EXPECT_EQ(enc.object_count(), 0u);
 }

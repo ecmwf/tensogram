@@ -170,6 +170,19 @@ The `Libs.private` field of `tensogram.pc` lists the platform-specific
 support libraries; pkg-config picks them up automatically when linking
 the static archive (`pkg-config --static --libs tensogram`).
 
+## Array layout
+
+The data of an object is one flat buffer, and the descriptor says how to read
+it:
+
+- **Row-major** (C order) for `shape`: the last index varies fastest. Element
+  `(i, j)` of shape `[2, 3]` is element `i * 3 + j` of the buffer. Column-major
+  data is not noticed: its values end up in the wrong places.
+- The bytes are in the descriptor's `byte_order`. The library does not convert
+  them: native bytes declared `"big"` decode wrong, without an error.
+- `strides` are in **elements**, not bytes: `[3, 1]` for shape `[2, 3]`. The
+  library checks only that there is one for each dimension.
+
 ## Quick start
 
 ```c
@@ -182,7 +195,7 @@ the static archive (`pkg-config --static --libs tensogram`).
 int main(void) {
     const char *meta_json =
         "{\"descriptors\":[{"
-        "\"type\":\"ntensor\",\"ndim\":1,\"shape\":[4],\"strides\":[4],"
+        "\"type\":\"ntensor\",\"ndim\":1,\"shape\":[4],\"strides\":[1],"
         "\"dtype\":\"float32\",\"byte_order\":\"little\","
         "\"encoding\":\"none\",\"filter\":\"none\",\"compression\":\"none\""
         "}]}";
@@ -457,7 +470,9 @@ encoder has `tgm_async_streaming_encoder_set_footer_metadata`, which
 returns a task: join it before you call a finish function. Full rules:
 [Metadata known at the end of a stream](../format/wire-format.md#metadata-known-at-the-end-of-a-stream).
 
-Integers in any metadata JSON are stored exactly from -2^63 to 2^64-1.
+Integers in metadata and descriptor JSON are stored exactly from -2^63 to
+2^64-1. An integer literal outside that range is refused with
+`TGM_ERROR_METADATA`; written with a `.` or an exponent, it is a float.
 
 ## Memory ownership
 

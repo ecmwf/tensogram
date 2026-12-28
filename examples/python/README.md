@@ -124,7 +124,7 @@ tensogram.DataObjectDescriptor
     .obj_type, .ndim, .shape, .strides, .dtype
     .byte_order, .encoding, .filter, .compression
     .params -> dict               # encoding parameters (e.g. reference_value, bits_per_value)
-    .hash   -> None               # deprecated; use verify_hash=True, validate()
+    .hash   -> dict | None        # {"type": "xxh3", "value": hex} as stored
                                   # or tensogram.object_inline_hashes(buf)
 
 tensogram.Frame                   # yielded by tensogram.frames(msg)

@@ -1329,3 +1329,64 @@ fn async_streaming_encoder_footer_metadata_keeps_large_integers_and_refuses_sect
     assert_eq!(meta.extra["version"], ciborium::Value::from(7));
     assert!(!meta.extra.contains_key("kept_out"));
 }
+
+#[test]
+fn async_streaming_encoder_refuses_integer_literals_outside_64_bits() {
+    let metadata = cstring(r#"{"a":[{"b":18446744073709551617}]}"#);
+    let descriptor = cstring(
+        r#"{"type":"ntensor","ndim":1,"shape":[1],"strides":[1],"dtype":"uint8",
+            "byte_order":"little","encoding":"none","filter":"none","compression":"none",
+            "x":-9223372036854775809}"#,
+    );
+    let data = [1u8];
+    let path = temp_path();
+    let path_str = cstring(path.to_str().unwrap());
+    let mut task: *mut TgmAsyncTask = ptr::null_mut();
+    // Each call is refused before a task is made.
+    let refused = |err: TgmError| assert!(matches!(err, TgmError::Metadata), "{err:?}");
+    refused(tgm_async_streaming_encoder_create(
+        path_str.as_ptr(),
+        metadata.as_ptr(),
+        ptr::null(),
+        0,
+        ptr::null_mut(),
+        0,
+        &mut task,
+    ));
+
+    let enc = create(&path);
+    refused(tgm_async_streaming_encoder_write_preceder(
+        enc,
+        metadata.as_ptr(),
+        ptr::null_mut(),
+        0,
+        &mut task,
+    ));
+    refused(tgm_async_streaming_encoder_set_footer_metadata(
+        enc,
+        metadata.as_ptr(),
+        ptr::null_mut(),
+        0,
+        &mut task,
+    ));
+    refused(tgm_async_streaming_encoder_write_object(
+        enc,
+        descriptor.as_ptr(),
+        data.as_ptr(),
+        data.len(),
+        ptr::null_mut(),
+        0,
+        &mut task,
+    ));
+    refused(tgm_async_streaming_encoder_write_pre_encoded(
+        enc,
+        descriptor.as_ptr(),
+        data.as_ptr(),
+        data.len(),
+        ptr::null_mut(),
+        0,
+        &mut task,
+    ));
+    assert!(task.is_null());
+    tgm_async_streaming_encoder_free(enc);
+}

@@ -192,6 +192,7 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
     /// Not `async` — it only records the keys; they reach the sink when the
     /// footer frame is written at finish time.
     pub fn set_footer_metadata(&mut self, extra: BTreeMap<String, ciborium::Value>) -> Result<()> {
+        check_output_complete(self.output_incomplete)?;
         check_footer_metadata_keys(&extra)?;
         self.footer_extra.extend(extra);
         Ok(())

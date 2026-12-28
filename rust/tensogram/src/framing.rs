@@ -1375,7 +1375,7 @@ pub fn data_object_inline_hashes(buf: &[u8]) -> Result<Vec<Option<u64>>> {
             // frame type (v3 §2.2 common tail).
             let slot_start = frame_end - crate::wire::FRAME_COMMON_FOOTER_SIZE;
             let slot = crate::wire::read_u64_be(buf, slot_start);
-            hashes.push(if slot == 0 { None } else { Some(slot) });
+            hashes.push(inline_hash(slot));
         }
         // `frame_end <= buf.len()`, and aligning up adds at most 7;
         // saturate so the `(pos + 7) & !7` cannot overflow at the very
@@ -1384,6 +1384,22 @@ pub fn data_object_inline_hashes(buf: &[u8]) -> Result<Vec<Option<u64>>> {
         pos = frame_end.saturating_add(7) & !7; // 8-byte alignment padding
     }
     Ok(hashes)
+}
+
+/// The inline hash in a slot's value: `None` for an empty slot.
+pub(crate) fn inline_hash(slot: u64) -> Option<u64> {
+    (slot != 0).then_some(slot)
+}
+
+/// The inline hash of the data object frame that `frame` starts with.
+pub(crate) fn frame_inline_hash(frame: &[u8]) -> Result<Option<u64>> {
+    let total = FrameHeader::read_from(frame)?.total_length;
+    usize::try_from(total)
+        .ok()
+        .and_then(|total| total.checked_sub(crate::wire::FRAME_COMMON_FOOTER_SIZE))
+        .filter(|&at| at + 8 <= frame.len())
+        .map(|at| inline_hash(crate::wire::read_u64_be(frame, at)))
+        .ok_or_else(|| TensogramError::Framing("data object frame is cut off".to_string()))
 }
 
 // ── Scan ─────────────────────────────────────────────────────────────────────

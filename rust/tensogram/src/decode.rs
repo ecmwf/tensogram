@@ -488,6 +488,42 @@ pub fn decode_descriptors(buf: &[u8]) -> Result<(GlobalMetadata, Vec<DataObjectD
     Ok((msg.global_metadata, descriptors))
 }
 
+/// A descriptor with the inline xxh3 hash of its data object frame, `None`
+/// for a frame written without one.
+pub type DescriptorWithHash = (DataObjectDescriptor, Option<u64>);
+
+/// One decoded object: the message's metadata, the descriptor, the data and
+/// the inline xxh3 hash of its data object frame.
+pub type ObjectWithHash = (GlobalMetadata, DataObjectDescriptor, Vec<u8>, Option<u64>);
+
+/// [`decode_descriptors`], each descriptor with the inline hash of its frame.
+pub(crate) fn decode_descriptors_with_hashes(
+    buf: &[u8],
+) -> Result<(GlobalMetadata, Vec<DescriptorWithHash>)> {
+    let (meta, descriptors) = decode_descriptors(buf)?;
+    let hashes = framing::data_object_inline_hashes(buf)?;
+    let descriptors = descriptors
+        .into_iter()
+        .enumerate()
+        .map(|(i, desc)| (desc, hashes.get(i).copied().flatten()))
+        .collect();
+    Ok((meta, descriptors))
+}
+
+/// [`decode_object`], with the inline hash of the object's frame.
+pub(crate) fn decode_object_with_hash(
+    buf: &[u8],
+    index: usize,
+    options: &DecodeOptions,
+) -> Result<ObjectWithHash> {
+    let (meta, desc, data) = decode_object(buf, index, options)?;
+    let hash = framing::data_object_inline_hashes(buf)?
+        .get(index)
+        .copied()
+        .flatten();
+    Ok((meta, desc, data, hash))
+}
+
 /// Decode a single object by index (O(1) access via index frame).
 /// Returns (global_metadata, descriptor, decoded_data).
 pub fn decode_object(

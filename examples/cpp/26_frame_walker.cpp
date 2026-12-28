@@ -44,7 +44,7 @@ std::string f32_json(std::size_t n, std::size_t elements) {
     for (std::size_t i = 0; i < n; ++i) {
         if (i != 0) json += ",";
         json += R"({"type":"ndarray","ndim":1,"shape":[)" + std::to_string(elements) +
-                R"(],"strides":[4],"dtype":"float32","byte_order":"little",)"
+                R"(],"strides":[1],"dtype":"float32","byte_order":"little",)"
                 R"("encoding":"none","filter":"none","compression":"none"})";
     }
     return json + "]}";
@@ -158,7 +158,7 @@ int main() {
         tensogram::streaming_encoder enc(path, "{}", stream_opts);
         enc.write_preceder(R"({"units":"K"})");
         enc.write_object(
-            R"({"type":"ndarray","ndim":1,"shape":[4],"strides":[4],"dtype":"float32",)"
+            R"({"type":"ndarray","ndim":1,"shape":[4],"strides":[1],"dtype":"float32",)"
             R"("byte_order":"little","encoding":"none","filter":"none","compression":"none"})",
             reinterpret_cast<const std::uint8_t*>(values.data()),
             values.size() * sizeof(float));

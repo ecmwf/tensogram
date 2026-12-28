@@ -12,7 +12,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::decode::{self, DecodeOptions};
+use crate::decode::{self, DecodeOptions, DescriptorWithHash, ObjectWithHash};
 use crate::encode::{self, EncodeOptions};
 use crate::error::{Result, TensogramError};
 use crate::framing;
@@ -181,6 +181,31 @@ impl Backend {
 pub struct TensogramFile {
     backend: Backend,
     message_offsets: OnceLock<Vec<(usize, usize)>>,
+}
+
+/// Drop the frame hashes of
+/// [`TensogramFile::decode_descriptors_with_hashes`].
+fn without_hashes(
+    (meta, descriptors): (GlobalMetadata, Vec<DescriptorWithHash>),
+) -> (GlobalMetadata, Vec<DataObjectDescriptor>) {
+    let descriptors = descriptors.into_iter().map(|(desc, _)| desc).collect();
+    (meta, descriptors)
+}
+
+/// Drop the frame hash of [`TensogramFile::decode_object_with_hash`].
+fn without_hash(
+    (meta, desc, data, _): ObjectWithHash,
+) -> (GlobalMetadata, DataObjectDescriptor, Vec<u8>) {
+    (meta, desc, data)
+}
+
+/// Drop the frame hashes of
+/// [`TensogramFile::decode_object_batch_with_hashes`].
+#[cfg(feature = "remote")]
+fn without_batch_hashes(
+    objects: Vec<ObjectWithHash>,
+) -> Vec<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)> {
+    objects.into_iter().map(without_hash).collect()
 }
 
 impl TensogramFile {
@@ -543,6 +568,19 @@ impl TensogramFile {
         &self,
         msg_idx: usize,
     ) -> Result<(GlobalMetadata, Vec<DataObjectDescriptor>)> {
+        self.decode_descriptors_with_hashes(msg_idx)
+            .map(without_hashes)
+    }
+
+    /// [`decode_descriptors`](Self::decode_descriptors), each descriptor with
+    /// the inline xxh3 hash of its frame (`None` when the message was written
+    /// without hashes).  The hash is at the end of the frame, next to what
+    /// locates the descriptor, so nothing more is read.  It is not checked
+    /// against the data.
+    pub fn decode_descriptors_with_hashes(
+        &self,
+        msg_idx: usize,
+    ) -> Result<(GlobalMetadata, Vec<DescriptorWithHash>)> {
         match &self.backend {
             #[cfg(feature = "remote")]
             Backend::Remote(remote) => remote.read_descriptors(msg_idx),
@@ -556,7 +594,7 @@ impl TensogramFile {
                     return Ok(found);
                 }
                 let msg = self.read_message(msg_idx)?;
-                decode::decode_descriptors(&msg)
+                decode::decode_descriptors_with_hashes(&msg)
             }
         }
     }
@@ -573,7 +611,7 @@ impl TensogramFile {
     fn read_local_descriptors(
         &self,
         msg_idx: usize,
-    ) -> Result<Option<(GlobalMetadata, Vec<DataObjectDescriptor>)>> {
+    ) -> Result<Option<(GlobalMetadata, Vec<DescriptorWithHash>)>> {
         self.ensure_scanned()?;
         let (msg_off, msg_len) = self.checked_offsets(msg_idx)?;
         let (msg_off, msg_len) = (msg_off as u64, msg_len as u64);
@@ -666,19 +704,25 @@ impl TensogramFile {
             }
             // v3 data-object footer: [cbor_offset u64][hash u64][ENDF 4]
             let cbor_offset = wire::read_u64_be(&footer, 0);
-            let desc = if fh.flags & DataObjectFlags::CBOR_AFTER_PAYLOAD != 0
+            let found = if fh.flags & DataObjectFlags::CBOR_AFTER_PAYLOAD != 0
                 && cbor_offset >= FRAME_HEADER_SIZE as u64
                 && cbor_offset < cbor_end
             {
                 let cbor = read_at(start + cbor_offset, to_usize(cbor_end - cbor_offset)?)?;
-                metadata::cbor_to_object_descriptor(&cbor)?
+                (
+                    metadata::cbor_to_object_descriptor(&cbor)?,
+                    framing::inline_hash(wire::read_u64_be(&footer, 8)),
+                )
             } else {
                 // Descriptor before the payload: its length is only known
                 // by parsing it, so read the frame.
                 let frame = read_at(start, to_usize(total)?)?;
-                framing::decode_data_object_frame(&frame)?.0
+                (
+                    framing::decode_data_object_frame(&frame)?.0,
+                    framing::frame_inline_hash(&frame)?,
+                )
             };
-            descriptors.push(desc);
+            descriptors.push(found);
         }
         // More than padding after the last object is a frame the index does
         // not list, such as another object or a preceder without one.
@@ -733,12 +777,25 @@ impl TensogramFile {
         obj_idx: usize,
         options: &DecodeOptions,
     ) -> Result<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)> {
+        self.decode_object_with_hash(msg_idx, obj_idx, options)
+            .map(without_hash)
+    }
+
+    /// [`decode_object`](Self::decode_object), with the inline hash of the
+    /// object's frame; see
+    /// [`decode_descriptors_with_hashes`](Self::decode_descriptors_with_hashes).
+    pub fn decode_object_with_hash(
+        &self,
+        msg_idx: usize,
+        obj_idx: usize,
+        options: &DecodeOptions,
+    ) -> Result<ObjectWithHash> {
         match &self.backend {
             #[cfg(feature = "remote")]
             Backend::Remote(remote) => remote.read_object(msg_idx, obj_idx, options),
             _ => {
                 let msg = self.read_message(msg_idx)?;
-                decode::decode_object(&msg, obj_idx, options)
+                decode::decode_object_with_hash(&msg, obj_idx, options)
             }
         }
     }
@@ -768,6 +825,19 @@ impl TensogramFile {
         obj_idx: usize,
         options: &DecodeOptions,
     ) -> Result<Vec<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)>> {
+        self.decode_object_batch_with_hashes(msg_indices, obj_idx, options)
+            .map(without_batch_hashes)
+    }
+
+    /// [`decode_object_batch`](Self::decode_object_batch), each object with
+    /// the inline hash of its frame.
+    #[cfg(feature = "remote")]
+    pub fn decode_object_batch_with_hashes(
+        &self,
+        msg_indices: &[usize],
+        obj_idx: usize,
+        options: &DecodeOptions,
+    ) -> Result<Vec<ObjectWithHash>> {
         match &self.backend {
             Backend::Remote(remote) => remote.read_object_batch(msg_indices, obj_idx, options),
             _ => Err(TensogramError::Io(std::io::Error::other(
@@ -992,13 +1062,25 @@ impl TensogramFile {
         &self,
         msg_idx: usize,
     ) -> Result<(GlobalMetadata, Vec<DataObjectDescriptor>)> {
+        self.decode_descriptors_with_hashes_async(msg_idx)
+            .await
+            .map(without_hashes)
+    }
+
+    /// Async sibling of
+    /// [`decode_descriptors_with_hashes`](Self::decode_descriptors_with_hashes).
+    #[cfg(feature = "async")]
+    pub async fn decode_descriptors_with_hashes_async(
+        &self,
+        msg_idx: usize,
+    ) -> Result<(GlobalMetadata, Vec<DescriptorWithHash>)> {
         #[cfg(feature = "remote")]
         if let Backend::Remote(remote) = &self.backend {
             return remote.read_descriptors_async(msg_idx).await;
         }
 
         let msg = self.read_message_async(msg_idx).await?;
-        tokio::task::spawn_blocking(move || decode::decode_descriptors(&msg))
+        tokio::task::spawn_blocking(move || decode::decode_descriptors_with_hashes(&msg))
             .await
             .map_err(|e| TensogramError::Io(std::io::Error::other(e)))?
     }
@@ -1010,6 +1092,20 @@ impl TensogramFile {
         obj_idx: usize,
         options: &DecodeOptions,
     ) -> Result<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)> {
+        self.decode_object_with_hash_async(msg_idx, obj_idx, options)
+            .await
+            .map(without_hash)
+    }
+
+    /// Async sibling of
+    /// [`decode_object_with_hash`](Self::decode_object_with_hash).
+    #[cfg(feature = "async")]
+    pub async fn decode_object_with_hash_async(
+        &self,
+        msg_idx: usize,
+        obj_idx: usize,
+        options: &DecodeOptions,
+    ) -> Result<ObjectWithHash> {
         #[cfg(feature = "remote")]
         if let Backend::Remote(remote) = &self.backend {
             return remote.read_object_async(msg_idx, obj_idx, options).await;
@@ -1017,7 +1113,7 @@ impl TensogramFile {
 
         let msg = self.read_message_async(msg_idx).await?;
         let opts = options.clone();
-        tokio::task::spawn_blocking(move || decode::decode_object(&msg, obj_idx, &opts))
+        tokio::task::spawn_blocking(move || decode::decode_object_with_hash(&msg, obj_idx, &opts))
             .await
             .map_err(|e| TensogramError::Io(std::io::Error::other(e)))?
     }
@@ -1060,6 +1156,20 @@ impl TensogramFile {
         obj_idx: usize,
         options: &DecodeOptions,
     ) -> Result<Vec<(GlobalMetadata, DataObjectDescriptor, Vec<u8>)>> {
+        self.decode_object_batch_with_hashes_async(msg_indices, obj_idx, options)
+            .await
+            .map(without_batch_hashes)
+    }
+
+    /// Async sibling of
+    /// [`decode_object_batch_with_hashes`](Self::decode_object_batch_with_hashes).
+    #[cfg(all(feature = "remote", feature = "async"))]
+    pub async fn decode_object_batch_with_hashes_async(
+        &self,
+        msg_indices: &[usize],
+        obj_idx: usize,
+        options: &DecodeOptions,
+    ) -> Result<Vec<ObjectWithHash>> {
         if let Backend::Remote(remote) = &self.backend {
             return remote
                 .read_object_batch_async(msg_indices, obj_idx, options)
