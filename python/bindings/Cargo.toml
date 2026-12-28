@@ -50,9 +50,9 @@ pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"], optional
 # `tokio::sync::Mutex` guards the async streaming encoder so the lock can be
 # held across `.await`. Only needed with the `async` feature; the encoder
 # writes to an in-memory `std::io::Cursor<Vec<u8>>` (tokio implements
-# AsyncWrite + AsyncSeek for it), so no extra tokio runtime features are
-# required here.
-tokio = { version = "1", features = ["sync"], optional = true }
+# AsyncWrite + AsyncSeek for it).  `rt` names the task types of the shared
+# runtime that delivers the results of the asynchronous functions.
+tokio = { version = "1", features = ["rt", "sync"], optional = true }
 
 [build-dependencies]
 bindman-utils = { version = "0.2", optional = true }
