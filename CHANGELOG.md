@@ -30,10 +30,11 @@ out whether your data is concerned.** The most important one: a partial read of
 
 - A partial read (`decode_range`, or a selection in xarray or dask) of `blosc2` data
   returned another block, without an error, when it started inside a blosc2 block,
-  reached into the next, and its length, rounded up to whole stored items, was the
-  length of that next block. With the default settings a block holds 65,536 stored
-  items; other codecs, levels and packed bit counts give other lengths, for example
-  32,768 values, or 87,380 values of 12 bits, and the last block is shorter.
+  reached into the next, and the stored items that it touched, from the first to the
+  last, were as many as that next block holds. With the default settings a block holds
+  65,536 stored items; other codecs, levels and packed bit counts give other lengths,
+  for example 32,768 values, or about 87,380 values of 12 bits. The last block can be
+  shorter.
 - This concerns 0.24.0 and 0.25.0, and probably all earlier releases, also when they
   read files of this release. The files are intact, and complete reads are right.
   Read parts of `blosc2` data again.
