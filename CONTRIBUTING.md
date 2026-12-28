@@ -9,7 +9,8 @@ Thank you for your interest in contributing. This guide will get you from zero t
 - Optional, for GRIB: Git, a network, CMake, Python 3, a C++17 compiler, libclang and the
   development files of OpenJPEG and libpng; the build compiles ecCodes
   ([details](docs/src/grib/overview.md#what-a-build-needs)). `scripts/test_grib_install.sh`
-  tests what users install.
+  tests what users install. A release build copies the libraries of ecCodes to
+  `~/.cargo/lib/tensogram-cli`, over those of an installed program.
 - Optional: Python 3.9+ and `uv` for Python bindings (`pip install uv` or https://docs.astral.sh/uv/getting-started/installation/)
 - Optional: Node ≥ 20 and `wasm-pack` (`cargo install wasm-pack`) for the TypeScript wrapper
 - Optional: mdbook for documentation (`cargo install mdbook`)

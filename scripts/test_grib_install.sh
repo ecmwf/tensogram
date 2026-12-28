@@ -9,7 +9,8 @@
 
 # Install the command line program and the Python wheel with GRIB support, take
 # their build folder away, and use them: each must work with the ecCodes that
-# was built for it.
+# was built for it. None of their files may make the loader look into the build
+# folder or a temporary folder.
 #
 #   scripts/test_grib_install.sh WORKDIR
 #
@@ -43,7 +44,61 @@ uv pip install "$work"/wheels/*.whl
 mv "$work/root" "$work/moved"
 rm -rf "$work/build" "$work/wheel-libs"
 
+# The search paths of a program or a library, one for each line.
+search_paths() {
+	case "$(uname)" in
+	Darwin) otool -l "$1" | awk '$1 == "cmd" { rpath = $2 == "LC_RPATH" }
+		rpath && $1 == "path" { sub(/^ *path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print }' ;;
+	*) readelf -d "$1" | sed -n 's/.*(R[UN]*PATH).*\[\(.*\)\]$/\1/p' | tr ':' '\n' ;;
+	esac
+}
+
+# Fail when a file has a search path into the work folder, where the build
+# folder is, or into a temporary folder, or one that starts at the current
+# folder. $1 is the one folder that is allowed anyway: where the program was
+# installed.
+check_search_paths() {
+	local installed=$1 file entries entry
+	shift
+	for file in "$@"; do
+		entries=$(search_paths "$file")
+		[ -n "$entries" ] || continue
+		while IFS= read -r entry; do
+			case $entry in
+			"$installed" | '$ORIGIN' | '$ORIGIN/'* | @loader_path* | @executable_path*) continue ;;
+			"$work"/* | /tmp/* | /private/tmp/* | /var/tmp/* | /var/folders/* | /private/var/folders/*) ;;
+			"${TMPDIR:-/tmp}"/*) ;;
+			/*) continue ;;
+			esac
+			echo "$file looks for libraries in '$entry'" >&2
+			exit 1
+		done <<<"$entries"
+	done
+}
+
 program=$work/moved/bin/tensogram
+libraries_of_program=()
+while IFS= read -r file; do
+	libraries_of_program+=("$file")
+done < <(find "$work/moved/lib/tensogram-cli" -type f)
+check_search_paths "$work/root/lib/tensogram-cli" "$program" "${libraries_of_program[@]}"
+# The check reads what it should: the program looks beside itself.
+search_paths "$program" | grep -E '^(\$ORIGIN|@executable_path)/\.\./lib/tensogram-cli$'
+
+# The module of the wheel and its libraries look nowhere outside the wheel.
+packages=$(python -c 'import os, tensogram; print(os.path.dirname(os.path.dirname(tensogram.__file__)))')
+files_of_wheel=0
+while IFS= read -r file; do
+	files_of_wheel=$((files_of_wheel + 1))
+	entries=$(search_paths "$file")
+	if grep -vE '^$|^\$ORIGIN$|^\$ORIGIN/\.\./tensogram\.libs$|^@loader_path' <<<"$entries"; then
+		echo "$file looks for libraries outside the wheel" >&2
+		exit 1
+	fi
+done < <(find "$packages"/tensogram* -type f \( -name '*.so*' -o -name '*.dylib' \))
+# The module, and at least ecCodes beside it.
+[ "$files_of_wheel" -ge 2 ]
+
 "$program" doctor
 
 # Every library of ecCodes that the program loads must be its own.

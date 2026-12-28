@@ -34,7 +34,9 @@ package, run `cargo clean -p eccodes-sys` and build again.
 that you start without Cargo needs them on the loader's path. A program that
 you install needs a `build.rs` that keeps them: see
 `bindman_utils::install_runtime_libs`, with `eccodes-sys` as a direct
-dependency.
+dependency. In a release build that function also writes the paths of the build
+folder into the program. The command line program does not: see its
+[`build.rs`](https://github.com/ecmwf/tensogram/blob/main/rust/tensogram-cli/build.rs).
 
 ### `system`: use an installed ecCodes
 

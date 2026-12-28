@@ -102,9 +102,12 @@ interpreter, WebAssembly tooling, or external C libraries.
 | `tensogram-wasm` | `rust/tensogram-wasm` | Needs `wasm-pack` and the `wasm32-unknown-unknown` target | `wasm-pack build rust/tensogram-wasm --target web` |
 
 The command line program and the Python bindings pass the choice of ecCodes on
-with the features `grib` (vendored) and `grib-system`. Their `build.rs` calls
-`bindman_utils::install_runtime_libs()`, which keeps the built libraries in
-`lib/<package>` of the install root and gives the program the paths to them.
+with the features `grib` (vendored) and `grib-system`. In a release build with
+`grib`, their `build.rs` copies the built libraries to `lib/<package>` of the
+install root, and neither the program nor a copy keeps a search path into the
+build folder or a temporary folder (`rust/tensogram-cli/runtime_libs.rs`, a
+symlink in the bindings). `bindman_utils::install_runtime_libs()` would keep
+them, so it is used only for debug builds and `grib-system`.
 
 ### Separate Python packages
 
