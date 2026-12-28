@@ -185,15 +185,18 @@ def test_masked_values_round_trip_through_packing_and_compression(write):
 
 
 @pytest.mark.parametrize("by_hand", [False, True], ids=["masked", "filled"])
-def test_packing_cannot_compute_its_parameters_with_masked_values(by_hand, write):
-    """As for NaN that the caller passes: the parameters have to be given."""
-    data, _, _ = _field_with_gaps()
+def test_packing_computes_its_parameters_from_the_values_that_are_not_masked(by_hand, write):
+    """As for NaN that the caller passes."""
+    data, values, mask = _field_with_gaps()
     if by_hand:
         data = np.ma.filled(data, np.nan)
-    descriptor = _descriptor("float64", data.shape, **PACKED, sp_bits_per_value=16)
+    descriptor = _descriptor("float64", values.shape, **PACKED, sp_bits_per_value=16)
 
-    with pytest.raises(ValueError, match="NaN value encountered at index 0"):
-        write(descriptor, data, allow_nan=True)
+    decoded = _decoded(write(descriptor, data, allow_nan=True))
+
+    assert np.array_equal(np.isnan(decoded), mask)
+    # The fill value below the mask plays no part in the steps.
+    np.testing.assert_allclose(decoded[~mask], values[~mask], rtol=0, atol=2**-10)
 
 
 # ── Everything else is refused ───────────────────────────────────────────────

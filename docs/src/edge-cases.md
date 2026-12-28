@@ -99,21 +99,13 @@ position lies past the last element.
 
 Use [integrity hashes](guide/error-handling.md) to detect damaged files.
 
-## NaN in Simple Packing
+## NaN and Inf in Simple Packing
 
-Simple packing cannot represent NaN. The quantization formula maps the range `[min, max]` onto integers, and NaN has no defined place in this range.
+Simple packing has no number for NaN, `+Inf` or `-Inf`.
 
-**What happens:** `compute_params()` returns `PackingError::NanValue(index)` if any value is NaN. The `encode()` function also rejects NaN inputs before packing.
+**What happens:** by default `encode()` rejects the input with `TensogramError::Encoding`, naming the element. `compute_params()`, which you call yourself, returns `PackingError::NanValue(index)` or `PackingError::InfiniteValue(index)`.
 
-**Solution:** Replace NaN values with a sentinel (e.g. the minimum representable value, or a separate bitmask object) before encoding.
-
-## Inf in Simple Packing
-
-Simple packing cannot represent `+Inf` or `-Inf` either.
-
-**What happens:** `compute_params()` returns `PackingError::InfiniteValue(index)`. `encode()` rejects the input with `TensogramError::Encoding`. `allow_inf: true` does not change this when the library computes the packing parameters from the data.
-
-**Solution:** to keep the positions of the Inf values, use `encoding: "none"` with `allow_inf: true`. See [NaN / Inf Handling](guide/nan-inf-handling.md).
+**Solution:** encode with `allow_nan: true` / `allow_inf: true`. The positions go into a bitmask, and the encoder computes the packing parameters from the other values. See [Missing values and `simple_packing`](guide/nan-inf-handling.md#missing-values-and-simple_packing).
 
 ## Decode Range on Compressed Data
 

@@ -534,39 +534,34 @@ fn e1_only_sp_binary_scale_factor_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// E2 — auto-compute uses the ORIGINAL data, not post-substitute bytes.
+// E2 — auto-compute leaves the masked values out.
 //
 // When `allow_nan = true` substitutes NaN with 0.0, running auto-compute
 // on the substituted bytes would derive a distorted sp_reference_value
-// (silent precision loss).  Auto-compute must run on the pre-substitute
-// data so non-finite inputs surface as a clean PackingError, telling
-// the user to either fix the data or supply explicit params.
+// (silent precision loss).  The params are those of the values that are
+// there.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn e2_nan_data_with_allow_nan_still_rejected_by_auto_compute() {
-    use tensogram::MaskMethod;
-
+fn e2_nan_data_with_allow_nan_gives_the_params_of_the_other_values() {
     let desc = make_auto_desc(vec![4], 16);
     let values: Vec<f64> = vec![270.0, f64::NAN, 280.0, 285.0];
-    let data = f64_bytes(&values);
-
-    // Even with allow_nan=true (which would normally substitute NaN
-    // with 0.0 and build a mask), the auto-compute step runs on the
-    // ORIGINAL data — `compute_params` rejects the NaN before any
-    // substitution-induced precision distortion can land in the
-    // descriptor.
     let opts = EncodeOptions {
         allow_nan: true,
-        nan_mask_method: MaskMethod::Roaring,
         ..EncodeOptions::default()
     };
-    let err = encode(&make_global_meta(), &[(&desc, &data)], &opts)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.to_lowercase().contains("nan"),
-        "auto-compute should surface NaN: {err}"
+
+    let message = encode(&make_global_meta(), &[(&desc, &f64_bytes(&values))], &opts).unwrap();
+
+    let (_, objects) = decode(&message, &DecodeOptions::default()).unwrap();
+    assert_eq!(
+        objects[0].0.params["sp_reference_value"],
+        CborValue::Float(270.0)
+    );
+    assert_eq!(
+        objects[0].0.params["sp_binary_scale_factor"],
+        CborValue::Integer((-12).into()),
+        "15 over 65535 steps"
     );
 }
 

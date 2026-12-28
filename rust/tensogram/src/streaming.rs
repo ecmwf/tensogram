@@ -262,7 +262,7 @@ impl<W: Write> StreamingEncoder<W> {
         // comment in encode::encode_one_object for why we use `data` rather
         // than `pipeline_input`.
         let mut final_desc = desc.clone();
-        crate::encode::complete_params(&mut final_desc, data)?;
+        crate::encode::complete_params(&mut final_desc, data, &mask_set)?;
 
         let config = crate::encode::build_pipeline_config_with_backend(
             &final_desc,

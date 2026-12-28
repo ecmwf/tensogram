@@ -82,6 +82,13 @@ class TensogramOutput(Output):
     Without stacking (default), every field is a separate 1-D object and the
     scalar ``"level"`` key is always stored when it is present in the
     checkpoint's GRIB keys.
+
+    Missing values
+    --------------
+    With ``allow_nan`` (the default, unless the run sets ``allow_nans: false``)
+    NaN and masked values are stored as NaN and read back as NaN, also with
+    ``encoding="simple_packing"``.  Without it a step that holds one raises
+    ``ValueError``.  ±Inf is always refused.
     """
 
     def __init__(
@@ -93,6 +100,7 @@ class TensogramOutput(Output):
         bits: int | None = None,
         compression: str = "zstd",
         dtype: str = "float32",
+        allow_nan: bool | None = None,
         storage_options: dict | None = None,
         stack_pressure_levels: bool = False,
         variables: list[str] | None = None,
@@ -124,6 +132,11 @@ class TensogramOutput(Output):
         self.bits = bits
         self.compression = compression
         self.dtype = dtype
+        # anemoi-inference's ``allow_nans`` is None until the run's input is
+        # seen to hold NaN: only False forbids it.
+        if allow_nan is None:
+            allow_nan = getattr(context, "allow_nans", None) is not False
+        self.allow_nan = allow_nan
         self.storage_options = storage_options or {}
         self.stack_pressure_levels = stack_pressure_levels
         self._handle = None
@@ -184,9 +197,8 @@ class TensogramOutput(Output):
             ("latitude", state["latitudes"]),
             ("longitude", state["longitudes"]),
         ]:
-            # ``asanyarray`` keeps the mask of a masked array, which
-            # tensogram refuses to drop.
-            arr = np.asanyarray(coord_arr, dtype=np.float64)
+            # A masked value is a missing one: NaN, not what lies below the mask.
+            arr = np.ma.filled(np.asanyarray(coord_arr, dtype=np.float64), np.nan)
             global_meta["base"].append(
                 {
                     "name": _COORD_NAME_MAP[coord_name],
@@ -218,7 +230,7 @@ class TensogramOutput(Output):
 
         import tensogram
 
-        msg_bytes = tensogram.encode(global_meta, descriptors_and_data)
+        msg_bytes = tensogram.encode(global_meta, descriptors_and_data, allow_nan=self.allow_nan)
         self._handle.write(msg_bytes)
 
     def close(self) -> None:
@@ -308,7 +320,8 @@ class TensogramOutput(Output):
     # ------------------------------------------------------------------
 
     def _prepare_array(self, values: np.ndarray) -> np.ndarray:
-        arr = np.asanyarray(values, dtype=self._numpy_dtype, order="C")
+        # A masked value is a missing one: NaN, not what lies below the mask.
+        arr = np.ma.filled(np.asanyarray(values, dtype=self._numpy_dtype, order="C"), np.nan)
         if self.encoding == "simple_packing" and not (
             arr.dtype == np.float32 and _has_new_packing()
         ):
@@ -368,8 +381,7 @@ class TensogramOutput(Output):
         first_grib = group[0][2]
 
         arrays = [self._prepare_array(item[3]) for item in group]
-        # ``np.column_stack`` would drop the masks.
-        stacked = np.ma.column_stack(arrays)
+        stacked = np.column_stack(arrays)
 
         mars = {
             **mars_extra,

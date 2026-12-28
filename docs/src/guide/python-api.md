@@ -178,6 +178,39 @@ desc = {"type": "ntensor", "shape": shape, "dtype": "float64",
 
 > **Invalid combinations:** Some pipeline combinations are rejected at encode time — e.g. `zfp` + `shuffle` (ZFP operates on typed floats, not byte-shuffled data) or `simple_packing` + `sz3` (both are encoding stages). See [Compression — Invalid Combinations](../encodings/compression.md#invalid-combinations).
 
+### Missing values
+
+Pass `allow_nan=True` (and `allow_inf=True` for ±Inf) and leave the NaN in your
+array. A `numpy.ma` array works as well: its masked values are stored as NaN.
+`simple_packing` computes its parameters from the other values only.
+
+```python
+import numpy as np
+import tensogram
+
+# A temperature field with points that have no value.
+temperature = (285.0 + 10.0 * np.sin(np.linspace(0.0, 6.0, 10_000))).astype(np.float32)
+temperature[::13] = np.nan
+
+desc = {
+    "type": "ntensor",
+    "shape": [10_000],
+    "dtype": "float32",
+    "encoding": "simple_packing",
+    "sp_bits_per_value": 16,
+    "compression": "szip",
+}
+msg = tensogram.encode({}, [(desc, temperature)], allow_nan=True)
+
+[(stored, decoded)] = tensogram.decode(msg).objects
+assert np.array_equal(np.isnan(decoded), np.isnan(temperature))
+# The 16 bits cover the 20 K between the smallest and the largest value.
+assert stored.params["sp_reference_value"] == np.nanmin(temperature)
+np.testing.assert_allclose(decoded, temperature, rtol=0, atol=2**-11)
+```
+
+See [NaN / Inf Handling](nan-inf-handling.md) for what is stored.
+
 ### Multiple objects per message
 
 A single message can contain multiple tensors, each with its own descriptor:
@@ -816,7 +849,7 @@ with `--features netcdf`.
 |-----------|------|
 | `FileNotFoundError` | `convert_grib(path)` / `convert_netcdf(path)` called with a non-existent path (subclass of `OSError`). |
 | `OSError` | Other file I/O failures (permission denied, disk error, etc.). |
-| `ValueError` | Invalid parameters; unknown dtype; NaN or Inf in simple packing, or in other input without `allow_nan` / `allow_inf`; `simple_packing` of a dtype other than `float32` / `float64`; unknown validation level; invalid `grouping` / `split_by` / `hash`; unknown codec / bit width in the conversion pipeline; empty/non-GRIB input buffer; `split_by="record"` on a NetCDF without an unlimited dimension. |
+| `ValueError` | Invalid parameters; unknown dtype; NaN or Inf in input without `allow_nan` / `allow_inf`, or in a conversion that is asked for simple packing; `simple_packing` of a dtype other than `float32` / `float64`; unknown validation level; invalid `grouping` / `split_by` / `hash`; unknown codec / bit width in the conversion pipeline; empty/non-GRIB input buffer; `split_by="record"` on a NetCDF without an unlimited dimension. |
 | `tensogram.HashMismatchError` | With `verify_hash=True`: a stored hash differs from the data. Subclass of `tensogram.IntegrityError`, which derives from `Exception`. |
 | `tensogram.MissingHashError` | With `verify_hash=True`: an object has no hash. Subclass of `tensogram.IntegrityError`. |
 | `RuntimeError` | Calling `convert_grib` / `convert_grib_buffer` / `convert_netcdf` on a wheel built without the feature; internal ecCodes / libnetcdf C-library failures that cannot be classified as caller-input errors. |
