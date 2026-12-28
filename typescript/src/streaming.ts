@@ -73,8 +73,9 @@ const frameRegistry = new FinalizationRegistry<WbgDecodedFrame>((handle) => {
  * ```
  *
  * The generator cleans up on early `break`, thrown exceptions, and
- * `AbortSignal` firing. Corrupt messages are silently skipped — pass
- * `onError` to observe them.
+ * `AbortSignal` firing. An aborted iteration throws the signal's `reason`, so
+ * that it never looks like a complete stream. Corrupt messages are silently
+ * skipped — pass `onError` to observe them.
  */
 export async function* decodeStream(
   stream: ReadableStream<Uint8Array>,
@@ -107,7 +108,16 @@ export async function* decodeStream(
     while (true) {
       options.signal?.throwIfAborted();
 
-      const { done, value } = await reader.read();
+      // An abort cancels the reader, so a waiting `read()` ends as `done`,
+      // like one at the end of a complete stream: only the signal tells them
+      // apart.  The abort reason also stands for the error of a source that
+      // failed because of the abort.
+      const { done, value } = await reader
+        .read()
+        .finally(() => options.signal?.throwIfAborted());
+      // The signal may also fire after the read has ended and before the
+      // generator goes on.
+      options.signal?.throwIfAborted();
       if (done) break;
       if (value === undefined) continue;
 
@@ -115,21 +125,15 @@ export async function* decodeStream(
       reportErrors(decoder, options.onError, lastReportedSkipCount);
       lastReportedSkipCount = decoder.skipped_count();
 
+      // `feed` queues every frame that is complete, so none is left behind.
       for (;;) {
+        // The caller may abort while it holds a frame.
+        options.signal?.throwIfAborted();
         const handle = rethrowTyped(() => decoder.next_frame());
         if (handle === undefined) break;
         yield freeOnThrow(handle, () => buildFrame(handle));
       }
     }
-
-    // Drain any frames that completed on the final chunk.
-    for (;;) {
-      const handle = rethrowTyped(() => decoder.next_frame());
-      if (handle === undefined) break;
-      yield freeOnThrow(handle, () => buildFrame(handle));
-    }
-
-    reportErrors(decoder, options.onError, lastReportedSkipCount);
   } finally {
     options.signal?.removeEventListener('abort', onAbort);
     try {

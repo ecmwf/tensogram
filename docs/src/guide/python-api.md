@@ -61,13 +61,30 @@ such as `>f4`.
 no byte order: they are stored as they are under any dtype, so they must already
 be in `byte_order`.
 
-The elements of any other array must be as wide as those of the dtype (for a
-complex dtype, as one part), else `encode` raises `ValueError`: give `float16`
-and `bfloat16` values as `uint16`, and complex values as a view of their parts,
-`a.view(np.float32)` for `complex64` (complex arrays are not accepted).
+Any other array must hold the values of the dtype, else `encode` raises
+`ValueError`. Nothing is converted: an `int32` array under dtype `float32` is an
+error. Give `float16` and `bfloat16` values as `uint16`, and complex values as
+their parts. Fill masked places and make the array native before you view it:
+`np.ma.filled(a, np.nan).astype(np.float16).view(np.uint16)`, or
+`np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32)`, with
+`allow_nan=True` if values are masked. Complex, `float16`, `bool` and
+`datetime64` arrays are not accepted as they are. See
+[Array Types and Dtypes](../edge-cases.md#array-types-and-dtypes).
 
-A `memoryview` or `array.array` of multi-byte elements is refused: it is neither
-bytes nor a NumPy array. Pass `np.asarray(data)`.
+A `memoryview`, `array.array` or other buffer is taken only if its elements are
+plain bytes (format `B`, `b` or `c`). One of multi-byte elements or of `bool` is
+refused. Pass multi-byte elements as `np.asarray(data)`, and the bytes of a
+`bool` buffer as `bytes(data)`.
+
+**Masked arrays.** What lies below the mask of a `numpy.ma` array is never
+stored. With `allow_nan=True` the masked values of float data are stored as NaN.
+Any other masked value raises `ValueError`; pass `np.ma.filled(a, value)` with a
+value of your choice. An array without a masked value is stored as any other.
+See [NumPy masked arrays](nan-inf-handling.md#numpy-masked-arrays).
+
+A `list`, `tuple` or `range` holds numbers, not bytes. It is taken only under
+dtype `uint8`. For another dtype make an array first, for example
+`np.asarray(data, dtype=np.float32)`, else `encode` raises `ValueError`.
 
 ### Descriptor keys
 
@@ -162,6 +179,39 @@ desc = {"type": "ntensor", "shape": shape, "dtype": "float64",
 
 > **Invalid combinations:** Some pipeline combinations are rejected at encode time — e.g. `zfp` + `shuffle` (ZFP operates on typed floats, not byte-shuffled data) or `simple_packing` + `sz3` (both are encoding stages). See [Compression — Invalid Combinations](../encodings/compression.md#invalid-combinations).
 
+### Missing values
+
+Pass `allow_nan=True` (and `allow_inf=True` for ±Inf) and leave the NaN in your
+array. A `numpy.ma` array works as well: its masked values are stored as NaN.
+`simple_packing` computes its parameters from the other values only.
+
+```python
+import numpy as np
+import tensogram
+
+# A temperature field with points that have no value.
+temperature = (285.0 + 10.0 * np.sin(np.linspace(0.0, 6.0, 10_000))).astype(np.float32)
+temperature[::13] = np.nan
+
+desc = {
+    "type": "ntensor",
+    "shape": [10_000],
+    "dtype": "float32",
+    "encoding": "simple_packing",
+    "sp_bits_per_value": 16,
+    "compression": "szip",
+}
+msg = tensogram.encode({}, [(desc, temperature)], allow_nan=True)
+
+[(stored, decoded)] = tensogram.decode(msg).objects
+assert np.array_equal(np.isnan(decoded), np.isnan(temperature))
+# The 16 bits cover the 20 K between the smallest and the largest value.
+assert stored.params["sp_reference_value"] == np.nanmin(temperature)
+np.testing.assert_allclose(decoded, temperature, rtol=0, atol=2**-11)
+```
+
+See [NaN / Inf Handling](nan-inf-handling.md) for what is stored.
+
 ### Multiple objects per message
 
 A single message can contain multiple tensors, each with its own descriptor:
@@ -215,8 +265,9 @@ If you already have compressed/packed payloads (e.g. from another system), use `
 msg = tensogram.encode_pre_encoded(meta, [(desc, pre_compressed_bytes)])
 ```
 
-A payload is `bytes`, `bytearray` or a one-dimensional `uint8` array. Other
-NumPy arrays are refused.
+A payload is bytes: `bytes`, `bytearray`, another buffer of plain bytes such as
+a `memoryview`, or a one-dimensional `uint8` array. Other NumPy arrays and lists
+of numbers are refused.
 
 See [Pre-Encoded Data API](encode-pre-encoded.md) for details.
 
@@ -799,7 +850,7 @@ with `--features netcdf`.
 |-----------|------|
 | `FileNotFoundError` | `convert_grib(path)` / `convert_netcdf(path)` called with a non-existent path (subclass of `OSError`). |
 | `OSError` | Other file I/O failures (permission denied, disk error, etc.). |
-| `ValueError` | Invalid parameters; unknown dtype; NaN or Inf in simple packing, or in other input without `allow_nan` / `allow_inf`; `simple_packing` of a dtype other than `float32` / `float64`; unknown validation level; invalid `grouping` / `split_by` / `hash`; unknown codec / bit width in the conversion pipeline; empty/non-GRIB input buffer; `split_by="record"` on a NetCDF without an unlimited dimension. |
+| `ValueError` | Invalid parameters; unknown dtype; NaN or Inf in input without `allow_nan` / `allow_inf`, or in a conversion that is asked for simple packing; `simple_packing` of a dtype other than `float32` / `float64`; unknown validation level; invalid `grouping` / `split_by` / `hash`; unknown codec / bit width in the conversion pipeline; empty/non-GRIB input buffer; `split_by="record"` on a NetCDF without an unlimited dimension. |
 | `tensogram.HashMismatchError` | With `verify_hash=True`: a stored hash differs from the data. Subclass of `tensogram.IntegrityError`, which derives from `Exception`. |
 | `tensogram.MissingHashError` | With `verify_hash=True`: an object has no hash. Subclass of `tensogram.IntegrityError`. |
 | `RuntimeError` | Calling `convert_grib` / `convert_grib_buffer` / `convert_netcdf` on a wheel built without the feature; internal ecCodes / libnetcdf C-library failures that cannot be classified as caller-input errors. |

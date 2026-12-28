@@ -326,6 +326,15 @@ format-agnostic; export is exposed only through feature-gated `to-grib` /
   complex if available) and a compressed NetCDF-4 (deflate + shuffle + chunk)
   fixture — the shipped set under-covers the encoding matrix.
 
+- [ ] **netcdf — pack variables with missing values**: the importer stores a
+  variable with NaN without `simple_packing`, with a warning. The encoder can
+  pack such data with `allow_nan`: it computes the parameters from the valid
+  values. The importer computes the parameters itself, from all the values
+  (`apply_pipeline` in `rust/tensogram/src/pipeline.rs`, which refuses NaN):
+  give it the valid values only, or leave `sp_reference_value` and
+  `sp_binary_scale_factor` to the encoder. The warning and
+  `docs/src/guide/convert-netcdf.md` change with it.
+
 ### Progress (branch `feat/grib-netcdf-roundtrip`, PR #147)
 
 Landed and green (full suite + clippy + fmt on each crate):

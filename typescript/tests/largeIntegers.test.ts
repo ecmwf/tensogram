@@ -32,7 +32,7 @@ import {
   type DecodedFrame,
   type GlobalMetadata,
 } from '../src/index.js';
-import { initOnce, makeDescriptor, rangeFetch } from './helpers.js';
+import { initOnce, largeDimensionMessage, makeDescriptor, rangeFetch } from './helpers.js';
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 const MIN_SAFE = Number.MIN_SAFE_INTEGER;
@@ -160,23 +160,9 @@ function openRemote(body: Uint8Array): Promise<TensogramFile> {
   return TensogramFile.fromUrl('https://example.invalid/large.tgm', { fetch });
 }
 
-/**
- * An empty tensor, which may have dimensions of any size.  The descriptor
- * type only allows `number`, so a larger dimension takes a cast to write.
- */
-function emptyTensor(shape: Array<number | bigint>, strides: Array<number | bigint>): Uint8Array {
-  const descriptor = {
-    ...makeDescriptor([0], 'float32'),
-    ndim: shape.length,
-    shape,
-    strides,
-  } as unknown as DataObjectDescriptor;
-  return encode({}, [{ descriptor, data: new Float32Array(0) }]);
-}
-
 describe('a descriptor dimension beyond the safe range', () => {
   const huge = 2n ** 60n;
-  const message = (): Uint8Array => emptyTensor([huge, 0], [0, 1]);
+  const message = (): Uint8Array => largeDimensionMessage('huge_dimension');
 
   const expected = `descriptor field 'shape[0]' is ${huge}, beyond Number.MAX_SAFE_INTEGER`;
 
@@ -225,16 +211,19 @@ describe('a descriptor dimension beyond the safe range', () => {
   });
 
   it('starts just above Number.MAX_SAFE_INTEGER', () => {
-    const msg = decode(emptyTensor([MAX_SAFE, 0], [0, 1]));
+    const descriptor = { ...makeDescriptor([0, 0], 'float32'), shape: [MAX_SAFE, 0] };
+    const msg = decode(
+      encode({}, [{ descriptor: { ...descriptor, strides: [0, 1] }, data: new Float32Array(0) }]),
+    );
     expect(msg.objects[0].descriptor.shape).toStrictEqual([MAX_SAFE, 0]);
     msg.close();
-    expect(() => decode(emptyTensor([2n ** 53n, 0], [0, 1]))).toThrow(
+    expect(() => decode(largeDimensionMessage('dimension_2_53'))).toThrow(
       `descriptor field 'shape[0]' is ${2n ** 53n},`,
     );
   });
 
   it('is named when it is a stride', () => {
-    expect(() => decode(emptyTensor([0], [huge]))).toThrow(
+    expect(() => decode(largeDimensionMessage('huge_stride'))).toThrow(
       `descriptor field 'strides[0]' is ${huge},`,
     );
   });

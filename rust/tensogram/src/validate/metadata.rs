@@ -241,7 +241,8 @@ pub(crate) fn validate_metadata(
             }
         };
 
-        if desc.ndim as usize != desc.shape.len() {
+        // Compared as u64: a usize of 32 bits would drop the upper bits of `ndim`.
+        if desc.ndim != desc.shape.len() as u64 {
             issues.push(err(
                 IssueCode::NdimShapeMismatch,
                 ValidationLevel::Metadata,

@@ -239,6 +239,13 @@ The `params` field in `DataObjectDescriptor` is for encoding parameters only (e.
 
 **szip:**
 
+Every `szip` object holds `szip_rsi`, `szip_block_size` and `szip_flags`. When
+you encode values and leave one out, the encoder uses 128, 16 or 8 and writes
+it here: see [Default settings](../encodings/compression.md#default-settings).
+To decompress a payload with libaec yourself, you need more flags than the
+stored ones for some objects: see
+[Reading the stream with libaec](../encodings/compression.md#reading-the-stream-with-libaec).
+
 | Key | Type | Description |
 |-----|------|-------------|
 | `szip_rsi` | uint | Reference sample interval, in blocks: 1 to 4096 |

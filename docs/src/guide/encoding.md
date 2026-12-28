@@ -92,7 +92,7 @@ Then, for the whole message:
 
 `simple_packing` takes `float32` and `float64` objects. A `float32` object is packed with the same integers and parameters as the same values in `float64`, and decodes to `float32`.
 
-To use simple_packing, set `sp_bits_per_value` in the `DataObjectDescriptor`. If `sp_reference_value` and `sp_binary_scale_factor` are both absent, `encode()` computes them from the data. To set them yourself (for example, to use one reference value for many objects), compute them first:
+To use simple_packing, set `sp_bits_per_value` in the `DataObjectDescriptor`. If `sp_reference_value` and `sp_binary_scale_factor` are both absent, `encode()` computes them from the data, leaving out the NaN and Inf that `allow_nan` / `allow_inf` let through (see [Missing values](nan-inf-handling.md#missing-values-and-simple_packing)). To set them yourself (for example, to use one reference value for many objects), compute them first:
 
 ```rust
 use tensogram_encodings::simple_packing;
@@ -165,7 +165,6 @@ Each descriptor independently specifies its own encoding, compression, dtype, an
 | Error | Cause |
 |---|---|
 | `Encoding` | NaN or Inf in float or complex data, unless `allow_nan` / `allow_inf` is set |
-| `Encoding` | NaN or Inf when the library computes the simple_packing parameters, even with those options |
 | `Encoding` | simple_packing on a dtype other than `float32` or `float64` |
 | `Encoding` | simple_packing parameters that no reader accepts (see [Limits of the parameters](../encodings/simple-packing.md#limits-of-the-parameters)), or a `float32` value that would read back as infinity |
 | `Encoding` | `sp_bits_per_value` above 64 (above `u32::MAX` it is a `Metadata` error) |

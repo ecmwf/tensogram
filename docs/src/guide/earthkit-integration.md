@@ -155,6 +155,66 @@ encoded = enc.encode(my_dataset)
 encoded.to_file("out.tgm")
 ```
 
+## Missing values
+
+earthkit-data marks a missing value with NaN, for example where a GRIB
+field has a bitmap.  The encoder follows this:
+
+- A NaN, and a masked value of a floating-point array (also in the masked
+  chunks of a Dask array), is recorded in a mask in the message.  Reading
+  gives NaN at the same places.
+- `allow_nan=False` refuses them with a `ValueError`.
+- A masked integer is always refused, as integers have no NaN.  Choose a
+  value first, with `np.ma.filled`.
+- Infinity is not a missing value.  It is always refused.
+
+```python
+import tempfile
+from pathlib import Path
+
+import earthkit.data as ekd
+import numpy as np
+import xarray as xr
+
+import tensogram_earthkit
+
+dataset = xr.Dataset(
+    {"sst": (("latitude", "longitude"), np.array([[290.0, np.nan], [291.0, 292.0]]))},
+    coords={"latitude": [10.0, 0.0], "longitude": [0.0, 10.0]},
+)
+
+with tempfile.TemporaryDirectory() as folder:
+    path = str(Path(folder) / "sea_surface_temperature")
+    ekd.to_target("file", path, data=dataset, encoder="tensogram")
+
+    restored = ekd.from_source("tensogram", path).to_xarray()
+    np.testing.assert_array_equal(restored["sst"].values, dataset["sst"].values)
+
+    try:
+        ekd.to_target("file", path, data=dataset, encoder="tensogram", allow_nan=False)
+    except ValueError as error:
+        print(error)
+    else:
+        raise AssertionError("allow_nan=False must refuse NaN")
+```
+
+`allow_nan` is the only option of the encoder.  Give it to `to_target`,
+to `encode`, or to `TensogramEncoder(allow_nan=False)`.  Any other option,
+such as a misspelled one, raises `TypeError`.  A target made with
+`ekd.create_target` does not pass its options on: give `allow_nan` to its
+`write` call.
+
+A field read from a tensogram file does not describe its grid in the way
+the GRIB encoder of earthkit-data needs.  To write it to GRIB, give the
+encoder the values and a GRIB field as template.  `check_nans=True` makes
+it write a bitmap for the missing values:
+
+```python
+(field,) = ekd.from_source("tensogram", "out.tgm").to_fieldlist()
+ekd.to_target("file", "back.grib", encoder="grib", values=field.to_numpy(),
+              template=original_grib_field, check_nans=True)
+```
+
 ## Array namespace
 
 `earthkit-utils` provides the `array_namespace` abstraction

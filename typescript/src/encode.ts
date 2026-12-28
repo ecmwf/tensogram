@@ -52,8 +52,9 @@ const COMPRESSION_BACKENDS: Record<CompressionBackend, true> = {
  * @param metadata - Global metadata (free-form CBOR; only `base`, `_reserved_`, and `_extra_` are library-interpreted)
  * @param objects  - Data objects; each `data` is any `ArrayBufferView`
  *                   (`TypedArray`, `DataView`, ...).  A typed array of wider
- *                   elements is stored in the descriptor's `byte_order`;
- *                   `Uint8Array` and `DataView` bytes are stored as they are.
+ *                   elements must fit the descriptor's dtype and is stored in
+ *                   its `byte_order`; `Uint8Array`, `Int8Array` and `DataView`
+ *                   bytes fit any dtype and are stored as they are.
  * @param options  - Optional hash selection, strict-finite flags, and
  *                   aggregate-hash placement.  See {@link EncodeOptions}.
  * @returns Wire-format bytes as a `Uint8Array`
@@ -64,8 +65,8 @@ const COMPRESSION_BACKENDS: Record<CompressionBackend, true> = {
  * @throws {InvalidArgumentError} if `aggregateHash` or `compressionBackend`
  *                         names an unknown value, `smallMaskThresholdBytes`
  *                         is not a non-negative safe integer, or a typed array
- *                         has elements of another width than the descriptor's
- *                         dtype (`Uint8Array` and `DataView` fit any)
+ *                         does not fit the descriptor's dtype (an `Int32Array`
+ *                         under `float32`, say)
  */
 export function encode(
   metadata: GlobalMetadata,
