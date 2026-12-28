@@ -5257,26 +5257,30 @@ fn array_fits(name: &str, kind: u8, width: usize, dtype: Dtype) -> bool {
 /// both types and the array that the dtype takes.
 fn refused_array(name: &str, width: usize, dtype: Dtype) -> PyErr {
     let accepted = match dtype {
-        // `astype` first makes the array native: a view of bytes in the other
-        // order would read other values.
+        // `np.ma.filled` returns other arrays as they are: a view keeps a mask,
+        // or cannot be taken of a masked array.  `astype` makes the array
+        // native: a view of bytes in the other order would read other values.
         Dtype::Float16 => {
-            "a uint16 array of its bits (of a float16 array: a.astype(np.float16).view(np.uint16))"
+            "a uint16 array of its bits (of a float16 array: \
+             np.ma.filled(a, np.nan).astype(np.float16).view(np.uint16), \
+             with allow_nan=True if values are masked)"
         }
         Dtype::Bfloat16 => {
             "a uint16 array of its bits (of a bfloat16 array: \
-             a.astype(ml_dtypes.bfloat16).view(np.uint16))"
+             np.ma.filled(a, np.nan).astype(ml_dtypes.bfloat16).view(np.uint16), \
+             with allow_nan=True if values are masked)"
         }
         Dtype::Float32 => "a float32 array",
         Dtype::Float64 => "a float64 array",
-        // `np.ma.filled` returns other arrays as they are.  A masked array of
-        // complex values cannot be viewed as its parts.
         Dtype::Complex64 => {
             "a float32 array of its parts (of a complex64 array: \
-             np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32))"
+             np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32), \
+             with allow_nan=True if values are masked)"
         }
         Dtype::Complex128 => {
             "a float64 array of its parts (of a complex128 array: \
-             np.ravel(np.ma.filled(a, np.nan).astype(np.complex128)).view(np.float64))"
+             np.ravel(np.ma.filled(a, np.nan).astype(np.complex128)).view(np.float64), \
+             with allow_nan=True if values are masked)"
         }
         Dtype::Int8 => "an int8 array",
         Dtype::Int16 => "an int16 array",
@@ -5286,7 +5290,8 @@ fn refused_array(name: &str, width: usize, dtype: Dtype) -> PyErr {
         Dtype::Uint16 => "a uint16 array",
         Dtype::Uint32 => "a uint32 array",
         Dtype::Uint64 => "a uint64 array",
-        Dtype::Bitmask => "a uint8 array of the packed bits (np.packbits)",
+        // `np.packbits` alone would pack what lies below a mask.
+        Dtype::Bitmask => "a uint8 array of the packed bits (np.packbits(np.ma.filled(a, value)))",
     };
     // An array of the dtype's own type that has to be given in another form.
     if name == dtype.to_string() {
@@ -5403,9 +5408,11 @@ fn plain_bytes(item: &Bound<'_, PyAny>) -> PyResult<Option<Vec<u8>>> {
     // A prefix says the byte order, which one byte does not have.
     let code = format.trim_start_matches(['@', '=', '<', '>', '!']);
     if !matches!(code, "B" | "b" | "c") {
+        // `np.asarray` would give an array of that format, such as `bool`,
+        // which is refused too.
         return Err(PyValueError::new_err(format!(
-            "cannot take a buffer of format '{format}' as bytes; pass it as a numpy array \
-             (np.asarray) or as its bytes (bytes(data))"
+            "cannot take a buffer of format '{format}' as bytes; to store its bytes as they \
+             are, pass bytes(data)"
         )));
     }
     let bytes = view.call_method0("tobytes")?;

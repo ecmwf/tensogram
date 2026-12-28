@@ -64,16 +64,17 @@ be in `byte_order`.
 Any other array must hold the values of the dtype, else `encode` raises
 `ValueError`. Nothing is converted: an `int32` array under dtype `float32` is an
 error. Give `float16` and `bfloat16` values as `uint16`, and complex values as
-their parts. Make the array native before you view it, so that the values are
-also right for an array in the other byte order:
-`a.astype(np.float16).view(np.uint16)`, or
-`np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32)`. Complex, `float16`, `bool`
-and `datetime64` arrays are not accepted as they are. See
+their parts. Fill masked places and make the array native before you view it:
+`np.ma.filled(a, np.nan).astype(np.float16).view(np.uint16)`, or
+`np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32)`, with
+`allow_nan=True` if values are masked. Complex, `float16`, `bool` and
+`datetime64` arrays are not accepted as they are. See
 [Array Types and Dtypes](../edge-cases.md#array-types-and-dtypes).
 
 A `memoryview`, `array.array` or other buffer is taken only if its elements are
 plain bytes (format `B`, `b` or `c`). One of multi-byte elements or of `bool` is
-refused. Pass `np.asarray(data)`.
+refused. Pass multi-byte elements as `np.asarray(data)`, and the bytes of a
+`bool` buffer as `bytes(data)`.
 
 **Masked arrays.** What lies below the mask of a `numpy.ma` array is never
 stored. With `allow_nan=True` the masked values of float data are stored as NaN.
