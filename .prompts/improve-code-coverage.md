@@ -13,7 +13,7 @@ Perform a comprehensive code coverage analysis and fill gaps to reach 95%+ cover
 
 **Rust:**
 ```
-cargo llvm-cov --workspace --all-features --summary-only
+cargo llvm-cov --workspace --features tensogram/remote,tensogram/async --summary-only
 ```
 
 **Python:**

@@ -14,6 +14,7 @@
 #[path = "../runtime_libs.rs"]
 mod runtime_libs;
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use runtime_libs::{Libraries, install, install_root, macho_rpaths, may_keep, restrict_elf};
@@ -153,6 +154,16 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// The names in `folder`, in order.
+fn names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
 fn installed_libraries_hold_no_path_into_the_build_folder() {
     let folder = tempfile::tempdir().unwrap();
@@ -163,23 +174,39 @@ fn installed_libraries_hold_no_path_into_the_build_folder() {
     std::fs::write(built.join("libx.so.1"), elf(DT_RPATH, &path)).unwrap();
     std::os::unix::fs::symlink("libx.so.1", built.join("libx.so")).unwrap();
     let libraries = Libraries {
-        folders: &[built],
+        folders: std::slice::from_ref(&built),
         copy: &copy,
         macho: false,
         temporary: std::slice::from_ref(&build),
     };
     let destination = folder.path().join("root/lib/app");
 
-    // A second installation replaces the first.
-    for _ in 0..2 {
-        install(&libraries, &build.join("staging"), &destination).unwrap();
-        let installed = std::fs::read(destination.join("libx.so.1")).unwrap();
-        assert_eq!(strings(&installed)[0], "$ORIGIN");
-        assert_eq!(
-            std::fs::read_link(destination.join("libx.so")).unwrap(),
-            Path::new("libx.so.1")
-        );
-    }
+    install(&libraries, &build.join("staging"), &destination).unwrap();
+    let mut open = std::fs::File::open(destination.join("libx.so.1")).unwrap();
+
+    // A second installation replaces the files and does not write over them:
+    // a program that has one open still reads the first.
+    let path = format!("{path}:/opt/openjpeg/lib");
+    std::fs::write(built.join("libx.so.1"), elf(DT_RPATH, &path)).unwrap();
+    install(&libraries, &build.join("staging"), &destination).unwrap();
+    let mut first = Vec::new();
+    open.read_to_end(&mut first).unwrap();
+    assert_eq!(strings(&first)[0], "$ORIGIN");
+    let second = std::fs::read(destination.join("libx.so.1")).unwrap();
+    assert_eq!(strings(&second)[0], "$ORIGIN:/opt/openjpeg/lib");
+    assert_eq!(
+        std::fs::read_link(destination.join("libx.so")).unwrap(),
+        Path::new("libx.so.1")
+    );
+    assert_eq!(names(&destination), ["libx.so", "libx.so.1"]);
+
+    // A file that cannot be put in place is an error, and leaves nothing
+    // behind.
+    std::fs::remove_file(destination.join("libx.so.1")).unwrap();
+    std::fs::create_dir(destination.join("libx.so.1")).unwrap();
+    let error = install(&libraries, &build.join("staging"), &destination).unwrap_err();
+    assert!(error.contains("cannot install"), "{error}");
+    assert_eq!(names(&destination), ["libx.so", "libx.so.1"]);
 
     // A folder that cannot be created is an error.
     let file = folder.path().join("file");

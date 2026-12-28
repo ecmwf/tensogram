@@ -103,8 +103,8 @@ interpreter, WebAssembly tooling, or external C libraries.
 
 The command line program and the Python bindings pass the choice of ecCodes on
 with the features `grib` (vendored) and `grib-system`. In a release build with
-`grib`, their `build.rs` copies the built libraries to `lib/<package>` of the
-install root, and neither the program nor a copy keeps a search path into the
+`grib`, their `build.rs` copies the built libraries to `lib/<package>/<version>`
+of the install root, and neither the program nor a copy keeps a search path into the
 build folder or a temporary folder (`rust/tensogram-cli/runtime_libs.rs`, a
 symlink in the bindings). `bindman_utils::install_runtime_libs()` would keep
 them, so it is used only for debug builds and `grib-system`.

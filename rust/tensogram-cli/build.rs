@@ -8,8 +8,8 @@
 
 //! The shared libraries of the ecCodes that the feature `grib` builds.
 //!
-//! A release build copies them to `lib/tensogram-cli` beside the `bin/` folder
-//! that `cargo install` writes to (`CARGO_INSTALL_ROOT`, else `CARGO_HOME`).
+//! A release build copies them to `lib/tensogram-cli/<version>` beside the
+//! `bin/` folder that `cargo install` writes to (`CARGO_INSTALL_ROOT`, else `CARGO_HOME`).
 //! The program looks for them there and beside itself, and not in the build
 //! folder: see `runtime_libs.rs`. A debug build uses them where they are built,
 //! and with the feature `grib-system` the program gets the path of the installed
@@ -41,7 +41,10 @@ fn install_vendored() -> Result<(), String> {
     println!("cargo::rerun-if-env-changed=CARGO_INSTALL_ROOT");
     println!("cargo::rerun-if-env-changed=CARGO_HOME");
     let variable = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let destination = runtime_libs::install_root(variable)?.join("lib/tensogram-cli");
+    // A folder for each version, so that the build of one version leaves the
+    // libraries of another one as they are.
+    let folder = concat!("lib/tensogram-cli/", env!("CARGO_PKG_VERSION"));
+    let destination = runtime_libs::install_root(variable)?.join(folder);
 
     // Where `eccodes-sys` says that it installed ecCodes, eckit and libaec.
     let folders: Vec<PathBuf> = std::env::vars_os()
@@ -70,7 +73,7 @@ fn install_vendored() -> Result<(), String> {
     } else {
         "$ORIGIN"
     };
-    println!("cargo::rustc-link-arg=-Wl,-rpath,{beside}/../lib/tensogram-cli");
+    println!("cargo::rustc-link-arg=-Wl,-rpath,{beside}/../{folder}");
     println!("cargo::rustc-link-arg=-Wl,-rpath,{}", destination.display());
     Ok(())
 }

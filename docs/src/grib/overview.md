@@ -40,12 +40,15 @@ cargo install --path rust/tensogram-cli --features grib
 ```
 
 The program goes to `~/.cargo/bin`, and the libraries of its ecCodes to
-`~/.cargo/lib/tensogram-cli`. The build folder is not needed afterwards: the
+`~/.cargo/lib/tensogram-cli/<version>`. The build folder is not needed afterwards: the
 program and these libraries look for libraries beside themselves, in the folder
 where they were installed and in the folders of the system, never in the build
 folder. An OpenJPEG or libpng outside the system folders is still found where it
 was at the build. `tensogram doctor` shows the version of ecCodes in use.
 
+- Each version has a folder of its own, so the build of a new version leaves an
+  installed older one working. Folders of versions that you no longer use can be
+  deleted.
 - To install into another folder, set `CARGO_INSTALL_ROOT` to an absolute
   path. To move an installation, move `bin/tensogram` and `lib/tensogram-cli` together:
 
@@ -54,7 +57,7 @@ was at the build. `tensogram doctor` shows the version of ecCodes in use.
   ```
 
 - `cargo install --root` is not seen by the build. The libraries then go to
-  `~/.cargo/lib/tensogram-cli`, and the program works as long as that folder
+  `~/.cargo/lib/tensogram-cli/<version>`, and the program works as long as that folder
   stays.
 - Do not use `cargo install --debug`: such a program needs its build folder.
 - A folder in `LD_LIBRARY_PATH` (macOS: `DYLD_LIBRARY_PATH`) that holds another

@@ -17,7 +17,7 @@
 //! The build scripts of the command line program and of the Python bindings use
 //! this file, and its tests are in `tests/runtime_libs.rs`.
 
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -230,7 +230,9 @@ pub struct Libraries<'a> {
 
 /// Copy the libraries into `destination`, without the search paths that lead
 /// into a temporary folder. They are prepared in `staging`, a folder of the
-/// build, which is emptied first.
+/// build, which is emptied first. Each file of `destination` is replaced with a
+/// rename, so that a failed or a parallel build leaves none missing or half
+/// written.
 pub fn install(libraries: &Libraries, staging: &Path, destination: &Path) -> Result<(), String> {
     remove_if_present(fs::remove_dir_all(staging), staging)?;
     fs::create_dir_all(staging).map_err(|e| failed("create", staging, &e))?;
@@ -238,7 +240,7 @@ pub fn install(libraries: &Libraries, staging: &Path, destination: &Path) -> Res
         (libraries.copy)(folder, staging);
     }
 
-    let staged: Vec<(PathBuf, fs::FileType)> = fs::read_dir(staging)
+    let mut staged: Vec<(PathBuf, fs::FileType)> = fs::read_dir(staging)
         .and_then(|entries| {
             entries
                 .map(|entry| entry.and_then(|entry| Ok((entry.path(), entry.file_type()?))))
@@ -267,18 +269,38 @@ pub fn install(libraries: &Libraries, staging: &Path, destination: &Path) -> Res
     }
 
     fs::create_dir_all(destination).map_err(|e| failed("create", destination, &e))?;
+    // The files before the links that name them.
+    staged.sort_by_key(|(_, kind)| kind.is_symlink());
     for (file, kind) in &staged {
-        let target = destination.join(file.file_name().unwrap_or(OsStr::new("")));
-        // Replaced, not written over: a running program may have it open.
-        remove_if_present(fs::remove_file(&target), &target)?;
-        if kind.is_symlink() {
-            let link = fs::read_link(file).map_err(|e| failed("read", file, &e))?;
-            std::os::unix::fs::symlink(link, &target).map_err(|e| failed("link", &target, &e))?;
-        } else {
-            fs::copy(file, &target).map_err(|e| failed("write", &target, &e))?;
-        }
+        place(file, kind.is_symlink(), destination)?;
     }
     Ok(())
+}
+
+/// Put a copy of `file`, or of the link that it is, into `folder`: under a name
+/// of its own first, then renamed. What had its name is replaced at once and not
+/// written over, as a running program may have it open.
+fn place(file: &Path, link: bool, folder: &Path) -> Result<(), String> {
+    let name = file.file_name().ok_or("a library without a name")?;
+    let mut temporary = OsString::from(".");
+    temporary.push(name);
+    temporary.push(format!(".{}", std::process::id()));
+    let temporary = folder.join(temporary);
+    let target = folder.join(name);
+    // Left by a build that was killed and had the same process number.
+    remove_if_present(fs::remove_file(&temporary), &temporary)?;
+    let copied = if link {
+        fs::read_link(file).and_then(|to| std::os::unix::fs::symlink(to, &temporary))
+    } else {
+        fs::copy(file, &temporary).map(drop)
+    };
+    copied
+        .and_then(|()| fs::rename(&temporary, &target))
+        .map_err(|error| {
+            // Of no use any more; `error` is what went wrong.
+            let _ = fs::remove_file(&temporary);
+            failed("install", &target, &error)
+        })
 }
 
 fn remove_if_present(removed: io::Result<()>, path: &Path) -> Result<(), String> {

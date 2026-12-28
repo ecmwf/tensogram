@@ -86,6 +86,18 @@ jobs:
           cargo test -p tensogram-cli --features grib
           cargo test -p tensogram-cli --features netcdf
 
+      # The crates as crates.io holds them: a file that a crate needs and its
+      # package lacks fails here. Features whose code is not built by default
+      # are asked for.
+      - name: Build from the packaged sources
+        run: |
+          packaged="$TMPDIR/packaged"
+          scripts/package_sources.sh "$packaged"
+          cargo check --locked --manifest-path "$packaged/Cargo.toml" \
+            -p tensogram-cli --features grib,netcdf
+          cargo check --locked --manifest-path "$packaged/Cargo.toml" -p tensogram-ffi
+          cargo check --locked --manifest-path "$packaged/rust/tensogram-wasm/Cargo.toml"
+
       - name: Verify crate tarballs
         run: |
           for crate in tensogram-szip tensogram-sz3-sys tensogram-sz3 \

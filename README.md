@@ -206,7 +206,7 @@ See `examples/python/` for encode/decode, metadata, packing, file API, iterators
 ```bash
 cargo build --workspace                                          # build
 cargo test --workspace                                           # test
-cargo clippy --workspace --all-targets --all-features -- -D warnings  # lint
+cargo clippy --workspace --all-targets -- -D warnings  # lint
 ```
 
 **Optional features:**

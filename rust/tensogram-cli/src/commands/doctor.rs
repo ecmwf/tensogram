@@ -32,15 +32,13 @@ const NETCDF_HDF5_LABEL: &str = "convert        netcdf4 (sanity-hdf5.nc)";
 // ── Sanity fixtures (embedded at compile time) ────────────────────────────────
 
 #[cfg(feature = "_grib")]
-const GRIB_FIXTURE: &[u8] = include_bytes!("../../../../share/tensogram/doctor/sanity.grib2");
+const GRIB_FIXTURE: &[u8] = include_bytes!("../../doctor/sanity.grib2");
 
 #[cfg(feature = "netcdf")]
-const NETCDF_CLASSIC_FIXTURE: &[u8] =
-    include_bytes!("../../../../share/tensogram/doctor/sanity-classic.nc");
+const NETCDF_CLASSIC_FIXTURE: &[u8] = include_bytes!("../../doctor/sanity-classic.nc");
 
 #[cfg(feature = "netcdf")]
-const NETCDF_HDF5_FIXTURE: &[u8] =
-    include_bytes!("../../../../share/tensogram/doctor/sanity-hdf5.nc");
+const NETCDF_HDF5_FIXTURE: &[u8] = include_bytes!("../../doctor/sanity-hdf5.nc");
 
 // ── DoctorFailed sentinel ─────────────────────────────────────────────────────
 

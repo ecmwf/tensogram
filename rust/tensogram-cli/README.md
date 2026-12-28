@@ -23,7 +23,7 @@ cargo install tensogram-cli --features grib,netcdf
 
 - `netcdf` needs libnetcdf at the OS level.
 - `grib` builds its own ecCodes and installs its libraries in
-  `lib/tensogram-cli` beside `bin/`. It needs Rust 1.90, Git, a network, CMake,
+  `lib/tensogram-cli/<version>` beside `bin/`. It needs Rust 1.90, Git, a network, CMake,
   Python 3, a C++17 compiler, libclang and the development files of OpenJPEG
   and libpng.
 - `grib-system`, instead of `grib`, uses an installed ecCodes.

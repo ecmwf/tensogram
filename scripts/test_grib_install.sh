@@ -10,7 +10,8 @@
 # Install the command line program and the Python wheel with GRIB support, take
 # their build folder away, and use them: each must work with the ecCodes that
 # was built for it. None of their files may make the loader look into the build
-# folder or a temporary folder.
+# folder or a temporary folder. The program is built from the sources as its
+# package on crates.io holds them (scripts/package_sources.sh).
 #
 #   scripts/test_grib_install.sh WORKDIR
 #
@@ -19,18 +20,29 @@
 
 set -euo pipefail
 
-if [ $# -ne 1 ] || [ -e "$1" ]; then
+if [ $# -ne 1 ]; then
 	echo "usage: $0 WORKDIR (a folder that does not exist yet)" >&2
 	exit 2
 fi
+# An absolute path before the folder changes, and a folder that only this run
+# creates: what is removed below was never there before.
+case $1 in
+/*) work=$1 ;;
+*) work=$PWD/$1 ;;
+esac
 cd "$(dirname "$0")/.."
-mkdir -p "$1"
-work=$(cd "$1" && pwd -P)
+mkdir -p "$(dirname "$work")"
+mkdir "$work"
+work=$(cd "$work" && pwd -P)
+version=$(tr -d '[:space:]' <VERSION)
 export CARGO_TARGET_DIR="$work/build"
 testdata=$PWD/rust/tensogram-grib/testdata
 
-# The command line program, installed and then moved.
-CARGO_INSTALL_ROOT="$work/root" cargo install --path rust/tensogram-cli --features grib --locked
+# The command line program, built from the packaged sources, installed and then
+# moved.
+scripts/package_sources.sh "$work/packaged"
+CARGO_INSTALL_ROOT="$work/root" cargo install --path "$work/packaged/rust/tensogram-cli" \
+	--features grib --locked
 
 # The Python wheel, with the libraries inside it.
 uv venv "$work/venv" --python 3.13
@@ -81,9 +93,11 @@ libraries_of_program=()
 while IFS= read -r file; do
 	libraries_of_program+=("$file")
 done < <(find "$work/moved/lib/tensogram-cli" -type f)
-check_search_paths "$work/root/lib/tensogram-cli" "$program" "${libraries_of_program[@]}"
-# The check reads what it should: the program looks beside itself.
-search_paths "$program" | grep -E '^(\$ORIGIN|@executable_path)/\.\./lib/tensogram-cli$'
+check_search_paths "$work/root/lib/tensogram-cli/$version" "$program" "${libraries_of_program[@]}"
+# The check reads what it should: the program looks beside itself, in the folder
+# of its version.
+search_paths "$program" | grep -xF -e "\$ORIGIN/../lib/tensogram-cli/$version" \
+	-e "@executable_path/../lib/tensogram-cli/$version"
 
 # The module of the wheel and its libraries look nowhere outside the wheel.
 packages=$(python -c 'import os, tensogram; print(os.path.dirname(os.path.dirname(tensogram.__file__)))')

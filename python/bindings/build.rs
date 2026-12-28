@@ -8,7 +8,7 @@
 
 //! The shared libraries of the ecCodes that the feature `grib` builds.
 //!
-//! A release build copies them to `lib/tensogram-python` below
+//! A release build copies them to `lib/tensogram-python/<version>` below
 //! `CARGO_INSTALL_ROOT`, else `CARGO_HOME`. The module looks for them there, and
 //! not in the build folder: see `runtime_libs.rs`. A repaired wheel holds the
 //! libraries itself, and `maturin` leaves no path to that folder in it. A debug
@@ -42,7 +42,10 @@ fn install_vendored() -> Result<(), String> {
     println!("cargo::rerun-if-env-changed=CARGO_INSTALL_ROOT");
     println!("cargo::rerun-if-env-changed=CARGO_HOME");
     let variable = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let destination = runtime_libs::install_root(variable)?.join("lib/tensogram-python");
+    // A folder for each version, so that the build of one version leaves the
+    // libraries of another one as they are.
+    let folder = concat!("lib/tensogram-python/", env!("CARGO_PKG_VERSION"));
+    let destination = runtime_libs::install_root(variable)?.join(folder);
 
     // Where `eccodes-sys` says that it installed ecCodes, eckit and libaec.
     let folders: Vec<PathBuf> = std::env::vars_os()
