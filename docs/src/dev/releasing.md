@@ -407,18 +407,11 @@ tags publish by themselves; a manual run publishes only if you set its
 
 ## Registering a new package or crate
 
-> **Before the first release that uses trusted publishing**, every existing
-> package must be registered once, or its publish step fails: the ten crates on
-> crates.io and the four Python packages that are on PyPI (and on Test PyPI, if
+> All packages of today are registered (done for 0.25.0). Every package must be
+> registered once, or its publish step fails: the ten crates on
+> crates.io and the five Python packages that are on PyPI (and on Test PyPI, if
 > you use it). Only the owner of a package can do this. These entries do not
 > expire. For npm, do it on the day of the release.
->
-> **`tensogram-earthkit` is not on PyPI yet.** Before its first release, add a
-> *pending publisher* for it (see below), on PyPI and, if you use it, on Test
-> PyPI. PyPI removes a pending publisher that is not used within 30 days, and it
-> does not reserve the name. Without it, the upload stops at
-> `tensogram-earthkit`, and the files after it (`tensogram-xarray`,
-> `tensogram-zarr` and the source distributions) are not published.
 
 A new package needs a trusted publisher on its registry:
 

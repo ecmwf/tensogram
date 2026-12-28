@@ -25,7 +25,11 @@ Wraps the Rust core (via WebAssembly) with a typed, idiomatic TS API:
 
 ## Install
 
-Not yet published to npm. Build from source:
+```bash
+npm install @ecmwf.int/tensogram
+```
+
+To build it from source:
 
 ```bash
 # From the repo root

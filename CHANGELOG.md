@@ -23,19 +23,20 @@ out whether your data is concerned.** The most important one: a partial read of
   contain no GRIB support, as before.
 - `compression: "szip"` needs no further settings.
 
-**File format.** Wire format version 3, unchanged. 0.25.0 reads the files of this
-release with the same values. Files of `tensogram-zarr` hold a new metadata key,
+**File format.** Wire format version 3, unchanged. 0.25.0 reads the files of this release. Its own errors still apply then, above all the wrong partial reads of `blosc2` data. Files of `tensogram-zarr` hold a new metadata key,
 `_tensogram_path`.
 
 ### Fixed — wrong values in partial reads of blosc2 data
 
 - A partial read (`decode_range`, or a selection in xarray or dask) of `blosc2` data
-  returned another block, without an error, when it started inside a block and its
-  length was exactly one block: 65,536 stored values with lz4, zstd and blosclz, 256
-  KiB with lz4hc and zlib, or the length of the last, shorter block. This concerns
-  0.24.0 and 0.25.0, and probably all earlier releases. The files are intact, and
-  complete reads are right: read such parts again. Objects that fit into one block are
-  not concerned.
+  returned another block, without an error, when it started inside a blosc2 block,
+  reached into the next, and its length, rounded up to whole stored items, was the
+  length of that next block. With the default settings a block holds 65,536 stored
+  items; other codecs, levels and packed bit counts give other lengths, for example
+  32,768 values, or 87,380 values of 12 bits, and the last block is shorter.
+- This concerns 0.24.0 and 0.25.0, and probably all earlier releases, also when they
+  read files of this release. The files are intact, and complete reads are right.
+  Read parts of `blosc2` data again.
 
 ### Changed — arrays must fit the dtype (Python, TypeScript)
 
@@ -47,9 +48,7 @@ release with the same values. Files of `tensogram-zarr` hold a new metadata key,
   dtype. Convert the array or correct the dtype. Raw bytes (`bytes`, `uint8` and
   `int8` arrays, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`, `DataView`) still fit
   every dtype. Give `float16` and `bfloat16` values as `uint16` (TypeScript also takes
-  a `Float16Array` for `float16`), and complex values as their float parts. A file
-  written this way by an earlier release still holds the original bits: view the
-  decoded array as the original type to get the values back.
+  a `Float16Array` for `float16`), and complex values as their float parts. Write such data again; the page on older releases says when the values can still be recovered.
 - Python takes only bytes and arrays. Up to 0.25.0 a list of small integers was stored
   as one byte per number under any dtype, so four integers under `float32` became one
   unrelated value. `encode`, `append` and the streaming encoders now take a `list`,
@@ -107,7 +106,7 @@ release with the same values. Files of `tensogram-zarr` hold a new metadata key,
 - `cargo install tensogram-cli --features grib` puts the libraries of its ecCodes in
   `lib/tensogram-cli/<version>` of the install root; the program works without its
   build folder, and no search path for libraries leads there.
-- `GribError::EcCodes` now holds `eccodes::Error`, so error texts differ. The text
+- Rust: `GribError::EcCodes` now holds `eccodes::Error`, so error texts differ, and there is a new `GribError::UnsuitableLibrary`. The text
   names `ECCODES_DEFINITION_PATH` and its relatives when one is set.
 - With the newer definitions, `bitmapPresent` is no longer stored for fields without a
   bitmap, and some fields gain `mars.timespan`.
@@ -175,8 +174,7 @@ release with the same values. Files of `tensogram-zarr` hold a new metadata key,
 - `tensogram-anemoi`: new output option `allow_nan`, on unless the run sets
   `allow_nans: false`. NaN and masked values are stored and read back as NaN. Before,
   a step with NaN failed.
-- `tensogram-anemoi` needs `anemoi-inference` 0.8 or newer. It declared 0.4, but could
-  not be loaded with 0.6.
+- `tensogram-anemoi` needs `anemoi-inference>=0.8,<0.11`. It declared 0.4, but could not be loaded with 0.6.
 
 ### Changed — missing values in tensogram-earthkit
 
@@ -259,6 +257,7 @@ release with the same values. Files of `tensogram-zarr` hold a new metadata key,
 - C (and so C++ and Fortran) refuses JSON integers outside -2^63 to 2^64-1 instead of
   making floats of them.
 - C++ refuses JSON, paths and URLs that contain a NUL byte instead of cutting them.
+- Rust: `decompress_range_sized` and `CompressionError::DecodedSizeMismatch.expected` use `u64` for the decoded size.
 - The synchronous C API (and so C++ and Fortran) stored integers above 2^63-1 in
   metadata JSON as floats. They are now exact.
 - On WebAssembly and other 32-bit builds, an `ndim` that matched the shape only in its

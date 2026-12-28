@@ -94,7 +94,7 @@ payloads.
 | `tensogram split` | — | — | — | — | ✅ |
 | `tensogram reshuffle` | — | — | — | — | ✅ |
 | `tensogram convert-grib` / `convert-netcdf` | — | — | — | — | ✅ |
-| `tensogram validate` | — | — | — | — | ⚠ (flag accepted but not plumbed — [IDEAS](../../plans/IDEAS.md)) |
+| `tensogram validate` | — | — | — | — | ⚠ (flag accepted but not plumbed — [IDEAS](https://github.com/ecmwf/tensogram/blob/main/plans/IDEAS.md)) |
 | `tensogram copy` / `merge` | — | — | — | — | ✅ |
 | `TENSOGRAM_THREADS` env var fallback | ✅ | ✅ | ✅ | ✅ | ✅ |
 

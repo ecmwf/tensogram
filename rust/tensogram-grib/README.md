@@ -1,11 +1,12 @@
 # tensogram-grib
 
-GRIB importer for Tensogram, built on ecCodes.
+GRIB support for Tensogram, built on ecCodes.
 
 Imports GRIB files into Tensogram messages while preserving MARS-namespace
-metadata. Conversion is one-way (GRIB → Tensogram). GRIB is widely used in
-operational weather forecasting; this crate lets you bring existing GRIB data
-into Tensogram pipelines.
+metadata. The way back, `to_grib`, rebuilds the GRIB messages of common grids and
+products, and refuses the others. GRIB is widely used in operational weather
+forecasting; this crate lets you bring existing GRIB data into Tensogram
+pipelines.
 
 ## Requirements
 
@@ -43,7 +44,7 @@ folder into the program. The command line program does not: see its
 For machines without a network, and for sites with their own build:
 
 ```toml
-tensogram-grib = { version = "0.25", default-features = false, features = ["system"] }
+tensogram-grib = { version = "0.26", default-features = false, features = ["system"] }
 ```
 
 The installed library must be:

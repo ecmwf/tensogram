@@ -12,7 +12,11 @@ views, metadata helpers, progressive streaming decode, the
 
 ## Installation
 
-The package is not yet published to npm. Build it locally:
+```bash
+npm install @ecmwf.int/tensogram
+```
+
+To build it from source:
 
 ```bash
 # First, build the WebAssembly blob from the Rust source
@@ -97,7 +101,7 @@ await init({ wasmInput: new URL('...', import.meta.url) });  // custom location
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `metadata` | `GlobalMetadata` | Free-form metadata; only `base`, `_reserved_`, `_extra_` are library-interpreted. An empty `{}` is valid. The wire-format version lives in the preamble — see [`WIRE_VERSION`](#wire_version). |
+| `metadata` | `GlobalMetadata` | Free-form metadata; only `base`, `_reserved_`, `_extra_` are library-interpreted. An empty `{}` is valid. The wire-format version lives in the preamble — see `WIRE_VERSION`. |
 | `objects` | `Array<{ descriptor, data }>` | Each `data` is a `TypedArray` or `Uint8Array` |
 | `opts.hash` | `'xxh3' \| false` | Hash algorithm. Default `'xxh3'`. Pass `false` to disable. |
 | `opts.aggregateHash` | `AggregateHashPolicy` | Where the aggregate hash frame goes: `'auto'` (default; this buffered encoder writes a `HeaderHash` frame), `'none'`, `'header'`, `'footer'`, `'both'`. Ignored when `hash: false`. |
