@@ -30,6 +30,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import sysconfig
 
 import numpy as np
 import pytest
@@ -378,23 +379,51 @@ wait_for(child)
 print("done", flush=True)
 """
 
+# Forks one child that ends as a child of `multiprocessing` does.  It writes to
+# a pipe as soon as `os.fork` has returned in it, and should it crash, it says
+# where on stderr.
+FORK_ONE = """
+import faulthandler
+import select
+
+faulthandler.enable()
+
+
+def fork_one():
+    from_child, to_parent = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.write(to_parent, b".")
+        atexit._clear()
+        os._exit(0)
+    os.close(to_parent)
+    forked = ended = False
+    # The pipe reads as closed once the child has ended.
+    while not ended and select.select([from_child], [], [], 10)[0]:
+        if os.read(from_child, 1):
+            forked = True
+        else:
+            ended = True
+    os.close(from_child)
+    if not ended:
+        os.kill(child, signal.SIGKILL)
+    code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    assert ended, f"a forked child hung, {forked=}"
+    assert code == 0, f"a forked child ended with {code}, {forked=}"
+"""
+
 # PyO3 keeps the references that threads of the runtime release under a lock,
 # which one of them may hold at the moment of any fork.  A child that runs code
 # of PyO3 then hangs, so it must run none unless it calls tensogram itself.
-#
-# Each child writes to a pipe as soon as `os.fork` has returned in it.  A child
-# of free-threaded CPython can hang before that, inside `os.fork`, on a lock of
-# CPython's own while the runtime is busy: it never got to what is tested here.
-MANY_FORKS = """
+MANY_FORKS = (
+    FORK_ONE
+    + """
 import gc
-import select
-import sysconfig
 
 tensogram = import_tensogram()
 sys.setswitchinterval(0.005)
 # A collection in a child could free objects of PyO3 that the parent left.
 gc.disable()
-free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 busy = threading.Event()
 stop = threading.Event()
 
@@ -411,48 +440,71 @@ async def churn():
         busy.set()
 
 
-def fork_one():
-    from_child, to_parent = os.pipe()
-    child = os.fork()
-    if child == 0:
-        os.write(to_parent, b".")
-        # What a child of `multiprocessing` does before it ends.
-        atexit._clear()
-        os._exit(0)
-    os.close(to_parent)
-    forked = ended = False
-    # The pipe reads as closed once the child has ended.
-    while not ended and select.select([from_child], [], [], 10)[0]:
-        if os.read(from_child, 1):
-            forked = True
-        else:
-            ended = True
-    os.close(from_child)
-    if not ended:
-        os.kill(child, signal.SIGKILL)
-    status = os.waitpid(child, 0)[1]
-    if ended:
-        assert os.waitstatus_to_exitcode(status) == 0, status
-    else:
-        assert free_threaded and not forked, f"a forked child hung, {forked=}"
-    return ended
-
-
 thread = threading.Thread(target=asyncio.run, args=(churn(),))
 thread.start()
 busy.wait()
 try:
-    lost = 0
     for _ in range(300):
-        lost += not fork_one()
-        # Each child lost in `os.fork` costs the whole time limit.
-        if lost == 3:
-            break
+        fork_one()
 finally:
     stop.set()
 thread.join()
 print("done", flush=True)
 """
+)
+
+# In free-threaded CPython a fork made while a thread of an extension attaches to
+# Python, or leaves it, can crash or hang the child inside `os.fork`: CPython
+# clears the state of that thread once more, half done.  No code of the child
+# has run by then, so no extension can prevent it.  Here every thread that
+# delivers a result is held inside the event loop while the forks are made.
+QUIET_FORKS = (
+    FORK_ONE
+    + """
+tensogram = import_tensogram()
+CALLS = 50
+under_way = threading.Semaphore(0)
+resume = threading.Event()
+forks_made = threading.Event()
+
+
+class Held(asyncio.SelectorEventLoop):
+    def call_soon_threadsafe(self, callback, *args, context=None):
+        handle = super().call_soon_threadsafe(callback, *args, context=context)
+        if threading.current_thread() is not thread:
+            under_way.release()
+            resume.wait()
+        return handle
+
+
+async def calls():
+    f = await tensogram.AsyncTensogramFile.open(sys.argv[1])
+    await f.message_count()
+    await asyncio.gather(*[f.message_count() for _ in range(CALLS)])
+    # The loop's thread does not end while the forks are made either.
+    forks_made.wait()
+
+
+def loop_thread():
+    with asyncio.Runner(loop_factory=Held) as runner:
+        runner.run(calls())
+
+
+thread = threading.Thread(target=loop_thread)
+thread.start()
+# The opening, the first count and the calls made together.
+for _ in range(2 + CALLS):
+    under_way.acquire()
+try:
+    for _ in range(50):
+        fork_one()
+finally:
+    resume.set()
+    forks_made.set()
+thread.join()
+print("done", flush=True)
+"""
+)
 
 # What `atexit` holds for tensogram calls into it in this process only.
 HOOK_IN_A_CHILD = """
@@ -484,9 +536,10 @@ async def main():
     await tensogram.AsyncStreamingEncoder.create({})
 
 
-asyncio.run(main())
+run(main)
 child = os.fork()
 if child == 0:
+    held.clear()
     try:
         asyncio.run(asyncio.wait_for(main(), 20))
     except RuntimeError as error:
@@ -726,8 +779,12 @@ def test_a_forked_child_runs_no_code_of_the_binding_as_it_ends():
     assert output_of(HOOK_IN_A_CHILD) == "done\n" + report(0)
 
 
-def test_forked_children_end_while_the_parent_releases_references(two_messages):
-    output = output_of(MANY_FORKS, two_messages, timeout=120)
+def test_forked_children_end_while_the_parent_has_work_under_way(two_messages):
+    # Free-threaded CPython promises that only for a fork made while the threads
+    # of the runtime stay where they are.
+    free_threaded = sysconfig.get_config_var("Py_GIL_DISABLED")
+    program = QUIET_FORKS if free_threaded else MANY_FORKS
+    output = output_of(program, two_messages, timeout=120)
     assert output == "done\n" + report(0)
 
 
@@ -740,7 +797,7 @@ def test_a_child_forked_from_a_running_runtime_is_refused():
     refusal, _, rest = output.partition("\n")
     assert refusal.startswith("refused: "), output
     assert "fork" in refusal, output
-    assert rest == report(0) + "done\n" + report(0)
+    assert rest == report(0) + "done\n" + report(1)
 
 
 def test_a_multiprocessing_child_can_await():
