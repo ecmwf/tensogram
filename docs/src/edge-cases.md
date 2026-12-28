@@ -453,7 +453,21 @@ GRIB fields with different grid types (e.g. `regular_ll` and `reduced_gg`) can b
 
 ### GRIB Shape from Ni/Nj
 
-The shape is derived from ecCodes `Ni` and `Nj` keys (row-major: [Nj, Ni]). If either is zero or missing (e.g. reduced Gaussian grids), the shape falls back to `[numberOfPoints]` (1-D).
+The shape is `[Nj, Ni]` (row-major) when ecCodes has both `Ni` and `Nj`. It is `[number of values]` (1-D) when one of them is absent or coded as missing, as for the reduced Gaussian grids of ECMWF, and for HEALPix, unstructured grids and spherical harmonics.
+
+It is also 1-D when the values are stored column by column (`jPointsAreConsecutive`) or along rows that alternate in direction (`alternativeRowScanning`). See [Grids and Shapes](grib/overview.md#grids-and-shapes).
+
+### Missing Points Are 9999
+
+A point that the bitmap of a GRIB field marks as missing has the value `9999` in the data object, the missing value of ecCodes. It is not NaN.
+
+### GRIB Messages of Several Fields
+
+Each field of a GRIB message becomes a data object of its own. The content of a pipe or of a buffer is copied into a temporary file for this, so a temporary folder must be writable.
+
+### to-grib Keeps Only Some Keys
+
+`to-grib` rebuilds `regular_ll`, `regular_gg`, `reduced_gg` and `reduced_ll` grids, and refuses a message whose parameter, date, time, step, grid, level or values it cannot keep. It does **not** keep the ensemble member, `backgroundProcess` or `significanceOfReferenceTime`, and gives no error for them. See [Scope](grib/overview.md#scope).
 
 ### Empty params in DataObjectDescriptor
 

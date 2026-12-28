@@ -47,6 +47,43 @@ Each GRIB message becomes a separate Tensogram message with one data object. All
 tensogram convert-grib forecast.grib -o forecast.tgm --split
 ```
 
+## Grids and Shapes
+
+Each field becomes one data object of `float64` values, in the order in which
+the GRIB message stores them.
+
+| Grid | Shape |
+|---|---|
+| Rows of one length (`Ni` and `Nj`): `regular_ll`, `regular_gg`, `rotated_ll`, `rotated_gg`, `polar_stereographic`, `lambert` | `[Nj, Ni]` |
+| Reduced grids, whose rows differ in length: `reduced_gg` (classic and octahedral), `reduced_ll` | `[number of points]` |
+| Grids without rows: `healpix`, `unstructured_grid` | `[number of points]` |
+| Spherical harmonics: `sh` | `[number of values]`, the spectral coefficients |
+| Values stored column by column (`jPointsAreConsecutive`) or along rows that alternate in direction (`alternativeRowScanning`) | `[number of points]` |
+
+A grid has two dimensions only when ecCodes has both `Ni` and `Nj`. A reduced
+grid codes one of them as missing.
+
+The coordinates of the points are not stored. For a reduced Gaussian grid, the
+number of points of each row is in `base[i]["grib_repro"]["pl"]`, and in
+`base[i]["grib"]["geography"]["pl"]` with `--all-keys`. It takes about 7.5 KB
+for each field of an O1280 grid.
+
+Missing points of a field with a bitmap have the value `9999`, the missing
+value of ecCodes. They are not NaN.
+
+A message is refused with `GribError::InvalidData` when it holds another number
+of values than its grid has points.
+
+## Messages of Several Fields
+
+A GRIB edition 2 message may hold several fields. Each field becomes a data
+object of its own, in the order of the message. In split mode each becomes a
+Tensogram message of its own.
+
+The path may name a pipe, such as `/dev/stdin`. ecCodes splits fields only when
+it reads a file, so the content of a pipe, and of a buffer given to
+`convert_grib_buffer`, is first copied into a temporary file.
+
 ## Packing and Compression
 
 The importer takes the same `--encoding`/`--bits`/`--filter`/`--compression`
@@ -83,8 +120,7 @@ let messages = convert_grib_file(Path::new("forecast.grib"), &options)?;
 | Source (GRIB) | Target (Tensogram) |
 |---------------|-------------------|
 | Grid values (`values` key) | Data object payload (float64, little-endian) |
-| Grid dimensions (Ni, Nj) | `DataObjectDescriptor.shape` as `[Nj, Ni]` |
-| Reduced Gaussian grids (Ni=0) | Shape `[numberOfPoints]` (1D) |
+| Grid dimensions (Ni, Nj) | `DataObjectDescriptor.shape`, see [Grids and Shapes](#grids-and-shapes) |
 | MARS keys (all, per message) | `GlobalMetadata.base[i]["mars"]` (each entry independent) |
 
 ## Scope
@@ -96,14 +132,31 @@ Tensogram file:
 tensogram to-grib forecast.tgm -o forecast.grib
 ```
 
-It is much narrower than the import, because Tensogram's N-tensor data model is
-a superset of GRIB's 2-D-field model:
+It is much narrower than the import:
 
 - The file must come from `convert-grib`. The export needs the `grib_repro`
   keys that the import stores in each `base[i]` entry.
 - Every object must be `float64`.
-- Only `regular_ll` grids with `grid_simple`, `grid_ieee` or `grid_ccsds`
-  packing are covered.
+- Only these grids are rebuilt: `regular_ll`, `regular_gg`, `reduced_gg`
+  (classic and octahedral) and `reduced_ll`. Rotated, projected, spectral,
+  HEALPix and unstructured grids are refused.
+- Values that are not finite are refused. Give a missing point the value
+  `9999`, as the import does: a bitmap is written for a field that had one.
+
+Each rebuilt message is read back before it is returned. It is refused with
+`GribError::InvalidData` when its parameter, date, time, step, grid, level or
+values are not those of the field it was made from. The values are compared up
+to what the packing of the message loses.
+
+**Not every GRIB key is kept.** Keys that the import does not store come from
+the ecCodes sample, without an error. Among them:
+
+- the ensemble member: an ensemble field comes back as a single forecast,
+  without `perturbationNumber` and `numberOfForecastsInEnsemble`;
+- `backgroundProcess` and `significanceOfReferenceTime`;
+- `hoursAfterDataCutoff` and `minutesAfterDataCutoff`.
+
+Do not use `to-grib` where these keys matter.
 
 ## See also
 

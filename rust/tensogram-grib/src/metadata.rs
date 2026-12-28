@@ -234,6 +234,39 @@ const RECONSTRUCT_SCALAR_KEYS: &[&str] = &[
     "experimentVersionNumber",
 ];
 
+/// Keys that no namespace lists, each with the value of the samples that
+/// `to-grib` starts from.  A key is stored only when the message differs.
+const KEYS_OF_NO_NAMESPACE: &[(&str, i64)] = &[
+    // Whether missing points are marked in a bitmap.
+    ("bitmapPresent", 0),
+    // Whether every second row runs backwards.
+    ("alternativeRowScanning", 0),
+];
+
+/// The shape of the Earth of the samples.  Edition 1 has no such key.
+const SPHERE_OF_6371_KM: i64 = 6;
+
+/// What is stored in addition for a layer of edition 2: the two surfaces that
+/// bound it, and how its parameter is coded.
+///
+/// `level`, `topLevel` and `bottomLevel` are whole numbers in the unit of the
+/// type of level, so they are the same for two soil layers thinner than a
+/// metre.  A `paramId` of the soil cannot be set before the surfaces are, and
+/// may stand for more than one coding.
+pub(crate) const LAYER_KEYS: &[&str] = &[
+    "typeOfFirstFixedSurface",
+    "scaleFactorOfFirstFixedSurface",
+    "scaledValueOfFirstFixedSurface",
+    "typeOfSecondFixedSurface",
+    "scaleFactorOfSecondFixedSurface",
+    "scaledValueOfSecondFixedSurface",
+    "parameterCategory",
+    "parameterNumber",
+];
+
+/// The code of a surface that is not there.
+const NO_SURFACE: i64 = 255;
+
 /// Capture the key-set needed to rebuild this message from an ecCodes sample.
 ///
 /// Stored flat under `base[i]["grib_repro"]`; consumed by the `to-grib`
@@ -248,13 +281,43 @@ pub(crate) fn extract_reconstruct_keys(
         }
     }
     for &k in RECONSTRUCT_SCALAR_KEYS {
-        if let Some(val) = read_key_value(msg, k)
-            && let Some(cbor) = dynamic_to_cbor(val)
-        {
+        if let Some(cbor) = read_cbor(msg, k) {
             keys.insert(k.to_string(), cbor);
         }
     }
+    let edition_2 = msg.get::<i64>("edition").is_ok_and(|edition| edition == 2);
+    let shape = edition_2.then_some(("shapeOfTheEarth", SPHERE_OF_6371_KM));
+    for &(key, usual) in KEYS_OF_NO_NAMESPACE.iter().chain(&shape) {
+        if let Ok(value) = msg.get::<i64>(key)
+            && value != usual
+        {
+            keys.insert(key.to_string(), CborValue::Integer(value.into()));
+        }
+    }
+    let layer = msg
+        .get::<i64>("typeOfSecondFixedSurface")
+        .is_ok_and(|surface| surface != NO_SURFACE);
+    if edition_2 && layer {
+        for &key in LAYER_KEYS {
+            if let Some(cbor) = read_code(msg, key) {
+                keys.insert(key.to_string(), cbor);
+            }
+        }
+    }
     Ok(keys)
+}
+
+/// Read one key as it is stored in the metadata, or `None` when it is not.
+pub(crate) fn read_cbor(msg: &GribMessage, name: &str) -> Option<CborValue> {
+    read_key_value(msg, name).and_then(dynamic_to_cbor)
+}
+
+/// Read a key as the number that is coded.  By its native type, a code table
+/// gives an abbreviation, and one abbreviation may stand for several codes.
+pub(crate) fn read_code(msg: &GribMessage, name: &str) -> Option<CborValue> {
+    msg.get::<i64>(name)
+        .ok()
+        .and_then(|code| dynamic_to_cbor(KeyValue::Int(code)))
 }
 
 // Note: The old partition_flat_keys / partition_keys / partition_grib_keys

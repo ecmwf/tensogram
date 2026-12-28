@@ -240,17 +240,6 @@ fn message_with_fewer_values_than_grid_points_is_refused() {
     );
 }
 
-/// A reduced grid has no `Ni`. It is not converted yet: the encoder refuses
-/// the shape, and the message is not called damaged.
-#[test]
-fn reduced_grid_is_an_encoding_error() {
-    let message = eccodes::GribMessage::from_sample("reduced_gg_sfc_grib2")
-        .and_then(|sample| sample.to_vec())
-        .expect("sample of a reduced grid");
-    let result = convert_buffer(message);
-    assert!(matches!(result, Err(GribError::Encode(_))), "{result:?}");
-}
-
 #[test]
 fn file_that_cannot_be_opened_is_an_eccodes_error() {
     let folder = tempfile::tempdir().expect("temporary folder");

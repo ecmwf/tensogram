@@ -11,7 +11,6 @@ use std::path::Path;
 
 use ciborium::Value as CborValue;
 use eccodes::GribMessage;
-use eccodes_sys::CODES_MISSING_LONG;
 
 use tensogram::pipeline::{PackingValues, apply_pipeline};
 use tensogram::types::{ByteOrder, DataObjectDescriptor, GlobalMetadata};
@@ -202,31 +201,7 @@ fn extract_messages(
         // Always capture the key-set needed to rebuild the message on export.
         let reconstruct_keys = extract_reconstruct_keys(&msg)?;
 
-        let ni: i64 = msg.get("Ni").unwrap_or(0);
-        let nj: i64 = msg.get("Nj").unwrap_or(0);
-        let count = u64::try_from(values.len())
-            .map_err(|_| GribError::InvalidData("numberOfPoints out of u64 range".into()))?;
-        let shape = if ni > 0 && nj > 0 {
-            let nj = u64::try_from(nj)
-                .map_err(|_| GribError::InvalidData("Nj out of u64 range".into()))?;
-            let ni = u64::try_from(ni)
-                .map_err(|_| GribError::InvalidData("Ni out of u64 range".into()))?;
-            // A reduced grid has no `Ni` or no `Nj`: ecCodes gives its missing
-            // value, which is no size to compare with. Encoding refuses the
-            // shape.
-            let reduced = [ni, nj].contains(&u64::from(CODES_MISSING_LONG));
-            if !reduced && nj.checked_mul(ni) != Some(count) {
-                return Err(GribError::InvalidData(format!(
-                    "message {} holds {count} values, but its grid of {nj} x {ni} has {} points: \
-                     the message is damaged or inconsistent",
-                    grib_messages.len() + 1,
-                    u128::from(nj) * u128::from(ni),
-                )));
-            }
-            vec![nj, ni] // row-major: [lat, lon]
-        } else {
-            vec![count]
-        };
+        let shape = grid_shape(&msg, values.len(), grib_messages.len() + 1)?;
 
         grib_messages.push(GribExtracted {
             keys,
@@ -237,6 +212,56 @@ fn extract_messages(
         });
     }
     Ok(grib_messages)
+}
+
+/// The shape of the values of one message: `[Nj, Ni]` for a grid with rows
+/// of one length whose values run along them, else `[number of values]`.
+///
+/// `number` counts the messages from 1, for the error.
+fn grid_shape(msg: &GribMessage, values: usize, number: usize) -> Result<Vec<u64>, GribError> {
+    let count = u64::try_from(values)
+        .map_err(|_| GribError::InvalidData("numberOfPoints out of u64 range".into()))?;
+    let refuse = |what: String| {
+        Err(GribError::InvalidData(format!(
+            "message {number} holds {count} values, but {what}: the message is damaged or \
+             inconsistent"
+        )))
+    };
+
+    // Every grid says how many points it has: a reduced one is the sum of
+    // its rows, `pl`.
+    if let Ok(points) = msg.get::<i64>("numberOfDataPoints")
+        && u64::try_from(points) != Ok(count)
+    {
+        return refuse(format!("its grid has {points} points"));
+    }
+
+    // Values stored column by column, or along rows that alternate in
+    // direction, are not rows one after the other.
+    let in_rows = ["jPointsAreConsecutive", "alternativeRowScanning"]
+        .iter()
+        .all(|key| msg.get::<i64>(key).unwrap_or(0) == 0);
+
+    match (grid_size(msg, "Ni"), grid_size(msg, "Nj")) {
+        (Some(ni), Some(nj)) if nj.checked_mul(ni) != Some(count) => refuse(format!(
+            "its grid of {nj} x {ni} has {} points",
+            u128::from(nj) * u128::from(ni)
+        )),
+        // Row-major: [lat, lon].
+        (Some(ni), Some(nj)) if in_rows => Ok(vec![nj, ni]),
+        _ => Ok(vec![count]),
+    }
+}
+
+/// The number of points along one direction of the grid, or `None` when there
+/// is no such number: the grid has no such key, or codes it as missing, as a
+/// reduced grid does for the direction whose rows differ in length.
+fn grid_size(msg: &GribMessage, key: &str) -> Option<u64> {
+    if msg.key(key).is_value_missing().unwrap_or(true) {
+        return None;
+    }
+    let size = msg.get::<i64>(key).ok()?;
+    u64::try_from(size).ok().filter(|&size| size > 0)
 }
 
 /// Finalise the conversion by checking we got at least one message and
