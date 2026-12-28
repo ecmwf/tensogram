@@ -11,7 +11,7 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 
-#[cfg(any(feature = "grib", feature = "netcdf"))]
+#[cfg(any(feature = "_grib", feature = "netcdf"))]
 use encoding_args::PipelineArgs;
 
 mod commands;
@@ -193,9 +193,9 @@ enum Commands {
         output: PathBuf,
     },
     /// Convert GRIB messages to Tensogram format (requires ecCodes)
-    #[cfg(feature = "grib")]
+    #[cfg(feature = "_grib")]
     ConvertGrib {
-        /// Input GRIB file(s)
+        /// Input GRIB file(s); `-` reads standard input
         #[arg(required = true)]
         inputs: Vec<String>,
         /// Output file (omit for stdout)
@@ -256,7 +256,7 @@ enum Commands {
         pipeline: PipelineArgs,
     },
     /// Reconstruct GRIB from a Tensogram file (reverse of convert-grib; requires ecCodes)
-    #[cfg(feature = "grib")]
+    #[cfg(feature = "_grib")]
     ToGrib {
         /// Input .tgm file (produced by convert-grib)
         #[arg(required = true)]
@@ -366,7 +366,7 @@ fn main() {
             // plans/IDEAS.md under "ValidateOptions.threads".
             commands::validate::run(&files, &options, json)
         }
-        #[cfg(feature = "grib")]
+        #[cfg(feature = "_grib")]
         Commands::ConvertGrib {
             inputs,
             output,
@@ -398,7 +398,7 @@ fn main() {
             threads,
             &mask_cli,
         ),
-        #[cfg(feature = "grib")]
+        #[cfg(feature = "_grib")]
         Commands::ToGrib { input, output } => commands::to_grib::run(&input, output.as_deref()),
         #[cfg(feature = "netcdf")]
         Commands::ToNetcdf { input, output } => commands::to_netcdf::run(&input, &output),

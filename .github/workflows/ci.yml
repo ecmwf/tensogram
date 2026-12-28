@@ -224,11 +224,13 @@ jobs:
           persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
-      - name: Install system dependencies (libeccodes + libnetcdf + libhdf5)
+      # For GRIB, ecCodes is built from source: it needs Python 3 and the
+      # development files of OpenJPEG and libpng before its first build.
+      - name: Install system dependencies (GRIB build, libnetcdf, libhdf5)
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            libeccodes-dev libnetcdf-dev libhdf5-dev
+            libopenjp2-7-dev libpng-dev python3 libnetcdf-dev libhdf5-dev
           apt-get clean && rm -rf /var/lib/apt/lists/*
 
       # rustfmt as in a default installation: bindgen runs it in build scripts.
@@ -261,9 +263,17 @@ jobs:
             --component rustfmt --target wasm32-unknown-unknown
           rustc "+$oldest" -V
           cargo "+$oldest" check --workspace
-          cargo "+$oldest" check -p tensogram-cli --features grib,netcdf
+          cargo "+$oldest" check -p tensogram-cli --features netcdf
           cargo "+$oldest" check --manifest-path rust/tensogram-wasm/Cargo.toml \
             --target wasm32-unknown-unknown
+
+      # GRIB needs a newer Rust than the other crates.
+      - name: Check GRIB with the oldest Rust that it supports
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' rust/tensogram-grib/Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal --component rustfmt
+          rustc "+$oldest" -V
+          cargo "+$oldest" check -p tensogram-cli --features grib,netcdf
 
       - name: sccache stats
         if: always() && env.RUSTC_WRAPPER != ''
@@ -473,14 +483,17 @@ jobs:
           persist-credentials: false
       - run: mkdir -p "$TMPDIR"
 
-      # The CI image does not carry libeccodes / libnetcdf — installing
-      # them here keeps the image lean (they are only needed for this
-      # one job + the Jupyter notebooks on a user's machine).
-      - name: Install libeccodes + libnetcdf + libhdf5
+      # The CI image does not carry libnetcdf, nor what the GRIB build needs
+      # (Python 3, OpenJPEG, libpng) — installing them here keeps the image
+      # lean. ecCodes is built from source; `libeccodes-tools` only gives the
+      # GRIB tests their `grib_set`. patchelf lets maturin set the extension
+      # module's library paths.
+      - name: Install system dependencies (GRIB build, libnetcdf, libhdf5)
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            libeccodes-dev libnetcdf-dev libhdf5-dev
+            libopenjp2-7-dev libpng-dev python3 libeccodes-tools patchelf \
+            libnetcdf-dev libhdf5-dev
           apt-get clean && rm -rf /var/lib/apt/lists/*
 
       - name: Build bindings (with grib + netcdf features) and install notebook deps
@@ -494,6 +507,12 @@ jobs:
           # Install xarray backend + notebook deps (editable).
           uv pip install -e python/tensogram-xarray/
           uv pip install -e "examples/jupyter[dev]"
+
+      - name: Python tests of the GRIB and NetCDF conversion
+        run: |
+          . .venv/bin/activate
+          python -m pytest -v python/tests/test_convert_grib.py \
+            python/tests/test_reconstruct.py
 
       - name: Structural guard (fast; fails if someone forgot nbstripout)
         run: |
@@ -518,6 +537,41 @@ jobs:
       - name: Cleanup
         if: always()
         run: rm -rf "$TMPDIR" .venv target
+
+  # ── Linux: GRIB as users install it ────────────────────────────
+  # `cargo install` and a wheel, used after their build folder is gone.
+  grib-install:
+    name: Test (installed GRIB program)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.linux) }}
+    container:
+      image: eccr.ecmwf.int/tensogram/ci:1.5.0
+    env: *build_cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: mkdir -p "$TMPDIR"
+
+      # `libeccodes-dev` is not used by the build: it puts another ecCodes on
+      # the machine, which the installed program must not pick up.
+      - name: Install system dependencies (GRIB build, another ecCodes)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libopenjp2-7-dev libpng-dev python3 libeccodes-dev
+          apt-get clean && rm -rf /var/lib/apt/lists/*
+
+      - name: Install the program and the wheel, and use them
+        run: scripts/test_grib_install.sh "$TMPDIR/grib-install"
+
+      - name: sccache stats
+        if: always() && env.RUSTC_WRAPPER != ''
+        run: sccache --show-adv-stats
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$TMPDIR" target python/bindings/target
 
   # ── Linux: free-threaded Python 3.14t ──────────────────────────
   test-python-ft:
@@ -576,11 +630,11 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          for pkg in netcdf hdf5 eccodes; do
+          # openjpeg and libpng are for the GRIB build, which makes its own ecCodes.
+          for pkg in netcdf hdf5 openjpeg libpng; do
             brew list --formula "$pkg" >/dev/null 2>&1 || brew install "$pkg"
           done
-          echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig:$(brew --prefix eccodes)/lib/pkgconfig:$(brew --prefix netcdf)/lib/pkgconfig:$(brew --prefix hdf5)/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "ECCODES_DIR=$(brew --prefix eccodes)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig:$(brew --prefix netcdf)/lib/pkgconfig:$(brew --prefix hdf5)/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Format check
         run: make rust-fmt
@@ -610,9 +664,16 @@ jobs:
         run: cargo test -p tensogram-ffi --features remote
 
       - name: Test (GRIB)
+        # One target folder, so that ecCodes is built once.
+        env:
+          CARGO_TARGET_DIR: target
         run: |
+          cargo clippy --manifest-path rust/tensogram-grib/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path rust/tensogram-grib/Cargo.toml
           cargo test -p tensogram-cli --features grib
+
+      - name: Test (installed GRIB program and wheel)
+        run: scripts/test_grib_install.sh "$TMPDIR/grib-install"
 
       - name: Test (NetCDF)
         run: |

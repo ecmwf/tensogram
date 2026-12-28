@@ -40,6 +40,8 @@ path = "src/lib.rs"
 
 [features]
 default = []
+# The comparison with GRIB. It builds ecCodes from source, as `tensogram-grib`
+# does by default, and needs Rust 1.90.
 eccodes = ["dep:eccodes", "dep:eccodes-sys"]
 
 [dependencies]
@@ -49,8 +51,16 @@ ciborium = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-eccodes = { version = "0.14", default-features = false, optional = true }
-eccodes-sys = { version = "0.7", optional = true }
+eccodes = { version = "2.50.2", default-features = false, features = [
+    "aec",
+    "vendored",
+], optional = true }
+# A direct dependency for `memfs`, which `eccodes` does not pass on: the
+# definitions and samples are then inside the library.
+eccodes-sys = { version = "2.50.2", default-features = false, features = [
+    "memfs",
+    "vendored",
+], optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

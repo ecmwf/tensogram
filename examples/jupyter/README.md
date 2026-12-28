@@ -28,7 +28,7 @@ uv venv .venv --python 3.13
 source .venv/bin/activate
 
 # Build the Python bindings with GRIB and NetCDF support
-# (requires libeccodes + libnetcdf installed at the OS level):
+# (see "OS-level dependencies" below):
 uv pip install maturin
 cd python/bindings
 maturin develop --features grib,netcdf
@@ -58,16 +58,19 @@ each notebook.
 
 ## OS-level dependencies
 
-Notebooks 03 (GRIB) and 04 (NetCDF) need C libraries installed at
-the OS level. They are **not** Python packages.
+Notebooks 03 (GRIB) and 04 (NetCDF) need things installed at the OS level.
+They are **not** Python packages.
 
-| Library | macOS (Homebrew) | Debian / Ubuntu |
+| For | macOS (Homebrew) | Debian / Ubuntu |
 |---------|------------------|-----------------|
-| `libeccodes` (GRIB) | `brew install eccodes` | `apt install libeccodes-dev` |
-| `libnetcdf` + `libhdf5` (NetCDF) | `brew install netcdf hdf5` | `apt install libnetcdf-dev` |
+| GRIB: the build compiles its own ecCodes | `brew install cmake openjpeg libpng` | `apt install cmake python3 g++ libclang-dev libopenjp2-7-dev libpng-dev` |
+| NetCDF: `libnetcdf` + `libhdf5` | `brew install netcdf hdf5` | `apt install libnetcdf-dev` |
+
+The GRIB build also needs Rust 1.90, Git and a network: see the
+[GRIB guide](https://sites.ecmwf.int/docs/tensogram/main/grib/overview.html).
 
 If you installed tensogram from PyPI, the wheel does **not** include
-GRIB/NetCDF support (the manylinux base image lacks the C libraries).
+GRIB/NetCDF support.
 In that case, notebooks 03 and 04 will detect the missing feature via
 `tensogram.__has_grib__` / `tensogram.__has_netcdf__` and raise a clear
 `RuntimeError` with a pointer to this README. Rebuild from source
@@ -103,7 +106,9 @@ outputs before staging.
 
 - `RuntimeError: tensogram was built without GRIB support` — rebuild
   with `maturin develop --features grib,netcdf`.
-- `ImportError: libeccodes.so.0: cannot open shared object file` —
+- `ImportError: ... libeccodes...` — the build folder of a
+  `maturin develop` build is gone; build again.
+- `ImportError: libnetcdf.so...: cannot open shared object file` —
   install the OS-level C library (see table above).
 - `ModuleNotFoundError: No module named 'matplotlib'` — run
   `uv pip install -e examples/jupyter` to pull in the notebook-only

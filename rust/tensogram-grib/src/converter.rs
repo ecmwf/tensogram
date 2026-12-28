@@ -6,12 +6,12 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fmt::Debug;
 use std::path::Path;
 
 use ciborium::Value as CborValue;
-use eccodes::{CodesFile, FallibleIterator, KeyRead, ProductKind};
+use eccodes::GribMessage;
 
 use tensogram::pipeline::{PackingValues, apply_pipeline};
 use tensogram::types::{ByteOrder, DataObjectDescriptor, GlobalMetadata};
@@ -19,8 +19,13 @@ use tensogram::{DataPipeline, Dtype, EncodeOptions, encode};
 
 use crate::area::{RegularLlGeometry, compute_regular_ll_area};
 use crate::error::GribError;
+use crate::export::coded_keys_to_store;
+use crate::input::{path_messages, reader_messages};
+use crate::integrity::check_points;
+use crate::library;
 use crate::metadata::{
-    GribKeySet, extract_all_namespace_keys, extract_mars_keys, extract_reconstruct_keys,
+    GribKeySet, MISSING_COUNT_KEY, extract_all_namespace_keys, extract_mars_keys,
+    extract_reconstruct_keys, read_string, value_outside,
 };
 
 /// Options for GRIB → Tensogram conversion.
@@ -65,7 +70,10 @@ impl Default for ConvertOptions {
 /// Data extracted from a single GRIB message.
 pub(crate) struct GribExtracted {
     pub(crate) keys: GribKeySet,
+    /// The values, NaN at the missing points.
     pub(crate) values: Vec<f64>,
+    /// Whether any point is missing.
+    pub(crate) has_missing: bool,
     pub(crate) shape: Vec<u64>,
     /// Non-mars namespace keys (`{ ns → { key → value } }`).
     /// `None` when `preserve_all_keys` is disabled.
@@ -82,6 +90,13 @@ pub(crate) struct GribExtracted {
 /// produces one or more Tensogram messages depending on
 /// [`ConvertOptions::grouping`].
 ///
+/// Missing points are NaN in the data.  A message that holds any is encoded
+/// with [`EncodeOptions::allow_nan`], whatever `options` says.
+///
+/// A GRIB message of several fields gives one object per field. The path may
+/// name a pipe, such as `/dev/stdin`; its content is then copied into a
+/// temporary file, because ecCodes splits fields only in a file.
+///
 /// MARS keys are stored under `base[i]["mars"]` for each data object —
 /// every `base[i]` entry is self-contained (see `plans/DESIGN.md`, the
 /// v0.6 metadata-major-refactor). The ecCodes `gridType` key is stored
@@ -91,8 +106,8 @@ pub(crate) struct GribExtracted {
 /// (`ls`, `geography`, `time`, `vertical`, `parameter`, `statistics`)
 /// are also stored under `base[i]["grib"]` for each data object.
 pub fn convert_grib_file(path: &Path, options: &ConvertOptions) -> Result<Vec<Vec<u8>>, GribError> {
-    let mut handle = CodesFile::new_from_file(path, ProductKind::GRIB)?;
-    let grib_messages = extract_messages(&mut handle, options.preserve_all_keys)?;
+    library::require_usable()?;
+    let grib_messages = extract_messages(path_messages(path)?, options.preserve_all_keys)?;
     finish_conversion(grib_messages, options)
 }
 
@@ -103,45 +118,53 @@ pub fn convert_grib_file(path: &Path, options: &ConvertOptions) -> Result<Vec<Ve
 /// staging pipelines, and Python bindings where callers already hold the
 /// GRIB bytes (e.g. from `requests.get(...).content` or a `BytesIO` buffer).
 ///
-/// The `buffer` is consumed — ecCodes opens a `FILE*` over it via
-/// `fmemopen(3)` and holds the allocation for the lifetime of the handle.
+/// The buffer is written to a temporary file and read from there, because
+/// ecCodes splits a message of several fields only in a file.
 ///
 /// # Errors
 ///
-/// - [`GribError::EcCodes`] — `fmemopen` failed, the buffer is not
-///   parseable GRIB, or an ecCodes call failed during message iteration.
+/// - [`GribError::EcCodes`] — a message cannot be read, or an ecCodes call
+///   failed during message iteration.
+/// - [`GribError::Io`] — the temporary file cannot be written.
+/// - [`GribError::UnsuitableLibrary`] — the ecCodes in use is too old or has
+///   no MEMFS.
 /// - [`GribError::NoMessages`] — the buffer contained zero valid GRIB
 ///   messages (empty buffer, junk, or unrelated format).
-/// - [`GribError::InvalidData`] — a GRIB grid dimension overflowed `u64`
-///   (not reachable on 64-bit targets).
+/// - [`GribError::InvalidData`] — a message holds another number of values
+///   than its grid has points, or a grid dimension overflowed `u64` (not
+///   reachable on 64-bit targets).
 /// - [`GribError::Encode`] — the Tensogram encode stage rejected the
 ///   produced descriptors (e.g. bad pipeline arguments).
 pub fn convert_grib_buffer(
     buffer: Vec<u8>,
     options: &ConvertOptions,
 ) -> Result<Vec<Vec<u8>>, GribError> {
-    let mut handle = CodesFile::new_from_memory(buffer, ProductKind::GRIB)?;
-    let grib_messages = extract_messages(&mut handle, options.preserve_all_keys)?;
+    library::require_usable()?;
+    let messages = reader_messages(buffer.as_slice())?;
+    let grib_messages = extract_messages(messages, options.preserve_all_keys)?;
     finish_conversion(grib_messages, options)
 }
 
-/// Extract every GRIB message from `handle` into our intermediate
-/// [`GribExtracted`] form. Generic over the underlying storage type `D`
-/// so we can share this loop between the file-path and in-memory entry
-/// points (`CodesFile<File>` vs `CodesFile<Vec<u8>>`).
-fn extract_messages<D: Debug>(
-    handle: &mut CodesFile<D>,
+/// Extract every GRIB message from the stream into our intermediate
+/// [`GribExtracted`] form. The file-path and in-memory entry points share
+/// this loop.
+fn extract_messages(
+    messages: impl Iterator<Item = eccodes::Result<GribMessage>>,
     preserve_all_keys: bool,
 ) -> Result<Vec<GribExtracted>, GribError> {
     let mut grib_messages = Vec::new();
-    let mut iter = handle.ref_message_iter();
-    while let Some(mut msg) = iter.next()? {
-        let mut keys = extract_mars_keys(&mut msg)?;
-        let values: Vec<f64> = msg.read_key("values")?;
+    for msg in messages {
+        let mut msg = msg?;
+        check_points(&msg, grib_messages.len() + 1)?;
+        let (values, has_missing) = read_values(&mut msg)?;
+        // The statistics, among the keys, leave out what equals `missingValue`:
+        // the missing points, and no value of the field.
+        msg.set("missingValue", value_outside(&values))?;
+        let mut keys = extract_mars_keys(&msg)?;
 
         // gridType is outside the MARS namespace — read it separately
         // and store as "grid" within the mars key set.
-        let grid_type: Option<String> = KeyRead::<String>::read_key(&msg, "gridType").ok();
+        let grid_type = read_string(&msg, "gridType");
         if let Some(gt) = &grid_type {
             keys.keys
                 .insert("grid".to_string(), CborValue::Text(gt.clone()));
@@ -157,23 +180,21 @@ fn extract_messages<D: Debug>(
         if grid_type.as_deref() == Some("regular_ll") {
             let geo = RegularLlGeometry {
                 lat_first: msg
-                    .read_key("latitudeOfFirstGridPointInDegrees")
+                    .get("latitudeOfFirstGridPointInDegrees")
                     .unwrap_or(f64::NAN),
                 lon_first: msg
-                    .read_key("longitudeOfFirstGridPointInDegrees")
+                    .get("longitudeOfFirstGridPointInDegrees")
                     .unwrap_or(f64::NAN),
                 lat_last: msg
-                    .read_key("latitudeOfLastGridPointInDegrees")
+                    .get("latitudeOfLastGridPointInDegrees")
                     .unwrap_or(f64::NAN),
                 lon_last: msg
-                    .read_key("longitudeOfLastGridPointInDegrees")
+                    .get("longitudeOfLastGridPointInDegrees")
                     .unwrap_or(f64::NAN),
-                i_scans_negatively: msg.read_key("iScansNegatively").unwrap_or(-1),
-                j_scans_positively: msg.read_key("jScansPositively").unwrap_or(-1),
-                ni: msg.read_key("Ni").unwrap_or(0),
-                i_direction_increment: msg
-                    .read_key("iDirectionIncrementInDegrees")
-                    .unwrap_or(f64::NAN),
+                i_scans_negatively: msg.get("iScansNegatively").unwrap_or(-1),
+                j_scans_positively: msg.get("jScansPositively").unwrap_or(-1),
+                ni: msg.get("Ni").unwrap_or(0),
+                i_direction_increment: msg.get("iDirectionIncrementInDegrees").unwrap_or(f64::NAN),
             };
             if let Some(area) = compute_regular_ll_area(geo) {
                 keys.keys.insert(
@@ -185,38 +206,110 @@ fn extract_messages<D: Debug>(
 
         // Optionally extract all non-mars namespace keys.
         let grib_keys = if preserve_all_keys {
-            Some(extract_all_namespace_keys(&mut msg)?)
+            Some(extract_all_namespace_keys(&msg)?)
         } else {
             None
         };
 
         // Always capture the key-set needed to rebuild the message on export.
-        let reconstruct_keys = extract_reconstruct_keys(&mut msg)?;
+        let mut reconstruct_keys = extract_reconstruct_keys(&msg)?;
 
-        let ni: i64 = msg.read_key("Ni").unwrap_or(0);
-        let nj: i64 = msg.read_key("Nj").unwrap_or(0);
-        let shape =
-            if ni > 0 && nj > 0 {
-                let nj = u64::try_from(nj)
-                    .map_err(|_| GribError::InvalidData("Nj out of u64 range".into()))?;
-                let ni = u64::try_from(ni)
-                    .map_err(|_| GribError::InvalidData("Ni out of u64 range".into()))?;
-                vec![nj, ni] // row-major: [lat, lon]
-            } else {
-                vec![u64::try_from(values.len()).map_err(|_| {
-                    GribError::InvalidData("numberOfPoints out of u64 range".into())
-                })?]
-            };
+        if reconstruct_keys.contains_key("bitmapPresent") {
+            let missing = values.iter().filter(|value| value.is_nan()).count();
+            reconstruct_keys.insert(
+                MISSING_COUNT_KEY.to_string(),
+                CborValue::Integer(missing.into()),
+            );
+        }
+        // Last, as it rebuilds the message from the keys above.
+        let coded = coded_keys_to_store(&msg, &reconstruct_keys)?;
+        reconstruct_keys.extend(coded);
+
+        let shape = grid_shape(&msg, values.len(), grib_messages.len() + 1)?;
 
         grib_messages.push(GribExtracted {
             keys,
             values,
+            has_missing,
             shape,
             grib_keys,
             reconstruct_keys,
         });
     }
     Ok(grib_messages)
+}
+
+/// The values of one message, NaN at its missing points, and whether it has any.
+fn read_values(msg: &mut GribMessage) -> Result<(Vec<f64>, bool), GribError> {
+    // A bitmap, or a packing that codes the missing values itself.
+    let marks_missing = msg.get::<i64>("missingValuesPresent")? != 0;
+    if marks_missing {
+        // ecCodes writes this at the missing points and compares nothing with
+        // it, so no value of the field can be taken for a missing one.
+        msg.set("missingValue", f64::NAN)?;
+    }
+    let values: Vec<f64> = msg.get("values")?;
+    // Counted here: `numberOfMissing` knows only the points of a bitmap.
+    let has_missing = marks_missing && values.iter().any(|value| value.is_nan());
+    Ok((values, has_missing))
+}
+
+/// The options to encode these fields as one message with: NaN is allowed when
+/// one of them has missing points.
+fn encode_options_for(options: &EncodeOptions, fields: &[GribExtracted]) -> EncodeOptions {
+    let mut options = options.clone();
+    options.allow_nan |= fields.iter().any(|field| field.has_missing);
+    options
+}
+
+/// The shape of the values of one message: `[Nj, Ni]` for a grid with rows
+/// of one length whose values run along them, else `[number of values]`.
+///
+/// `number` counts the messages from 1, for the error.
+fn grid_shape(msg: &GribMessage, values: usize, number: usize) -> Result<Vec<u64>, GribError> {
+    let count = u64::try_from(values)
+        .map_err(|_| GribError::InvalidData("numberOfPoints out of u64 range".into()))?;
+    let refuse = |what: String| {
+        Err(GribError::InvalidData(format!(
+            "message {number} holds {count} values, but {what}: the message is damaged or \
+             inconsistent"
+        )))
+    };
+
+    // Every grid says how many points it has: a reduced one is the sum of
+    // its rows, `pl`.
+    if let Ok(points) = msg.get::<i64>("numberOfDataPoints")
+        && u64::try_from(points) != Ok(count)
+    {
+        return refuse(format!("its grid has {points} points"));
+    }
+
+    // Values stored column by column, or along rows that alternate in
+    // direction, are not rows one after the other.
+    let in_rows = ["jPointsAreConsecutive", "alternativeRowScanning"]
+        .iter()
+        .all(|key| msg.get::<i64>(key).unwrap_or(0) == 0);
+
+    match (grid_size(msg, "Ni"), grid_size(msg, "Nj")) {
+        (Some(ni), Some(nj)) if nj.checked_mul(ni) != Some(count) => refuse(format!(
+            "its grid of {nj} x {ni} has {} points",
+            u128::from(nj) * u128::from(ni)
+        )),
+        // Row-major: [lat, lon].
+        (Some(ni), Some(nj)) if in_rows => Ok(vec![nj, ni]),
+        _ => Ok(vec![count]),
+    }
+}
+
+/// The number of points along one direction of the grid, or `None` when there
+/// is no such number: the grid has no such key, or codes it as missing, as a
+/// reduced grid does for the direction whose rows differ in length.
+fn grid_size(msg: &GribMessage, key: &str) -> Option<u64> {
+    if msg.key(key).is_value_missing().unwrap_or(true) {
+        return None;
+    }
+    let size = msg.get::<i64>(key).ok()?;
+    u64::try_from(size).ok().filter(|&size| size > 0)
 }
 
 /// Finalise the conversion by checking we got at least one message and
@@ -272,7 +365,8 @@ fn convert_one_to_one(
         };
 
         let (desc, data_bytes) = build_data_object(&msg.values, &msg.shape, pipeline)?;
-        let encoded = encode(&global_meta, &[(&desc, &data_bytes)], encode_options)
+        let options = encode_options_for(encode_options, std::slice::from_ref(msg));
+        let encoded = encode(&global_meta, &[(&desc, &data_bytes)], &options)
             .map_err(|e| GribError::Encode(e.to_string()))?;
 
         results.push(encoded);
@@ -329,8 +423,9 @@ fn convert_merge_all(
         .map(|(desc, data)| (desc, data.as_slice()))
         .collect();
 
-    let encoded = encode(&global_meta, &refs, encode_options)
-        .map_err(|e| GribError::Encode(e.to_string()))?;
+    let options = encode_options_for(encode_options, messages);
+    let encoded =
+        encode(&global_meta, &refs, &options).map_err(|e| GribError::Encode(e.to_string()))?;
 
     Ok(vec![encoded])
 }
@@ -392,10 +487,21 @@ fn build_data_object(
     };
 
     // GRIB data is always float64: simple_packing is always applicable if the
-    // user requests it.
-    let values_to_pack = Some(PackingValues::Float64(values));
-    apply_pipeline(&mut desc, values_to_pack, pipeline, "GRIB message")
-        .map_err(GribError::InvalidData)?;
+    // user requests it.  Its parameters come from the finite values, as in the
+    // encoder, which masks the others or refuses them.
+    let finite: Cow<'_, [f64]> =
+        if pipeline.encoding == "simple_packing" && !values.iter().all(|v| v.is_finite()) {
+            values.iter().copied().filter(|v| v.is_finite()).collect()
+        } else {
+            Cow::Borrowed(values)
+        };
+    apply_pipeline(
+        &mut desc,
+        Some(PackingValues::Float64(&finite)),
+        pipeline,
+        "GRIB message",
+    )
+    .map_err(GribError::InvalidData)?;
 
     let data_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     Ok((desc, data_bytes))
@@ -407,11 +513,10 @@ mod tests {
     //! [`convert_grib_file`].
     //!
     //! The two entry points share `extract_messages` + `finish_conversion`
-    //! internally and diverge only at the `CodesFile` constructor
-    //! (`new_from_file` vs `new_from_memory`).  `buffer_matches_file`
-    //! locks in decoded-payload equality; the remaining tests exercise
-    //! the buffer path in isolation across grouping modes, flags, and
-    //! error cases.
+    //! internally and diverge only at the message source (the file itself,
+    //! or a temporary copy of the buffer).  `buffer_matches_file` locks in
+    //! decoded-payload equality; the remaining tests exercise the buffer
+    //! path in isolation across grouping modes, flags, and error cases.
 
     use std::path::PathBuf;
 
@@ -427,9 +532,8 @@ mod tests {
     #[test]
     fn buffer_matches_file() {
         // Feed the same GRIB to both entry points and compare the
-        // produced Tensogram bytes. `extract_messages` is generic over
-        // `D: Debug`, so any divergence between the two code paths
-        // would surface here.
+        // produced Tensogram bytes: any divergence between the two
+        // sources would surface here.
         let path = testdata("2t.grib2");
         let bytes = std::fs::read(&path).expect("read 2t.grib2");
 
@@ -513,11 +617,8 @@ mod tests {
     fn buffer_empty_returns_error() {
         // An empty buffer must surface *some* error — not a panic and
         // not a silent success.  We intentionally do NOT assert on the
-        // exact variant here: ecCodes' `fmemopen(3)` path on a zero-
-        // length buffer raises `CodesError::LibcNonZero` on some
-        // platforms before we ever get to the message iterator, so
-        // `GribError::NoMessages` is not guaranteed.  What matters is
-        // that the caller gets a clean `Result::Err`.
+        // exact variant here — what matters is that the caller gets a
+        // clean `Result::Err` (`GribError::NoMessages` today).
         let result = convert_grib_buffer(Vec::new(), &ConvertOptions::default());
         assert!(result.is_err(), "empty buffer must produce an error");
     }

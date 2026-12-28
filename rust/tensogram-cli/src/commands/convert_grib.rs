@@ -6,10 +6,12 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
-use tensogram_grib::{ConvertOptions, DataPipeline, Grouping, convert_grib_file};
+use tensogram_grib::{
+    ConvertOptions, DataPipeline, GribError, Grouping, convert_grib_buffer, convert_grib_file,
+};
 
 use crate::encoding_args::PipelineArgs;
 
@@ -55,7 +57,7 @@ pub fn run(
     let mut all_messages = Vec::new();
 
     for input in inputs {
-        let messages = convert_grib_file(input.as_ref(), &options)?;
+        let messages = convert_input(input.as_ref(), &options)?;
         all_messages.extend(messages);
     }
 
@@ -80,6 +82,16 @@ pub fn run(
     }
 
     Ok(())
+}
+
+/// Convert the GRIB messages of one input: a path, or `-` for standard input.
+fn convert_input(input: &Path, options: &ConvertOptions) -> Result<Vec<Vec<u8>>, GribError> {
+    if input != Path::new("-") {
+        return convert_grib_file(input, options);
+    }
+    let mut buffer = Vec::new();
+    std::io::stdin().lock().read_to_end(&mut buffer)?;
+    convert_grib_buffer(buffer, options)
 }
 
 #[cfg(test)]

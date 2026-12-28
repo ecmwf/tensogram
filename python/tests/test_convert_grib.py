@@ -226,6 +226,21 @@ def test_pipeline_szip_at_12_bits() -> None:
 
 
 @requires_grib
+def test_simple_packing_of_missing_points() -> None:
+    """A field with a bitmap is packed, and its missing points stay NaN."""
+    path = str(_testdata("small_bitmap.grib2"))
+    _, plain = tensogram.decode(tensogram.convert_grib(path)[0])
+
+    _, packed = tensogram.decode(tensogram.convert_grib(path, encoding="simple_packing")[0])
+
+    (desc, values), (_, expected) = packed[0], plain[0]
+    assert desc.encoding == "simple_packing"
+    assert np.isnan(expected).any()
+    # The valid values are 0 to 495: 16 bits hold each of them within 0.01.
+    np.testing.assert_allclose(values, expected, rtol=0, atol=0.01, equal_nan=True)
+
+
+@requires_grib
 def test_pipeline_bits_default_is_16() -> None:
     """``encoding='simple_packing'`` + ``bits=None`` defaults to 16 bits.
 
@@ -507,13 +522,21 @@ def test_convert_grib_allow_inf(source: str, non_finite_grib: dict[str, Path]) -
 
 
 @requires_grib
-def test_convert_grib_simple_packing_refuses_non_finite_with_the_flags(
-    non_finite_grib: dict[str, Path],
+@pytest.mark.parametrize(("name", "flag"), [("nan", "allow_nan"), ("inf", "allow_inf")])
+def test_convert_grib_simple_packing_leaves_out_non_finite(
+    name: str, flag: str, non_finite_grib: dict[str, Path]
 ) -> None:
-    """The packing parameters are computed from the values as they are."""
-    for path in non_finite_grib.values():
-        with pytest.raises(ValueError, match="simple_packing"):
-            _convert("file", path, encoding="simple_packing", allow_nan=True, allow_inf=True)
+    """The packing parameters are computed from the finite values."""
+    path = non_finite_grib[name]
+    with pytest.raises(ValueError, match="NaN" if name == "nan" else "Inf"):
+        _convert("file", path, encoding="simple_packing")
+    plain = _convert("file", path, **{flag: True})
+
+    packed = _convert("file", path, encoding="simple_packing", **{flag: True})
+
+    assert packed[0] == plain[0] or np.isnan(packed[0])
+    # `lsm` is a land fraction: 16 bits hold it within 1e-4.
+    np.testing.assert_allclose(packed[1:], plain[1:], rtol=0, atol=1e-4)
 
 
 def test_convert_grib_stub_when_feature_missing() -> None:

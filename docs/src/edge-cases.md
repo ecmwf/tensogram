@@ -531,7 +531,23 @@ GRIB fields with different grid types (e.g. `regular_ll` and `reduced_gg`) can b
 
 ### GRIB Shape from Ni/Nj
 
-The shape is derived from ecCodes `Ni` and `Nj` keys (row-major: [Nj, Ni]). If either is zero or missing (e.g. reduced Gaussian grids), the shape falls back to `[numberOfPoints]` (1-D).
+The shape is `[Nj, Ni]` (row-major) when ecCodes has both `Ni` and `Nj`. It is `[number of values]` (1-D) when one of them is absent or coded as missing, as for the reduced Gaussian grids of ECMWF, and for HEALPix, unstructured grids and spherical harmonics.
+
+It is also 1-D when the values are stored column by column (`jPointsAreConsecutive`) or along rows that alternate in direction (`alternativeRowScanning`). See [Grids and Shapes](grib/overview.md#grids-and-shapes).
+
+### Missing Points Are NaN
+
+A missing point of a GRIB field is NaN in the data object, whether a bitmap or the packing marks it. The message that holds it is encoded with `allow_nan`, without the option being set. A real value of `9999` stays `9999`. A field whose points are all missing is all NaN. `simple_packing` computes its parameters from the values that are not missing. See [Missing Points](grib/overview.md#missing-points).
+
+A message whose bitmap does not fit its grid is refused.
+
+### GRIB Messages of Several Fields
+
+Each field of a GRIB message becomes a data object of its own. The content of a pipe or of a buffer is copied into a temporary file for this, so a temporary folder must be writable.
+
+### to-grib Rebuilds Only Some Messages
+
+`to-grib` rebuilds `regular_ll`, `regular_gg`, `reduced_gg` and `reduced_ll` grids, the GRIB 2 product definition templates 4.0, 4.1, 4.2, 4.5, 4.8, 4.9, 4.11 and 4.12, and the GRIB 1 local definition 1. It refuses the others, and a message whose parameter, product, date, time, step, grid, level or values it cannot keep. A file converted by release 0.25.0 or earlier gives ensemble fields back as single forecasts. See [Scope](grib/overview.md#scope).
 
 ### Empty params in DataObjectDescriptor
 

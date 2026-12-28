@@ -51,7 +51,7 @@ Default Rust workspace:
 Excluded from the default workspace (opt-in):
 
 - `python/bindings` (Cargo `tensogram-python`, PyPI `tensogram`) — PyO3/maturin Python bindings with NumPy integration
-- `tensogram-grib` — GRIB-to-Tensogram converter via ecCodes (needs `libeccodes`)
+- `tensogram-grib` — GRIB-to-Tensogram converter via ecCodes (built from source, or an installed one)
 - `tensogram-netcdf` — NetCDF-to-Tensogram converter via libnetcdf (needs `libnetcdf`)
 - `tensogram-wasm` — WebAssembly bindings via `wasm-pack`
 

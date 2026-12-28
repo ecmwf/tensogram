@@ -26,7 +26,7 @@ Every notebook is executed end-to-end on every PR by the
 
 ```bash
 # Build the Python bindings with GRIB and NetCDF support.
-# Requires libeccodes + libnetcdf installed at the OS level.
+# GRIB needs the tools of a GRIB build, NetCDF needs libnetcdf: see below.
 uv venv .venv --python 3.13
 source .venv/bin/activate
 uv pip install maturin
@@ -57,17 +57,16 @@ Launch badges in the notebook directory's
 
 ## OS-level dependencies
 
-Notebooks 03 (GRIB) and 04 (NetCDF) need C libraries installed *at the
-operating system level*. They are not Python packages.
+Notebooks 03 (GRIB) and 04 (NetCDF) need things installed *at the operating
+system level*. They are not Python packages.
 
-| Library | Needed by | macOS (Homebrew) | Debian / Ubuntu |
-|---------|-----------|------------------|-----------------|
-| `libeccodes` | notebook 03 | `brew install eccodes` | `apt install libeccodes-dev` |
-| `libnetcdf` + `libhdf5` | notebook 04 | `brew install netcdf hdf5` | `apt install libnetcdf-dev libhdf5-dev` |
+| For | macOS (Homebrew) | Debian / Ubuntu |
+|---------|-----------------|-----------------|
+| notebook 03: the build of ecCodes ([what it needs](../grib/overview.md#what-a-build-needs)) | `brew install cmake openjpeg libpng` | `apt install cmake python3 g++ libclang-dev libopenjp2-7-dev libpng-dev` |
+| notebook 04: `libnetcdf` + `libhdf5` | `brew install netcdf hdf5` | `apt install libnetcdf-dev libhdf5-dev` |
 
 The official PyPI wheels (`pip install tensogram`) **do not** ship
-GRIB / NetCDF support: the `manylinux_2_28` base image lacks the C
-libraries. If you try to call `tensogram.convert_grib(...)` on a
+GRIB / NetCDF support. If you try to call `tensogram.convert_grib(...)` on a
 wheel without the feature, you get a clean
 `RuntimeError("tensogram was built without GRIB support...")` that
 points you at this page.

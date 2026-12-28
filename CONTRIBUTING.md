@@ -4,8 +4,13 @@ Thank you for your interest in contributing. This guide will get you from zero t
 
 ## Prerequisites
 
-- **Rust 1.88+** (`rustup install stable`)
+- **Rust 1.88+** (`rustup install stable`); GRIB support needs 1.90+
 - **C compiler** (for libaec, zfp, blosc2 FFI dependencies)
+- Optional, for GRIB: Git, a network, CMake, Python 3, a C++17 compiler, libclang and the
+  development files of OpenJPEG and libpng; the build compiles ecCodes
+  ([details](docs/src/grib/overview.md#what-a-build-needs)). `scripts/test_grib_install.sh`
+  tests what users install. A release build copies the libraries of ecCodes to
+  `~/.cargo/lib/tensogram-cli/<version>`, over those of an installed program of that version.
 - Optional: Python 3.9+ and `uv` for Python bindings (`pip install uv` or https://docs.astral.sh/uv/getting-started/installation/)
 - Optional: Node ≥ 20 and `wasm-pack` (`cargo install wasm-pack`) for the TypeScript wrapper
 - Optional: mdbook for documentation (`cargo install mdbook`)
@@ -20,7 +25,16 @@ cd tensogram
 cargo build --workspace
 cargo test --workspace
 cargo fmt --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Do not use `--all-features`: the features `grib` and `grib-system` of the command
+line exclude each other. Name the features instead:
+
+```bash
+cargo clippy -p tensogram --all-targets --features "remote,async" -- -D warnings
+# needs what a GRIB build needs, and libnetcdf
+cargo clippy -p tensogram-cli --all-targets --features "grib,netcdf" -- -D warnings
 ```
 
 The **canonical gate** — what CI runs and what you must pass before committing —
@@ -137,7 +151,7 @@ of truth (see the Makefile or `make help`). For a fast Rust-only inner loop you
 can still run:
 
 ```bash
-cargo fmt && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace
+cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
 ### 3. Test optional features

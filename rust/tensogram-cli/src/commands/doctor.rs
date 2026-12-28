@@ -31,16 +31,14 @@ const NETCDF_HDF5_LABEL: &str = "convert        netcdf4 (sanity-hdf5.nc)";
 
 // ── Sanity fixtures (embedded at compile time) ────────────────────────────────
 
-#[cfg(feature = "grib")]
-const GRIB_FIXTURE: &[u8] = include_bytes!("../../../../share/tensogram/doctor/sanity.grib2");
+#[cfg(feature = "_grib")]
+const GRIB_FIXTURE: &[u8] = include_bytes!("../../doctor/sanity.grib2");
 
 #[cfg(feature = "netcdf")]
-const NETCDF_CLASSIC_FIXTURE: &[u8] =
-    include_bytes!("../../../../share/tensogram/doctor/sanity-classic.nc");
+const NETCDF_CLASSIC_FIXTURE: &[u8] = include_bytes!("../../doctor/sanity-classic.nc");
 
 #[cfg(feature = "netcdf")]
-const NETCDF_HDF5_FIXTURE: &[u8] =
-    include_bytes!("../../../../share/tensogram/doctor/sanity-hdf5.nc");
+const NETCDF_HDF5_FIXTURE: &[u8] = include_bytes!("../../doctor/sanity-hdf5.nc");
 
 // ── DoctorFailed sentinel ─────────────────────────────────────────────────────
 
@@ -70,7 +68,7 @@ impl std::error::Error for DoctorFailed {}
 /// silently overwritten.  Filename is salted with a fresh per-call counter
 /// plus the wall-clock nanosecond stamp; the worst case under collision is a
 /// retry loop bounded at [`MAX_TEMP_FILE_ATTEMPTS`].
-#[cfg(any(feature = "grib", feature = "netcdf", test))]
+#[cfg(any(feature = "_grib", feature = "netcdf", test))]
 struct TempFileGuard {
     path: std::path::PathBuf,
 }
@@ -78,10 +76,10 @@ struct TempFileGuard {
 /// Bound on the number of `O_EXCL` retries we attempt before surrendering.
 /// Eight is plenty: the per-call counter alone gives 8 distinct filenames in
 /// the same nanosecond.
-#[cfg(any(feature = "grib", feature = "netcdf", test))]
+#[cfg(any(feature = "_grib", feature = "netcdf", test))]
 const MAX_TEMP_FILE_ATTEMPTS: u32 = 8;
 
-#[cfg(any(feature = "grib", feature = "netcdf", test))]
+#[cfg(any(feature = "_grib", feature = "netcdf", test))]
 impl TempFileGuard {
     /// Write `bytes` to a freshly created temp file with the given `suffix`
     /// (used as a human-readable hint) and return the guard.  The file is
@@ -138,7 +136,7 @@ impl TempFileGuard {
     }
 }
 
-#[cfg(any(feature = "grib", feature = "netcdf", test))]
+#[cfg(any(feature = "_grib", feature = "netcdf", test))]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         // Ignore NotFound — already deleted or never created.
@@ -154,7 +152,7 @@ impl Drop for TempFileGuard {
 ///
 /// Extracted from [`grib_backend_version`] so the decoding logic is unit
 /// testable without the FFI call.
-#[cfg(feature = "grib")]
+#[cfg(feature = "_grib")]
 fn decode_eccodes_version(packed: std::ffi::c_long) -> Option<String> {
     if packed <= 0 {
         return None;
@@ -169,7 +167,7 @@ fn decode_eccodes_version(packed: std::ffi::c_long) -> Option<String> {
 /// `"major.minor.patch"` string.  Returns `None` for the version field
 /// of the [`BackendVersion`] when libeccodes returns 0 or a negative
 /// (i.e. unrecognised) packed value.
-#[cfg(feature = "grib")]
+#[cfg(feature = "_grib")]
 fn grib_backend_version() -> tensogram::doctor::BackendVersion {
     unsafe extern "C" {
         /// Returns the eccodes API version as a packed integer:
@@ -211,7 +209,7 @@ fn netcdf_backend_version() -> tensogram::doctor::BackendVersion {
 
 // ── Converter self-tests ──────────────────────────────────────────────────────
 
-#[cfg(feature = "grib")]
+#[cfg(feature = "_grib")]
 fn self_test_grib() -> SelfTestResult {
     use tensogram::decode::DecodeOptions;
     use tensogram_grib::{ConvertOptions, Grouping, convert_grib_file};
@@ -397,9 +395,9 @@ pub fn run(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     use tensogram::doctor::{FeatureKind, FeatureStatus};
 
     report.features.extend([
-        #[cfg(feature = "grib")]
+        #[cfg(feature = "_grib")]
         FeatureStatus::on("grib", FeatureKind::Converter, grib_backend_version()),
-        #[cfg(not(feature = "grib"))]
+        #[cfg(not(feature = "_grib"))]
         FeatureStatus::off("grib", FeatureKind::Converter),
         #[cfg(feature = "netcdf")]
         FeatureStatus::on("netcdf", FeatureKind::Converter, netcdf_backend_version()),
@@ -409,9 +407,9 @@ pub fn run(json: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     // Converter self-tests (the CLI layer owns the fixtures + their feature gates).
     let converter_rows: Vec<SelfTestResult> = [
-        #[cfg(feature = "grib")]
+        #[cfg(feature = "_grib")]
         self_test_grib(),
-        #[cfg(not(feature = "grib"))]
+        #[cfg(not(feature = "_grib"))]
         SelfTestResult::skipped(GRIB_LABEL, "feature 'grib' not built in"),
         #[cfg(feature = "netcdf")]
         self_test_netcdf_classic(),
@@ -617,7 +615,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grib")]
+    #[cfg(feature = "_grib")]
     #[test]
     fn decode_eccodes_version_rejects_zero_and_negative() {
         // libeccodes documents `codes_get_api_version()` as non-negative;
@@ -628,7 +626,7 @@ mod tests {
         assert_eq!(decode_eccodes_version(std::ffi::c_long::MIN), None);
     }
 
-    #[cfg(feature = "grib")]
+    #[cfg(feature = "_grib")]
     #[test]
     fn decode_eccodes_version_decodes_packed_integer() {
         // 2.46.0 is packed as 2 * 10_000 + 46 * 100 + 0 = 24600.
@@ -640,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "grib")]
+    #[cfg(feature = "_grib")]
     fn embedded_grib_fixture_starts_with_grib_magic() {
         assert_eq!(&GRIB_FIXTURE[..4], b"GRIB", "GRIB fixture has wrong magic");
     }

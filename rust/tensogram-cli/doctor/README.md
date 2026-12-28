@@ -28,7 +28,7 @@ Regeneration is rarely needed — only when:
 
 ```bash
 pip install eccodes netCDF4 numpy
-python3 share/tensogram/doctor/regenerate.py
+python3 rust/tensogram-cli/doctor/regenerate.py
 ```
 
 The script is deterministic: running it twice produces byte-identical files.

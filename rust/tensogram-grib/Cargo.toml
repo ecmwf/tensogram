@@ -2,7 +2,7 @@
 name = "tensogram-grib"
 version = "0.25.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.90"
 license = "Apache-2.0"
 description = "GRIB to Tensogram format importer using ecCodes"
 repository = "https://github.com/ecmwf/tensogram"
@@ -12,12 +12,35 @@ keywords = ["tensogram", "grib", "weather", "scientific-data", "eccodes"]
 categories = ["science"]
 authors = ["ECMWF <software@ecmwf.int>"]
 
+# Exactly one of `vendored` and `system` says where ecCodes comes from. The
+# build of `eccodes-sys` stops when both are on. For `system`, switch the
+# default features off.
+[features]
+default = ["vendored"]
+# Build ecCodes from source, with its definitions and samples inside the
+# library (`memfs`), and with PNG packing.
+vendored = [
+    "eccodes/vendored",
+    "eccodes-sys/vendored",
+    "eccodes-sys/memfs",
+    "eccodes-sys/png",
+]
+# Link an installed ecCodes. It must be 2.46.0 or newer, with MEMFS and
+# threads.
+system = ["eccodes/system", "eccodes-sys/system"]
+
 [dependencies]
 tensogram = { path = "../tensogram", version = "=0.25.0" }
 tensogram-encodings = { path = "../tensogram-encodings", version = "=0.25.0" }
-eccodes = { version = "0.14", default-features = false }
+# `raw` gives the C handle, to read string keys whole.
+eccodes = { version = "2.50.2", default-features = false, features = ["aec", "raw"] }
+# A direct dependency for the `memfs` and `png` features, which `eccodes` does
+# not pass on.
+eccodes-sys = { version = "2.50.2", default-features = false }
+# `dlsym`, to ask an installed ecCodes what it was built with: older releases have no
+# function for it, so it cannot be linked.
+libc = "0.2"
+# A pipe or a buffer is read through a file: see `src/input.rs`.
+tempfile = "3"
 thiserror = "2"
 ciborium = "0.2"
-
-[dev-dependencies]
-tempfile = "3"

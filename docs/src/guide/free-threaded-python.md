@@ -199,7 +199,7 @@ scientific-quantisation workloads more broadly.
 
 Both sides are measured **end-to-end**: from a float64 array to serialized compressed bytes (encode), and back to a float64 array (decode). Both include metadata serialization, framing, and integrity overhead — not just the raw packing step.
 
-**ecCodes (C, single-threaded)**: The Rust benchmark (`rust/benchmarks/src/bin/grib_comparison.rs`) calls ecCodes' C library directly via FFI. Encode: allocate a GRIB handle, configure the grid (10M regular lat/lon), set packing type to CCSDS at 24 bits, write the values array, serialize to GRIB bytes. Decode: load the GRIB message from bytes, extract the values array. No Python involved. Median of 10 iterations, 3 warmup.
+**ecCodes (C, single-threaded)**: The Rust benchmark (`rust/benchmarks/src/bin/grib_comparison.rs`) calls ecCodes' C library from Rust. Encode: allocate a GRIB handle, configure the grid (10M regular lat/lon), set packing type to CCSDS at 24 bits, write the values array, serialize to GRIB bytes. Decode: load the GRIB message from bytes, extract the values array. No Python involved. Median of 10 iterations, 3 warmup.
 
 **Tensogram (Python, multi-threaded)**: The same 10M float64 values, same 24-bit quantization, same szip compression. Encode: pass a numpy array + CBOR metadata dict to `tensogram.encode()`, which crosses the PyO3 boundary, quantizes, compresses, frames, computes the integrity hash, and returns Python `bytes`. Decode: pass `bytes` to `tensogram.decode()`, which deframes, decompresses, dequantizes, and returns a numpy array. Each Python thread makes independent encode/decode calls. The GIL is released during the Rust computation.
 

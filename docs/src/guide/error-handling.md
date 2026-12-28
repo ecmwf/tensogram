@@ -222,7 +222,10 @@ trace unexpected missing metadata.
 ```
 tensogram-grib errors (rust/tensogram-grib/src/error.rs)
   │
-  ├─ GribError::EcCodes(CodesError) — ecCodes C library error
+  ├─ GribError::EcCodes(eccodes::Error) — ecCodes C library error; the text
+  │     names ECCODES_DEFINITION_PATH and its like when one is set
+  ├─ GribError::UnsuitableLibrary(String) — the ecCodes in use is older than
+  │     2.46.0 or has no MEMFS
   ├─ GribError::NoMessages — no GRIB messages in the input
   ├─ GribError::InvalidData(String) — bad grid dimension, bad pipeline
   │     option, simple_packing failure; in to-grib, a message that cannot

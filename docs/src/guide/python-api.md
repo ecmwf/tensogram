@@ -817,19 +817,19 @@ take `allow_nan` and `allow_inf` (both `False` by default), like the command
 line's `--allow-nan` and `--allow-inf`: the positions are stored in a mask that
 `decode` restores.
 
-- `convert_grib` / `convert_grib_buffer`: NaN raises `ValueError` unless
+- `convert_grib` / `convert_grib_buffer`: missing points are NaN and need no
+  flag. NaN that GRIB stores as a value raises `ValueError` unless
   `allow_nan=True`, ±Inf unless `allow_inf=True`. With
-  `encoding="simple_packing"` a field with NaN or ±Inf raises `ValueError`
-  whatever the flags say.
+  `encoding="simple_packing"` the packing parameters are computed from the
+  finite values.
 - `convert_netcdf`: NaN is always accepted, so `allow_nan` changes nothing.
   ±Inf raises `ValueError` unless `allow_inf=True`.
 
 See [NaN / Inf Handling](nan-inf-handling.md#grib-and-netcdf-conversion).
 
-Requires `libeccodes` at the OS level **and** the wheel built with
-`--features grib` (`maturin develop --features grib`). Official PyPI
-wheels do not currently include the `grib` feature — see
-[Jupyter Notebook Walk-through](jupyter-notebooks.md#os-level-dependencies).
+Requires a module built with `--features grib`, which builds its own ecCodes:
+see [Python](../grib/overview.md#python) in the GRIB guide. Official PyPI
+wheels do not currently include the `grib` feature.
 
 ### `convert_grib_buffer(buf, **options) -> list[bytes]`
 
