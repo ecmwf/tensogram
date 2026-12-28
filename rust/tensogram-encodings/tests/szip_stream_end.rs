@@ -192,7 +192,7 @@ fn check(p: Params, pattern: Pattern, data: &[u8], stream: &[u8], offsets: &[u64
             decoded.map(|d| d.len())
         );
         let first = n.min(p.interval()) * width;
-        let part = reader.decompress_range_sized(stream, offsets, 0, first, data.len());
+        let part = reader.decompress_range_sized(stream, offsets, 0, first, data.len() as u64);
         assert!(
             part.as_deref().is_ok_and(|d| d == &data[..first]),
             "{}, first interval",
@@ -207,7 +207,13 @@ fn check(p: Params, pattern: Pattern, data: &[u8], stream: &[u8], offsets: &[u64
             // A part shows it by the offsets, one for each interval: two
             // further ones always do.
             if fewer > 0 && offsets.len() > fewer.div_ceil(p.interval()) + 1 {
-                let part = reader.decompress_range_sized(stream, offsets, 0, width, fewer * width);
+                let part = reader.decompress_range_sized(
+                    stream,
+                    offsets,
+                    0,
+                    width,
+                    (fewer * width) as u64,
+                );
                 assert!(is_surplus(part), "{}, part of {fewer}", context(name));
             }
         }

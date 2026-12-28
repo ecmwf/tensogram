@@ -56,15 +56,23 @@ fn header_number(
     frame: &[u8],
     at: std::ops::Range<usize>,
     what: &str,
-) -> Result<usize, CompressionError> {
+) -> Result<u64, CompressionError> {
     let bytes = frame.get(at).ok_or_else(|| damaged("too short"))?;
     if bytes.first().is_some_and(|&first| first >= 0x80) {
         return Err(damaged(what));
     }
-    let number = bytes
+    Ok(bytes
         .iter()
-        .fold(0u64, |number, &byte| (number << 8) | u64::from(byte));
-    usize::try_from(number).map_err(|_| damaged(what))
+        .fold(0u64, |number, &byte| (number << 8) | u64::from(byte)))
+}
+
+/// A [`header_number`] that counts bytes or items that are in memory.
+fn header_length(
+    frame: &[u8],
+    at: std::ops::Range<usize>,
+    what: &str,
+) -> Result<usize, CompressionError> {
+    usize::try_from(header_number(frame, at, what)?).map_err(|_| damaged(what))
 }
 
 /// The number at `at` of a chunk header, least significant byte first, which
@@ -153,20 +161,35 @@ fn is_extended(flags: u8) -> bool {
     flags & 0x01 != 0 && flags & 0x04 != 0
 }
 
-/// Whether c-blosc2 can read single items of `chunk`, one that
-/// [`compressed_chunk`] accepted.
+/// The item size of `chunk`, one that [`compressed_chunk`] accepted, and the
+/// number of items in a block, or `None` where c-blosc2 is not to read single
+/// items of it and it is decompressed whole.
 ///
 /// Its partial read (`_blosc_getitem`) takes on trust what a complete
 /// decompression checks, and reads past its output with the delta filter.
 /// What [`compressed_chunk`] checks makes it safe for chunks as writers of
-/// data make them, shuffled or not; any other is decompressed whole.
-pub(super) fn items_readable(chunk: &[u8]) -> bool {
-    chunk.len() >= CHUNK_HEADER_EXTENDED
+/// data make them, shuffled or not, with blocks of whole items.
+///
+/// The partial read also has a flaw, which the caller must keep clear of.  A
+/// block that the read covers from its first byte, and whose size is that of
+/// the whole read, is decoded straight to the start of the output.  It does so
+/// too where the read began in the block before, and then returns that whole
+/// block instead of the bytes asked for.  A read that starts on a block
+/// boundary, or ends within the block that it starts in, is never affected.
+pub(super) fn item_blocks(chunk: &[u8]) -> Option<(usize, usize)> {
+    let plain = chunk.len() >= CHUNK_HEADER_EXTENDED
         && is_extended(chunk[2])
         // No filter, shuffle or bitshuffle.
         && chunk[16..22].iter().all(|&filter| filter <= 2)
         // No special value and no dictionary.
-        && chunk[31] & 0x71 == 0
+        && chunk[31] & 0x71 == 0;
+    if !plain {
+        return None;
+    }
+    let block_size = chunk_number(chunk, 8, "block size").ok()?;
+    let typesize = usize::from(chunk[3]);
+    (block_size > 0 && block_size.checked_rem(typesize) == Some(0))
+        .then(|| (typesize, block_size / typesize))
 }
 
 /// `bytes` as memory for c-blosc2 to write to.  It is set already, so nothing
@@ -210,25 +233,29 @@ pub(super) fn chunks(frame: &[u8]) -> Result<Vec<StoredChunk<'_>>, CompressionEr
     if frame[26] != 0 {
         return Err(damaged("frame type"));
     }
-    let header = header_number(frame, 11..15, "header length")?;
+    let header = header_length(frame, 11..15, "header length")?;
     if header < HEADER_MIN || header > frame.len() {
         return Err(damaged("header length"));
     }
-    if header_number(frame, 16..24, "frame length")? != frame.len() {
+    if header_length(frame, 16..24, "frame length")? != frame.len() {
         return Err(damaged("frame length"));
     }
     let nbytes = header_number(frame, 30..38, "decoded size")?;
-    let cbytes = header_number(frame, 39..47, "compressed size")?;
+    let cbytes = header_length(frame, 39..47, "compressed size")?;
     // A frame without data holds no chunk, and -1 as its chunk size.
     if nbytes == 0 {
         return Ok(Vec::new());
     }
-    let typesize = header_number(frame, 48..52, "item size")?;
-    let chunksize = header_number(frame, 58..62, "chunk size")?;
+    let typesize = header_length(frame, 48..52, "item size")?;
+    let chunksize = header_length(frame, 58..62, "chunk size")?;
     if chunksize == 0 {
         return Err(damaged("chunk size"));
     }
-    let count = nbytes.div_ceil(chunksize);
+    // What the frame decodes to may not fit in a `usize`; its chunks do.
+    let left_over =
+        usize::try_from(nbytes % chunksize as u64).map_err(|_| damaged("chunk size"))?;
+    let count =
+        usize::try_from(nbytes.div_ceil(chunksize as u64)).map_err(|_| damaged("decoded size"))?;
 
     // The index follows the chunks: one `int64` for each, compressed as a
     // chunk itself.
@@ -248,12 +275,13 @@ pub(super) fn chunks(frame: &[u8]) -> Result<Vec<StoredChunk<'_>>, CompressionEr
         .try_reserve_exact(count)
         .map_err(|e| CompressionError::Blosc2(format!("failed to reserve {count} chunks: {e}")))?;
     for (i, offset) in offsets.as_chunks::<8>().0.iter().enumerate() {
-        let offset = i64::from_ne_bytes(*offset);
+        let offset = i64::from_le_bytes(*offset);
         // A mark for a chunk without bytes: its size is that of the others,
         // or for the last what is left.
-        let marked_size = match nbytes % chunksize {
-            left_over if i + 1 == count && left_over > 0 => left_over,
-            _ => chunksize,
+        let marked_size = if i + 1 == count && left_over > 0 {
+            left_over
+        } else {
+            chunksize
         };
         let chunk = match usize::try_from(offset) {
             Ok(offset) => {

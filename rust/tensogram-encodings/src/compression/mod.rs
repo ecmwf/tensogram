@@ -79,7 +79,7 @@ pub enum CompressionError {
     )]
     DecodedSizeMismatch {
         codec: &'static str,
-        expected: usize,
+        expected: u64,
         actual: u64,
     },
     /// The payload decodes to more than the descriptor says; decoding stops
@@ -138,7 +138,7 @@ pub trait Compressor {
         block_offsets: &[u64],
         byte_pos: usize,
         byte_size: usize,
-        _decoded_size: usize,
+        _decoded_size: u64,
     ) -> Result<Vec<u8>, CompressionError> {
         self.decompress_range(data, block_offsets, byte_pos, byte_size)
     }
@@ -159,7 +159,7 @@ pub trait Compressor {
 pub(crate) fn check_szip_offsets(
     data_len: usize,
     block_offsets: &[u64],
-    decoded_size: usize,
+    decoded_size: u64,
     rsi: u32,
     block_size: u32,
     bits_per_sample: u32,
@@ -172,7 +172,8 @@ pub(crate) fn check_szip_offsets(
     if interval == 0 {
         return Ok(());
     }
-    let intervals = decoded_size.div_ceil(interval);
+    // More intervals than a slice can list are more than these offsets list.
+    let intervals = usize::try_from(decoded_size.div_ceil(interval as u64)).unwrap_or(usize::MAX);
     let Some(&extra) = block_offsets.get(intervals) else {
         return Ok(());
     };

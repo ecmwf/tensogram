@@ -48,7 +48,7 @@ pub(super) fn check_bit_count(
     if packed != expected_size {
         return Err(CompressionError::DecodedSizeMismatch {
             codec,
-            expected: expected_size,
+            expected: expected_size as u64,
             actual: packed as u64,
         });
     }

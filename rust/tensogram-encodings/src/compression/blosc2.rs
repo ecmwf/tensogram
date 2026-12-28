@@ -226,13 +226,15 @@ impl Compressor for Blosc2Compressor {
         _block_offsets: &[u64],
         byte_pos: usize,
         byte_size: usize,
-        decoded_size: usize,
+        decoded_size: u64,
     ) -> Result<Vec<u8>, CompressionError> {
         ensure_blosc2_init();
         let chunks = blosc2_frame::chunks(data)?;
         // As for a complete decode: no chunk is larger than what is declared.
         check_decoded_size(&chunks, decoded_size)?;
-        range_of(&chunks, byte_pos, byte_size, decoded_size)
+        // No chunk is larger than the whole.
+        let limit = usize::try_from(decoded_size).unwrap_or(usize::MAX);
+        range_of(&chunks, byte_pos, byte_size, limit)
     }
 }
 
@@ -240,12 +242,12 @@ impl Compressor for Blosc2Compressor {
 /// headers, before anything is allocated for them.
 fn check_decoded_size(
     chunks: &[StoredChunk<'_>],
-    expected_size: usize,
+    expected_size: u64,
 ) -> Result<(), CompressionError> {
     let total = chunks
         .iter()
         .fold(0u64, |total, chunk| total.saturating_add(chunk.size as u64));
-    if total != expected_size as u64 {
+    if total != expected_size {
         return Err(CompressionError::DecodedSizeMismatch {
             codec: "blosc2",
             expected: expected_size,
@@ -265,7 +267,7 @@ pub(crate) fn decompress_to_size(
     // Decompression runs on one thread: compress is the expensive direction,
     // and blosc2 decompress is largely memory-bound anyway.
     let chunks = blosc2_frame::chunks(data)?;
-    check_decoded_size(&chunks, expected_size)?;
+    check_decoded_size(&chunks, expected_size as u64)?;
 
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(expected_size).map_err(|e| {
@@ -333,7 +335,7 @@ fn range_of(
 /// Of a compressed chunk blosc2 reads whole items, only the blocks that hold
 /// them.  The bytes need not fill the last item (packed values with 9 bits make
 /// 2-byte items of 9 bytes): for those, and for a chunk whose items cannot be
-/// read (see [`blosc2_frame::items_readable`]), the chunk is decompressed
+/// read (see [`blosc2_frame::item_blocks`]), the chunk is decompressed
 /// whole.
 fn append_from_chunk(
     chunk: &StoredChunk<'_>,
@@ -357,30 +359,39 @@ fn append_from_chunk(
         }
         Content::Compressed(bytes) => bytes,
     };
-    let compressed = Chunk::from_compressed(bytes.into()).map_err(map_err)?;
-    let typesize = compressed.typesize();
-    // The bytes that can be read as items, none where the chunk cannot be read
-    // that way.  An item size of 0 in a damaged header gives no whole items.
-    let in_items = if blosc2_frame::items_readable(bytes) {
-        chunk.size.checked_div(typesize).unwrap_or(0) * typesize
-    } else {
-        0
-    };
-    if from < in_items {
-        let first = from / typesize;
-        let end = to.min(in_items);
-        let last = end.div_ceil(typesize);
-        let mut items = blosc2_frame::zeroed((last - first) * typesize)?;
-        let written = compressed
-            .items_into(first..last, blosc2_frame::as_output(&mut items))
-            .map_err(map_err)?;
-        if written != items.len() {
-            return Err(CompressionError::Blosc2(
-                "blosc2 returned too few bytes".to_string(),
-            ));
+    // The bytes that are read as items, none where the chunk cannot be read
+    // that way.
+    let mut in_items = 0;
+    if let Some((typesize, per_block)) = blosc2_frame::item_blocks(bytes) {
+        in_items = chunk.size / typesize * typesize;
+        if from < in_items {
+            let compressed = Chunk::from_compressed(bytes.into()).map_err(map_err)?;
+            let first = from / typesize;
+            let end = to.min(in_items);
+            let last = end.div_ceil(typesize);
+            let mut items = blosc2_frame::zeroed((last - first) * typesize)?;
+            // In two reads, up to the first block boundary after `first` and
+            // from there: neither begins in one block and takes another from
+            // its start with the length of that block (see `item_blocks`).
+            let boundary = last.min((first / per_block + 1) * per_block);
+            let (head, tail) = items.split_at_mut((boundary - first) * typesize);
+            for (part, into) in [(first..boundary, head), (boundary..last, tail)] {
+                if part.is_empty() {
+                    continue;
+                }
+                let expected = into.len();
+                let written = compressed
+                    .items_into(part, blosc2_frame::as_output(into))
+                    .map_err(map_err)?;
+                if written != expected {
+                    return Err(CompressionError::Blosc2(
+                        "blosc2 returned too few bytes".to_string(),
+                    ));
+                }
+            }
+            let skip = first * typesize;
+            out.extend_from_slice(&items[from - skip..end - skip]);
         }
-        let skip = first * typesize;
-        out.extend_from_slice(&items[from - skip..end - skip]);
     }
     if to > in_items {
         let whole = decompress_chunk(bytes, chunk.size, limit)?;
@@ -406,6 +417,7 @@ fn decompress_chunk(bytes: &[u8], size: usize, limit: usize) -> Result<Vec<u8>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blosc2::Filter;
     use blosc2::chunk::{Encoder, RepeatedValue};
 
     fn small_chunk_compressor() -> Blosc2Compressor {
@@ -749,7 +761,7 @@ mod tests {
                 .unwrap();
             assert_eq!(part, expected, "{start}..{end}");
             let part = compressor
-                .decompress_range_sized(&frame, &[], start, end - start, data.len())
+                .decompress_range_sized(&frame, &[], start, end - start, data.len() as u64)
                 .unwrap();
             assert_eq!(part, expected, "sized {start}..{end}");
         }
@@ -798,7 +810,7 @@ mod tests {
                     let what = format!("{len} bytes, items of {typesize}");
                     assert_eq!(compressor.decompress(&frame, len).unwrap(), data, "{what}");
                     let part = compressor
-                        .decompress_range_sized(&frame, &[], len - 1, 1, len)
+                        .decompress_range_sized(&frame, &[], len - 1, 1, len as u64)
                         .unwrap();
                     assert_eq!(part, [0], "{what}");
                     let part = compressor.decompress_range(&frame, &[], 0, len).unwrap();
@@ -838,7 +850,7 @@ mod tests {
             .data;
         assert_eq!(compressor.decompress(&frame, data.len()).unwrap(), data);
         let part = compressor
-            .decompress_range_sized(&frame, &[], 4000, 5000, data.len())
+            .decompress_range_sized(&frame, &[], 4000, 5000, data.len() as u64)
             .unwrap();
         assert_eq!(part, data[4000..9000]);
     }
@@ -875,7 +887,7 @@ mod tests {
         assert!(compressor.decompress(frame, size).is_err(), "complete");
         assert!(
             compressor
-                .decompress_range_sized(frame, &[], 0, 4, size)
+                .decompress_range_sized(frame, &[], 0, 4, size as u64)
                 .is_err(),
             "sized range"
         );
@@ -925,7 +937,8 @@ mod tests {
             assert_eq!(all.len(), size);
         }
         for (at, count) in [(0, 1), (size / 2 - 1, 3), (size - 1, 1), (0, size)] {
-            if let Ok(part) = compressor.decompress_range_sized(frame, &[], at, count, size) {
+            if let Ok(part) = compressor.decompress_range_sized(frame, &[], at, count, size as u64)
+            {
                 assert_eq!(part.len(), count);
             }
         }
@@ -1029,7 +1042,7 @@ mod tests {
             Blosc2Codec::Zlib,
             Blosc2Codec::Zstd,
         ] {
-            for typesize in [1, 2, 3, 4, 8] {
+            for typesize in 1..=8 {
                 for data in [&repeating[..], &varied[..], &varied[..40]] {
                     let compressor = Blosc2Compressor {
                         codec,
@@ -1043,7 +1056,7 @@ mod tests {
                             panic!("a compressed chunk");
                         };
                         assert!(
-                            blosc2_frame::items_readable(bytes),
+                            blosc2_frame::item_blocks(bytes).is_some(),
                             "{codec:?}, items of {typesize}, {} bytes",
                             data.len()
                         );
@@ -1051,6 +1064,148 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every part is what the complete decode gives, for parts that start and
+    /// end at, just before and just after the block boundaries, over several
+    /// chunks with short last blocks, for every codec, item sizes 1 to 8, and
+    /// the shuffle filters and none.
+    #[test]
+    fn blosc2_every_part_is_that_of_the_complete_decode() {
+        ensure_blosc2_init();
+        let codecs = [
+            Blosc2Codec::Blosclz,
+            Blosc2Codec::Lz4,
+            Blosc2Codec::Lz4hc,
+            Blosc2Codec::Zlib,
+            Blosc2Codec::Zstd,
+        ];
+        let filters: [(&str, &[Filter]); 3] = [
+            ("byte shuffle", &[Filter::ByteShuffle]),
+            ("bit shuffle", &[Filter::BitShuffle]),
+            ("no filter", &[]),
+        ];
+        let mut wrong = Vec::new();
+        let mut compared = 0usize;
+        let mut compressed_cases = 0usize;
+        for codec in codecs {
+            for typesize in 1..=8usize {
+                for (filter_name, filter) in filters {
+                    let block = 64 * typesize;
+                    // Chunks of three whole blocks and a short one, the last
+                    // chunk shorter still, with a short block of its own.
+                    let chunk = 3 * block + 24 * typesize;
+                    let length = 2 * chunk + block + 8 * typesize;
+                    // Runs that compress well and differ between blocks.
+                    let data: Vec<u8> = (0..length).map(|i| ((i / 32) % 251) as u8).collect();
+                    let compressor = Blosc2Compressor {
+                        codec,
+                        clevel: 5,
+                        typesize,
+                        nthreads: 0,
+                    };
+                    let mut cparams = compressor.build_cparams().unwrap();
+                    cparams.blocksize(Some(block));
+                    cparams.filters(filter).unwrap();
+                    let mut schunk = SChunk::new(cparams, compressor.build_dparams()).unwrap();
+                    for part in data.chunks(chunk) {
+                        schunk.append(part).unwrap();
+                    }
+                    let frame = schunk.to_buffer().unwrap().as_slice().to_vec();
+                    assert_eq!(compressor.decompress(&frame, length).unwrap(), data);
+                    let chunks = blosc2_frame::chunks(&frame).unwrap();
+                    assert_eq!(chunks.len(), 3);
+                    // Whether blosc2 compresses the chunks or stores them as
+                    // they are, which it does with blocks as small as these
+                    // for some codecs: the flag in the chunk header.
+                    compressed_cases += usize::from(chunks.iter().any(|chunk| {
+                        matches!(chunk.content, Content::Compressed(bytes) if bytes[2] & 0x02 == 0)
+                    }));
+
+                    let around = |at: usize| {
+                        [0, 1, typesize, block / 2]
+                            .into_iter()
+                            .flat_map(move |by| [at + by, at.saturating_sub(by)])
+                    };
+                    let mut starts: Vec<usize> = (0..=length / chunk)
+                        .flat_map(|c| (0..=4).map(move |b| c * chunk + b * block))
+                        .chain([chunk, 2 * chunk, length])
+                        .flat_map(around)
+                        .filter(|&start| start < length)
+                        .collect();
+                    // Before the short blocks by their length.
+                    for short in [24 * typesize, 8 * typesize] {
+                        starts.extend((1..=2 * chunk).step_by(block).filter_map(|end| {
+                            (end + block - 1).checked_sub(short).filter(|&s| s < length)
+                        }));
+                    }
+                    let mut lengths: Vec<usize> = [0, 1, 2, 3]
+                        .into_iter()
+                        .flat_map(|blocks| around(blocks * block))
+                        .chain(around(24 * typesize))
+                        .chain(around(8 * typesize))
+                        .filter(|&count| count > 0 && count <= length)
+                        .collect();
+                    starts.sort_unstable();
+                    starts.dedup();
+                    lengths.sort_unstable();
+                    lengths.dedup();
+
+                    for &start in &starts {
+                        for &count in lengths.iter().filter(|&&count| count <= length - start) {
+                            compared += 1;
+                            let part = compressor
+                                .decompress_range_sized(&frame, &[], start, count, length as u64)
+                                .unwrap();
+                            if part != data[start..start + count] {
+                                wrong.push(format!(
+                                    "{codec:?}, items of {typesize}, {filter_name}: \
+                                     {count} bytes from {start} (blocks of {block})"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Most are compressed: only those are read in blocks.
+        let cases = codecs.len() * 8 * filters.len();
+        assert!(
+            compressed_cases > cases / 2,
+            "{compressed_cases} of {cases}"
+        );
+        assert!(
+            wrong.is_empty(),
+            "{} of {compared} parts are wrong, such as:\n{}",
+            wrong.len(),
+            wrong[..wrong.len().min(8)].join("\n")
+        );
+    }
+
+    /// A frame of more than 4 GiB, all marks for zeros, is read in part.  The
+    /// decoded size does not fit in a 32-bit `usize`.
+    #[test]
+    fn blosc2_a_part_of_a_frame_over_4_gib_is_read() {
+        ensure_blosc2_init();
+        let compressor = small_chunk_compressor();
+        let gib = 1usize << 30;
+        let mut schunk = SChunk::new(
+            compressor.build_cparams().unwrap(),
+            compressor.build_dparams(),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            let chunk = Encoder::new(compressor.build_cparams().unwrap())
+                .unwrap()
+                .compress_repeatval(gib, &RepeatedValue::Zero)
+                .unwrap();
+            schunk.append_chunk(chunk).unwrap();
+        }
+        let frame = schunk.to_buffer().unwrap().as_slice().to_vec();
+        let part = compressor
+            .decompress_range_sized(&frame, &[], 100, 8, 5u64 << 30)
+            .unwrap();
+        assert_eq!(part, [0u8; 8]);
     }
 
     /// A small input with the production default `chunk_bytes` must stay
