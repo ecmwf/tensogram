@@ -397,25 +397,18 @@ On the encoder side:
 
 ## Footer Metadata Supplied at Finish Time
 
-`set_footer_metadata` merges message-level annotations into the footer
-metadata frame, where they override same-named keys from the
-constructor metadata's `_extra_`. Three consequences are worth
-knowing:
+`set_footer_metadata` adds message-level keys to the footer metadata
+frame (see [the rules](format/wire-format.md#metadata-known-at-the-end-of-a-stream)).
 
-- **A header-only read sees the header value.** `decode_metadata()` /
-  `tensogram.decode_metadata` stop at the first metadata frame, which
-  in a streaming message is the header. A provisional header value
-  must therefore stand on its own; a full `decode()` (and every
-  footer-indexed remote read) reports the final value.
-- **The footer frame is complete, not a delta.** The encoder copies
-  the constructor's `_extra_` into the footer frame and applies the
-  annotations on top, so header-only keys survive. A hand-written
-  encoder that emits a footer frame carrying only the late keys would
-  drop the header's keys for any decoder that prefers the footer.
-- **The pending map is per-message.** `finish_and_reset()` clears it,
-  so annotations never leak into the next message of a sequence. With
-  no annotations at all the message is unchanged, byte for byte, from
-  one produced by a caller that never calls the method.
+- **The header value shows only while a stream is unfinished.** Every
+  reader of a finished message, `decode_metadata()` too, gets the footer
+  value.
+- **`_reserved_`, `base`, `_extra_` and `extra` are refused.** Stored as
+  annotations they would sit one level deeper than their names say.
+- **The keys belong to one message.** `finish_and_reset()` clears them.
+- **A call with no keys changes nothing** in the metadata. Two messages
+  still differ in their provenance (`uuid`, `time`).
+- **Async encoders:** wait for the call before you call a finish method.
 
 ## File Concatenation
 

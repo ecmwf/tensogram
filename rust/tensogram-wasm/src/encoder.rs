@@ -73,7 +73,10 @@ impl Inner {
         }
     }
 
-    fn set_footer_metadata(&mut self, map: BTreeMap<String, ciborium::Value>) {
+    fn set_footer_metadata(
+        &mut self,
+        map: BTreeMap<String, ciborium::Value>,
+    ) -> Result<(), TensogramError> {
         match self {
             Inner::Buffered(e) => e.set_footer_metadata(map),
             Inner::Streaming(e) => e.set_footer_metadata(map),
@@ -268,15 +271,15 @@ impl StreamingEncoder {
     /// The keys land in the footer frame's `_extra_` map and override
     /// same-named keys from the constructor metadata, so a producer can
     /// publish a provisional value in the header and the final one in the
-    /// footer.  Repeated calls accumulate.
+    /// footer.  Repeated calls accumulate.  The keys `_reserved_`, `base`,
+    /// `_extra_` and `extra` name sections of the message metadata and are
+    /// refused.
     ///
     /// @param extra_js - Plain JS object of annotations.
     pub fn set_footer_metadata(&mut self, extra_js: JsValue) -> Result<(), JsValue> {
         let inner = self.inner.as_mut().ok_or_else(already_finished)?;
-        let map: BTreeMap<String, ciborium::Value> =
-            serde_wasm_bindgen::from_value(extra_js).map_err(js_err_display)?;
-        inner.set_footer_metadata(map);
-        Ok(())
+        let map: BTreeMap<String, ciborium::Value> = from_js(extra_js, "_extra_")?;
+        inner.set_footer_metadata(map).map_err(js_err)
     }
 
     /// Encode and write a single data object.

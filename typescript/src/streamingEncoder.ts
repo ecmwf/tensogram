@@ -176,6 +176,10 @@ export class StreamingEncoder {
    * Repeated calls accumulate; a repeated key takes the value from the
    * later call.
    *
+   * The keys `_reserved_`, `base`, `_extra_` and `extra` name sections
+   * of the message metadata: they throw a `MetadataError`, and the
+   * refused call adds nothing.
+   *
    * ```ts
    * const enc = new StreamingEncoder({ _extra_: { status: 'partial' } });
    * enc.writeObject(descriptor, values);

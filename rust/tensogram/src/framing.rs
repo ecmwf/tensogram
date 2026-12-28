@@ -2691,13 +2691,11 @@ mod tests {
             Some(&ciborium::Value::Text("ecmwf".to_string()))
         );
 
-        // `decode_metadata_only` stops at the first metadata frame, so a
-        // forward-scanning reader keeps seeing the provisional value.
-        let header_only = decode_metadata_only(&msg).unwrap();
+        // `decode_metadata_only` gives the footer value too.
+        let metadata = decode_metadata_only(&msg).unwrap();
         assert_eq!(
-            header_only.extra.get("status"),
-            Some(&ciborium::Value::Text("provisional".to_string())),
-            "a header-only read is documented to see the provisional value"
+            metadata.extra.get("status"),
+            Some(&ciborium::Value::Text("complete".to_string()))
         );
     }
 

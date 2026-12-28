@@ -224,15 +224,21 @@ impl<W: Write> StreamingEncoder<W> {
     /// parameters actually had data, value ranges, counts).  The keys land
     /// in the footer metadata frame's `_extra_` map, overriding
     /// same-named keys from the constructor metadata's `_extra_` (see
-    /// `plans/WIRE_FORMAT.md` §6.1, *Header / footer divergence*).
+    /// `plans/WIRE_FORMAT.md` §6.1).  A reader of the finished message gets
+    /// the footer metadata; the constructor's values are only seen while
+    /// the stream is unfinished.
     ///
     /// Repeated calls accumulate: each call merges its keys into the
     /// pending map and a repeated key replaces its previous value.  A
-    /// caller that never calls this produces byte-identical output to one
-    /// that cannot.
+    /// nested map is replaced as a whole.
     ///
     /// The pending map is per-message — [`finish_and_reset`] clears it, so
     /// each message in a sequence carries only its own annotations.
+    ///
+    /// # Errors
+    ///
+    /// The keys `_reserved_`, `base`, `_extra_` and `extra` name sections of
+    /// the message metadata and are refused.  A refused call adds nothing.
     ///
     /// ```no_run
     /// # use std::collections::BTreeMap;
@@ -243,13 +249,15 @@ impl<W: Write> StreamingEncoder<W> {
     /// #     std::io::Cursor::new(Vec::new()), &meta, &EncodeOptions::default()).unwrap();
     /// let mut extra = BTreeMap::new();
     /// extra.insert("written_params".to_string(), ciborium::Value::Integer(7.into()));
-    /// enc.set_footer_metadata(extra);
+    /// enc.set_footer_metadata(extra).unwrap();
     /// let bytes = enc.finish().unwrap().into_inner();
     /// ```
     ///
     /// [`finish_and_reset`]: StreamingEncoder::finish_and_reset
-    pub fn set_footer_metadata(&mut self, extra: BTreeMap<String, ciborium::Value>) {
+    pub fn set_footer_metadata(&mut self, extra: BTreeMap<String, ciborium::Value>) -> Result<()> {
+        check_footer_metadata_keys(&extra)?;
         self.footer_extra.extend(extra);
+        Ok(())
     }
 
     /// Encode and write a single data object frame.
@@ -781,6 +789,23 @@ pub(crate) fn build_preceder_frame(
     let mut frame = build_frame(FrameType::PrecederMetadata, 1, 0, &cbor, hashing);
     frame.resize(frame.len().next_multiple_of(8), 0);
     Ok(frame)
+}
+
+/// Refuse footer metadata keys that name a section of the message metadata.
+///
+/// Stored under `_extra_` they would not mean what they say: a caller who
+/// passes `{"_extra_": {...}}`, the shape the constructors take, would get
+/// the annotations one level too deep.
+pub(crate) fn check_footer_metadata_keys(extra: &BTreeMap<String, ciborium::Value>) -> Result<()> {
+    for key in [RESERVED_KEY, "base", "_extra_", "extra"] {
+        if extra.contains_key(key) {
+            return Err(TensogramError::Metadata(format!(
+                "'{key}' cannot be a footer metadata key: it names a section of the message \
+                 metadata; give each annotation as a key of its own"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Build the CBOR payload of the `FooterMetadata` frame.
@@ -2223,7 +2248,8 @@ mod tests {
 
         let mut enc = StreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default()).unwrap();
         enc.write_object(&desc, &[0u8; 16]).unwrap();
-        enc.set_footer_metadata(extra_map(&[("written_params", "2t,10u")]));
+        enc.set_footer_metadata(extra_map(&[("written_params", "2t,10u")]))
+            .unwrap();
         let msg = enc.finish().unwrap();
 
         let (decoded_meta, _) = decode(&msg, &DecodeOptions::default()).unwrap();
@@ -2247,7 +2273,8 @@ mod tests {
 
         let mut enc = StreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default()).unwrap();
         enc.write_object(&desc, &[1u8; 16]).unwrap();
-        enc.set_footer_metadata(extra_map(&[("status", "complete")]));
+        enc.set_footer_metadata(extra_map(&[("status", "complete")]))
+            .unwrap();
         let msg = enc.finish().unwrap();
 
         let (decoded_meta, _) = decode(&msg, &DecodeOptions::default()).unwrap();
@@ -2262,11 +2289,16 @@ mod tests {
             "header-only keys survive into the footer frame"
         );
 
-        // A forward-scanning reader that stops at the header metadata frame
-        // still sees the provisional value — that is the documented
-        // contract, not a decoder bug.
-        let header_meta = crate::framing::decode_metadata_only(&msg).unwrap();
-        assert_eq!(header_meta.extra.get("status"), Some(&text("provisional")));
+        // `decode_metadata` of a finished message gives the footer value.
+        let read = crate::framing::decode_metadata_only(&msg).unwrap();
+        assert_eq!(read.extra.get("status"), Some(&text("complete")));
+
+        // The header value shows only while the stream is unfinished: here
+        // cut off where the footer starts.
+        let postamble = Postamble::read_from(&msg[msg.len() - POSTAMBLE_SIZE..]).unwrap();
+        let unfinished = &msg[..usize::try_from(postamble.first_footer_offset).unwrap()];
+        let read = crate::framing::decode_metadata_only(unfinished).unwrap();
+        assert_eq!(read.extra.get("status"), Some(&text("provisional")));
     }
 
     #[test]
@@ -2275,9 +2307,11 @@ mod tests {
         let desc = make_descriptor(vec![4]);
 
         let mut enc = StreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default()).unwrap();
-        enc.set_footer_metadata(extra_map(&[("first", "a"), ("shared", "old")]));
+        enc.set_footer_metadata(extra_map(&[("first", "a"), ("shared", "old")]))
+            .unwrap();
         enc.write_object(&desc, &[2u8; 16]).unwrap();
-        enc.set_footer_metadata(extra_map(&[("second", "b"), ("shared", "new")]));
+        enc.set_footer_metadata(extra_map(&[("second", "b"), ("shared", "new")]))
+            .unwrap();
         let msg = enc.finish().unwrap();
 
         let (decoded_meta, _) = decode(&msg, &DecodeOptions::default()).unwrap();
@@ -2309,7 +2343,7 @@ mod tests {
         let mut annotated =
             StreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default()).unwrap();
         annotated.write_object(&desc, &[3u8; 16]).unwrap();
-        annotated.set_footer_metadata(BTreeMap::new());
+        annotated.set_footer_metadata(BTreeMap::new()).unwrap();
         let annotated_msg = annotated.finish().unwrap();
 
         assert_eq!(plain_msg.len(), annotated_msg.len());
@@ -2332,14 +2366,16 @@ mod tests {
         .unwrap();
 
         enc.write_object(&desc, &[4u8; 16]).unwrap();
-        enc.set_footer_metadata(extra_map(&[("coverage", "first")]));
+        enc.set_footer_metadata(extra_map(&[("coverage", "first")]))
+            .unwrap();
         let first = enc.finish_and_reset().unwrap();
 
         enc.write_object(&desc, &[5u8; 16]).unwrap();
         let second = enc.finish_and_reset_with_backfill().unwrap();
 
         enc.write_object(&desc, &[6u8; 16]).unwrap();
-        enc.set_footer_metadata(extra_map(&[("coverage", "third")]));
+        enc.set_footer_metadata(extra_map(&[("coverage", "third")]))
+            .unwrap();
         let third = enc.finish_and_reset().unwrap();
 
         let (first_meta, _) = decode(&first, &DecodeOptions::default()).unwrap();
@@ -2365,7 +2401,8 @@ mod tests {
         prec.insert("units".to_string(), text("K"));
         enc.write_preceder(prec).unwrap();
         enc.write_object(&desc, &[7u8; 16]).unwrap();
-        enc.set_footer_metadata(extra_map(&[("value_range", "250:300")]));
+        enc.set_footer_metadata(extra_map(&[("value_range", "250:300")]))
+            .unwrap();
         let msg = enc.finish().unwrap();
 
         let (decoded_meta, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
@@ -2375,5 +2412,58 @@ mod tests {
             decoded_meta.extra.get("value_range"),
             Some(&text("250:300"))
         );
+    }
+
+    #[test]
+    fn footer_metadata_refuses_the_names_of_metadata_sections() {
+        let meta = GlobalMetadata::default();
+        let mut enc = StreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default()).unwrap();
+        for key in ["_reserved_", "base", "_extra_", "extra"] {
+            let err = enc
+                .set_footer_metadata(extra_map(&[("kept_out", "a"), (key, "b")]))
+                .unwrap_err();
+            assert!(
+                matches!(&err, TensogramError::Metadata(m) if m.contains(&format!("'{key}'"))),
+                "{key}: {err}"
+            );
+        }
+        let msg = enc.finish().unwrap();
+        let (decoded_meta, _) = decode(&msg, &DecodeOptions::default()).unwrap();
+        assert!(decoded_meta.extra.is_empty(), "a refused call adds nothing");
+    }
+
+    #[test]
+    fn footer_metadata_version_is_an_ordinary_key() {
+        let meta = GlobalMetadata::default();
+        let mut enc = StreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default()).unwrap();
+        enc.set_footer_metadata(extra_map(&[("version", "7")]))
+            .unwrap();
+        let msg = enc.finish().unwrap();
+        let (decoded_meta, _) = decode(&msg, &DecodeOptions::default()).unwrap();
+        assert_eq!(decoded_meta.extra.get("version"), Some(&text("7")));
+    }
+
+    #[test]
+    fn a_file_with_footer_metadata_validates_and_reads_the_footer_value() {
+        let meta = GlobalMetadata {
+            extra: extra_map(&[("status", "provisional")]),
+            ..Default::default()
+        };
+        let desc = make_descriptor(vec![4]);
+        let mut enc = StreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default()).unwrap();
+        enc.write_object(&desc, &[8u8; 16]).unwrap();
+        enc.set_footer_metadata(extra_map(&[("status", "complete")]))
+            .unwrap();
+        let msg = enc.finish().unwrap();
+
+        let report = crate::validate::validate_message(&msg, &Default::default());
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("footer.tgm");
+        std::fs::write(&path, &msg).unwrap();
+        let file = crate::TensogramFile::open(&path).unwrap();
+        let read = file.decode_metadata(0).unwrap();
+        assert_eq!(read.extra.get("status"), Some(&text("complete")));
     }
 }

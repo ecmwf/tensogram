@@ -45,7 +45,7 @@ use crate::framing::{EncodedObject, encode_data_object_frame};
 use crate::metadata::{self, RESERVED_KEY};
 use crate::streaming::{
     build_footer_metadata_cbor, build_frame, build_preamble_and_header_bytes, build_preceder_frame,
-    check_base_fits_objects, check_output_complete, padding_for,
+    check_base_fits_objects, check_footer_metadata_keys, check_output_complete, padding_for,
 };
 use crate::substitute_and_mask;
 use crate::types::{DataObjectDescriptor, GlobalMetadata, HashFrame, IndexFrame};
@@ -186,12 +186,15 @@ impl<W: AsyncWrite + Unpin> AsyncStreamingEncoder<W> {
     /// Mirror of
     /// [`crate::streaming::StreamingEncoder::set_footer_metadata`]: keys
     /// land in the footer frame's `_extra_` map and override same-named
-    /// keys from the constructor metadata.  Repeated calls accumulate.
+    /// keys from the constructor metadata.  Repeated calls accumulate, and
+    /// the same keys are refused.
     ///
     /// Not `async` — it only records the keys; they reach the sink when the
     /// footer frame is written at finish time.
-    pub fn set_footer_metadata(&mut self, extra: BTreeMap<String, ciborium::Value>) {
+    pub fn set_footer_metadata(&mut self, extra: BTreeMap<String, ciborium::Value>) -> Result<()> {
+        check_footer_metadata_keys(&extra)?;
         self.footer_extra.extend(extra);
+        Ok(())
     }
 
     /// Encode and write a single data object frame.

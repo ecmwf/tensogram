@@ -767,13 +767,16 @@ struct EncodeJson {
 
 /// Convert a `serde_json::Value` to a `ciborium::Value` for storage in
 /// `GlobalMetadata::extra`.
-fn json_to_cbor(v: serde_json::Value) -> ciborium::Value {
+pub(crate) fn json_to_cbor(v: serde_json::Value) -> ciborium::Value {
     match v {
         serde_json::Value::Null => ciborium::Value::Null,
         serde_json::Value::Bool(b) => ciborium::Value::Bool(b),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 ciborium::Value::Integer(i.into())
+            } else if let Some(u) = n.as_u64() {
+                // Above i64::MAX: the f64 fallback would lose precision.
+                ciborium::Value::Integer(u.into())
             } else if let Some(f) = n.as_f64() {
                 ciborium::Value::Float(f)
             } else {
@@ -6184,13 +6187,9 @@ mod tests {
     }
 
     #[test]
-    fn json_to_cbor_u64_fallback_to_float() {
-        // A number that is not i64 but is u64 → falls back to float
-        // (JSON numbers outside i64 range)
-        let val = serde_json::json!(18446744073709551615u64);
-        let cbor = json_to_cbor(val);
-        // This should be either Integer or Float depending on serde_json parsing
-        assert!(!matches!(cbor, ciborium::Value::Null));
+    fn json_to_cbor_keeps_integers_above_i64_exact() {
+        let cbor = json_to_cbor(serde_json::json!(u64::MAX));
+        assert_eq!(cbor, ciborium::Value::from(u64::MAX));
     }
 
     // ── path-walker edge cases (delegates to core get_value / get_value_at) ──
@@ -8516,6 +8515,63 @@ mod tests {
         super::tgm_message_free(msg);
         super::tgm_file_close(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ffi_streaming_metadata_keeps_large_integers_and_refuses_section_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large_integers.tgm");
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let meta_json = CString::new(
+            r#"{"header_big":18446744073709551615,"base":[{"base_big":18446744073709551614}]}"#,
+        )
+        .unwrap();
+        let mut enc: *mut super::TgmStreamingEncoder = ptr::null_mut();
+        let err = super::tgm_streaming_encoder_create(
+            c_path.as_ptr(),
+            meta_json.as_ptr(),
+            ptr::null(),
+            0,
+            &mut enc,
+        );
+        assert!(matches!(err, super::TgmError::Ok));
+
+        let preceder = CString::new(r#"{"preceder_big":18446744073709551613}"#).unwrap();
+        let err = super::tgm_streaming_encoder_write_preceder(enc, preceder.as_ptr());
+        assert!(matches!(err, super::TgmError::Ok));
+        let desc_json = CString::new(format!(
+            r#"{{"type":"ntensor","ndim":1,"shape":[1],"strides":[1],"dtype":"float32","byte_order":"{bo}","encoding":"none","filter":"none","compression":"none"}}"#,
+            bo = if cfg!(target_endian = "little") { "little" } else { "big" },
+        ))
+        .unwrap();
+        let data = 1.0f32.to_ne_bytes();
+        let err =
+            super::tgm_streaming_encoder_write(enc, desc_json.as_ptr(), data.as_ptr(), data.len());
+        assert!(matches!(err, super::TgmError::Ok));
+
+        for key in ["_reserved_", "base", "_extra_", "extra"] {
+            let json = CString::new(format!(r#"{{"kept_out":1,"{key}":{{}}}}"#)).unwrap();
+            let err = super::tgm_streaming_encoder_set_footer_metadata(enc, json.as_ptr());
+            assert!(matches!(err, super::TgmError::Metadata), "{key}");
+            let message = unsafe { CStr::from_ptr(super::tgm_last_error()) }
+                .to_str()
+                .unwrap();
+            assert!(message.contains(&format!("'{key}'")), "{message}");
+        }
+        let footer = CString::new(r#"{"footer_big":18446744073709551612}"#).unwrap();
+        let err = super::tgm_streaming_encoder_set_footer_metadata(enc, footer.as_ptr());
+        assert!(matches!(err, super::TgmError::Ok));
+        let err = super::tgm_streaming_encoder_finish(enc);
+        assert!(matches!(err, super::TgmError::Ok));
+        super::tgm_streaming_encoder_free(enc);
+
+        let meta = tensogram::decode_metadata(&std::fs::read(&path).unwrap()).unwrap();
+        let exact = |v: u64| ciborium::Value::from(v);
+        assert_eq!(meta.extra["header_big"], exact(u64::MAX));
+        assert_eq!(meta.base[0]["base_big"], exact(u64::MAX - 1));
+        assert_eq!(meta.base[0]["preceder_big"], exact(u64::MAX - 2));
+        assert_eq!(meta.extra["footer_big"], exact(u64::MAX - 3));
+        assert!(!meta.extra.contains_key("kept_out"));
     }
 
     #[test]
@@ -12846,7 +12902,12 @@ pub extern "C" fn tgm_streaming_encoder_write_preceder(
 /// provisional value and the footer the final one.  Repeated calls
 /// accumulate; a repeated key takes the value from the later call.
 ///
-/// Callable at any point before `tgm_streaming_encoder_finish`.
+/// The keys `_reserved_`, `base`, `_extra_` and `extra` name sections of
+/// the message metadata: they are refused with `TGM_ERROR_METADATA`, and
+/// the refused call adds nothing.
+///
+/// Callable at any point before `tgm_streaming_encoder_finish`; after it,
+/// the call returns `TGM_ERROR_INVALID_ARG`.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_streaming_encoder_set_footer_metadata(
     enc: *mut TgmStreamingEncoder,
@@ -12882,10 +12943,13 @@ pub extern "C" fn tgm_streaming_encoder_set_footer_metadata(
 
     let encoder = unsafe { &mut *enc };
     match encoder.inner.as_mut() {
-        Some(inner) => {
-            inner.set_footer_metadata(map);
-            TgmError::Ok
-        }
+        Some(inner) => match inner.set_footer_metadata(map) {
+            Ok(()) => TgmError::Ok,
+            Err(e) => {
+                set_last_error(&e.to_string());
+                to_error_code(&e)
+            }
+        },
         None => {
             set_last_error("streaming encoder already finished");
             TgmError::InvalidArg

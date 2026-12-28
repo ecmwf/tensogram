@@ -18,6 +18,7 @@ import {
   frames,
   InvalidArgumentError,
   IoError,
+  MetadataError,
   messageHeader,
   StreamingEncoder,
   validate,
@@ -578,6 +579,28 @@ describe('Scope C.1 — StreamingEncoder footer metadata', () => {
     const decoded = decode(joinChunks(chunks));
     try {
       expect(decoded.metadata._extra_?.status).toBe('complete');
+    } finally {
+      decoded.close();
+    }
+  });
+
+  it.each(['_reserved_', 'base', '_extra_', 'extra'])('refuses the key %s', (key) => {
+    const enc = new StreamingEncoder(defaultMeta());
+    expect(() => enc.setFooterMetadata({ keptOut: 1, [key]: {} })).toThrow(MetadataError);
+    const decoded = decode(enc.finish());
+    try {
+      expect(decoded.metadata._extra_?.keptOut).toBeUndefined();
+    } finally {
+      decoded.close();
+    }
+  });
+
+  it('keeps integers above 2^63 exact', () => {
+    const enc = new StreamingEncoder(defaultMeta());
+    enc.setFooterMetadata({ big: 2n ** 64n - 1n });
+    const decoded = decode(enc.finish());
+    try {
+      expect(decoded.metadata._extra_?.big).toBe(2n ** 64n - 1n);
     } finally {
       decoded.close();
     }

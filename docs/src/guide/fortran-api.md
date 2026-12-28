@@ -416,18 +416,19 @@ object out with `tensogram_to_array`. See
 
 Facts known only once the objects are written — how many fields had
 data, an observed range, a final status — go into the footer metadata
-frame, which supersedes the header frame on decode:
+frame:
 
 ```fortran
 call tensogram_streaming_encoder_set_footer_metadata(enc, '{"status":"complete"}', err)
 call tensogram_streaming_encoder_finish(enc, err)
 ```
 
-Keys override same-named keys from the `metadata_json` passed to
-`_create`, so the header can carry a provisional value and the footer
-the final one. Repeated calls accumulate. See
-[wire-format.md](../format/wire-format.md) → *Header and Footer
-Metadata Frames*.
+A key given here replaces the one of the `metadata_json` passed to
+`_create`, and readers of the finished message get the new value. The
+keys `_reserved_`, `base`, `_extra_` and `extra` give
+`TGM_ERROR_METADATA`. See
+[Metadata known at the end of a stream](../format/wire-format.md#metadata-known-at-the-end-of-a-stream)
+and `examples/fortran/footer_metadata.f90`.
 
 Planned next: the async surface (deferred).
 

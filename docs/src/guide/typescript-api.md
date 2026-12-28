@@ -848,31 +848,28 @@ Semantics:
 
 ### Metadata known only at the end
 
-`setFooterMetadata(extra)` records message-level facts the producer
-only learns while encoding — which requested parameters actually had
-data, an observed value range, a final status.  The keys are merged
-into the footer metadata frame's `_extra_` map, which supersedes the
-header frame on decode, so the header can carry a provisional value
-and the footer the final one:
+`setFooterMetadata(extra)` records message-level facts that are known only
+once the objects are written — which requested parameters had data, a
+value range, a final status. They go into the footer metadata frame:
 
 ```ts
 const enc = new StreamingEncoder({
-  _extra_: { requestedParams: ['2t', '10u', 'tp'], status: 'provisional' },
+  requestedParams: ['2t', '10u', 'tp'],
+  status: 'provisional',
 });
 enc.writeObject(descriptor, new Float32Array([1, 2, 3]));   // 'tp' had no data
 enc.setFooterMetadata({ status: 'complete', writtenParams: ['2t', '10u'] });
 const bytes = enc.finish();
 
 decode(bytes).metadata._extra_?.status;    // 'complete'
+decodeMetadata(bytes)._extra_?.status;     // 'complete'
 ```
 
-Call it at any point before `finish()`; repeated calls accumulate,
-with a repeated key taking the value from the later call.  In
-streaming mode the annotations travel in the footer frame that flows
-through `onBytes` at `finish()`.  A reader that parses only the header
-frame keeps seeing the provisional value — see
-[wire-format.md](../format/wire-format.md) → *Header and Footer
-Metadata Frames*.
+The keys `_reserved_`, `base`, `_extra_` and `extra` throw a
+`MetadataError`. In streaming mode the footer frame reaches `onBytes` at
+`finish()`. All rules are in
+[Metadata known at the end of a stream](../format/wire-format.md#metadata-known-at-the-end-of-a-stream).
+See `examples/typescript/23_footer_metadata.ts`.
 
 Parity note: the Rust core `StreamingEncoder<W: Write>` has always
 supported arbitrary sinks; the WASM/TS surface now exposes this

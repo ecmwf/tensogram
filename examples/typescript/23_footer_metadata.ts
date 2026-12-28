@@ -4,7 +4,7 @@
 // which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
 
 /**
- * Example 19 — Message metadata known only at the end of a stream
+ * Example 23 — Message metadata known only at the end of a stream
  *
  * A streaming producer often cannot describe its own message up front:
  * which of the requested parameters actually had data, the observed
@@ -14,17 +14,20 @@
  * supersedes the header frame on decode.
  *
  * The header can therefore carry a provisional value and the footer the
- * final one — footer `_extra_` keys win on conflict.
+ * final one — footer `_extra_` keys win on conflict.  A reader of the
+ * finished message gets the final value; the header value shows only while
+ * the stream is unfinished.
  *
  * Run:
  *   cd typescript && npm run build
  *   cd ../examples/typescript
  *   npm install
- *   npx tsx 19_footer_metadata.ts
+ *   npx tsx 23_footer_metadata.ts
  */
 
 import {
 	decode,
+	decodeMetadata,
 	init,
 	StreamingEncoder,
 	type DataObjectDescriptor,
@@ -108,6 +111,10 @@ async function main(): Promise<void> {
 		} finally {
 			decoded.close();
 		}
+
+		// Reading the metadata alone gives the same, final, values.
+		const read = decodeMetadata(bytes);
+		console.log(`\ndecodeMetadata: status=${String(read._extra_?.["status"])}`);
 	} finally {
 		enc.close();
 	}

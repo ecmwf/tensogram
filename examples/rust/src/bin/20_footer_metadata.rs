@@ -6,7 +6,7 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-//! Example 19 — Message metadata known only at the end of a stream
+//! Example 20 — Message metadata known only at the end of a stream
 //!
 //! A streaming producer often cannot describe its own message up front: which
 //! of the requested parameters actually had data, the observed value range,
@@ -15,7 +15,9 @@
 //! supersedes the header frame on decode.
 //!
 //! The header can therefore carry a provisional value and the footer the final
-//! one — footer `_extra_` keys win on conflict.
+//! one — footer `_extra_` keys win on conflict.  A reader of the finished
+//! message gets the final value; the header value shows only while the stream
+//! is unfinished.
 
 use std::collections::BTreeMap;
 
@@ -104,14 +106,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("status".to_string(), Value::Text("complete".to_string())),
         ("written_params".to_string(), Value::Array(written)),
         ("value_maximum".to_string(), Value::Float(maximum.into())),
-    ]));
+    ]))?;
 
     // Repeated calls accumulate, so late additions need no bookkeeping of
     // their own.
     encoder.set_footer_metadata(BTreeMap::from([(
         "producer".to_string(),
         Value::Text("footer-metadata-example".to_string()),
-    )]));
+    )]))?;
 
     let message = encoder.finish()?;
     println!("\nStreamed {} bytes", message.len());
@@ -123,17 +125,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  written_params: {:?}", meta.extra.get("written_params"));
     println!("  value_maximum:  {:?}", meta.extra.get("value_maximum"));
     println!(
-        "  requested_params (from the header frame): {:?}",
+        "  requested_params: {:?}",
         meta.extra.get("requested_params")
     );
 
-    // A reader that parses only the header metadata frame — a forward scan
-    // that never reaches the footer — keeps seeing the provisional value.
-    let header_only = tensogram::decode_metadata(&message)?;
-    println!(
-        "\nHeader-only read still reports status={:?}",
-        header_only.extra.get("status")
-    );
+    // Reading the metadata alone gives the same, final, values.
+    let read = tensogram::decode_metadata(&message)?;
+    println!("\ndecode_metadata: status={:?}", read.extra.get("status"));
 
     Ok(())
 }

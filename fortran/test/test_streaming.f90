@@ -43,6 +43,8 @@ program test_streaming
    call tensogram_streaming_encoder_write(enc, a3, err); call assert(err == TGM_ERROR_OK, 'write obj3')
    call assert(tensogram_streaming_encoder_count(enc) == 3, 'count == 3')
    ! Message-level facts known only now go into the footer metadata frame.
+   call tensogram_streaming_encoder_set_footer_metadata(enc, '{"base":[]}', err)
+   call assert(err == TGM_ERROR_METADATA, 'set_footer_metadata refuses a section name')
    call tensogram_streaming_encoder_set_footer_metadata(enc, '{"status":"complete"}', err)
    call assert(err == TGM_ERROR_OK, 'set_footer_metadata')
    call tensogram_streaming_encoder_finish(enc, err);    call assert(err == TGM_ERROR_OK, 'finish')

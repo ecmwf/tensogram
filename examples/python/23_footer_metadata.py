@@ -6,7 +6,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation nor
 # does it submit to any jurisdiction.
 
-"""Example 19 — Message metadata known only at the end of a stream
+"""Example 23 — Message metadata known only at the end of a stream
 
 A streaming producer often cannot describe its own message up front: which of
 the requested parameters actually had data, the observed value range, how many
@@ -15,10 +15,12 @@ those facts while encoding; they are merged into the footer metadata frame,
 which supersedes the header frame on decode.
 
 The header can therefore carry a provisional value and the footer the final
-one — footer ``_extra_`` keys win on conflict.
+one — footer ``_extra_`` keys win on conflict.  A reader of the finished
+message gets the final value; the header value shows only while the stream is
+unfinished.
 
 Run:
-    python examples/python/19_footer_metadata.py
+    python examples/python/23_footer_metadata.py
 """
 
 import numpy as np
@@ -84,10 +86,9 @@ def main() -> None:
     print(f"  value_maximum:    {extra['value_maximum']}")
     print(f"  requested_params: {extra['requested_params']}")
 
-    # A reader that parses only the header metadata frame — a forward scan
-    # that never reaches the footer — keeps seeing the provisional value.
-    header_only = tensogram.decode_metadata(message)
-    print(f"\nHeader-only read still reports status={header_only.extra['status']}")
+    # Reading the metadata alone gives the same, final, values.
+    read = tensogram.decode_metadata(message)
+    print(f"\ndecode_metadata: status={read.extra['status']}")
 
 
 if __name__ == "__main__":

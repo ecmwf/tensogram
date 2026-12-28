@@ -2090,7 +2090,12 @@ tgm_error tgm_streaming_encoder_write_preceder(tgm_streaming_encoder_t *enc,
  * provisional value and the footer the final one.  Repeated calls
  * accumulate; a repeated key takes the value from the later call.
  *
- * Callable at any point before `tgm_streaming_encoder_finish`.
+ * The keys `_reserved_`, `base`, `_extra_` and `extra` name sections of
+ * the message metadata: they are refused with `TGM_ERROR_METADATA`, and
+ * the refused call adds nothing.
+ *
+ * Callable at any point before `tgm_streaming_encoder_finish`; after it,
+ * the call returns `TGM_ERROR_INVALID_ARG`.
  */
 tgm_error tgm_streaming_encoder_set_footer_metadata(tgm_streaming_encoder_t *enc,
                                                     const char *metadata_json);
@@ -2685,9 +2690,15 @@ tgm_error tgm_async_streaming_encoder_write_preceder(tgm_async_streaming_encoder
  * producer can publish a provisional value in the header and the final
  * one in the footer.  Repeated calls accumulate.
  *
+ * The keys `_reserved_`, `base`, `_extra_` and `extra` name sections of
+ * the message metadata: the task fails with `TGM_ERROR_METADATA` and adds
+ * nothing.
+ *
  * Resolves to `void` (joinable via [`tgm_async_task_join_void`]).
  * Serialised against `write_*` via the same internal mutex, so it is
- * safe to call while other operations are in flight.
+ * safe to call while other operations are in flight.  Tasks that are not
+ * awaited have no guaranteed order: join this one before you call a
+ * finish function.
  */
 tgm_error tgm_async_streaming_encoder_set_footer_metadata(tgm_async_streaming_encoder_t *enc,
                                                           const char *metadata_json,

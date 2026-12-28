@@ -3766,12 +3766,18 @@ contains
    !> keys land in the footer frame's `_extra_` map, overriding same-named keys
    !> from the metadata passed to `_create`. Use it for facts only known once
    !> the objects are written; repeated calls accumulate. Call it any time
-   !> before `_finish`.
+   !> before `_finish`. The keys `_reserved_`, `base`, `_extra_` and `extra`
+   !> name sections of the message metadata: `err` is TGM_ERROR_METADATA and
+   !> nothing is added.
    subroutine tensogram_streaming_encoder_set_footer_metadata(enc, metadata_json, err)
       type(tensogram_streaming_encoder), intent(inout) :: enc
       character(len=*),                  intent(in)    :: metadata_json
       integer(c_int),                    intent(out)   :: err
       character(kind=c_char), allocatable, target :: meta_c(:)
+      if (cut_by_nul(metadata_json)) then
+         err = TGM_ERROR_INVALID_ARG
+         return
+      end if
       call f_to_cstr(metadata_json, meta_c)
       err = c_tgm_streaming_encoder_set_footer_metadata(enc%ptr, c_loc(meta_c))
    end subroutine tensogram_streaming_encoder_set_footer_metadata

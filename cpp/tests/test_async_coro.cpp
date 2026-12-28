@@ -156,6 +156,13 @@ TEST(AsyncCoro, StreamingEncoderFooterMetadata) {
     auto run = [&]() -> tco::task<void> {
         auto enc = co_await tco::async_streaming_encoder::create(path.string(), meta_json);
         co_await enc.write_object(desc, data.data(), data.size());
+        bool refused = false;
+        try {
+            co_await enc.set_footer_metadata(R"json({"extra":{}})json");
+        } catch (const tensogram::metadata_error&) {
+            refused = true;
+        }
+        EXPECT_TRUE(refused);
         co_await enc.set_footer_metadata(R"json({"status":"complete"})json");
         co_await enc.finish();
     };

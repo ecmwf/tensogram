@@ -106,3 +106,23 @@ TEST(AsyncStdFuture, OpenRemoteSurfacesError) {
         {{"region", "eu-west-1"}}, /*bidirectional=*/false);
     EXPECT_THROW(fut.get(), tensogram::error);
 }
+
+TEST(AsyncStdFuture, StreamingEncoderFooterMetadata) {
+    auto path = make_temp_path(".tgm");
+    auto enc = tsf::async_streaming_encoder::create(
+                   path.string(), R"json({"status":"provisional"})json")
+                   .get();
+
+    EXPECT_THROW(enc.set_footer_metadata(R"json({"base":[]})json").get(),
+                 tensogram::metadata_error);
+    enc.set_footer_metadata(R"json({"status":"complete"})json").get();
+    enc.finish().get();
+
+    std::ifstream is(path.string(), std::ios::binary);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(is)),
+                                    std::istreambuf_iterator<char>());
+    auto msg = tensogram::decode(bytes.data(), bytes.size());
+    EXPECT_EQ(msg.get_metadata().get_string("status"), "complete");
+
+    std::filesystem::remove(path);
+}

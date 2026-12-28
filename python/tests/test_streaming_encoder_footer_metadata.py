@@ -56,6 +56,21 @@ def test_footer_value_overrides_header_value() -> None:
     extra = _extra(msg)
     assert extra["status"] == "complete"
     assert extra["centre"] == "ecmwf"
+    assert tensogram.decode_metadata(msg).extra["status"] == "complete"
+
+
+@pytest.mark.parametrize("key", ["_reserved_", "base", "_extra_", "extra"])
+def test_names_of_metadata_sections_are_refused(key: str) -> None:
+    enc = tensogram.StreamingEncoder({})
+    with pytest.raises(ValueError, match=f"'{key}'"):
+        enc.set_footer_metadata({"kept_out": 1, key: {}})
+    assert "kept_out" not in _extra(enc.finish())
+
+
+def test_version_is_an_ordinary_key() -> None:
+    enc = tensogram.StreamingEncoder({})
+    enc.set_footer_metadata({"version": 7})
+    assert _extra(enc.finish())["version"] == 7
 
 
 def test_repeated_calls_accumulate() -> None:

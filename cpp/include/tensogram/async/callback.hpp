@@ -832,19 +832,19 @@ public:
 
     /// Async merge of message-level annotations into the footer metadata
     /// frame.  Keys override same-named keys from the constructor
-    /// metadata; repeated calls accumulate.
+    /// metadata; repeated calls accumulate.  The keys `_reserved_`,
+    /// `base`, `_extra_` and `extra` are refused with a metadata error.
+    /// Wait for the callback before you call finish().
     void set_footer_metadata(const std::string& metadata_json,
                              std::function<void(result<void>)> cb,
                              cancellation_token* token = nullptr,
                              std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
-        tgm_async_task_t* task = nullptr;
-        tgm_error err = tgm_async_streaming_encoder_set_footer_metadata(
-            handle_.get(),
-            metadata_json.c_str(),
-            token ? token->raw() : nullptr,
-            static_cast<uint64_t>(timeout.count()),
-            &task);
-        launch_void_completion(task, err, std::move(cb));
+        launch_void(timeout, std::move(cb),
+                    [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                        return tgm_async_streaming_encoder_set_footer_metadata(
+                            handle_.get(), metadata_json.c_str(),
+                            token ? token->raw() : nullptr, timeout_ms, task);
+                    });
     }
 
     /// Async finish — writes footer frames + postamble.  When

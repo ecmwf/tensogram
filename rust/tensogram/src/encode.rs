@@ -1367,6 +1367,10 @@ fn extract_simple_packing_params(
 /// [`crate::pipeline::fill_szip_defaults`]) and the params that
 /// `simple_packing` computes from the values.
 ///
+/// The `masks` that the given descriptor carries are dropped: they describe
+/// the message that it was read from.  The encoder sets those of
+/// `data_bytes` once the pipeline has run.
+///
 /// Every encoder of values calls this before it builds the pipeline.  The
 /// writers of bytes that are already encoded do not.  `masks` is what
 /// [`substitute_and_mask::substitute_and_mask`] found in `data_bytes`.
@@ -1375,6 +1379,10 @@ pub(crate) fn complete_params(
     data_bytes: &[u8],
     masks: &MaskSet,
 ) -> Result<()> {
+    // A `masks` key that reached the params, as from a binding that does not
+    // read the field, would be written as the field.
+    desc.masks = None;
+    desc.params.remove("masks");
     crate::pipeline::fill_szip_defaults(desc);
     resolve_simple_packing_params(desc, data_bytes, masks)
 }

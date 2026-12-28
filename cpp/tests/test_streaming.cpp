@@ -489,3 +489,27 @@ TEST(StreamingTest, FooterMetadataNonObjectJsonThrows) {
 
     EXPECT_THROW(enc.set_footer_metadata(R"([1,2,3])"), tensogram::metadata_error);
 }
+
+// ---------------------------------------------------------------------------
+// Footer metadata: the names of metadata sections are refused
+// ---------------------------------------------------------------------------
+
+TEST(StreamingTest, FooterMetadataRefusesSectionNames) {
+    TempFile tmp;
+    {
+        tensogram::streaming_encoder enc(tmp.path, "{}");
+        for (const std::string key : {"_reserved_", "base", "_extra_", "extra"}) {
+            EXPECT_THROW(enc.set_footer_metadata("{\"kept_out\":1,\"" + key + "\":{}}"),
+                         tensogram::metadata_error)
+                << key;
+        }
+        enc.set_footer_metadata(R"({"big":18446744073709551615})");
+        enc.finish();
+    }
+
+    auto f = tensogram::file::open(tmp.path);
+    auto meta = f.decode_message(0).get_metadata();
+    EXPECT_EQ(meta.get_int("kept_out", -1), -1);
+    EXPECT_NE(meta.to_json().find("18446744073709551615"), std::string::npos)
+        << meta.to_json();
+}

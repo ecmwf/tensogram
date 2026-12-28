@@ -2425,6 +2425,10 @@ public:
     /// and the footer the final one.  Repeated calls accumulate; a
     /// repeated key takes the value from the later call.
     ///
+    /// The keys `_reserved_`, `base`, `_extra_` and `extra` name sections
+    /// of the message metadata: they throw metadata_error, and the refused
+    /// call adds nothing.
+    ///
     /// Callable at any point before finish().
     void set_footer_metadata(const std::string& metadata_json) {
         detail::check(tgm_streaming_encoder_set_footer_metadata(

@@ -192,4 +192,31 @@ describe('allow_nan / allow_inf bindings', () => {
     expect(out[2]).toBe(3);
     decoded.close();
   });
+
+  it('encodes again with the descriptor that was read with masks', async () => {
+    await init();
+    const first = encode(
+      defaultMeta(),
+      [{ descriptor: makeDescriptor([3], 'float64'), data: new Float64Array([1, NaN, 3]) }],
+      { allowNan: true },
+    );
+    const read = decode(first);
+    const descriptor = read.objects[0].descriptor;
+    expect(descriptor.masks).toBeDefined();
+    read.close();
+
+    const data = new Float64Array([1, 2, 3]);
+    const buffered = encode(defaultMeta(), [{ descriptor, data }]);
+    const enc = new StreamingEncoder(defaultMeta());
+    enc.writeObject(descriptor, data);
+    const streamed = enc.finish();
+    enc.close();
+
+    for (const message of [buffered, streamed]) {
+      const decoded = decode(message);
+      expect(Array.from(decoded.objects[0].data() as Float64Array)).toEqual([1, 2, 3]);
+      expect(decoded.objects[0].descriptor.masks).toBeUndefined();
+      decoded.close();
+    }
+  });
 });

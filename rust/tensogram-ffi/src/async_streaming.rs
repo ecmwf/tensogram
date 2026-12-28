@@ -29,7 +29,7 @@ use tensogram::types::DataObjectDescriptor;
 use tensogram::{AsyncStreamingEncoder, EncodeOptions};
 
 use crate::async_core::{TaskResult, TgmAsyncTask, TgmCancellationToken, spawn_or_set_error};
-use crate::{TgmError, c_arg_slice, set_last_error};
+use crate::{TgmError, c_arg_slice, json_to_cbor, set_last_error};
 
 /// Opaque async streaming-encoder handle.  Internally wraps an
 /// `AsyncStreamingEncoder<tokio::fs::File>` behind a `tokio::sync::Mutex`
@@ -379,9 +379,15 @@ pub extern "C" fn tgm_async_streaming_encoder_write_preceder(
 /// producer can publish a provisional value in the header and the final
 /// one in the footer.  Repeated calls accumulate.
 ///
+/// The keys `_reserved_`, `base`, `_extra_` and `extra` name sections of
+/// the message metadata: the task fails with `TGM_ERROR_METADATA` and adds
+/// nothing.
+///
 /// Resolves to `void` (joinable via [`tgm_async_task_join_void`]).
 /// Serialised against `write_*` via the same internal mutex, so it is
-/// safe to call while other operations are in flight.
+/// safe to call while other operations are in flight.  Tasks that are not
+/// awaited have no guaranteed order: join this one before you call a
+/// finish function.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgm_async_streaming_encoder_set_footer_metadata(
     enc: *mut TgmAsyncStreamingEncoder,
@@ -427,7 +433,7 @@ pub extern "C" fn tgm_async_streaming_encoder_set_footer_metadata(
         let enc = guard.as_mut().ok_or_else(|| {
             tensogram::TensogramError::Framing("encoder already finished".to_string())
         })?;
-        enc.set_footer_metadata(map);
+        enc.set_footer_metadata(map)?;
         Ok(TaskResult::Void)
     };
     spawn_or_set_error(fut, cancel_ref, timeout_ms, out_task)
@@ -592,34 +598,4 @@ fn json_object_to_cbor_map(
         out.insert(k, json_to_cbor(val));
     }
     Ok(out)
-}
-
-fn json_to_cbor(v: serde_json::Value) -> ciborium::Value {
-    use ciborium::value::Integer;
-    match v {
-        serde_json::Value::Null => ciborium::Value::Null,
-        serde_json::Value::Bool(b) => ciborium::Value::Bool(b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                ciborium::Value::Integer(Integer::from(i))
-            } else if let Some(u) = n.as_u64() {
-                // Unsigned integers above i64::MAX would lose precision via
-                // the f64 fallback, so keep them as CBOR integers.
-                ciborium::Value::Integer(Integer::from(u))
-            } else if let Some(f) = n.as_f64() {
-                ciborium::Value::Float(f)
-            } else {
-                ciborium::Value::Null
-            }
-        }
-        serde_json::Value::String(s) => ciborium::Value::Text(s),
-        serde_json::Value::Array(a) => {
-            ciborium::Value::Array(a.into_iter().map(json_to_cbor).collect())
-        }
-        serde_json::Value::Object(m) => ciborium::Value::Map(
-            m.into_iter()
-                .map(|(k, v)| (ciborium::Value::Text(k), json_to_cbor(v)))
-                .collect(),
-        ),
-    }
 }
