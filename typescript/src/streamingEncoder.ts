@@ -167,9 +167,11 @@ export class StreamingEncoder {
    *
    * @param descriptor - Descriptor of the object.
    * @param data       - The payload (any `ArrayBufferView`).  A typed array of
-   *                     wider elements is stored in the descriptor's
-   *                     `byte_order`; `Uint8Array` and `DataView` bytes are
-   *                     stored as they are.
+   *                     wider elements must fit the descriptor's dtype and is
+   *                     stored in its `byte_order`; `Uint8Array`, `Int8Array`
+   *                     and `DataView` bytes fit any dtype and are stored as
+   *                     they are.
+   * @throws {InvalidArgumentError} if a typed array does not fit the dtype
    */
   writeObject(descriptor: DataObjectDescriptor, data: ArrayBufferView): void {
     this.#assertOpen();

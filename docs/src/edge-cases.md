@@ -261,6 +261,13 @@ Bitmask data is internally packed into `uint8` bytes. Any encoding or compressio
 
 Strides are validated for length: `strides.len()` must match `shape.len()`. Non-contiguous strides (e.g. `shape: [4, 4], strides: [8, 1]`) are accepted — they indicate a view into a larger array and are semantically valid.
 
+## Dimensions in TypeScript
+
+`encode`, `encodePreEncoded`, `append` and the streaming encoder take only whole
+numbers from 0 to `Number.MAX_SAFE_INTEGER` in `shape` and `strides`. A
+`bigint`, a negative number or a fraction raises `InvalidArgumentError`. So does
+an `ndim` that is not the length of `shape`.
+
 ## NumPy Arrays in the Python API
 
 - **Memory layout.** `encode`, `append` and the streaming encoders take the
@@ -280,15 +287,79 @@ Strides are validated for length: `strides.len()` must match `shape.len()`. Non-
 - **Bytes are not converted.** `bytes`, `bytearray`, a `memoryview` of bytes and
   `uint8` or `int8` arrays are stored as they are: they must already be in
   `byte_order`.
-- **Another width than the dtype.** The elements of an array must be as wide as
-  those of the dtype (for a complex dtype, as one part), in either byte order:
-  an `int32` array under dtype `uint8` raises `ValueError`. `uint8` and `int8`
-  arrays are raw bytes and fit any dtype.
-- **Buffers of wider elements** (`memoryview`, `array.array`) are refused; they
-  would be read as one byte per element. Pass `np.asarray(data)` or
-  `bytes(data)`.
-- **Pre-encoded payloads** are bytes: of the NumPy arrays, only a
-  one-dimensional `uint8` array is accepted.
+- **Another type than the dtype.** An array's type must fit the dtype, else
+  `ValueError` is raised. See [Array Types and Dtypes](#array-types-and-dtypes).
+- **Other buffers** (`memoryview`, `array.array`, `ctypes` arrays) are taken
+  only if their elements are plain bytes: format `B`, `b` or `c`. Wider elements
+  would be read as one byte each, and a `bool` view would turn every nonzero
+  byte into 1. Both are refused. Pass wider elements as `np.asarray(data)`. For
+  one-byte elements of another format, such as `bool`, pass `bytes(data)` to
+  store the bytes as they are.
+- **Pre-encoded payloads** are bytes: a buffer of plain bytes, or a
+  one-dimensional `uint8` array. Other NumPy arrays and lists of numbers are
+  refused, also under `uint8`.
+- **Masked arrays** (`numpy.ma`). What lies below a mask is never stored. With
+  `allow_nan=True` the masked values of float data are stored as NaN; any other
+  masked value raises `ValueError`, also in `encode_pre_encoded` and
+  `compute_packing_params`. See
+  [NumPy masked arrays](guide/nan-inf-handling.md#numpy-masked-arrays).
+  zarr-python fails when a whole chunk is assigned a masked array. When you
+  assign one to a part of a chunk, zarr itself drops the mask before Tensogram
+  sees the data: use `np.ma.filled` first.
+
+## Array Types and Dtypes
+
+Python and TypeScript take an array only under a dtype that its type fits.
+Nothing is converted for you. An `int32` array under dtype `float32` is an
+error: its bits would read back as other numbers. Convert the array, or correct
+the dtype. The rule holds for `encode`, `append` and the streaming encoders.
+
+| dtype | NumPy array | TypeScript typed array |
+|-------|-------------|------------------------|
+| `float16` | `uint16` (the bits) | `Uint16Array` (the bits), `Float16Array` |
+| `bfloat16` | `uint16` (the bits) | `Uint16Array` (the bits) |
+| `float32` | `float32` | `Float32Array` |
+| `float64` | `float64` | `Float64Array` |
+| `complex64` | `float32` (the parts) | `Float32Array` (the parts) |
+| `complex128` | `float64` (the parts) | `Float64Array` (the parts) |
+| `int16`, `int32` | the same | `Int16Array`, `Int32Array` |
+| `int64` | `int64` | `BigInt64Array` |
+| `uint16`, `uint32` | the same | `Uint16Array`, `Uint32Array` |
+| `uint64` | `uint64` | `BigUint64Array` |
+| `int8`, `uint8`, `bitmask` | raw bytes only | raw bytes only |
+
+**Raw bytes fit every dtype.** You say what they are:
+
+- Python: `bytes`, `bytearray`, a `memoryview` of bytes, `uint8` and `int8`
+  arrays.
+- TypeScript: `Uint8Array`, `Int8Array`, `Uint8ClampedArray` and `DataView`.
+
+These are the only exceptions. In particular:
+
+- **Half precision and complex values.** Python does not take `float16`,
+  `bfloat16` (from `ml_dtypes`) or complex arrays as they are. Fill masked
+  places, make the array native, then view it:
+  - `float16`: `np.ma.filled(a, np.nan).astype(np.float16).view(np.uint16)`
+  - `bfloat16`: `np.ma.filled(a, np.nan).astype(ml_dtypes.bfloat16).view(np.uint16)`
+  - `complex64`: `np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32)`
+  - `complex128`: `np.ravel(np.ma.filled(a, np.nan).astype(np.complex128)).view(np.float64)`
+
+  `np.ma.filled` returns an ordinary array as it is. If values are masked, they
+  become NaN, so pass `allow_nan=True`. A view alone would keep the mask, or
+  fail for a masked complex array. From an array in the other byte order it
+  would also read other values.
+- **`bool`** arrays are refused. Use `a.astype(np.uint8)` under `uint8`. For
+  `bitmask`, pack the bits with `np.packbits(np.ma.filled(a, value))`, where
+  `value` is the bit for masked places. `np.packbits(a)` alone would pack what
+  lies below a mask.
+- **`datetime64` and `timedelta64`** arrays are refused. Use
+  `a.astype(np.int64)` and keep the unit in the metadata.
+- **Structured, string and object** arrays are refused.
+- **Lists of numbers.** In Python a `list`, `tuple`, `range` or other object
+  without a buffer holds numbers, not bytes. It is taken only under `uint8`.
+  Under any other dtype it raises `ValueError`, as each number would be stored
+  as one byte. Make an array first, for example
+  `np.asarray(data, dtype=np.float32)`.
 
 ## Version Constraints
 
