@@ -207,7 +207,7 @@ features; a feature-gated function counts as present.
 | 20 | Convert GRIB and NetCDF | — | ○ A | ○ A | ● | ○ A | ○ A |
 | 21 | Masks (encode, `decode_with_masks`) | ● | ● | ● | ● | ● | ● |
 | 22 | Version (wire and package) | ● | ● | ● | ● | ● | ● |
-| 23 | Typed errors, with the object index | ● | ● | ● | ● | ● | ◐ O |
+| 23 | Typed errors, with the object index | ● | ● | ● | ● | ● | ● |
 | 24 | Frame, envelope and file-layout introspection | ● | ◐ B | ◐ B | ● | ● | ◐ B |
 
 The package version is read through `doctor` in every language.
@@ -251,8 +251,6 @@ The numbers are matrix rows.
 - **17, C ABI [B]:** the report is JSON text, not a typed structure (C, C++,
   Fortran).
 - **19, TypeScript [O]:** no `isRemoteUrl`.
-- **23, Fortran [O]:** the index of the object that failed a hash check is not
-  available.
 - **24, C ABI [B]:** no message layouts of a file (`scan_file` gives offsets
   and lengths).
 - **Small helpers [O]:** Python and TypeScript have no

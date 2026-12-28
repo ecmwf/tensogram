@@ -733,6 +733,9 @@ void tgm_bytes_free(tgm_bytes_t buf);
  * [`TgmEncodeMaskOptions`] pointer (`allow_nan` / `allow_inf`) to
  * opt into NaN / Inf substitution with bitmask companion frames;
  * this entry point always uses the default reject policy.
+ *
+ * Each data buffer is row-major (C order) for the `shape` of its descriptor,
+ * with its bytes already in `byte_order`; `strides` are in elements.
  */
 tgm_error tgm_encode(const char *metadata_json,
                      const uint8_t *const *data_ptrs,
@@ -1144,7 +1147,8 @@ uint64_t tgm_object_ndim(const tgm_message_t *msg, size_t index);
 const uint64_t *tgm_object_shape(const tgm_message_t *msg, size_t index);
 
 /**
- * Returns a pointer to the strides array. Length is `tgm_object_ndim()`.
+ * Returns a pointer to the strides array, in elements (not bytes). Length is
+ * `tgm_object_ndim()`.
  */
 const uint64_t *tgm_object_strides(const tgm_message_t *msg, size_t index);
 

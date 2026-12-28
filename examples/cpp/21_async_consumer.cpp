@@ -44,7 +44,7 @@ std::filesystem::path make_multi_message_file(int messages) {
     const auto path = std::filesystem::temp_directory_path() /
         ("tensogram_example_21_" + std::to_string(std::random_device{}()) + ".tgm");
     const std::string meta = R"({
-        "descriptors":[{"type":"ntensor","ndim":1,"shape":[8],"strides":[4],
+        "descriptors":[{"type":"ntensor","ndim":1,"shape":[8],"strides":[1],
         "dtype":"float32","encoding":"none","filter":"none","compression":"none"}],
         "base":[{"mars":{"param":"2t"}}]
     })";

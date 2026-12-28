@@ -178,9 +178,9 @@ TEST(InlineHashesTest, MultiObjectAllHashed) {
     // Two hashed objects in one message.
     const std::string json =
         R"({"version":3,"descriptors":[)"
-        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[4],"dtype":"float32",)"
+        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[1],"dtype":"float32",)"
         R"("byte_order":"little","encoding":"none","filter":"none","compression":"none"},)"
-        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[4],"dtype":"float32",)"
+        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[1],"dtype":"float32",)"
         R"("byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
     std::vector<float> a = {1.0f, 2.0f};
     std::vector<float> b = {3.0f, 4.0f};

@@ -29,7 +29,7 @@ use tensogram::types::DataObjectDescriptor;
 use tensogram::{AsyncStreamingEncoder, EncodeOptions};
 
 use crate::async_core::{TaskResult, TgmAsyncTask, TgmCancellationToken, spawn_or_set_error};
-use crate::{TgmError, c_arg_slice, json_to_cbor, set_last_error};
+use crate::{TgmError, c_arg_slice, from_json_str, json_to_cbor, set_last_error};
 
 /// Opaque async streaming-encoder handle.  Internally wraps an
 /// `AsyncStreamingEncoder<tokio::fs::File>` behind a `tokio::sync::Mutex`
@@ -196,7 +196,7 @@ fn write_object_dispatch(
             return TgmError::InvalidArg;
         }
     };
-    let descriptor: DataObjectDescriptor = match serde_json::from_str(&json_str) {
+    let descriptor: DataObjectDescriptor = match from_json_str(&json_str) {
         Ok(d) => d,
         Err(e) => {
             set_last_error(&format!("invalid descriptor JSON: {e}"));
@@ -340,7 +340,7 @@ pub extern "C" fn tgm_async_streaming_encoder_write_preceder(
         }
     };
     // Parse JSON object → BTreeMap<String, ciborium::Value>.
-    let value: serde_json::Value = match serde_json::from_str(&json_str) {
+    let value: serde_json::Value = match from_json_str(&json_str) {
         Ok(v) => v,
         Err(e) => {
             set_last_error(&format!("invalid metadata JSON: {e}"));
@@ -408,7 +408,7 @@ pub extern "C" fn tgm_async_streaming_encoder_set_footer_metadata(
             return TgmError::InvalidArg;
         }
     };
-    let value: serde_json::Value = match serde_json::from_str(&json_str) {
+    let value: serde_json::Value = match from_json_str(&json_str) {
         Ok(v) => v,
         Err(e) => {
             set_last_error(&format!("invalid metadata JSON: {e}"));

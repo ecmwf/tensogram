@@ -28,7 +28,7 @@ namespace {
 std::string json_with_metadata(std::size_t count) {
     return R"({"version":3,"mars":{"class":"od","type":"an","stream":"oper","expver":"0001"},"custom_int":42,"custom_float":3.14,"descriptors":[{"type":"ndarray","ndim":1,"shape":[)" +
            std::to_string(count) +
-           R"(],"strides":[4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
+           R"(],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
 }
 
 std::vector<std::uint8_t> encode_with_metadata(
@@ -194,7 +194,7 @@ TEST(MetadataTest, EmptyMetadataNoExtraKeys) {
 // ---------------------------------------------------------------------------
 
 TEST(MetadataTest, MultipleMetadataSections) {
-    std::string json = R"({"version":3,"mars":{"class":"od","type":"an"},"product":{"name":"temperature","units":"K"},"descriptors":[{"type":"ndarray","ndim":1,"shape":[2],"strides":[4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
+    std::string json = R"({"version":3,"mars":{"class":"od","type":"an"},"product":{"name":"temperature","units":"K"},"descriptors":[{"type":"ndarray","ndim":1,"shape":[2],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
 
     std::vector<float> values = {273.15f, 300.0f};
     std::vector<std::pair<const std::uint8_t*, std::size_t>> objects = {
@@ -221,7 +221,7 @@ namespace {
 /// top-level "base" array (base[i] aligns with object i).
 std::vector<std::uint8_t> encode_two_objects_with_base() {
     const char* desc =
-        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[4],"dtype":"float32",)"
+        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[1],"dtype":"float32",)"
         R"("byte_order":"little","encoding":"none","filter":"none","compression":"none"})";
     std::string json =
         std::string(R"({"descriptors":[)") + desc + "," + desc + "]," +

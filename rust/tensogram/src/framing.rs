@@ -1288,12 +1288,10 @@ pub fn decode_metadata_only(buf: &[u8]) -> Result<GlobalMetadata> {
 /// Returns `Ok(Vec<Option<u64>>)` with one entry per
 /// `NTensorFrame`:
 ///
-/// - `Some(digest)` when the frame's hash slot holds a non-zero
-///   xxh3-64 digest (the common case when `HASHES_PRESENT = 1`).
-/// - `None` when the slot is `0x0000000000000000` — either
-///   because the message's preamble flag clears
-///   `HASHES_PRESENT` or because a future selective-hashing
-///   policy opted-out this specific frame.
+/// - `Some(digest)` when the frame's `HASH_PRESENT` flag is set: the
+///   xxh3-64 digest in its hash slot, which may be any value, 0 too.
+/// - `None` when the flag is clear: the frame was written without a hash,
+///   whatever the slot holds.
 ///
 /// This is the cheap specialization of [`decode_message`] for
 /// callers that only want the per-object hashes and don't care
@@ -1375,7 +1373,7 @@ pub fn data_object_inline_hashes(buf: &[u8]) -> Result<Vec<Option<u64>>> {
             // frame type (v3 §2.2 common tail).
             let slot_start = frame_end - crate::wire::FRAME_COMMON_FOOTER_SIZE;
             let slot = crate::wire::read_u64_be(buf, slot_start);
-            hashes.push(if slot == 0 { None } else { Some(slot) });
+            hashes.push(inline_hash(fh.flags, slot));
         }
         // `frame_end <= buf.len()`, and aligning up adds at most 7;
         // saturate so the `(pos + 7) & !7` cannot overflow at the very
@@ -1384,6 +1382,24 @@ pub fn data_object_inline_hashes(buf: &[u8]) -> Result<Vec<Option<u64>>> {
         pos = frame_end.saturating_add(7) & !7; // 8-byte alignment padding
     }
     Ok(hashes)
+}
+
+/// The inline hash of a frame with these header flags and this value in its
+/// slot.  The `HASH_PRESENT` flag says whether there is one; 0 is a digest
+/// like any other.
+pub(crate) fn inline_hash(flags: u16, slot: u64) -> Option<u64> {
+    (flags & FrameFlags::HASH_PRESENT != 0).then_some(slot)
+}
+
+/// The inline hash of the data object frame that `frame` starts with.
+pub(crate) fn frame_inline_hash(frame: &[u8]) -> Result<Option<u64>> {
+    let header = FrameHeader::read_from(frame)?;
+    usize::try_from(header.total_length)
+        .ok()
+        .and_then(|total| total.checked_sub(crate::wire::FRAME_COMMON_FOOTER_SIZE))
+        .filter(|&at| at + 8 <= frame.len())
+        .map(|at| inline_hash(header.flags, crate::wire::read_u64_be(frame, at)))
+        .ok_or_else(|| TensogramError::Framing("data object frame is cut off".to_string()))
 }
 
 // ── Scan ─────────────────────────────────────────────────────────────────────

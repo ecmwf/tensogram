@@ -239,6 +239,7 @@ impl<W: Write> StreamingEncoder<W> {
     ///
     /// The keys `_reserved_`, `base`, `_extra_` and `extra` name sections of
     /// the message metadata and are refused.  A refused call adds nothing.
+    /// After an object write that did not complete, every call is refused.
     ///
     /// ```no_run
     /// # use std::collections::BTreeMap;
@@ -255,6 +256,7 @@ impl<W: Write> StreamingEncoder<W> {
     ///
     /// [`finish_and_reset`]: StreamingEncoder::finish_and_reset
     pub fn set_footer_metadata(&mut self, extra: BTreeMap<String, ciborium::Value>) -> Result<()> {
+        check_output_complete(self.output_incomplete)?;
         check_footer_metadata_keys(&extra)?;
         self.footer_extra.extend(extra);
         Ok(())

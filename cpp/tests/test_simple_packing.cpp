@@ -90,7 +90,7 @@ TEST(SimplePackingTest, RoundTripApproximate) {
     std::snprintf(ref_buf, sizeof(ref_buf), "%.17g", reference_value);
 
     std::string json =
-        R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[5],"strides":[8],"dtype":"float64","byte_order":"little","encoding":"simple_packing","filter":"none","compression":"none","sp_bits_per_value":)" +
+        R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[5],"strides":[1],"dtype":"float64","byte_order":"little","encoding":"simple_packing","filter":"none","compression":"none","sp_bits_per_value":)" +
         std::to_string(bits_per_value) +
         R"(,"sp_reference_value":)" + std::string(ref_buf) +
         R"(,"sp_binary_scale_factor":)" + std::to_string(binary_scale_factor) +
@@ -218,7 +218,7 @@ TEST(SimplePackingTest, TypedHelperRoundTripBuildsDescriptor) {
     std::snprintf(ref_buf, sizeof(ref_buf), "%.17g", params.reference_value);
 
     std::string json =
-        R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[5],"strides":[8],"dtype":"float64","byte_order":"little","encoding":"simple_packing","filter":"none","compression":"none","sp_bits_per_value":)" +
+        R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[5],"strides":[1],"dtype":"float64","byte_order":"little","encoding":"simple_packing","filter":"none","compression":"none","sp_bits_per_value":)" +
         std::to_string(bits_per_value) +
         R"(,"sp_reference_value":)" + std::string(ref_buf) +
         R"(,"sp_binary_scale_factor":)" + std::to_string(params.binary_scale_factor) +
@@ -252,7 +252,7 @@ TEST(SimplePackingTest, AutoComputeFromBitsOnly) {
     // Descriptor with only sp_bits_per_value — the encoder fills in
     // sp_reference_value and sp_binary_scale_factor itself.
     std::string json =
-        R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[5],"strides":[8],"dtype":"float64","byte_order":"little","encoding":"simple_packing","filter":"none","compression":"none","sp_bits_per_value":16}]})";
+        R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[5],"strides":[1],"dtype":"float64","byte_order":"little","encoding":"simple_packing","filter":"none","compression":"none","sp_bits_per_value":16}]})";
 
     std::vector<std::pair<const std::uint8_t*, std::size_t>> objects = {
         {reinterpret_cast<const std::uint8_t*>(values.data()),
@@ -289,7 +289,7 @@ TEST(SimplePackingTest, HalfExplicitParamsRejected) {
     // encoder must error rather than silently auto-compute over our
     // half-explicit input.
     std::string json =
-        R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[4],"strides":[8],"dtype":"float64","byte_order":"little","encoding":"simple_packing","filter":"none","compression":"none","sp_bits_per_value":16,"sp_reference_value":200.0}]})";
+        R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[4],"strides":[1],"dtype":"float64","byte_order":"little","encoding":"simple_packing","filter":"none","compression":"none","sp_bits_per_value":16,"sp_reference_value":200.0}]})";
 
     std::vector<std::pair<const std::uint8_t*, std::size_t>> objects = {
         {reinterpret_cast<const std::uint8_t*>(values.data()),

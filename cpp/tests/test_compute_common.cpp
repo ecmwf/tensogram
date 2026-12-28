@@ -25,7 +25,7 @@ namespace {
 
 // A 1-D float32 descriptor entry (2 elements) for a multi-object message.
 constexpr const char* kDescEntry =
-    R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[4],)"
+    R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[1],)"
     R"("dtype":"float32","byte_order":"little",)"
     R"("encoding":"none","filter":"none","compression":"none"})";
 

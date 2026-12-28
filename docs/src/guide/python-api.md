@@ -401,6 +401,12 @@ except tensogram.IntegrityError as e:
 
 The `file_decode_*` methods also take `restore_non_finite` (default `True`), like `decode`.
 
+`descriptor.hash` is the stored hash as
+`{"type": "xxh3", "value": "<16 hex digits>"}`, or `None` when the message was
+written without hashes. Every call that gives a descriptor fills it, from bytes
+that it reads anyway. It is what the file says, not a check: for that, use
+`verify_hash=True` or `tensogram.validate`.
+
 ## File API
 
 ### Writing

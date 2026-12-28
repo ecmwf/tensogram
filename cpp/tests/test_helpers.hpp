@@ -33,7 +33,7 @@ namespace test_helpers {
 inline std::string simple_f32_json(std::size_t count) {
     return R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[)" +
            std::to_string(count) +
-           R"(],"strides":[4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
+           R"(],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
 }
 
 /// Encode a simple 1-D float32 message.

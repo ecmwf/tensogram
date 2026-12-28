@@ -340,6 +340,7 @@ fn an_output_that_fails_half_way_makes_the_encoder_unusable() {
         assert_refused(encoder.write_preceder(station("next")));
         assert_refused(encoder.write_object(&descriptor(1), &values(1, 1.0)));
         assert_refused(encoder.write_object_pre_encoded(&descriptor(1), &values(1, 1.0)));
+        assert_refused(encoder.set_footer_metadata(station("late")));
         assert_refused(encoder.finish());
         assert_eq!(sink.len(), room);
     }

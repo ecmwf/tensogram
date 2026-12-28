@@ -41,7 +41,7 @@ namespace {
 
 std::vector<std::uint8_t> encode_capability_fixture() {
     const char* desc =
-        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[4],"dtype":"float32",)"
+        R"({"type":"ndarray","ndim":1,"shape":[2],"strides":[1],"dtype":"float32",)"
         R"("byte_order":"little","encoding":"none","filter":"none","compression":"none"})";
     std::string json =
         std::string(R"({"producer":"ecmwf","revision":7,"descriptors":[)") +

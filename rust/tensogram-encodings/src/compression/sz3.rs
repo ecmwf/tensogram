@@ -92,7 +92,7 @@ impl Compressor for Sz3Compressor {
         if held != self.num_values {
             return Err(CompressionError::DecodedSizeMismatch {
                 codec: "sz3",
-                expected: self.num_values.saturating_mul(8),
+                expected: (self.num_values as u64).saturating_mul(8),
                 actual: (held as u64).saturating_mul(8),
             });
         }

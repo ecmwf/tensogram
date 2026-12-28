@@ -41,7 +41,7 @@ constexpr std::uint16_t kHashPresent  = 1u << 1;  // §2.5 frame flag bit 1
 
 /// One float32 descriptor entry for a 4-element 1-D tensor.
 const char* const kDescriptor =
-    R"({"type":"ndarray","ndim":1,"shape":[4],"strides":[4],"dtype":"float32",)"
+    R"({"type":"ndarray","ndim":1,"shape":[4],"strides":[1],"dtype":"float32",)"
     R"("byte_order":"little","encoding":"none","filter":"none","compression":"none"})";
 
 /// Metadata JSON describing @p n identical float32 objects.

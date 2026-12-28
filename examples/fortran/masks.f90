@@ -153,7 +153,7 @@ contains
       character(len=32) :: ns
       write (ns, '(i0)') n
       s = '{"type":"ndarray","ndim":1,"shape":[' // trim(ns) //          &
-          '],"strides":[4],"dtype":"float32","byte_order":"' // host_bo() // &
+          '],"strides":[1],"dtype":"float32","byte_order":"' // host_bo() // &
           '","encoding":"none","filter":"none","compression":"none"}'
    end function desc1d
 

@@ -272,15 +272,18 @@ enc.finish();
 | Unknown encoding string | `"encoding"` |
 | Unknown dtype | `"unknown dtype"` |
 
-## Strides convention
+## Array layout
 
-The library treats strides as **opaque metadata** — it only validates that
-`strides.len() == shape.len()`. The convention differs between language bindings:
+In every language, the descriptor of a pre-encoded object describes the data
+that decoding its bytes gives:
 
-- **Rust** tests use **element strides** (e.g., `[1]` for 1D, `[5, 1]` for shape `[4, 5]`)
-- **C++** tests use **byte strides** (e.g., `[4]` for float32, `[12, 4]` for shape `[2, 3]` float32)
-
-Both conventions work correctly since the library does not interpret stride values.
+- **Row-major** (C order) for `shape`: the last index varies fastest. Element
+  `(i, j)` of shape `[2, 3]` is element `i * 3 + j` of the buffer. Column-major
+  data is not noticed: its values end up in the wrong places.
+- The bytes, once decoded, are in the descriptor's `byte_order`. The library does
+  not convert them.
+- `strides` are in **elements**, not bytes: `[3, 1]` for shape `[2, 3]`. The
+  library checks only that there is one for each dimension.
 
 ## Cross-references
 

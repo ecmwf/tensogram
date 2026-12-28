@@ -1,0 +1,6 @@
+# The futures of asyncio go through `asyncio_bridge`, which lets the shutdown of
+# Python wait for results that are being delivered. The function of
+# pyo3-async-runtimes does not, and a program can crash when it ends.
+disallowed-methods = [
+    { path = "pyo3_async_runtimes::tokio::future_into_py", reason = "use asyncio_bridge::future_into_py" },
+]

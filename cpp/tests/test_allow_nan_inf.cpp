@@ -28,7 +28,7 @@ std::string descriptor_json(std::size_t n, const char* dtype = "float64") {
     return std::string("{ \"version\": 2, \"descriptors\": [{")
         + "\"type\": \"ndarray\", \"ndim\": 1, "
         + "\"shape\": [" + ns + "], "
-        + "\"strides\": [" + ns + "], "
+        + "\"strides\": [1], "
         + "\"dtype\": \"" + dtype + "\", "
         + "\"byte_order\": \"little\", "
         + "\"encoding\": \"none\", \"filter\": \"none\", "
@@ -133,7 +133,7 @@ TEST(AllowNanInfTest, StreamingEncoderHonoursAllowNan) {
     {
         tensogram::streaming_encoder enc(path, R"({"version":3})", opts);
         const std::string desc_json =
-            R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[8],)"
+            R"({"type":"ndarray","ndim":1,"shape":[3],"strides":[1],)"
             R"("dtype":"float64","byte_order":"little",)"
             R"("encoding":"none","filter":"none","compression":"none"})";
         enc.write_object(
