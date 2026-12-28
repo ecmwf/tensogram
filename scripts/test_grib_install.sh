@@ -99,12 +99,24 @@ check_search_paths "$work/root/lib/tensogram-cli/$version" "$program" "${librari
 search_paths "$program" | grep -xF -e "\$ORIGIN/../lib/tensogram-cli/$version" \
 	-e "@executable_path/../lib/tensogram-cli/$version"
 
-# The module of the wheel and its libraries look nowhere outside the wheel.
+# The libraries that a Mach-O file loads by way of its search paths. Only for
+# these does macOS use the search paths.
+loaded_by_search_path() {
+	otool -l "$1" | awk '$1 == "cmd" { load = $2 ~ /^LC_(LOAD|LOAD_WEAK|REEXPORT|LAZY_LOAD)_DYLIB$/ }
+		load && $1 == "name" && $2 ~ /^@rpath\// { print $2 }'
+}
+
+# The module of the wheel and its libraries look nowhere outside the wheel. On
+# macOS maturin leaves the search path of the build in the module, but names
+# each library by its place in the wheel, so that nothing is searched for.
 packages=$(python -c 'import os, tensogram; print(os.path.dirname(os.path.dirname(tensogram.__file__)))')
 files_of_wheel=0
 while IFS= read -r file; do
 	files_of_wheel=$((files_of_wheel + 1))
-	entries=$(search_paths "$file")
+	case "$(uname)" in
+	Darwin) entries=$(loaded_by_search_path "$file") ;;
+	*) entries=$(search_paths "$file") ;;
+	esac
 	if grep -vE '^$|^\$ORIGIN$|^\$ORIGIN/\.\./tensogram\.libs$|^@loader_path' <<<"$entries"; then
 		echo "$file looks for libraries outside the wheel" >&2
 		exit 1
