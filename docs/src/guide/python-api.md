@@ -657,6 +657,27 @@ or `len(f)`, to discover the message count without blocking the event loop.
 | Many concurrent remote reads | `asyncio.gather` on one `AsyncTensogramFile` |
 | Same data from many messages | `file_decode_range_batch` or `file_decode_object_batch` |
 
+### Shutdown, forked processes and subinterpreters
+
+A program may end while asynchronous calls are still running: it does not wait
+for them. No result is delivered once Python has run its exit functions: a call
+made then by a finaliser raises `RuntimeError`, and one made by a daemon thread
+never ends.
+
+With CPython up to 3.13.7, join your own threads that use tensogram before the
+program ends. A daemon thread that is still inside a call, or in an event loop
+that runs tensogram futures, can abort the process there. Later versions of
+CPython park such a thread instead.
+
+- **Forked processes.** Use the `spawn` or `forkserver` start method of
+  `multiprocessing`, or fork before the first asynchronous call. In a child
+  forked after the parent had made such a call, the asynchronous functions raise
+  `RuntimeError`, and any call of tensogram can hang: a limit of PyO3 with
+  `fork`. With free-threaded CPython such a child can even hang inside
+  `os.fork`.
+- **Subinterpreters.** The asynchronous functions work in the main interpreter
+  only. Elsewhere they raise `RuntimeError`.
+
 ## Validation
 
 Two functions check whether messages and files are well-formed without consuming the data. See also the [CLI reference](../cli/validate.md).
