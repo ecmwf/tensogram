@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "tensogram"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "built",
  "ciborium",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "tensogram-encodings"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "built",
  "lz4_flex",
@@ -696,14 +696,14 @@ dependencies = [
 
 [[package]]
 name = "tensogram-szip"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "tensogram-wasm"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "ciborium",
  "js-sys",

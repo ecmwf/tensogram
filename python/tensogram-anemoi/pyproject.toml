@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tensogram-anemoi"
-version = "0.25.0"
+version = "0.26.0"
 description = "anemoi-inference output plugin for tensogram .tgm files"
 readme = {text = "anemoi-inference output plugin for tensogram .tgm files", content-type = "text/plain"}
 requires-python = ">=3.11"
@@ -19,8 +19,8 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Atmospheric Science",
 ]
 dependencies = [
-    "tensogram>=0.25.0,<0.26",
-    "anemoi-inference>=0.4,<0.11",
+    "tensogram>=0.26.0,<0.27",
+    "anemoi-inference>=0.8,<0.11",
     "fsspec",
     "numpy",
 ]
