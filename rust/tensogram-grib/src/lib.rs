@@ -19,15 +19,16 @@
 //! `system`, with the default features off, links an installed ecCodes. The
 //! README says what each needs.
 //!
-//! At the first use the crate asks the library in use for its version and for
-//! MEMFS, and returns [`GribError::UnsuitableLibrary`] when it cannot work
-//! with it.
+//! At the first use the crate asks the library in use for its version, for
+//! MEMFS and for threads, and returns [`GribError::UnsuitableLibrary`] when it
+//! cannot work with it.
 
 mod area;
 pub mod converter;
 pub mod error;
 pub mod export;
 mod input;
+mod integrity;
 mod library;
 pub mod metadata;
 

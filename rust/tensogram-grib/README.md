@@ -48,6 +48,8 @@ The installed library must be:
 
 - ecCodes 2.46.0 or newer;
 - built with MEMFS (`-DENABLE_MEMFS=ON`);
+- built with threads (`-DENABLE_ECCODES_THREADS=ON`, which ecCodes leaves off,
+  or `-DENABLE_ECCODES_OMP_THREADS=ON`);
 - found by CMake, and eckit 2.0.7 or newer must be found by CMake too.
 
 The build of `eccodes-sys` fails with "Allowlisted symbols missing" on an older
@@ -65,8 +67,8 @@ default features off.
 
 ### The check at the first use
 
-The first conversion asks the library in use for its version and for MEMFS.
-When it is too old or has no MEMFS, every call returns
+The first conversion asks the library in use for its version, for MEMFS and for
+threads. When it is too old or lacks one of them, every call returns
 `GribError::UnsuitableLibrary`, with a text that says what to do.
 
 ## Usage

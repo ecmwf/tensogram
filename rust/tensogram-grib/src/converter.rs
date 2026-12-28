@@ -18,11 +18,13 @@ use tensogram::{DataPipeline, Dtype, EncodeOptions, encode};
 
 use crate::area::{RegularLlGeometry, compute_regular_ll_area};
 use crate::error::GribError;
+use crate::export::coded_keys_to_store;
 use crate::input::{path_messages, reader_messages};
+use crate::integrity::check_points;
 use crate::library;
 use crate::metadata::{
-    GribKeySet, NOTHING_MISSING_KEY, USUAL_MISSING_VALUE, extract_all_namespace_keys,
-    extract_mars_keys, extract_reconstruct_keys, read_string,
+    GribKeySet, MISSING_COUNT_KEY, extract_all_namespace_keys, extract_mars_keys,
+    extract_reconstruct_keys, read_string, value_outside,
 };
 
 /// Options for GRIB → Tensogram conversion.
@@ -152,6 +154,11 @@ fn extract_messages(
     let mut grib_messages = Vec::new();
     for msg in messages {
         let mut msg = msg?;
+        check_points(&msg, grib_messages.len() + 1)?;
+        let (values, has_missing) = read_values(&mut msg)?;
+        // The statistics, among the keys, leave out what equals `missingValue`:
+        // the missing points, and no value of the field.
+        msg.set("missingValue", value_outside(&values))?;
         let mut keys = extract_mars_keys(&msg)?;
 
         // gridType is outside the MARS namespace — read it separately
@@ -206,21 +213,16 @@ fn extract_messages(
         // Always capture the key-set needed to rebuild the message on export.
         let mut reconstruct_keys = extract_reconstruct_keys(&msg)?;
 
-        // After every other key: the values are read with a `missingValue`
-        // that the statistics of the field must not see.
-        let (values, has_missing) = read_values(&mut msg)?;
-
-        // A bitmap that marks no point, over values of which one is the usual
-        // `missingValue`: `to-grib` must not take that value for a missing point.
-        if !has_missing
-            && reconstruct_keys.contains_key("bitmapPresent")
-            && values.contains(&USUAL_MISSING_VALUE)
-        {
+        if reconstruct_keys.contains_key("bitmapPresent") {
+            let missing = values.iter().filter(|value| value.is_nan()).count();
             reconstruct_keys.insert(
-                NOTHING_MISSING_KEY.to_string(),
-                CborValue::Integer(0.into()),
+                MISSING_COUNT_KEY.to_string(),
+                CborValue::Integer(missing.into()),
             );
         }
+        // Last, as it rebuilds the message from the keys above.
+        let coded = coded_keys_to_store(&msg, &reconstruct_keys)?;
+        reconstruct_keys.extend(coded);
 
         let shape = grid_shape(&msg, values.len(), grib_messages.len() + 1)?;
 
@@ -238,12 +240,8 @@ fn extract_messages(
 
 /// The values of one message, NaN at its missing points, and whether it has any.
 fn read_values(msg: &mut GribMessage) -> Result<(Vec<f64>, bool), GribError> {
-    // A bitmap, or a packing that codes the missing values itself.  Both keys
-    // are asked: with a damaged bitmap ecCodes cannot tell the second, and
-    // still has missing points.
-    let marks_missing = ["bitmapPresent", "missingValuesPresent"]
-        .iter()
-        .any(|key| msg.get::<i64>(key).is_ok_and(|marks| marks != 0));
+    // A bitmap, or a packing that codes the missing values itself.
+    let marks_missing = msg.get::<i64>("missingValuesPresent")? != 0;
     if marks_missing {
         // ecCodes writes this at the missing points and compares nothing with
         // it, so no value of the field can be taken for a missing one.

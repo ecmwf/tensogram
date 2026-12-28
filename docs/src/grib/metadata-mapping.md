@@ -121,6 +121,25 @@ ecCodes uses sentinel values for missing keys:
 - Integer: `2147483647` or `-2147483647` → skipped
 - Float: `NaN` or `Inf` → skipped
 
-In `base[i]["grib_repro"]`, which `to-grib` reads, a key of the product
-definition that is coded as missing is stored as null, such as the upper limit
-of the probability of exceeding a value.
+## Keys for to-grib
+
+`base[i]["grib_repro"]` holds what `to-grib` rebuilds a message from: mostly
+keys that ecCodes derives, such as `level` or `dataTime`. Where those would make
+a message that says something else than the source, the import also stores the
+coded keys, whole groups of them:
+
+| GRIB 2 | GRIB 1 |
+|---|---|
+| `discipline`, `parameterCategory`, `parameterNumber` | `table2Version`, `indicatorOfParameter` |
+| `typeOf…`, `scaleFactorOf…` and `scaledValueOf…` of each of the two fixed surfaces | `indicatorOfTypeOfLevel` |
+| `hour`, `minute`, `second` | `hour`, `minute` |
+| `indicatorOfUnitOfTimeRange`, `forecastTime` | `indicatorOfUnitOfTimeRange`, `P1`, `P2`, `timeRangeIndicator` |
+| | `numberIncludedInAverage`, `numberMissingFromAveragesOrAccumulations` |
+
+For most messages nothing is added. The value of a surface that has none, such
+as the ground or the mean sea level, does not count. A layer of GRIB 2, with two
+surfaces, always stores its surfaces and the numbers of its parameter.
+
+A coded key that is missing in the message is stored as null, such as the upper
+limit of the probability of exceeding a value. A message with a bitmap stores
+`numberOfMissing`.

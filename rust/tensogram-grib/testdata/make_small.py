@@ -72,6 +72,29 @@ Fields with missing points, again every seventh point from the fourth:
 - ``missing_and_9999.grib2``: a bitmap, and the value 9999 at the first point.
 - ``bitmap_full_9999.grib2``: a bitmap that marks no point, and the value 9999
   at the first point.
+- ``two_bits.grib2``: a bitmap, packed with 2 bits; the values are 9997, 9998
+  and 10000.
+
+Messages that say more than their derived keys do:
+
+- ``level_3m5.grib2``: 3.5 m above ground.
+- ``seconds.grib2``: a reference time of 12:30:45.
+- ``minutes.grib2``: a forecast of 90 minutes, coded in minutes.
+- ``local_parameter.grib2`` and ``.grib1``: parameters that ecCodes has no
+  name for, discipline 192, category 201, number 220 and table 2, number 220.
+- ``average.grib1``: an average of 30 values, 2 of them missing.
+- ``mean_sea_level.grib2``: the pressure at mean sea level, the value of the
+  surface coded as missing.
+- ``double.grib2``: IEEE in double precision, the first value 1.00000001.
+
+Damaged messages, and one that is sound:
+
+- ``short_bitmap.grib2`` and ``.grib1``: half of the bitmap is cut off.
+- ``wrong_count.grib2``: the bitmap marks one point fewer than the data section
+  holds values for.
+- ``predetermined_bitmap.grib2``: the message names a bitmap of the centre.
+- ``multi_field_bitmap.grib2``: two fields, the second with the bitmap of the
+  first (bitmap indicator 254).
 """
 
 import pathlib
@@ -362,6 +385,96 @@ def missing_points(work):
     with_values(work, sample(), other, values, HERE / "bitmap_full_9999.grib2")
 
 
+def coded_identities(work):
+    def message(target, keys, template=SAMPLE):
+        field(work, template, keys, POINTS, HERE / target)
+
+    height = {
+        "typeOfFirstFixedSurface": 103,
+        "scaleFactorOfFirstFixedSurface": 1,
+        "scaledValueOfFirstFixedSurface": 35,
+    }
+    message("level_3m5.grib2", height)
+    message("seconds.grib2", {"hour": 12, "minute": 30, "second": 45})
+    minutes = {"indicatorOfUnitOfTimeRange": 0, "forecastTime": 90}
+    message("minutes.grib2", minutes)
+    local = {"discipline": 192, "parameterCategory": 201, "parameterNumber": 220}
+    message("local_parameter.grib2", local)
+    edition_1 = "regular_ll_sfc_grib1"
+    local = {"table2Version": 2, "indicatorOfParameter": 220}
+    message("local_parameter.grib1", local, edition_1)
+    average = {
+        "indicatorOfUnitOfTimeRange": 1,
+        "timeRangeIndicator": 3,
+        "P1": 0,
+        "P2": 24,
+        "numberIncludedInAverage": 30,
+        "numberMissingFromAveragesOrAccumulations": 2,
+    }
+    message("average.grib1", average, edition_1)
+    pressure = {
+        "paramId": 151,
+        "scaleFactorOfFirstFixedSurface": "MISSING",
+        "scaledValueOfFirstFixedSurface": "MISSING",
+    }
+    message("mean_sea_level.grib2", pressure)
+
+    keys = {"paramId": 130, "packingType": '"grid_ieee"', "precision": 2}
+    values = [1.00000001 if i == 0 else i for i in range(POINTS)]
+    with_values(work, sample(), keys, values, HERE / "double.grib2")
+
+    keys = {
+        "paramId": 130,
+        "bitsPerValue": 2,
+        "missingValue": -1,
+        "bitmapPresent": 1,
+    }
+    values = [-1 if i % 7 == 3 else (9997, 9998, 10000)[i % 3] for i in range(POINTS)]
+    with_values(work, sample(), keys, values, HERE / "two_bits.grib2")
+
+
+def with_section(message, number, change):
+    """``message``, edition 2, with its section ``number`` changed by ``change``."""
+    body = b""
+    for found, section in sections(message):
+        if found == number:
+            section = change(section)
+            section = struct.pack(">I", len(section)) + section[4:]
+        body += section
+    total = 16 + len(body) + 4
+    return message[:8] + struct.pack(">Q", total) + body + b"7777"
+
+
+def without_half_the_bitmap(message):
+    """``message``, edition 1, with half of its bitmap cut off."""
+    start = 8 + int.from_bytes(message[8:11], "big")
+    start += int.from_bytes(message[start : start + 3], "big")
+    length = int.from_bytes(message[start : start + 3], "big")
+    half = 6 + (length - 6) // 2
+    section = half.to_bytes(3, "big") + bytes([0]) + message[start + 4 : start + half]
+    body = message[8:start] + section + message[start + length :]
+    total = 8 + len(body)
+    return message[:4] + total.to_bytes(3, "big") + message[7:8] + body
+
+
+def damaged(work):
+    bitmap = (HERE / "small_bitmap.grib2").read_bytes()
+    half = with_section(bitmap, 6, lambda s: s[: 6 + (len(s) - 6) // 2])
+    (HERE / "short_bitmap.grib2").write_bytes(half)
+    cleared = with_section(bitmap, 6, lambda s: s[:6] + bytes([s[6] & 0x7F]) + s[7:])
+    (HERE / "wrong_count.grib2").write_bytes(cleared)
+    named = with_section(bitmap, 6, lambda s: s[:5] + bytes([5]))
+    (HERE / "predetermined_bitmap.grib2").write_bytes(named)
+
+    second = with_section(bitmap, 6, lambda s: s[:5] + bytes([254]))
+    (HERE / "multi_field_bitmap.grib2").write_bytes(multi_field(bitmap, second))
+
+    source = work / "bitmap.grib1"
+    field(work, "regular_ll_sfc_grib1", {}, POINTS, source, bitmap=True)
+    cut = without_half_the_bitmap(source.read_bytes())
+    (HERE / "short_bitmap.grib1").write_bytes(cut)
+
+
 def every_fourth_point(source):
     """The values of the 721 x 1440 field ``source`` at every whole degree."""
     lines = run("grib_get_data", str(source)).splitlines()[1:]
@@ -421,6 +534,8 @@ def main():
         other_grids(work)
         products(work)
         missing_points(work)
+        coded_identities(work)
+        damaged(work)
 
 
 if __name__ == "__main__":

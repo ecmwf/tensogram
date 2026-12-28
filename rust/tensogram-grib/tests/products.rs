@@ -33,6 +33,33 @@ const PRODUCTS: &[&str] = &[
     "control.grib1",
     "member_accumulation.grib1",
     "accumulation.grib1",
+    // Each says more than its derived keys do.
+    "level_3m5.grib2",
+    "seconds.grib2",
+    "minutes.grib2",
+    "local_parameter.grib2",
+    "local_parameter.grib1",
+    "average.grib1",
+    "double.grib2",
+];
+
+/// The keys that are stored only where the derived keys say less than the
+/// message does.
+const CODED: &[&str] = &[
+    "parameterCategory",
+    "parameterNumber",
+    "typeOfFirstFixedSurface",
+    "scaleFactorOfFirstFixedSurface",
+    "scaledValueOfFirstFixedSurface",
+    "typeOfSecondFixedSurface",
+    "scaleFactorOfSecondFixedSurface",
+    "scaledValueOfSecondFixedSurface",
+    "hour",
+    "minute",
+    "second",
+    "indicatorOfUnitOfTimeRange",
+    "forecastTime",
+    "precision",
 ];
 
 fn testdata(name: &str) -> PathBuf {
@@ -120,34 +147,50 @@ fn to_grib_gives_back_the_same_product() {
             ));
         }
         let back = convert_grib_buffer(grib, &ConvertOptions::default()).expect(name);
-        assert_eq!(payload(&source), payload(&back[0]), "{name}: values differ");
+        if payload(&source) != payload(&back[0]) {
+            failures.push(format!("{name}: values differ"));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A single forecast says no more than it did: the keys of other products are
-/// stored only where a message has them.
+/// A single forecast says no more than it did: the keys of other products, and
+/// the coded keys, are stored only where a message needs them.
 #[test]
 fn single_forecast_stores_no_keys_of_other_products() {
-    for name in ["small.grib2", "2t.grib2"] {
+    // The surface of a mean sea level has no value, so how one is coded is no
+    // part of what the message says.
+    for name in ["small.grib2", "2t.grib2", "mean_sea_level.grib2"] {
         let message = convert(name);
         let (meta, _) = tensogram::decode(&message, &DecodeOptions::default()).expect("decode");
         let keys = meta.base[0]["grib_repro"].as_map().expect("grib_repro map");
-        for absent in [
+        let of_other_products = [
             "productDefinitionTemplateNumber",
             "significanceOfReferenceTime",
             "backgroundProcess",
             "hoursAfterDataCutoff",
             "minutesAfterDataCutoff",
             "perturbationNumber",
-            "forecastTime",
-        ] {
+        ];
+        for absent in of_other_products.iter().chain(CODED) {
             assert!(
                 keys.iter().all(|(k, _)| k.as_text() != Some(absent)),
                 "{name}: {absent}"
             );
         }
+        to_grib(&message).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
+}
+
+/// A coded key that was stored is read back from the rebuilt message.
+#[test]
+fn to_grib_refuses_a_coded_key_that_would_come_back_different() {
+    let message = with_keys(&convert("seconds.grib2"), |keys| {
+        // ecCodes cannot code this, so another value stays.
+        set(keys, "second", CborValue::Text("many".to_string()));
+    });
+    let text = refusal(&message);
+    assert!(text.contains("'second'"), "{text}");
 }
 
 #[test]
