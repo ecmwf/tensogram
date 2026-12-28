@@ -846,6 +846,31 @@ Semantics:
 - `enc.streaming` (getter) reports whether an `onBytes` sink was
   supplied — useful for code that needs to branch on mode.
 
+### Metadata known only at the end
+
+`setFooterMetadata(extra)` records message-level facts that are known only
+once the objects are written — which requested parameters had data, a
+value range, a final status. They go into the footer metadata frame:
+
+```ts
+const enc = new StreamingEncoder({
+  requestedParams: ['2t', '10u', 'tp'],
+  status: 'provisional',
+});
+enc.writeObject(descriptor, new Float32Array([1, 2, 3]));   // 'tp' had no data
+enc.setFooterMetadata({ status: 'complete', writtenParams: ['2t', '10u'] });
+const bytes = enc.finish();
+
+decode(bytes).metadata._extra_?.status;    // 'complete'
+decodeMetadata(bytes)._extra_?.status;     // 'complete'
+```
+
+The keys `_reserved_`, `base`, `_extra_` and `extra` throw a
+`MetadataError`. In streaming mode the footer frame reaches `onBytes` at
+`finish()`. All rules are in
+[Metadata known at the end of a stream](../format/wire-format.md#metadata-known-at-the-end-of-a-stream).
+See `examples/typescript/23_footer_metadata.ts`.
+
 Parity note: the Rust core `StreamingEncoder<W: Write>` has always
 supported arbitrary sinks; the WASM/TS surface now exposes this
 capability to JS code.  Python / FFI / C++ bindings remain

@@ -713,3 +713,116 @@ async fn async_streaming_with_mask_options_round_trip() {
     let f = f32::from_ne_bytes([restored[0], restored[1], restored[2], restored[3]]);
     assert!(f.is_nan(), "NaN should be restored after round trip");
 }
+
+/// Footer annotations supplied via `set_footer_metadata` must land in the
+/// async encoder's footer metadata frame with the same override rule the
+/// sync encoder applies: footer `_extra_` keys win over header keys.
+#[tokio::test]
+async fn async_streaming_footer_metadata_matches_sync() {
+    let mut header_extra = BTreeMap::new();
+    header_extra.insert(
+        "status".to_string(),
+        ciborium::Value::Text("provisional".to_string()),
+    );
+    header_extra.insert(
+        "centre".to_string(),
+        ciborium::Value::Text("ecmwf".to_string()),
+    );
+    let meta = GlobalMetadata {
+        extra: header_extra,
+        ..Default::default()
+    };
+    let desc = make_descriptor(vec![4], Dtype::Float32);
+    let data: Vec<u8> = (0..16).collect();
+
+    let footer_extra = || {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "status".to_string(),
+            ciborium::Value::Text("complete".to_string()),
+        );
+        m
+    };
+
+    let sync_bytes = {
+        let mut enc = StreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default()).unwrap();
+        enc.write_object(&desc, &data).unwrap();
+        enc.set_footer_metadata(footer_extra()).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let async_bytes = {
+        let mut enc = AsyncStreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default())
+            .await
+            .unwrap();
+        enc.write_object(&desc, &data).await.unwrap();
+        enc.set_footer_metadata(footer_extra()).unwrap();
+        enc.finish().await.unwrap()
+    };
+
+    assert_eq!(
+        sync_bytes.len(),
+        async_bytes.len(),
+        "async footer frame must match sync in length"
+    );
+
+    let (sync_meta, _) = decode(&sync_bytes, &DecodeOptions::default()).unwrap();
+    let (async_meta, _) = decode(&async_bytes, &DecodeOptions::default()).unwrap();
+    assert_eq!(sync_meta.extra, async_meta.extra);
+    assert_eq!(
+        async_meta.extra.get("status"),
+        Some(&ciborium::Value::Text("complete".to_string())),
+        "footer value must override the header value"
+    );
+    assert_eq!(
+        async_meta.extra.get("centre"),
+        Some(&ciborium::Value::Text("ecmwf".to_string())),
+        "header-only keys must survive"
+    );
+}
+
+#[tokio::test]
+async fn async_streaming_write_object_drops_the_masks_of_the_given_descriptor() {
+    let meta = GlobalMetadata::default();
+    let options = EncodeOptions {
+        allow_nan: true,
+        ..Default::default()
+    };
+    let bytes =
+        |values: &[f64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_ne_bytes()).collect() };
+    let desc = make_descriptor(vec![4], Dtype::Float64);
+
+    let mut enc = AsyncStreamingEncoder::new(Vec::new(), &meta, &options)
+        .await
+        .unwrap();
+    enc.write_object(&desc, &bytes(&[1.0, f64::NAN, 3.0, 4.0]))
+        .await
+        .unwrap();
+    let with_nan = enc.finish().await.unwrap();
+    let (_, objects) = decode(&with_nan, &DecodeOptions::default()).unwrap();
+    let read_desc = objects[0].0.clone();
+    assert!(read_desc.masks.is_some(), "the message must carry a mask");
+
+    let data = bytes(&[1.0, 2.0, 3.0, 4.0]);
+    let mut enc = AsyncStreamingEncoder::new(Vec::new(), &meta, &options)
+        .await
+        .unwrap();
+    enc.write_object(&read_desc, &data).await.unwrap();
+    let msg = enc.finish().await.unwrap();
+    let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
+    assert!(objects[0].0.masks.is_none());
+    assert_eq!(objects[0].1, data);
+}
+
+#[tokio::test]
+async fn async_streaming_footer_metadata_refuses_the_names_of_metadata_sections() {
+    let meta = GlobalMetadata::default();
+    let mut enc = AsyncStreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default())
+        .await
+        .unwrap();
+    for key in ["_reserved_", "base", "_extra_", "extra"] {
+        let extra = BTreeMap::from([(key.to_string(), ciborium::Value::Null)]);
+        let err = enc.set_footer_metadata(extra).unwrap_err();
+        assert!(err.to_string().contains(&format!("'{key}'")), "{err}");
+    }
+}

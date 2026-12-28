@@ -323,6 +323,25 @@ async fn test_remote_decode_message() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_decode_metadata_gives_the_footer_metadata() -> Result<(), Box<dyn Error>> {
+    let text = |s: &str| ciborium::Value::Text(s.to_string());
+    let status = |s: &str| BTreeMap::from([("status".to_string(), text(s))]);
+    let meta = GlobalMetadata {
+        extra: status("provisional"),
+        ..Default::default()
+    };
+    let mut enc = tensogram::StreamingEncoder::new(Vec::new(), &meta, &EncodeOptions::default())?;
+    enc.write_object(&make_descriptor(vec![4]), &[0u8; 16])?;
+    enc.set_footer_metadata(status("complete"))?;
+    let server = MockServer::start(enc.finish()?).await?;
+
+    let file = TensogramFile::open_source(server.url(), None)?;
+    let read = file.decode_metadata(0)?;
+    assert_eq!(read.extra.get("status"), Some(&text("complete")));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_remote_decode_metadata() -> Result<(), Box<dyn Error>> {
     let msg = encode_test_message(vec![4], 42)?;
     let server = MockServer::start(msg).await?;

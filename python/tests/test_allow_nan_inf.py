@@ -327,3 +327,19 @@ def test_decode_with_masks_all_three_kinds_produce_separate_bool_arrays() -> Non
     np.testing.assert_array_equal(masks["nan"], [True, False, False, False, False, False])
     np.testing.assert_array_equal(masks["inf+"], [False, False, True, False, False, False])
     np.testing.assert_array_equal(masks["inf-"], [False, False, False, False, True, False])
+
+
+def test_encode_drops_the_masks_of_the_given_descriptor() -> None:
+    """A dict that still has the ``masks`` of the message it was read from."""
+    desc = {
+        "type": "ntensor",
+        "shape": [4],
+        "dtype": "float64",
+        "masks": {"nan": {"method": "none", "offset": 32, "length": 1}},
+    }
+    data = np.array([1.0, 2.0, 3.0, 4.0])
+    buffered = tensogram.encode({}, [(desc, data)])
+    enc = tensogram.StreamingEncoder({})
+    enc.write_object(desc, data)
+    for message in (buffered, enc.finish()):
+        np.testing.assert_array_equal(tensogram.decode(message).objects[0][1], data)

@@ -471,6 +471,30 @@ enc.write_object(desc, payload)
 msg = enc.finish_backfilled()  # mirrored total_length in both slots
 ```
 
+#### Metadata known only at the end
+
+`set_footer_metadata(extra)` records message-level facts that are known
+only once the objects are written — which requested parameters had data, a
+value range, a final status. They go into the footer metadata frame:
+
+```python
+enc = tensogram.StreamingEncoder(
+    {"requested_params": ["2t", "10u", "tp"], "status": "provisional"}
+)
+enc.write_object(desc, payload)                 # "tp" had no data
+enc.set_footer_metadata({"status": "complete", "written_params": ["2t", "10u"]})
+msg = enc.finish()
+
+tensogram.decode(msg).metadata.extra["status"]     # "complete"
+tensogram.decode_metadata(msg).extra["status"]     # "complete"
+```
+
+`AsyncStreamingEncoder` has it as a coroutine:
+`await enc.set_footer_metadata({...})`. The keys `_reserved_`, `base`,
+`_extra_` and `extra` raise `ValueError`. All rules are in
+[Metadata known at the end of a stream](../format/wire-format.md#metadata-known-at-the-end-of-a-stream).
+See `examples/python/23_footer_metadata.py`.
+
 ## Async API
 
 `AsyncTensogramFile` provides the same operations as `TensogramFile` but as

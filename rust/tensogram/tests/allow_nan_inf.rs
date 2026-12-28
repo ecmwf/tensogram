@@ -645,3 +645,79 @@ fn multi_object_message_with_mixed_finite_and_nan_payloads() {
     assert!(descriptors[1].masks.is_some());
     assert!(descriptors[2].masks.is_none());
 }
+
+// ── Re-encoding with a descriptor that was read with masks ──────────────────
+
+/// Values with a NaN, and the descriptor they are read back with: it carries
+/// the `masks` of that message.
+fn descriptor_read_with_masks(options: &EncodeOptions) -> DataObjectDescriptor {
+    let data = f64_bytes(&[1.0, f64::NAN, 3.0, 4.0]);
+    let desc = make_descriptor(vec![4], Dtype::Float64);
+    let msg = encode(&make_global_meta(), &[(&desc, &data)], options).unwrap();
+    let (_, objects) = decode(&msg, &DecodeOptions::default()).unwrap();
+    let read = objects[0].0.clone();
+    assert!(read.masks.is_some(), "the message must carry a mask");
+    read
+}
+
+fn allow_nan() -> EncodeOptions {
+    EncodeOptions {
+        allow_nan: true,
+        ..Default::default()
+    }
+}
+
+fn read_f64(msg: &[u8]) -> (Vec<f64>, bool) {
+    let (_, objects) = decode(msg, &DecodeOptions::default()).unwrap();
+    let values = objects[0]
+        .1
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_ne_bytes(*c))
+        .collect();
+    (values, objects[0].0.masks.is_some())
+}
+
+#[test]
+fn encode_drops_the_masks_of_the_given_descriptor() {
+    let desc = descriptor_read_with_masks(&allow_nan());
+    let data = f64_bytes(&[1.0, 2.0, 3.0, 4.0]);
+    let msg = encode(&make_global_meta(), &[(&desc, &data)], &allow_nan()).unwrap();
+    assert_eq!(read_f64(&msg), (vec![1.0, 2.0, 3.0, 4.0], false));
+}
+
+#[test]
+fn encode_sets_the_masks_anew_from_the_data() {
+    let desc = descriptor_read_with_masks(&allow_nan());
+    let data = f64_bytes(&[1.0, 2.0, 3.0, f64::NAN]);
+    let msg = encode(&make_global_meta(), &[(&desc, &data)], &allow_nan()).unwrap();
+    let (values, masked) = read_f64(&msg);
+    assert!(masked);
+    assert_eq!(values[..3], [1.0, 2.0, 3.0]);
+    assert!(values[3].is_nan());
+}
+
+#[test]
+fn streaming_write_object_drops_the_masks_of_the_given_descriptor() {
+    let desc = descriptor_read_with_masks(&allow_nan());
+    let data = f64_bytes(&[1.0, 2.0, 3.0, 4.0]);
+    let mut enc =
+        streaming::StreamingEncoder::new(Vec::new(), &make_global_meta(), &allow_nan()).unwrap();
+    enc.write_object(&desc, &data).unwrap();
+    let msg = enc.finish().unwrap();
+    assert_eq!(read_f64(&msg), (vec![1.0, 2.0, 3.0, 4.0], false));
+}
+
+#[test]
+fn encode_drops_a_masks_entry_of_the_given_params() {
+    let mut desc = make_descriptor(vec![4], Dtype::Float64);
+    let stale = descriptor_read_with_masks(&allow_nan()).masks.unwrap();
+    desc.params.insert(
+        "masks".to_string(),
+        ciborium::Value::serialized(&stale).unwrap(),
+    );
+    let data = f64_bytes(&[1.0, 2.0, 3.0, 4.0]);
+    let msg = encode(&make_global_meta(), &[(&desc, &data)], &allow_nan()).unwrap();
+    assert_eq!(read_f64(&msg), (vec![1.0, 2.0, 3.0, 4.0], false));
+}

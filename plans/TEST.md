@@ -158,6 +158,11 @@ a one-line rationale comment (no mass suppression).
 - Big-endian byte order round-trips.
 - Wire-format determinism (idempotent encode→decode→encode).
 - Preceder + footer metadata merge (preceder wins on conflict).
+- Footer metadata set while streaming: the footer value is read, the
+  header value only from an unfinished stream; the names of metadata
+  sections are refused in every binding.
+- Encoding values with a descriptor that carries `masks` of another
+  message: the old ones are dropped.
 - Remote ranges that straddle object boundaries.
 - Free-threaded Python: concurrent encode/decode on multiple OS
   threads without data races.

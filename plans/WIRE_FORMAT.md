@@ -388,6 +388,15 @@ footer (`FooterIndex`).  Both metadata frames together with a
 `HeaderIndex` are invalid and `tensogram validate` reports an error; a
 remote reader of such a message reads the header.
 
+The footer frame is the complete message metadata, not a difference
+from the header: where the two have a key in common, inside `_extra_`
+too, the footer value counts, and a writer of a footer frame carries
+into it every header key that it still means.  The streaming encoders
+use this for values that are known only at the end (which fields had
+data, a final status): the header holds a provisional value and the
+footer the final one.  A reader of an unfinished stream sees the header
+value, so a provisional value must not mislead.
+
 ### 6.2 `HeaderIndex` / `FooterIndex` (types 2, 6)
 
 CBOR payload: a map listing the byte offset and byte length of each
@@ -837,8 +846,8 @@ cannot check a payload that the caller has already encoded.
 
 **NaN and infinity** cannot be packed.  They are refused unless
 masked (§6.5.1), and a masked position is packed as the value `0.0`.
-Computing `R` and `E` needs finite input, so masked input needs them
-given.
+`R` and `E` that the encoder computes are those of the values that are
+not masked; with no such value both are 0.
 
 #### 6.5.6 `simple_packing` with `szip` — `simple_packing_aligned`
 
@@ -928,6 +937,12 @@ nothing to compress.
 given the packed values (§6.5.6).  Of an unencoded object it is given
 the elements, or single bytes after the `shuffle` filter.  Each sample
 takes whole bytes.
+
+**Flags of packed values.**  For a `simple_packing` object, as for a
+`simple_packing_aligned` one (§6.5.6), the codec runs with the stored
+`szip_flags` plus `AEC_DATA_MSB` (4), and plus `AEC_DATA_3BYTE` (2) from
+17 to 24 bits.  The stored flags alone are not what a decompressor
+needs.
 
 **Block offsets.**  `szip_block_offsets` holds, for each reference
 sample interval, the bit position in the compressed stream where it

@@ -156,6 +156,8 @@ contains
       call tensogram_streaming_encoder_write(enc, a, err, compression=bad_codec)
       call refused(err, 'streaming_encoder_write: compression')
       call check(tensogram_streaming_encoder_count(enc) == 0, 'refused write adds nothing')
+      call tensogram_streaming_encoder_set_footer_metadata(enc, '{}' // NUL // 'x', err)
+      call refused(err, 'streaming_encoder_set_footer_metadata: metadata_json')
       call enc%free()
 
       call tensogram_encode(a, buf, err)

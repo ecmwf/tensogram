@@ -2896,6 +2896,10 @@ fn compute_packing_params(
 ///         enc.write_object(descriptor, data)
 ///         wire_bytes = enc.finish_and_reset_backfilled()
 ///         send(wire_bytes)
+///
+/// Message-level metadata learnt while encoding goes in via
+/// :meth:`set_footer_metadata`; those keys reach the footer metadata frame,
+/// which supersedes the header frame on decode.
 #[pyclass(name = "StreamingEncoder")]
 struct PyStreamingEncoder {
     inner: Option<StreamingEncoder<std::io::Cursor<Vec<u8>>>>,
@@ -3063,6 +3067,41 @@ impl PyStreamingEncoder {
                 .write_object_pre_encoded(&desc, &bytes)
                 .map_err(to_py_err)
         }
+    }
+
+    /// Add message-level annotations to the footer metadata frame.
+    ///
+    /// Args:
+    ///     extra: dict of keys to merge into the footer metadata frame's
+    ///         ``_extra_`` map.
+    ///
+    /// Call this at any point before a finish method for facts only known
+    /// once the objects are written — which requested parameters actually
+    /// had data, value ranges, counts.  Keys override same-named keys from
+    /// the constructor metadata's ``_extra_``, so the header can carry a
+    /// provisional value and the footer the final one.
+    ///
+    /// Repeated calls accumulate; a repeated key takes the value from the
+    /// later call.  The pending map is per-message: :meth:`finish_and_reset`
+    /// and :meth:`finish_and_reset_backfilled` clear it.
+    ///
+    /// The keys ``_reserved_``, ``base``, ``_extra_`` and ``extra`` name
+    /// sections of the message metadata: they raise ``ValueError``, and the
+    /// refused call adds nothing.
+    ///
+    /// Example::
+    ///
+    ///     enc = tensogram.StreamingEncoder({"_extra_": {"status": "partial"}})
+    ///     enc.write_object(descriptor, values)
+    ///     enc.set_footer_metadata({"status": "complete", "written": 1})
+    ///     msg = enc.finish()
+    fn set_footer_metadata(&mut self, extra: &Bound<'_, PyDict>) -> PyResult<()> {
+        let map = py_dict_to_btree(extra.as_any(), &|| "_extra_".to_string())?;
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("StreamingEncoder already finished"))?;
+        inner.set_footer_metadata(map).map_err(to_py_err)
     }
 
     /// Finalize the stream and return the complete wire-format ``bytes``.
@@ -4485,6 +4524,30 @@ impl PyAsyncStreamingEncoder {
                 .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
             enc.write_preceder(map).await?;
             Ok(())
+        })
+    }
+
+    /// Add message-level annotations to the footer metadata frame (async).
+    ///
+    /// Mirror of :meth:`StreamingEncoder.set_footer_metadata`: the keys
+    /// override same-named keys of the constructor metadata, repeated calls
+    /// accumulate, and ``_reserved_``, ``base``, ``_extra_`` and ``extra``
+    /// raise ``ValueError``.
+    ///
+    /// Await it before you call a finish method.
+    fn set_footer_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        extra: &Bound<'_, PyDict>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let map = py_dict_to_btree(extra.as_any(), &|| "_extra_".to_string())?;
+        let inner = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut guard = inner.lock().await;
+            let enc = guard
+                .as_mut()
+                .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
+            enc.set_footer_metadata(map).map_err(to_py_err)
         })
     }
 
