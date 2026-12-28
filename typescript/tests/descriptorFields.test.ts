@@ -115,6 +115,30 @@ describe.each(Object.entries(ENTRY_POINTS))('%s', (_entry, write) => {
     });
   });
 
+  it.each([
+    ['far too large', 2n ** 60n + 1n, '1152921504606846977n'],
+    ['a bigint of the right value', 1n, '1n'],
+    ['another number', 2, '2'],
+    ['negative', -1, '-1'],
+    ['not whole', 1.5, '1.5'],
+    ['above Number.MAX_SAFE_INTEGER', 2 ** 53 + 2, '9007199254740994'],
+    ['a string', '1', '"1"'],
+    ['null', null, 'null'],
+  ])('refuses an ndim that is %s', async (_case, ndim, shown) => {
+    await expectRefused(
+      write(descriptorWith({ ndim }), DATA),
+      `descriptor.ndim must be 1, the length of shape, got ${shown}`,
+    );
+  });
+
+  it('still asks for an ndim that was left out', async () => {
+    const descriptor: Record<string, unknown> = { ...makeDescriptor([2], 'float32') };
+    delete descriptor.ndim;
+    await expect(write(descriptor as unknown as DataObjectDescriptor, DATA)).rejects.toThrow(
+      /missing field `ndim`/,
+    );
+  });
+
   it('refuses a dimension that was left out', async () => {
     const shape: number[] = [];
     shape[1] = 2;

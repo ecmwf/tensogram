@@ -51,11 +51,26 @@ All options after `path` must be supplied as keyword arguments.
 | `bits` | `int` | `None` | Bits per value (required when `encoding="simple_packing"`) |
 | `compression` | `str` | `"zstd"` | `"none"`, `"zstd"`, `"lz4"`, `"szip"`, `"blosc2"`. `"szip"` uses `szip_rsi=128`, `szip_block_size=16`, `szip_flags=8`, and takes `float64` fields only when packed ([With szip](../encodings/simple-packing.md#with-szip)). With tensogram 0.24.0, packed `szip` needs `bits` of 8, 16, 24 or 32; other counts that are not divisible by 8 are refused |
 | `dtype` | `str` | `"float32"` | Field array dtype: `"float32"` or `"float64"` |
+| `allow_nan` | `bool` | the run's `allow_nans` is not `false` | Store NaN and masked values as NaN: see [Missing values](#missing-values) |
 | `storage_options` | `dict` | `{}` | Forwarded to fsspec for remote paths |
 | `stack_pressure_levels` | `bool` | `False` | Stack pressure-level fields into 2-D objects |
 | `variables` | `list[str]` | `None` | Restrict output to a subset of variables |
 | `output_frequency` | `int` | `None` | Write every N steps |
 | `write_initial_state` | `bool` | `None` | Whether to write step 0 |
+
+## Missing values
+
+NaN and masked values are stored as NaN and read back as NaN, with and without
+`simple_packing`, unless the run sets `allow_nans: false`. `allow_nan` of the
+output overrides the run. ±Inf is always refused. With `simple_packing`, data
+with missing values needs `tensogram` 0.26.0 or newer.
+
+```yaml
+output:
+  tensogram:
+    path: forecast.tgm
+    allow_nan: false   # a step with NaN or a masked value fails
+```
 
 ## Pressure-level stacking
 

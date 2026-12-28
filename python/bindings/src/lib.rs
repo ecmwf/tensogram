@@ -883,7 +883,7 @@ impl PyTensogramFile {
         parallel_threshold_bytes: Option<usize>,
     ) -> PyResult<()> {
         let global_meta = dict_to_global_metadata(global_meta_dict)?;
-        let pairs = extract_descriptor_data_pairs(py, descriptors_and_data)?;
+        let pairs = extract_descriptor_data_pairs(py, descriptors_and_data, allow_nan)?;
         let refs: Vec<(&DataObjectDescriptor, &[u8])> =
             pairs.iter().map(|(d, b)| (d, b.as_slice())).collect();
 
@@ -1339,7 +1339,9 @@ impl PyFileIter {
 ///         (native without one), whatever its own.  ``bytes`` are stored as
 ///         they are and must already be in that order.  An array's type must
 ///         fit the dtype of its descriptor (``uint8`` and ``int8`` arrays are
-///         raw bytes and fit any); another raises ``ValueError``.
+///         raw bytes and fit any); another raises ``ValueError``.  With
+///         ``allow_nan``, the masked values of a ``numpy.ma`` array of floats
+///         are stored as NaN; any other masked value raises ``ValueError``.
 ///     hash: ``"xxh3"`` (default) or ``None`` to skip integrity hashing.
 ///     aggregate_hash: where to place the aggregate hash frame —
 ///         ``"auto"`` (default; buffered → header), ``"none"``,
@@ -1395,7 +1397,7 @@ fn py_encode<'py>(
     parallel_threshold_bytes: Option<usize>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let global_meta = dict_to_global_metadata(global_meta_dict)?;
-    let pairs = extract_descriptor_data_pairs(py, descriptors_and_data)?;
+    let pairs = extract_descriptor_data_pairs(py, descriptors_and_data, allow_nan)?;
     let refs: Vec<(&DataObjectDescriptor, &[u8])> =
         pairs.iter().map(|(d, b)| (d, b.as_slice())).collect();
 
@@ -2787,7 +2789,7 @@ fn py_doctor(py: Python<'_>) -> PyResult<PyObject> {
 ///
 /// Args:
 ///     values: 1-d float32 or float64 numpy array of any memory layout and
-///         byte order (must not contain NaN or Inf).
+///         byte order (must not contain NaN, Inf or a masked value).
 ///     bits_per_value: quantization depth (e.g. 16).
 ///     decimal_scale_factor: decimal scaling (usually 0).
 ///
@@ -2817,6 +2819,11 @@ fn compute_packing_params(
     use tensogram_encodings::simple_packing::{compute_params, compute_params_f32};
 
     let contiguous = |e| PyValueError::new_err(format!("{e}"));
+    let masked = masked_count(values)?;
+    if masked > 0 {
+        // A value filled in would widen the range that the parameters cover.
+        return Err(refused_mask(masked, "pass the others, np.ma.compressed(a)"));
+    }
     let values = c_ordered(values)?;
     let params = if let Ok(array) = values.extract::<numpy::PyReadonlyArray1<'_, f32>>() {
         compute_params_f32(
@@ -2892,6 +2899,8 @@ fn compute_packing_params(
 #[pyclass(name = "StreamingEncoder")]
 struct PyStreamingEncoder {
     inner: Option<StreamingEncoder<std::io::Cursor<Vec<u8>>>>,
+    /// What `write_object` does with the masked values of an array.
+    allow_nan: bool,
 }
 
 #[pymethods]
@@ -2961,7 +2970,10 @@ impl PyStreamingEncoder {
         )?;
         let inner = StreamingEncoder::new(std::io::Cursor::new(Vec::new()), &global_meta, &options)
             .map_err(to_py_err)?;
-        Ok(Self { inner: Some(inner) })
+        Ok(Self {
+            inner: Some(inner),
+            allow_nan,
+        })
     }
 
     /// Add metadata to the preceder of the next data object.
@@ -3007,14 +3019,15 @@ impl PyStreamingEncoder {
     ///         and in the descriptor's ``byte_order``; ``bytes`` are stored as
     ///         they are.  An array whose type does not fit the descriptor's
     ///         dtype raises ``ValueError``; ``uint8`` and ``int8`` arrays are
-    ///         raw bytes and fit any dtype.
+    ///         raw bytes and fit any dtype.  Masked values are taken as by
+    ///         :func:`encode`, with the ``allow_nan`` of the encoder.
     fn write_object(
         &mut self,
         descriptor: &Bound<'_, PyDict>,
         data: &Bound<'_, pyo3::PyAny>,
     ) -> PyResult<()> {
         let desc = dict_to_data_object_descriptor(descriptor)?;
-        let bytes = extract_payload(data, &desc)?;
+        let bytes = extract_payload(data, &desc, self.allow_nan)?;
         let inner = self
             .inner
             .as_mut()
@@ -4290,6 +4303,8 @@ type AsyncStreamingEncoderCell =
 #[pyclass(name = "AsyncStreamingEncoder")]
 struct PyAsyncStreamingEncoder {
     inner: AsyncStreamingEncoderCell,
+    /// What `write_object` does with the masked values of an array.
+    allow_nan: bool,
 }
 
 #[cfg(feature = "async")]
@@ -4365,6 +4380,7 @@ impl PyAsyncStreamingEncoder {
             .await?;
             let wrapped = PyAsyncStreamingEncoder {
                 inner: Arc::new(tokio::sync::Mutex::new(Some(enc))),
+                allow_nan,
             };
             Ok(asyncio_bridge::later(move |py| {
                 Ok(wrapped.into_pyobject(py)?.into_any().unbind())
@@ -4382,7 +4398,7 @@ impl PyAsyncStreamingEncoder {
         data: &Bound<'_, pyo3::PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let desc = dict_to_data_object_descriptor(descriptor)?;
-        let bytes = extract_payload(data, &desc)?;
+        let bytes = extract_payload(data, &desc, self.allow_nan)?;
         let inner = Arc::clone(&self.inner);
         asyncio_bridge::future_into_py(py, async move {
             let mut guard = inner.lock().await;
@@ -5481,6 +5497,7 @@ fn make_encode_options_full(
 fn extract_descriptor_data_pairs(
     _py: Python<'_>,
     pairs_list: &Bound<'_, PyList>,
+    allow_nan: bool,
 ) -> PyResult<Vec<(DataObjectDescriptor, Vec<u8>)>> {
     let mut result = Vec::new();
     for item in pairs_list.iter() {
@@ -5497,7 +5514,7 @@ fn extract_descriptor_data_pairs(
         })?;
         let desc = dict_to_data_object_descriptor(&desc_dict)?;
         let data_item = tuple.get_item(1)?;
-        let data = extract_payload(&data_item, &desc)?;
+        let data = extract_payload(&data_item, &desc, allow_nan)?;
         result.push((desc, data));
     }
     Ok(result)
@@ -5526,26 +5543,42 @@ fn c_ordered<'py>(item: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
 ///
 /// An array is taken only under a dtype that its type fits, see
 /// [`array_fits`]: nothing is converted, and no values are read as another
-/// type.  Arrays of bytes and `bytes` are taken as they are under any dtype:
-/// the caller says what they are.
+/// type.  Arrays of bytes, `bytes` and other buffers of [`plain_bytes`] are
+/// taken as they are under any dtype: the caller says what they are.
 ///
 /// Anything else that has no buffer, such as a `list`, holds numbers rather
 /// than bytes, each of which would be read as one byte.  It is taken only under
 /// `uint8`, where the numbers are the values.
-fn extract_payload(item: &Bound<'_, PyAny>, desc: &DataObjectDescriptor) -> PyResult<Vec<u8>> {
+///
+/// The masked values of a `numpy.ma` array are not values: with `allow_nan`,
+/// those of floats are stored as NaN, else the array is refused (see
+/// [`without_mask`]).
+fn extract_payload(
+    item: &Bound<'_, PyAny>,
+    desc: &DataObjectDescriptor,
+    allow_nan: bool,
+) -> PyResult<Vec<u8>> {
     let Ok(array) = item.cast::<PyUntypedArray>() else {
-        if desc.dtype != Dtype::Uint8 && PyMemoryView::from(item).is_err() {
+        if let Some(bytes) = plain_bytes(item)? {
+            return Ok(bytes);
+        }
+        if desc.dtype != Dtype::Uint8 {
             return Err(refused_numbers(item, desc.dtype)?);
         }
-        return extract_single_data_item(item);
+        return item
+            .extract::<Vec<u8>>()
+            .map_err(|_| PyValueError::new_err("data must be a numpy array or bytes"));
     };
     let array_type = array.dtype();
     let name: String = array_type.getattr("name")?.extract()?;
     let width = array_type.itemsize();
-    if !array_fits(&name, array_type.kind(), width, desc.dtype) {
+    let kind = array_type.kind();
+    if !array_fits(&name, kind, width, desc.dtype) {
         return Err(refused_array(&name, width, desc.dtype));
     }
-    let mut bytes = extract_single_data_item(item)?;
+    // Only an array of floats, under a dtype of floats, can hold NaN.
+    let unmasked = without_mask(item, kind == b'f', allow_nan)?;
+    let mut bytes = extract_single_data_item(&unmasked)?;
     if width > 1 && desc.byte_order != ByteOrder::native() {
         bytes.chunks_exact_mut(width).for_each(<[u8]>::reverse);
     }
@@ -5578,15 +5611,30 @@ fn array_fits(name: &str, kind: u8, width: usize, dtype: Dtype) -> bool {
 /// both types and the array that the dtype takes.
 fn refused_array(name: &str, width: usize, dtype: Dtype) -> PyErr {
     let accepted = match dtype {
-        Dtype::Float16 => "a uint16 array of its bits (of a float16 array: a.view(np.uint16))",
-        Dtype::Bfloat16 => "a uint16 array of its bits (of a bfloat16 array: a.view(np.uint16))",
+        // `np.ma.filled` returns other arrays as they are: a view keeps a mask,
+        // or cannot be taken of a masked array.  `astype` makes the array
+        // native: a view of bytes in the other order would read other values.
+        Dtype::Float16 => {
+            "a uint16 array of its bits (of a float16 array: \
+             np.ma.filled(a, np.nan).astype(np.float16).view(np.uint16), \
+             with allow_nan=True if values are masked)"
+        }
+        Dtype::Bfloat16 => {
+            "a uint16 array of its bits (of a bfloat16 array: \
+             np.ma.filled(a, np.nan).astype(ml_dtypes.bfloat16).view(np.uint16), \
+             with allow_nan=True if values are masked)"
+        }
         Dtype::Float32 => "a float32 array",
         Dtype::Float64 => "a float64 array",
         Dtype::Complex64 => {
-            "a float32 array of its parts (of a complex64 array: np.ravel(a).view(np.float32))"
+            "a float32 array of its parts (of a complex64 array: \
+             np.ravel(np.ma.filled(a, np.nan).astype(np.complex64)).view(np.float32), \
+             with allow_nan=True if values are masked)"
         }
         Dtype::Complex128 => {
-            "a float64 array of its parts (of a complex128 array: np.ravel(a).view(np.float64))"
+            "a float64 array of its parts (of a complex128 array: \
+             np.ravel(np.ma.filled(a, np.nan).astype(np.complex128)).view(np.float64), \
+             with allow_nan=True if values are masked)"
         }
         Dtype::Int8 => "an int8 array",
         Dtype::Int16 => "an int16 array",
@@ -5596,7 +5644,8 @@ fn refused_array(name: &str, width: usize, dtype: Dtype) -> PyErr {
         Dtype::Uint16 => "a uint16 array",
         Dtype::Uint32 => "a uint32 array",
         Dtype::Uint64 => "a uint64 array",
-        Dtype::Bitmask => "a uint8 array of the packed bits (np.packbits)",
+        // `np.packbits` alone would pack what lies below a mask.
+        Dtype::Bitmask => "a uint8 array of the packed bits (np.packbits(np.ma.filled(a, value)))",
     };
     // An array of the dtype's own type that has to be given in another form.
     if name == dtype.to_string() {
@@ -5644,26 +5693,89 @@ fn refused_numbers(item: &Bound<'_, PyAny>, dtype: Dtype) -> PyResult<PyErr> {
     )))
 }
 
-/// Refuses a buffer (`memoryview`, `array.array`, …) of elements wider than one
-/// byte: read as bytes, each element would become one byte.
-fn refuse_wide_buffer(item: &Bound<'_, PyAny>) -> PyResult<()> {
-    if item.cast::<PyUntypedArray>().is_err()
-        && let Ok(view) = PyMemoryView::from(item)
-    {
-        let width: usize = view.getattr("itemsize")?.extract()?;
-        if width != 1 {
-            return Err(PyValueError::new_err(format!(
-                "cannot take a buffer of {width}-byte elements as bytes; pass it as a numpy \
-                 array (np.asarray) or as its bytes (bytes(data))"
-            )));
-        }
+/// The `array` to store: itself when it has no masked value, whether it is a
+/// `numpy.ma` array or not.  A masked value is never stored as what lies below
+/// the mask.  With `allow_nan`, an array of `floats` gets NaN at the masked
+/// places, in a copy; any other array with a masked value is refused.
+fn without_mask<'py>(
+    array: &Bound<'py, PyAny>,
+    floats: bool,
+    allow_nan: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let masked = masked_count(array)?;
+    if masked == 0 {
+        return Ok(array.clone());
     }
-    Ok(())
+    if floats && allow_nan {
+        let ma = array.py().import("numpy")?.getattr("ma")?;
+        return ma.call_method1("filled", (array, f64::NAN));
+    }
+    let nan = if floats {
+        "pass allow_nan=True to store them as NaN, as for np.ma.filled(a, np.nan), or "
+    } else {
+        "pass "
+    };
+    Err(refused_mask(
+        masked,
+        &format!("{nan}np.ma.filled(a, value) with a value of your choice"),
+    ))
 }
 
-/// Extract raw bytes from a numpy array (any supported dtype) or a Python
-/// `bytes` object.  The elements of an array are taken in the order of its shape
-/// (C order), whatever its memory layout, and in native byte order.
+/// How many values of `array` are masked: 0 for anything but a `numpy.ma` array
+/// with a masked value.
+fn masked_count(array: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let ma = array.py().import("numpy")?.getattr("ma")?;
+    // `count_masked` would first make a mask for an array that has none.
+    if !ma.call_method1("is_masked", (array,))?.extract::<bool>()? {
+        return Ok(0);
+    }
+    ma.call_method1("count_masked", (array,))?.extract()
+}
+
+/// The error for an array with `masked` masked values where none is taken.
+fn refused_mask(masked: usize, advice: &str) -> PyErr {
+    PyValueError::new_err(format!(
+        "cannot take a masked array with {masked} masked value(s): {advice}"
+    ))
+}
+
+/// The bytes of an `item` that has a buffer (`bytes`, `bytearray`,
+/// `memoryview`, `array.array`, …), in the order of its elements, or `None`
+/// without one.  Only a buffer of plain bytes is taken: `B`, `b` or `c` in the
+/// format of the `struct` module.  Of another, each element would be read as a
+/// byte, or changed into one (a `bool` into 0 or 1).
+fn plain_bytes(item: &Bound<'_, PyAny>) -> PyResult<Option<Vec<u8>>> {
+    if let Ok(bytes) = item.cast::<PyBytes>() {
+        return Ok(Some(bytes.as_bytes().to_vec()));
+    }
+    let Ok(view) = PyMemoryView::from(item) else {
+        return Ok(None);
+    };
+    let width: usize = view.getattr("itemsize")?.extract()?;
+    if width != 1 {
+        return Err(PyValueError::new_err(format!(
+            "cannot take a buffer of {width}-byte elements as bytes; pass it as a numpy \
+             array (np.asarray) or as its bytes (bytes(data))"
+        )));
+    }
+    let format: String = view.getattr("format")?.extract()?;
+    // A prefix says the byte order, which one byte does not have.
+    let code = format.trim_start_matches(['@', '=', '<', '>', '!']);
+    if !matches!(code, "B" | "b" | "c") {
+        // `np.asarray` would give an array of that format, such as `bool`,
+        // which is refused too.
+        return Err(PyValueError::new_err(format!(
+            "cannot take a buffer of format '{format}' as bytes; to store its bytes as they \
+             are, pass bytes(data)"
+        )));
+    }
+    let bytes = view.call_method0("tobytes")?;
+    Ok(Some(bytes.cast::<PyBytes>()?.as_bytes().to_vec()))
+}
+
+/// Extract raw bytes from a numpy array (any supported dtype).  The elements
+/// are taken in the order of the array's shape (C order), whatever its memory
+/// layout, and in native byte order.
 ///
 /// Tries each numpy scalar type in turn. Uses `to_ne_bytes()` to produce
 /// the byte representation the Rust encoder expects.
@@ -5700,11 +5812,6 @@ fn extract_single_data_item(item: &Bound<'_, pyo3::PyAny>) -> PyResult<Vec<u8>> 
     try_numpy!(f32);
     try_numpy!(f64);
 
-    // Raw bytes fallback
-    refuse_wide_buffer(item)?;
-    if let Ok(b) = item.extract::<Vec<u8>>() {
-        return Ok(b);
-    }
     Err(PyValueError::new_err("data must be a numpy array or bytes"))
 }
 
@@ -5737,7 +5844,8 @@ fn extract_pre_encoded_pairs(
 
 /// The bytes of a pre-encoded payload.  A numpy array is taken only as a
 /// buffer of bytes, that is one-dimensional `uint8`: of any other dtype, each
-/// element would be read as one byte.
+/// element would be read as one byte.  Anything else must be a buffer of
+/// [`plain_bytes`]: the numbers of a `list` are not bytes of the payload.
 fn extract_pre_encoded_item(item: &Bound<'_, PyAny>, caller: &str) -> PyResult<Vec<u8>> {
     let error = |got: String| {
         PyValueError::new_err(format!(
@@ -5754,17 +5862,19 @@ fn extract_pre_encoded_item(item: &Bound<'_, PyAny>, caller: &str) -> PyResult<V
                 dtype.str()?
             )));
         }
+        // Pre-encoded bytes hold no NaN.
+        without_mask(item, false, false)?;
         return extract_single_data_item(item);
     }
-    refuse_wide_buffer(item)?;
-    item.extract::<Vec<u8>>().map_err(|_| {
-        let type_name = item
-            .get_type()
-            .name()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|_| "<unknown>".to_string());
-        error(type_name)
-    })
+    if let Some(bytes) = plain_bytes(item)? {
+        return Ok(bytes);
+    }
+    let type_name = item
+        .get_type()
+        .name()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
+    Err(error(type_name))
 }
 
 /// Convert decoded data objects to a Python list of (descriptor, ndarray) tuples.

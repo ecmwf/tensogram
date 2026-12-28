@@ -44,6 +44,72 @@ aggressively (hybrid Roaring containers by default) and keeps the
 missing-data semantics visible to the decoder.  Sentinel values
 throw that information away.
 
+## NumPy masked arrays
+
+In Python, a `numpy.ma` array can be passed as it is. What lies below its mask
+is never stored. `encode`, `append` and the streaming encoders do this:
+
+| The array | What happens |
+|---|---|
+| Floats (`float32`, `float64`, and complex values given as float parts), with `allow_nan=True` | Masked values are stored as NaN, as for `np.ma.filled(a, np.nan)`. They come back as NaN. Your array is not changed. |
+| Anything else with a masked value: floats without `allow_nan`, integers, the `uint16` bits of half precision, raw bytes, pre-encoded data | `ValueError`. The error says how many values are masked. |
+| No masked value | Stored as any other array. |
+
+`np.ma.filled` returns an ordinary array as it is, so the same line works for
+masked arrays and for ordinary ones.
+
+```python
+import numpy as np
+import tensogram
+
+# The value below the mask (here a fill value) is not stored.
+data = np.ma.array([280.0, 9.969e36, 282.0], mask=[False, True, False])
+floats = {"type": "ntensor", "shape": [3], "dtype": "float64"}
+
+msg = tensogram.encode({}, [(floats, data)], allow_nan=True)
+decoded = tensogram.decode(msg).objects[0][1]
+assert np.isnan(decoded[1])
+assert decoded[0] == 280.0
+
+# Integers have no NaN: choose a value for the masked places.
+counts = np.ma.array([3, 0, 5], mask=[False, True, False], dtype=np.int32)
+integers = {"type": "ntensor", "shape": [3], "dtype": "int32"}
+
+msg = tensogram.encode({}, [(integers, np.ma.filled(counts, -1))])
+assert tensogram.decode(msg).objects[0][1].tolist() == [3, -1, 5]
+
+# simple_packing computes its parameters from the values that are not missing.
+packed = {**floats, "encoding": "simple_packing", "sp_bits_per_value": 16}
+msg = tensogram.encode({}, [(packed, data)], allow_nan=True)
+assert np.isnan(tensogram.decode(msg).objects[0][1][1])
+```
+
+A view of the data that you make yourself, such as `a.data` or
+`memoryview(a.data)`, is stored as it is. `compute_packing_params` also refuses
+masked values: pass `np.ma.compressed(a)`.
+
+## Missing values and `simple_packing`
+
+With `allow_nan` / `allow_inf` the encoder computes `sp_reference_value` and
+`sp_binary_scale_factor` from the other values, in every language and for every
+compression. The parameters are those of the array without the missing values,
+so these cost no precision.
+
+- Each option lets only its own values through. Without it, the error names
+  the first such element.
+- With no value left (all missing, or no elements) the reference value and the
+  binary scale factor are 0, and every element reads back as it was.
+- A missing position is packed as `0.0` is, limited to the packed range. The
+  mask puts NaN or ±Inf back, so you see that number only with
+  `restore_non_finite=False` or `decode_with_masks`. It is the value of the
+  packing grid nearest to `0.0`, and not always `0.0`: for values that are all
+  above zero it is the reference value.
+- Parameters that you give are used as they are.
+- `compute_packing_params` and its equals in the other languages refuse NaN and
+  ±Inf: give them the other values only.
+- Release 0.25.0 reads these messages. To write them, it needs parameters that
+  you give.
+
 ## Cross-language opt-in
 
 ### Rust
@@ -130,8 +196,8 @@ line's `--allow-nan` and `--allow-inf`:
 `convert_grib_buffer` takes the same arguments as `convert_grib`. In Rust, set
 `allow_nan` / `allow_inf` in `ConvertOptions::encode_options`.
 
-`simple_packing` has no value for NaN or ±Inf, and no option of the importers
-changes that:
+The importers compute the packing parameters from all the values, and no option
+of theirs changes that:
 
 - the GRIB importer then fails with an error; use `encoding="none"` for such
   data;

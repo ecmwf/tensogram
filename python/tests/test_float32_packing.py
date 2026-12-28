@@ -157,8 +157,8 @@ def test_decode_ranges():
 def test_decode_with_masks_and_nan_restoration():
     values = _field()
     values[1, 7] = np.nan
-    # NaN is stored in the mask and 0 takes its place, so the parameters are
-    # computed with 0 there.  (Auto-computed parameters refuse NaN.)
+    # NaN is stored in the mask and 0 takes its place.  Parameters that are
+    # given, here computed with 0 there, are used as they are.
     params = tensogram.compute_packing_params(np.nan_to_num(values).ravel(), 16, 0)
     message = tensogram.encode({}, [(_descriptor(**params), values)], allow_nan=True)
 

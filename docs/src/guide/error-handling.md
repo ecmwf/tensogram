@@ -61,7 +61,7 @@ Input data + metadata dict
   ├─ Unknown byte_order ──────────► Metadata error
   ├─ Data size ≠ shape × dtype ───► Metadata error
   ├─ Shape product overflow ──────► Metadata error
-  ├─ NaN in simple_packing ───────► Encoding error
+  ├─ NaN or Inf without allow_* ──► Encoding error
   ├─ Inf reference_value ─────────► Metadata error
   ├─ Client wrote _reserved_ ─────► Metadata error (message or base[i])
   ├─ base.len() > descriptors ────► Metadata error (extra entries would be lost)
@@ -508,7 +508,8 @@ silent corruption path where an `i32::MAX`-saturated
 [NaN / Inf Handling](nan-inf-handling.md) guide covers the
 `allow_nan` / `allow_inf` opt-in that substitutes non-finite values
 with `0.0` and records their positions in a bitmask companion
-section.
+section. With it, `encode()` also computes the simple_packing
+parameters from the other values.
 
 ### Payload of Another Size Than the Descriptor Says
 

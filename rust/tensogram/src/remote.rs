@@ -1290,7 +1290,7 @@ impl RemoteBackend {
         });
 
         if flags.has(MessageFlags::HEADER_METADATA) && flags.has(MessageFlags::HEADER_INDEX) {
-            let chunk_end = (msg_len as usize).min(chunk.len());
+            let chunk_end = msg_len.min(chunk.len() as u64) as usize;
             Self::parse_header_frames(state, msg_idx, &chunk[..chunk_end])?;
         } else if flags.has(MessageFlags::FOOTER_METADATA) && flags.has(MessageFlags::FOOTER_INDEX)
         {
@@ -2718,7 +2718,7 @@ impl RemoteBackend {
         };
 
         if flags.has(MessageFlags::HEADER_METADATA) && flags.has(MessageFlags::HEADER_INDEX) {
-            let chunk_end = (msg_len as usize).min(chunk.len());
+            let chunk_end = msg_len.min(chunk.len() as u64) as usize;
             let mut state = self.lock_state()?;
             if msg_idx < state.layouts.len()
                 && state.layouts[msg_idx].offset == pos

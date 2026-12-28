@@ -622,37 +622,25 @@ fn non_finite_values_without_masks_are_refused_as_for_float64() {
     ] {
         let mut data = field(n);
         data[11] = value;
-        for options in [
-            EncodeOptions::default(),
-            // Computing the parameters needs finite values, masks or not.
-            EncodeOptions {
-                allow_nan: true,
-                allow_inf: true,
-                ..Default::default()
-            },
-        ] {
-            if explicit && options.allow_nan {
-                continue;
+        let options = EncodeOptions::default();
+        let prepare = |dtype| {
+            let desc = descriptor(dtype, n, order, 16);
+            if explicit {
+                with_params(desc, 200.0, -8, 0)
+            } else {
+                desc
             }
-            let prepare = |dtype| {
-                let desc = descriptor(dtype, n, order, 16);
-                if explicit {
-                    with_params(desc, 200.0, -8, 0)
-                } else {
-                    desc
-                }
-            };
-            let error32 = try_encode(&prepare(Dtype::Float32), &f32_bytes(&data, order), &options)
-                .unwrap_err();
-            let error64 = try_encode(
-                &prepare(Dtype::Float64),
-                &f64_bytes(&widen(&data), order),
-                &options,
-            )
-            .unwrap_err();
-            // Same refusal; only the dtype a message may name differs.
-            assert_eq!(error32.replace("float32", "float64"), error64);
-        }
+        };
+        let error32 =
+            try_encode(&prepare(Dtype::Float32), &f32_bytes(&data, order), &options).unwrap_err();
+        let error64 = try_encode(
+            &prepare(Dtype::Float64),
+            &f64_bytes(&widen(&data), order),
+            &options,
+        )
+        .unwrap_err();
+        // Same refusal; only the dtype a message may name differs.
+        assert_eq!(error32.replace("float32", "float64"), error64);
     }
 }
 

@@ -202,6 +202,25 @@ describe('the type of a typed array and the dtype', () => {
     }
   });
 
+  it('does not take an array for bytes because it says its elements are one byte', () => {
+    class Disguised extends Int32Array {}
+    Object.defineProperty(Disguised.prototype, 'BYTES_PER_ELEMENT', { get: () => 1 });
+    const data = new Disguised([1, 2, 3, 4]);
+    expect(data.BYTES_PER_ELEMENT).toBe(1);
+
+    expect(() =>
+      encode(defaultMeta(), [{ descriptor: descriptorFor('float32'), data }]),
+    ).toThrow(/Int32Array.*'float32'/);
+
+    // Under its own dtype it is still converted to the declared byte order.
+    for (const byte_order of ['little', 'big'] as const) {
+      const descriptor = { ...descriptorFor('int32'), byte_order };
+      const decoded = decode(encode(defaultMeta(), [{ descriptor, data }]));
+      expect(Array.from(decoded.objects[0].data() as Int32Array)).toEqual([1, 2, 3, 4]);
+      decoded.close();
+    }
+  });
+
   it('goes by the type of the array, not by its class or realm', () => {
     class Temperatures extends Float32Array {}
     const foreign = runInNewContext('new Int32Array([1, 2, 3, 4])') as Int32Array;

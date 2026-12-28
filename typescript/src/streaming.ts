@@ -115,6 +115,9 @@ export async function* decodeStream(
       const { done, value } = await reader
         .read()
         .finally(() => options.signal?.throwIfAborted());
+      // The signal may also fire after the read has ended and before the
+      // generator goes on.
+      options.signal?.throwIfAborted();
       if (done) break;
       if (value === undefined) continue;
 
@@ -122,21 +125,15 @@ export async function* decodeStream(
       reportErrors(decoder, options.onError, lastReportedSkipCount);
       lastReportedSkipCount = decoder.skipped_count();
 
+      // `feed` queues every frame that is complete, so none is left behind.
       for (;;) {
+        // The caller may abort while it holds a frame.
+        options.signal?.throwIfAborted();
         const handle = rethrowTyped(() => decoder.next_frame());
         if (handle === undefined) break;
         yield freeOnThrow(handle, () => buildFrame(handle));
       }
     }
-
-    // Drain any frames that completed on the final chunk.
-    for (;;) {
-      const handle = rethrowTyped(() => decoder.next_frame());
-      if (handle === undefined) break;
-      yield freeOnThrow(handle, () => buildFrame(handle));
-    }
-
-    reportErrors(decoder, options.onError, lastReportedSkipCount);
   } finally {
     options.signal?.removeEventListener('abort', onAbort);
     try {
