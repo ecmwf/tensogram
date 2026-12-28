@@ -679,8 +679,9 @@ CPython park such a thread instead.
   `multiprocessing`, or fork before the first asynchronous call. In a child
   forked after the parent had made such a call, the asynchronous functions raise
   `RuntimeError`, and any call of tensogram can hang: a limit of PyO3 with
-  `fork`. With free-threaded CPython such a child can even hang inside
-  `os.fork`.
+  `fork`. With free-threaded CPython, a fork made while such a call runs, or has
+  just ended, can also crash or hang the child inside `os.fork`, before any of
+  its code runs.
 - **Subinterpreters.** The asynchronous functions work in the main interpreter
   only. Elsewhere they raise `RuntimeError`.
 
