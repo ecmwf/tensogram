@@ -224,6 +224,8 @@ out whether your data is concerned.** The most important one: a partial read of
   It now raises `RuntimeError`.
 - In a subinterpreter, these functions could break the main interpreter. They now
   raise `RuntimeError` there.
+- On free-threaded CPython 3.14, a process that is forked during or just after such a
+  call can crash or hang inside Python itself (CPython issue 164797).
 
 ### Fixed — crashes and unreadable messages
 
