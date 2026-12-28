@@ -8,6 +8,8 @@
 
 #[cfg(feature = "blosc2")]
 pub(crate) mod blosc2;
+#[cfg(feature = "blosc2")]
+mod blosc2_frame;
 #[cfg(feature = "lz4")]
 pub(crate) mod lz4;
 /// RLE compressor (bitmask-only — see `plans/WIRE_FORMAT.md` §8).
