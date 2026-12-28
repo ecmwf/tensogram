@@ -1,10 +1,31 @@
-# Check data from 0.24.0 and earlier
+# Check data from older releases
 
-Releases up to 0.24.0 had errors that stored wrong values, lost data, or returned
+Releases up to 0.25.0 had errors that stored wrong values, lost data, or returned
 wrong values, without an error message. This page helps you find out whether you
 are concerned. The
 [CHANGELOG](https://github.com/ecmwf/tensogram/blob/main/CHANGELOG.md) has the
 details of each point.
+
+- You use **0.25.0**: read [the next section](#errors-up-to-0250) only.
+- You use or used **0.24.0 or earlier**: read the whole page.
+
+## Errors up to 0.25.0
+
+| What you did | What happened | What to do |
+|---|---|---|
+| Read a **part** of `blosc2` data: `decode_range`, or a selection in xarray or dask | If the part started inside a block and was exactly as long as the next block, you got the values of that block instead. A block holds 65,536 stored values with `lz4`, `zstd` and `blosclz`, and 256 KiB with `lz4hc` and `zlib`; the last block is shorter | The file is right, and so are complete reads. Read the part again, and repeat what you computed from it. Fields that fit into one block are not concerned |
+| Read `blosc2` data that contains only zeros in a part, such as a constant field in `simple_packing` | the program could crash | The file is right. This release reads it |
+| Python or TypeScript: gave an array of another type than the `dtype`, but of the same width (`int32` values under `float32`) | the bits were stored as they were, and read back as other numbers | View the decoded array as the type that you gave: `x.view(np.int32)`. Then write it again under the right `dtype` |
+| Python: gave a `list` of small whole numbers under a `dtype` other than `uint8` | each number was stored as one byte | View the decoded array as `uint8`, or write again |
+| Python: gave a NumPy **masked array** | the values below the mask were stored as data, for example a fill value such as `1e20`. With `simple_packing` it could also cost the precision of all other values | Mark the fill values again. After `simple_packing`, write again |
+| Converted **GRIB** messages that hold several fields (such as u and v) | only the first field was converted | Convert again |
+| Converted **GRIB** fields with missing points | the missing points were stored as `9999` | Convert again |
+| Used `to-grib` for pressure levels, ensemble members, statistics over time, or grids other than `regular_ll` and `regular_gg` | pressure levels came back as level 0, the member number was lost, and other messages could be wrong | Convert the GRIB source again, then run `to-grib` again |
+| `tensogram-zarr`: created or deleted something inside an existing array, such as `create_group("g/x/c", overwrite=True)` where `g/x` is an array | the values of that array were replaced by fill values, also when an error came | Compare with the source; write again |
+| C: gave whole numbers beyond 2⁶³ - 1 in metadata | rounded to floating point | Compare with the source; write again |
+| TypeScript: aborted `decodeStream` | the stream could look complete | Do not use what was read in that case |
+
+## Errors up to 0.24.0
 
 **No compression method rules these errors out by itself.** Look at how you
 passed the arrays, how you encoded them, and how you read them.
@@ -15,7 +36,7 @@ below. It cannot know which values you meant to store.
 > release does not read. Read them with a release of their time. The commands on
 > this page are for files of 0.17.0 and later.
 
-## Start with these questions
+### Start with these questions
 
 1. Did you write from **Python** with transposed or Fortran-ordered arrays?
 2. Did you use **`szip`** together with `simple_packing`, write 32-bit data with
@@ -29,12 +50,10 @@ below. It cannot know which values you meant to store.
 8. Did you read `szip` data in a **browser**, with Node.js (the npm package), in
    **Tensoscope** or with the **pure Rust library**?
 
-9. Did you convert **GRIB** files (with releases up to 0.25.0)?
-
 If every answer is no, look at the rarer cases and at the table of reading errors
 below.
 
-## The stored data may be wrong or incomplete
+### The stored data may be wrong or incomplete
 
 Compare the file with its source. "Write again" means from the source.
 
@@ -46,15 +65,12 @@ Compare the file with its source. "Write again" means from the source.
 | `zfp` or `sz3` with another type than `float64`, with an encoding, or with a filter | wrong values | Write again. **`validate` reports it**, and the values can no longer be read. If the source is lost, an older release may still read some of them: check the values |
 | `szip` with 32-bit samples (packed, `int32`, `uint32`, `float32`) written from TypeScript or with the pure Rust library | wrong values where the data do not compress | Compare with the source |
 | NetCDF import of variables with `scale_factor` or `add_offset` | scale and offset of byte or unsigned types ignored, missing points scaled as data, valid 64-bit integers taken for missing points, or unsigned values read as negative. With `--cf`, the valid range stayed in packed units | Convert again |
-| GRIB conversion, up to 0.25.0, of a message that holds several fields (such as u and v) | only the first field was converted | Convert again |
-| GRIB conversion, up to 0.25.0, of fields with missing points | the missing points were stored as `9999`, not marked as missing | Convert again |
-| `to-grib`, up to 0.25.0, of fields on pressure levels or of ensemble members | pressure levels came back as level 0, and the member number was lost | Convert the GRIB source again, then run `to-grib` again |
 | `tensogram-zarr`: wrote arrays that hold only their fill value, arrays never written, scalars, an array at the root, arrays with another chunk key encoding (`.` or `v2`), or Zarr format 2 | not in the file | Check that every array is there; write again |
 | `tensogram-zarr`: used compression, filters, `transpose`, another byte order, uneven chunks, several chunks of which only one was written, or a resized array | compressed bytes stored as values, or values in the wrong places | Compare the values, not only the names. The CHANGELOG has a repair for simple cases |
 | `tensogram-zarr`: changed existing arrays in mode `a`, wrote to a deleted array, after `close()` or from other processes, or did not close the store | changes lost | Compare with what you meant to write |
 | `tensogram-zarr`: set attributes on a group without arrays or on nested groups, attributes with names that the store uses itself, or `dimension_names` | lost | Check them; write again |
 
-### Rarer cases
+#### Rarer cases
 
 | What you did | What happened | What to do |
 |---|---|---|
@@ -68,7 +84,7 @@ Compare the file with its source. "Write again" means from the source.
 | Streams with more metadata entries than objects | the surplus was dropped | Add the metadata again |
 | Fortran: text with a NUL character | cut off there | Write again |
 
-## The file may be right, but what you read was wrong
+### The file may be right, but what you read was wrong
 
 Read the data again with this release, and repeat what you computed from it. If
 damage could have gone unnoticed, run `tensogram validate` first, and replace a

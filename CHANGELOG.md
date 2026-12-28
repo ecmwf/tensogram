@@ -5,27 +5,133 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Fixed — short addresses of the documentation
+## [0.26.0] - 2026-12-28
 
-- The documentation workflow now uses the corrected addresses to create `latest/` on
-  pushes to `main` and `stable/` on release tags. It reports an error if the server
-  redirects or rejects the request.
+This release corrects errors that returned or stored wrong values without an error
+message, 0.25.0 included. **Read
+[Check data from older releases](docs/src/guide/files-of-older-releases.md) to find
+out whether your data is concerned.** The most important one: a partial read of
+`blosc2` data could return the values of another block.
 
-### Fixed — fields and names in xarray
+**What changes for you:**
 
-- A field with two or more dimensions named like a coordinate (`pressure`, `level`,
-  `latitude`, …) opens as a data variable when its dimensions have no names, instead
-  of raising `ValueError`. With names for all dimensions (in the file or through
-  `dim_names=`) it stays a coordinate. A data variable with the name of a coordinate,
-  or such a field with the name of a dimension, gets `_field` appended, with a
-  warning.
-- Files written by the Zarr store open with their array names. An object with no other
-  name takes the last part of `_tensogram_path`, and data variables of one name at
-  different paths take their whole path (`a_t`, `b_t`). Coordinates that differ
-  between Zarr groups, or are too large to compare (over 256 MiB), are data variables
-  named by their path, with a warning. A `DimensionGuessWarning` says when one group's
-  coordinate labels another group's field. `_tensogram_path` is not shown as an
-  attribute or used to stack objects.
+- Python and TypeScript refuse arrays whose type does not fit the `dtype`, and
+  Python refuses masked values unless `allow_nan=True`, which stores them as NaN.
+- Missing values are NaN everywhere: masked arrays, earthkit fields, anemoi output
+  and GRIB fields. `simple_packing` takes them.
+- GRIB support is built on ECMWF's official ecCodes package. The published packages
+  contain no GRIB support, as before.
+- `compression: "szip"` needs no further settings.
+
+**File format.** Wire format version 3, unchanged. 0.25.0 reads the files of this
+release with the same values. Files of `tensogram-zarr` hold a new metadata key,
+`_tensogram_path`.
+
+### Fixed — wrong values in partial reads of blosc2 data
+
+- A partial read (`decode_range`, or a selection in xarray or dask) of `blosc2` data
+  returned another block, without an error, when it started inside a block and its
+  length was exactly one block: 65,536 stored values with lz4, zstd and blosclz, 256
+  KiB with lz4hc and zlib, or the length of the last, shorter block. This concerns
+  0.24.0 and 0.25.0, and probably all earlier releases. The files are intact, and
+  complete reads are right: read such parts again. Objects that fit into one block are
+  not concerned.
+
+### Changed — arrays must fit the dtype (Python, TypeScript)
+
+- Python and TypeScript refuse an array whose type does not fit the dtype. Up to
+  0.25.0 an array only had to be as wide as the dtype. So `int32` values under
+  `float32` were stored bit for bit and read back as other numbers (about 1e-45), with
+  no error. Now `encode`, `append` and the streaming encoders raise `ValueError`
+  (Python) or `InvalidArgumentError` (TypeScript), naming the array type and the
+  dtype. Convert the array or correct the dtype. Raw bytes (`bytes`, `uint8` and
+  `int8` arrays, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`, `DataView`) still fit
+  every dtype. Give `float16` and `bfloat16` values as `uint16` (TypeScript also takes
+  a `Float16Array` for `float16`), and complex values as their float parts. A file
+  written this way by an earlier release still holds the original bits: view the
+  decoded array as the original type to get the values back.
+- Python takes only bytes and arrays. Up to 0.25.0 a list of small integers was stored
+  as one byte per number under any dtype, so four integers under `float32` became one
+  unrelated value. `encode`, `append` and the streaming encoders now take a `list`,
+  `tuple` or `range` only under `uint8`; pass an array, for example `np.asarray(data,
+  dtype=np.float32)`. The pre-encoded functions take only bytes: a buffer of plain
+  bytes or a one-dimensional `uint8` array. A `memoryview` of `bool`, or of any format
+  but `B`, `b` or `c`, is refused.
+
+### Changed — masked NumPy arrays
+
+- Python no longer stores what lies below the mask of a NumPy masked array. Up to
+  0.25.0 `encode`, `append` and the streaming encoders stored the values under the
+  mask as data, for example a netCDF fill value, which with `simple_packing` also
+  destroyed the other values. Now, with `allow_nan=True`, masked values of float data
+  are stored as NaN. Any other masked value raises `ValueError`, also in pre-encoded
+  data and `compute_packing_params`: pass `np.ma.filled(a, value)`. An array without a
+  masked value is stored as before. tensogram-earthkit and tensogram-anemoi no longer
+  drop masks.
+
+### Fixed — GRIB fields that were lost, refused or changed
+
+- A GRIB message with several fields gives one object per field. Before, only the
+  first was converted, without an error.
+- A GRIB message with fewer values than grid points is now an error. Before, zeros
+  filled the gap.
+- Keys that ecCodes cannot compute are left out instead of being stored as zero bytes.
+  With all keys, statistics count real values of 9999.
+- Reduced Gaussian grids (classic and octahedral, GRIB1 and GRIB2) and reduced
+  latitude/longitude grids can be converted, with shape `[number of points]`. No
+  earlier release could convert them.
+- `to-grib` no longer returns pressure-level fields with level 0, or the total
+  precipitation rate as an unknown parameter. Model levels (`pv`), layer bounds,
+  fractional levels, bitmaps, the shape of the Earth and IEEE double precision are
+  kept.
+- Fields stored column by column or in alternating rows are 1-D instead of a wrong
+  `[Nj, Ni]`.
+- `to-grib` keeps the ensemble member, mean, spread and probability keys, statistics
+  intervals, forecast time units, background process, data cut-off times, seconds and
+  significance of the reference time, and local tables version. Convert files from
+  0.25.0 or earlier again to get these keys.
+- `to-grib` rebuilds GRIB1 accumulations, maxima and other statistics instead of
+  refusing them.
+
+### Changed — GRIB with the official ecCodes
+
+- GRIB uses ECMWF's official `eccodes` crate. By default ecCodes 2.50.2 is built from
+  source, with its definitions and samples inside the library. The build needs Git, a
+  network, CMake, Python 3, a C++17 compiler, libclang and the development files of
+  OpenJPEG and libpng. Thanks to Vlad Pankratov.
+- New feature `system` of `tensogram-grib` (with default features off), and
+  `grib-system` of the command line and the Python bindings: use an installed ecCodes,
+  2.46.0 or newer, built with MEMFS and threads, and eckit. An unsuitable library is
+  refused.
+- GRIB support needs Rust 1.90. Everything else still needs 1.88.
+- `cargo install tensogram-cli --features grib` puts the libraries of its ecCodes in
+  `lib/tensogram-cli/<version>` of the install root; the program works without its
+  build folder, and no search path for libraries leads there.
+- `GribError::EcCodes` now holds `eccodes::Error`, so error texts differ. The text
+  names `ECCODES_DEFINITION_PATH` and its relatives when one is set.
+- With the newer definitions, `bitmapPresent` is no longer stored for fields without a
+  bitmap, and some fields gain `mars.timespan`.
+- GRIB missing points are NaN. `convert-grib` stores NaN where a bitmap or complex
+  packing marks a point as missing (releases up to 0.25.0 stored 9999), and allows NaN
+  for such messages by itself. `to-grib` writes NaN as missing points with a bitmap.
+  With `simple_packing` the parameters are computed from the valid values.
+- `convert-grib` refuses a GRIB message whose bitmap does not fit its grid, instead of
+  reading past it. Converting is 10 to 25 % slower, because each message is checked
+  for what the way back needs.
+- `to-grib` rebuilds `regular_ll`, `regular_gg`, `reduced_gg` and `reduced_ll` grids
+  only, and checks each rebuilt message. Other grids, which it wrote wrongly without
+  an error, are now refused, as are product templates and local definitions that it
+  cannot rebuild.
+
+### Added — GRIB from standard input
+
+- `tensogram convert-grib -` reads standard input; `/dev/stdin` works too.
+
+### Fixed — `cargo install tensogram-cli --features grib,netcdf`
+
+- The published package builds with these features. 0.25.0 lacked the files of
+  `tensogram doctor`, so the installation from crates.io failed. CI now builds from
+  the packaged sources.
 
 ### Fixed — names and values in tensogram-zarr
 
@@ -43,6 +149,127 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - In mode `"a"`, new values for a nested array that the file already holds are
   refused. A duplicate-name suffix no longer hides another object. A stored path is
   limited to 32 names and 1024 bytes of UTF-8.
+- tensogram-zarr could not open complex arrays.
+
+### Fixed — fields and names in xarray
+
+- A field with two or more dimensions named like a coordinate (`pressure`, `level`,
+  `latitude`, …) opens as a data variable when its dimensions have no names, instead
+  of raising `ValueError`. With names for all dimensions (in the file or through
+  `dim_names=`) it stays a coordinate. A data variable with the name of a coordinate,
+  or such a field with the name of a dimension, gets `_field` appended, with a
+  warning.
+- Files written by the Zarr store open with their array names. An object with no other
+  name takes the last part of `_tensogram_path`, and data variables of one name at
+  different paths take their whole path (`a_t`, `b_t`). Coordinates that differ
+  between Zarr groups, or are too large to compare (over 256 MiB), are data variables
+  named by their path, with a warning. A `DimensionGuessWarning` says when one group's
+  coordinate labels another group's field. `_tensogram_path` is not shown as an
+  attribute or used to stack objects.
+
+### Added — simple_packing with missing values
+
+- With `allow_nan` / `allow_inf`, `simple_packing` computes its parameters from the
+  values that are not missing, in every language. NaN and ±Inf come back in their
+  places. The wire format does not change, and release 0.25.0 reads these messages.
+- `tensogram-anemoi`: new output option `allow_nan`, on unless the run sets
+  `allow_nans: false`. NaN and masked values are stored and read back as NaN. Before,
+  a step with NaN failed.
+- `tensogram-anemoi` needs `anemoi-inference` 0.8 or newer. It declared 0.4, but could
+  not be loaded with 0.6.
+
+### Changed — missing values in tensogram-earthkit
+
+- `tensogram-earthkit` writes fields with missing values. `allow_nan` is on by
+  default: NaN, and masked values in float arrays, are stored in a mask and read back
+  as NaN. `allow_nan=False` refuses them. Before, such a field could not be written.
+- The `tensogram` encoder for earthkit-data raises `TypeError` for an option it does
+  not take (such as `check_nans`, `metadata`, `template` or a misspelled name) instead
+  of ignoring it.
+- A field of an xarray dataset with masked Dask chunks keeps its mask. Before, the
+  value below the mask was stored.
+
+### Added — default settings for szip
+
+- `compression: "szip"` no longer needs `szip_rsi`, `szip_block_size` and
+  `szip_flags`. The buffered, streaming and asynchronous encoders and the file append,
+  in every language, use 128, 16 and 8 for those you leave out, and write them into
+  the file. The wire format does not change. `encode_pre_encoded` and decoding still
+  need all three.
+- The error for `simple_packing` without `sp_bits_per_value` says to add it.
+- The Python examples and complete Rust programs of the READMEs run as printed, and
+  `make doc-examples` runs them. The Zarr example of the main README used
+  `TensogramStore.open_dir`, which does not exist.
+- The compression guide says which flags and sample widths libaec needs to read an
+  `szip` payload, and that unencoded big-endian values need `AEC_DATA_MSB` to
+  compress.
+
+### Added — footer metadata
+
+- `set_footer_metadata` on the streaming encoders (Rust, C, C++, Python including
+  `AsyncStreamingEncoder`, TypeScript `setFooterMetadata`, Fortran): message metadata
+  known only at the end of a stream goes into the footer metadata frame. A key given
+  there replaces the header's value of the same name, and readers of a finished
+  message get it. The keys `_reserved_`, `base`, `_extra_` and `extra` are refused.
+  The wire format is unchanged, and 0.25.0 reads such messages. Thanks to James
+  Hawkes.
+
+### Fixed — Python crashes and hangs around the asynchronous functions
+
+- A program that used `AsyncTensogramFile` or `AsyncStreamingEncoder` could abort or
+  segfault while Python shut down, after its own work was done (CPython up to 3.13.7).
+  Shutdown now waits for results that are being handed to an event loop and hands over
+  none after that; a finaliser that calls these functions later gets `RuntimeError`.
+  It does not wait for calls that are still running.
+- In a process forked after its parent had used these functions, a call never ended.
+  It now raises `RuntimeError`.
+- In a subinterpreter, these functions could break the main interpreter. They now
+  raise `RuntimeError` there.
+
+### Fixed — crashes and unreadable messages
+
+- A partial read of the last values with blosc2 could fail for some bit counts.
+- Reading `blosc2` data that holds a chunk of zeros crashed the program in some cases:
+  a constant field in `simple_packing` whose packed size is no multiple of the item
+  size (1003 values of 12 bits), and data over 256 MiB that starts with zeros. The
+  files are intact: this release reads them. 0.25.0 still crashes on such files, also
+  on new ones over 256 MiB.
+- A stored hash of zero is reported as a hash.
+- Encoding values with a descriptor that still had the `masks` of an earlier message
+  wrote a message that could not be read. The encoders now drop them and set them from
+  the data. `encode_pre_encoded` is unchanged.
+
+### Fixed — aborted streams in TypeScript
+
+- An aborted `decodeStream` no longer looks complete. If the abort came while the
+  stream was waiting for data, the iteration could end without an error, and the
+  caller could take partial data for all of it. It now throws `signal.reason`.
+
+### Changed — bad dimensions, strides, and input that was cut or rounded
+
+- `encode`, `encodePreEncoded`, `append` and the streaming encoder refuse a bad
+  dimension. `shape` and `strides` take whole numbers from 0 to
+  `Number.MAX_SAFE_INTEGER`, and `ndim` must be the length of `shape`. A `bigint`, a
+  number above that limit, or an `ndim` off by a multiple of 2^32 was written before,
+  giving a message that read wrongly or not at all. These are now
+  `InvalidArgumentError`, as are negative and fractional values (before:
+  `MetadataError`).
+- `strides` are in elements everywhere; the guides say that data is row-major for
+  `shape`, in `byte_order`.
+- C (and so C++ and Fortran) refuses JSON integers outside -2^63 to 2^64-1 instead of
+  making floats of them.
+- C++ refuses JSON, paths and URLs that contain a NUL byte instead of cutting them.
+- The synchronous C API (and so C++ and Fortran) stored integers above 2^63-1 in
+  metadata JSON as floats. They are now exact.
+- On WebAssembly and other 32-bit builds, an `ndim` that matched the shape only in its
+  lower 32 bits was accepted.
+
+### Added — stored hashes in Python, the damaged object in Fortran
+
+- Python `descriptor.hash` gives the stored hash; it was always `None`. Rust
+  `TensogramFile` has `…_with_hashes` and `…_with_hash` readers.
+- Fortran `tensogram_last_error_object_index()` gives the number of the object whose
+  hash is wrong, from 1; 0 for none.
 
 ### Changed — Rust 1.100.1
 
@@ -53,12 +280,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `documentation`.
 - `tensogram-wasm` no longer depends on `getrandom` 0.2, which it did not use.
 
-### Documentation
+### Documentation and tests
 
+- The documentation workflow now uses the corrected addresses to create `latest/` on
+  pushes to `main` and `stable/` on release tags. It reports an error if the server
+  redirects or rejects the request.
 - [Check data from 0.24.0 and earlier](docs/src/guide/files-of-older-releases.md)
   named too few cases for reading `szip` data in a browser, with Node.js, in
   Tensoscope or with the pure Rust library: packed 16-bit data and 16-bit or 32-bit
   integers can be affected too. 0.25.0 reads these intact files correctly.
+- [Check data from older releases](docs/src/guide/files-of-older-releases.md) has a
+  section on the errors up to 0.25.0.
+- The pure Rust `szip` decoder is checked against streams that ecCodes wrote from
+  ECMWF forecast fields (8, 12 and 16 bits).
 
 ## [0.25.0] - 2026-12-27
 
