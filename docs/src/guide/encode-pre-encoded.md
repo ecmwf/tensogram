@@ -14,7 +14,7 @@ Do NOT use this API for ordinary encoding. Use `encode()` instead.
 > **WARNING**: When using `compression="szip"`, the `szip_block_offsets` parameter
 > contains **bit offsets**, not byte offsets. The first offset must be 0 and
 > every offset must satisfy `offset < encoded_bytes_len * 8`. This matches
-> the libaec/szip wire format. See [cbor-metadata.md](../format/cbor-metadata.md#szip-block-offsets)
+> the libaec/szip wire format. See [cbor-metadata.md](../format/cbor-metadata.md)
 > for the format reference.
 >
 > Getting this wrong is the #1 caller mistake. Tensogram validates the offsets

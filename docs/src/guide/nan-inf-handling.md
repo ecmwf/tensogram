@@ -24,7 +24,7 @@ encode:
 
 The mask companion is part of the *`NTensorFrame`* — wire-format
 type 9.  For the byte-level specification, see
-[the wire-format reference](../format/wire-format.md#ntensorframe-type-9)
+[the wire-format reference](../format/wire-format.md#ntensorframe-type-9--v3-canonical-layout)
 and the normative spec in
 [plans/WIRE_FORMAT.md §6.5](https://github.com/ecmwf/tensogram/blob/main/plans/WIRE_FORMAT.md).
 
@@ -291,7 +291,7 @@ msg = tensogram.encode(
 decoded payload against the frame's mask companion: masked
 positions are *expected* and pass; any NaN / Inf at a non-masked
 position is reported as `NanDetected` / `InfDetected`
-(see [the validator reference](../reference/validate-issue-codes.md)).
+(see [`tensogram validate`](../cli/validate.md)).
 
 Files without a mask companion keep the pre-0.17 semantics — any
 non-finite value in the decoded output is an error.
@@ -309,5 +309,5 @@ default; opt in to masked substitution with the replacement flags:
 | `reject_nan=True` (opt-in reject) | default (always reject) |
 | `reject_inf=False` / `True` | same split, `allow_inf` |
 
-See [CHANGELOG.md](../../CHANGELOG.md) for the full breaking-change
+See [CHANGELOG.md](https://github.com/ecmwf/tensogram/blob/main/CHANGELOG.md) for the full breaking-change
 list and upgrade notes.

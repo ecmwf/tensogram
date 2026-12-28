@@ -60,7 +60,7 @@ tensogram convert-netcdf input.nc | tensogram info /dev/stdin
 |---|---|---|
 | `-o`, `--output PATH` | stdout | Where to write the Tensogram file. |
 | `--split-by MODE` | `file` | Grouping mode: `file`, `variable`, or `record`. See [Splitting modes](#splitting-modes). |
-| `--cf` | off | Extract the CF attribute allow-list into `base[i]["cf"]`. See [CF metadata mapping](reference/netcdf-cf-mapping.md). |
+| `--cf` | off | Extract the CF attribute allow-list into `base[i]["cf"]`. See [CF metadata mapping](../reference/netcdf-cf-mapping.md). |
 | `--encoding ENC` | `none` | `none` or `simple_packing`. |
 | `--bits N` | auto (16) | Bits per value for `simple_packing` (1–64); any other value is an error. With `--compression szip`: at most 32. |
 | `--filter FILTER` | `none` | `none` or `shuffle`. |
@@ -422,7 +422,7 @@ A packed variable loses its packing attributes when it is unpacked (see
 [Attributes of an unpacked variable](#attributes-of-an-unpacked-variable)).
 
 When `--cf` is set, an additional `cf` sub-map is added containing only the
-[16 CF allow-list attributes](reference/netcdf-cf-mapping.md). This duplicate
+[16 CF allow-list attributes](../reference/netcdf-cf-mapping.md). This duplicate
 copy makes CF-aware tooling cheaper because it can ignore the verbose
 `netcdf` map and rely on a stable, standardised key set.
 
@@ -460,7 +460,7 @@ list of `bytes`, and from Rust as `tensogram_netcdf::to_netcdf` and
   [Which variables are packed](#which-variables-are-packed).
 
 The importer is also available from Python via
-[`tensogram.convert_netcdf()`](python-api.md#convert_netcdfpath-options-listbytes)
+[`tensogram.convert_netcdf()`](python-api.md#convert_netcdfpath-options---listbytes)
 when the wheel is built with the `netcdf` feature.
 
 ## Library API

@@ -1,6 +1,6 @@
 [package]
 name = "tensogram-grib"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -30,8 +30,8 @@ vendored = [
 system = ["eccodes/system", "eccodes-sys/system"]
 
 [dependencies]
-tensogram = { path = "../tensogram", version = "=0.25.0" }
-tensogram-encodings = { path = "../tensogram-encodings", version = "=0.25.0" }
+tensogram = { path = "../tensogram", version = "=0.26.0" }
+tensogram-encodings = { path = "../tensogram-encodings", version = "=0.26.0" }
 # `raw` gives the C handle, to read string keys whole.
 eccodes = { version = "2.50.2", default-features = false, features = ["aec", "raw"] }
 # A direct dependency for the `memfs` and `png` features, which `eccodes` does

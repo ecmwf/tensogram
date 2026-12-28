@@ -135,7 +135,7 @@ tensogram convert-grib forecast.grib -o forecast.tgm
 
 ### One-to-One (split)
 
-Each GRIB message becomes a separate Tensogram message with one data object. All MARS keys go into `base[0]`.
+Each field becomes a separate Tensogram message with one data object: a GRIB message that holds several fields gives several. All MARS keys go into `base[0]`.
 
 ```bash
 tensogram convert-grib forecast.grib -o forecast.tgm --split
