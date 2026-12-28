@@ -645,9 +645,12 @@ program ends. A daemon thread that is still inside a call, or in an event loop
 that runs tensogram futures, can abort the process there. Later versions of
 CPython park such a thread instead.
 
-- **Forked processes.** Fork before the first asynchronous call, or use the
-  `spawn` start method of `multiprocessing`. In a child forked after the parent
-  had made such a call, the asynchronous functions raise `RuntimeError`.
+- **Forked processes.** Use the `spawn` or `forkserver` start method of
+  `multiprocessing`, or fork before the first asynchronous call. In a child
+  forked after the parent had made such a call, the asynchronous functions raise
+  `RuntimeError`, and any call of tensogram can hang: a limit of PyO3 with
+  `fork`. With free-threaded CPython such a child can even hang inside
+  `os.fork`.
 - **Subinterpreters.** The asynchronous functions work in the main interpreter
   only. Elsewhere they raise `RuntimeError`.
 

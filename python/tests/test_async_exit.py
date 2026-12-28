@@ -378,6 +378,103 @@ wait_for(child)
 print("done", flush=True)
 """
 
+# PyO3 keeps the references that threads of the runtime release under a lock,
+# which one of them may hold at the moment of any fork.  A child that runs code
+# of PyO3 then hangs, so it must run none unless it calls tensogram itself.
+#
+# Each child writes to a pipe as soon as `os.fork` has returned in it.  A child
+# of free-threaded CPython can hang before that, inside `os.fork`, on a lock of
+# CPython's own while the runtime is busy: it never got to what is tested here.
+MANY_FORKS = """
+import gc
+import select
+import sysconfig
+
+tensogram = import_tensogram()
+sys.setswitchinterval(0.005)
+# A collection in a child could free objects of PyO3 that the parent left.
+gc.disable()
+free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+busy = threading.Event()
+stop = threading.Event()
+
+
+async def churn():
+    f = await tensogram.AsyncTensogramFile.open(sys.argv[1])
+    await f.message_count()
+    while not stop.is_set():
+        # A thread of the runtime releases the references of a cancelled call.
+        # No result is delivered, so the parent leaves no object of PyO3 behind.
+        for future in [f.message_count() for _ in range(50)]:
+            future.cancel()
+        await asyncio.sleep(0)
+        busy.set()
+
+
+def fork_one():
+    from_child, to_parent = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.write(to_parent, b".")
+        # What a child of `multiprocessing` does before it ends.
+        atexit._clear()
+        os._exit(0)
+    os.close(to_parent)
+    forked = ended = False
+    # The pipe reads as closed once the child has ended.
+    while not ended and select.select([from_child], [], [], 10)[0]:
+        if os.read(from_child, 1):
+            forked = True
+        else:
+            ended = True
+    os.close(from_child)
+    if not ended:
+        os.kill(child, signal.SIGKILL)
+    status = os.waitpid(child, 0)[1]
+    if ended:
+        assert os.waitstatus_to_exitcode(status) == 0, status
+    else:
+        assert free_threaded and not forked, f"a forked child hung, {forked=}"
+    return ended
+
+
+thread = threading.Thread(target=asyncio.run, args=(churn(),))
+thread.start()
+busy.wait()
+try:
+    lost = 0
+    for _ in range(300):
+        lost += not fork_one()
+        # Each child lost in `os.fork` costs the whole time limit.
+        if lost == 3:
+            break
+finally:
+    stop.set()
+thread.join()
+print("done", flush=True)
+"""
+
+# What `atexit` holds for tensogram calls into it in this process only.
+HOOK_IN_A_CHILD = """
+registered = []
+register = atexit.register
+atexit.register = lambda function: registered.append(function) or register(function)
+import tensogram
+
+atexit.register = register
+[hook] = [function for function in registered if type(function).__name__ == "ExitHook"]
+calls = []
+hook.released = calls.append
+child = os.fork()
+if child == 0:
+    hook.__del__()
+    os._exit(len(calls))
+wait_for(child)
+hook.__del__()
+assert calls == [True], calls
+print("done", flush=True)
+"""
+
 # A child forked after it has the runtime of its parent, without its threads.
 CHILD_OF_A_RUNNING_RUNTIME = """
 tensogram = import_tensogram()
@@ -623,6 +720,15 @@ def test_a_daemon_thread_that_calls_while_shutting_down_is_left_alone():
 def test_a_forked_child_does_not_wait_for_the_threads_of_its_parent():
     output = output_of(FORK_WITH_DELIVERIES_UNDER_WAY)
     assert output == report(0) + "done\n" + report(1)
+
+
+def test_a_forked_child_runs_no_code_of_the_binding_as_it_ends():
+    assert output_of(HOOK_IN_A_CHILD) == "done\n" + report(0)
+
+
+def test_forked_children_end_while_the_parent_releases_references(two_messages):
+    output = output_of(MANY_FORKS, two_messages, timeout=120)
+    assert output == "done\n" + report(0)
 
 
 def test_a_child_forked_before_the_first_call_is_waited_for_too():

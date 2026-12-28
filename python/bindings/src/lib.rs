@@ -3384,6 +3384,7 @@ fn py_validate_buffer(
 #[cfg(feature = "async")]
 mod asyncio_bridge {
     use std::any::Any;
+    use std::ffi::CStr;
     use std::future::Future;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::pin::Pin;
@@ -3393,6 +3394,8 @@ mod asyncio_bridge {
 
     use pyo3::exceptions::PyRuntimeError;
     use pyo3::prelude::*;
+    use pyo3::sync::PyOnceLock;
+    use pyo3::types::PyDict;
     use pyo3::{IntoPyObjectExt, ffi};
     use pyo3_async_runtimes::err::RustPanic;
     use pyo3_async_runtimes::{TaskLocals, generic, tokio as shared_runtime};
@@ -3614,8 +3617,8 @@ mod asyncio_bridge {
             return Err(PyRuntimeError::new_err(
                 "this process was forked after its parent had used tensogram's asynchronous \
                  functions, and the threads that run them were not copied: fork before the \
-                 first such call, or start the process with the \"spawn\" method of \
-                 multiprocessing",
+                 first such call, or start the process with the \"spawn\" or \
+                 \"forkserver\" method of multiprocessing",
             ));
         }
         let process = this_process();
@@ -3642,27 +3645,55 @@ mod asyncio_bridge {
         })
     }
 
-    /// The object that `atexit` holds for us.  It acts when it is released,
-    /// not when it is called: `atexit` releases its functions once all of them
-    /// have run, and before CPython marks the interpreter as finalising.  So
-    /// every exit function can still await, whenever it was registered.
-    #[pyclass]
-    struct ExitHook;
+    /// The class of the object that `atexit` holds for us.  Such an object
+    /// acts when it is released, not when it is called: `atexit` releases its
+    /// functions once all of them have run, and before CPython marks the
+    /// interpreter as finalising.  So every exit function can still await,
+    /// whenever it was registered.
+    ///
+    /// A forked child releases it too.  Releasing an object of PyO3 takes the
+    /// lock of PyO3's pool of deferred references, which a thread of the parent
+    /// may have held at the moment of the fork, and the child would hang.  So
+    /// this is a class written in Python, which calls into the binding only in
+    /// the process that registered the object.  `__del__` has all it needs in
+    /// the object and in its defaults, as module globals can be gone by then.
+    const EXIT_HOOK: &CStr = cr#"
+import os
+import sys
 
-    #[pymethods]
-    impl ExitHook {
-        fn __call__(&self) {}
+
+class ExitHook:
+    __slots__ = ("process", "released")
+
+    def __init__(self, process, released):
+        self.process = process
+        self.released = released
+
+    def __call__(self):
+        pass
+
+    def __del__(self, getpid=os.getpid, getframe=sys._getframe):
+        if getpid() == self.process:
+            # At shutdown no Python code is below this frame.
+            self.released(getframe().f_back is not None)
+"#;
+
+    fn new_exit_hook(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        static CLASS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        let class = CLASS.get_or_try_init(py, || {
+            let namespace = PyDict::new(py);
+            namespace.set_item("__name__", "tensogram")?;
+            py.run(EXIT_HOOK, Some(&namespace), None)?;
+            namespace.as_any().get_item("ExitHook").map(Bound::unbind)
+        })?;
+        // A builtin function of CPython: releasing it runs no code of PyO3.
+        let released = wrap_pyfunction!(hook_released, py)?;
+        class.bind(py).call1((std::process::id(), released))
     }
 
-    impl Drop for ExitHook {
-        fn drop(&mut self) {
-            Python::attach(hook_released);
-        }
-    }
-
-    /// Registers [`ExitHook`]: at import, in a forked child at its first
-    /// call, and again if the program released it itself (`atexit._clear()`,
-    /// `atexit._run_exitfuncs()`).
+    /// Registers an [`EXIT_HOOK`] object: at import, in a forked child at its
+    /// first call, and again if the program released it itself
+    /// (`atexit._clear()`, `atexit._run_exitfuncs()`).
     pub(super) fn hook_into_exit(py: Python<'_>) -> PyResult<()> {
         // A subinterpreter ends while the program goes on: its `atexit` says
         // nothing about the interpreter that the results are delivered to.
@@ -3677,7 +3708,7 @@ mod asyncio_bridge {
             }
             state.hooked = true;
         }
-        let registered = Bound::new(py, ExitHook).and_then(|hook| {
+        let registered = new_exit_hook(py).and_then(|hook| {
             py.import("atexit")?.call_method1("register", (hook,))?;
             Ok(())
         });
@@ -3687,13 +3718,9 @@ mod asyncio_bridge {
         registered
     }
 
-    fn hook_released(py: Python<'_>) {
+    #[pyfunction]
+    fn hook_released(py: Python<'_>, by_the_program: bool) {
         let process = this_process();
-        // At shutdown no Python code is running on this thread.
-        let by_the_program = py
-            .import("sys")
-            .and_then(|sys| sys.call_method0("_getframe"))
-            .is_ok();
         if by_the_program {
             process.state().hooked = false;
             return;
