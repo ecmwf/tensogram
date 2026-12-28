@@ -6,6 +6,7 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -488,10 +489,21 @@ fn build_data_object(
     };
 
     // GRIB data is always float64: simple_packing is always applicable if the
-    // user requests it.
-    let values_to_pack = Some(PackingValues::Float64(values));
-    apply_pipeline(&mut desc, values_to_pack, pipeline, "GRIB message")
-        .map_err(GribError::InvalidData)?;
+    // user requests it.  Its parameters come from the finite values, as in the
+    // encoder, which masks the others or refuses them.
+    let finite: Cow<'_, [f64]> =
+        if pipeline.encoding == "simple_packing" && !values.iter().all(|v| v.is_finite()) {
+            values.iter().copied().filter(|v| v.is_finite()).collect()
+        } else {
+            Cow::Borrowed(values)
+        };
+    apply_pipeline(
+        &mut desc,
+        Some(PackingValues::Float64(&finite)),
+        pipeline,
+        "GRIB message",
+    )
+    .map_err(GribError::InvalidData)?;
 
     let data_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     Ok((desc, data_bytes))

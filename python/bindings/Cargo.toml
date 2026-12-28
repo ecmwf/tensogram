@@ -17,18 +17,29 @@ async = ["tensogram-lib/async", "dep:pyo3-async-runtimes", "dep:tokio"]
 # when off, the method is compiled out and `__has_mmap__` is False.
 mmap = ["tensogram-lib/mmap"]
 # Opt-in wrappers for GRIB / NetCDF conversion. These pull in the
-# `tensogram-grib` / `tensogram-netcdf` crates which link against
-# libeccodes / libnetcdf at build time. When the feature is off,
+# `tensogram-grib` / `tensogram-netcdf` crates, which need ecCodes / libnetcdf
+# at build time. When the feature is off,
 # `tensogram.convert_grib()` / `tensogram.convert_netcdf()` still
 # exist in the Python module but raise a `RuntimeError` at call
 # time (see `src/lib.rs::py_convert_grib` for the stub implementation).
-grib = ["dep:tensogram-grib"]
+# GRIB conversion with an ecCodes that is built from source, and installed with
+# the program: see `build.rs`.
+grib = ["_grib", "tensogram-grib/vendored"]
+# GRIB conversion with an installed ecCodes. Use it instead of `grib`, not with
+# it: the build of `eccodes-sys` stops when both are on.
+grib-system = ["_grib", "tensogram-grib/system"]
+# What `grib` and `grib-system` share. It names no ecCodes, so it is not to be
+# used alone.
+_grib = ["dep:tensogram-grib", "dep:eccodes-sys", "dep:bindman-utils"]
 netcdf = ["dep:tensogram-netcdf"]
 
 [dependencies]
 tensogram-lib = { package = "tensogram", path = "../../rust/tensogram", features = ["remote"] }
 tensogram-encodings = { path = "../../rust/tensogram-encodings" }
-tensogram-grib = { path = "../../rust/tensogram-grib", optional = true }
+tensogram-grib = { path = "../../rust/tensogram-grib", default-features = false, optional = true }
+# A direct dependency, so that `build.rs` is told where the libraries of
+# ecCodes are.
+eccodes-sys = { version = "2.50.2", default-features = false, optional = true }
 tensogram-netcdf = { path = "../../rust/tensogram-netcdf", optional = true }
 pyo3 = { version = "0.29", features = ["extension-module"] }
 numpy = "0.29"
@@ -42,3 +53,6 @@ pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"], optional
 # AsyncWrite + AsyncSeek for it), so no extra tokio runtime features are
 # required here.
 tokio = { version = "1", features = ["sync"], optional = true }
+
+[build-dependencies]
+bindman-utils = { version = "0.2", optional = true }

@@ -687,43 +687,17 @@ dependencies = [
 
 [[package]]
 name = "eccodes"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dccc5ca41f38faa517f9d27c6b46ad81cb4f96a4d47e7f9005546b55f289ec3"
-dependencies = [
- "eccodes-sys 0.7.0",
- "errno",
- "fallible-iterator",
- "libc",
- "num-derive",
- "num-traits",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "eccodes"
 version = "2.50.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac52f075dee5576de1b8f8891b630c81ddb330541761e06b640e5ee9d3dd83c4"
 dependencies = [
  "bindman-utils",
  "bitflags",
- "eccodes-sys 2.50.2",
+ "eccodes-sys",
  "libc",
  "log",
  "thiserror",
  "time",
-]
-
-[[package]]
-name = "eccodes-sys"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdecaeaa34523c346c4ece258090b27447ad71727f396e3ca07be6f91035af35"
-dependencies = [
- "bindgen 0.72.1",
- "pkg-config",
 ]
 
 [[package]]
@@ -774,12 +748,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "fallible-iterator"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
 
 [[package]]
 name = "fastrand"
@@ -1563,17 +1531,6 @@ name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
-
-[[package]]
-name = "num-derive"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
 
 [[package]]
 name = "num-traits"
@@ -2456,8 +2413,8 @@ dependencies = [
  "ciborium",
  "clap",
  "criterion",
- "eccodes 0.14.0",
- "eccodes-sys 0.7.0",
+ "eccodes",
+ "eccodes-sys",
  "serde",
  "serde_json",
  "tensogram",
@@ -2469,8 +2426,10 @@ dependencies = [
 name = "tensogram-cli"
 version = "0.25.0"
 dependencies = [
+ "bindman-utils",
  "ciborium",
  "clap",
+ "eccodes-sys",
  "serde",
  "serde_json",
  "tempfile",
@@ -2523,8 +2482,8 @@ name = "tensogram-grib"
 version = "0.25.0"
 dependencies = [
  "ciborium",
- "eccodes 2.50.2",
- "eccodes-sys 2.50.2",
+ "eccodes",
+ "eccodes-sys",
  "libc",
  "tempfile",
  "tensogram",
@@ -2855,7 +2814,6 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
- "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",

@@ -6,7 +6,7 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-#[cfg(feature = "grib")]
+#[cfg(feature = "_grib")]
 pub mod convert_grib;
 #[cfg(feature = "netcdf")]
 pub mod convert_netcdf;
@@ -20,7 +20,7 @@ pub mod merge;
 pub mod reshuffle;
 pub mod set;
 pub mod split;
-#[cfg(feature = "grib")]
+#[cfg(feature = "_grib")]
 pub mod to_grib;
 #[cfg(feature = "netcdf")]
 pub mod to_netcdf;

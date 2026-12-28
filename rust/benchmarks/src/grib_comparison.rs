@@ -6,10 +6,9 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
-use std::ffi::CString;
-use std::os::raw::{c_int, c_long, c_void};
 use std::time::Instant;
 
+use eccodes::GribMessage;
 use tensogram_encodings::pipeline::{decode_pipeline, encode_pipeline_f64};
 use tensogram_encodings::simple_packing::compute_params;
 use tensogram_encodings::{ByteOrder, CompressionType, EncodingType, FilterType, PipelineConfig};
@@ -19,161 +18,10 @@ use crate::datagen::generate_smooth_field;
 use crate::report::{BenchmarkResult, compute_fidelity, compute_timing_stats};
 use crate::{BenchmarkError, BenchmarkRun, CaseFailure};
 
-// ── ecCodes C API (raw) ──────────────────────────────────────────────────────
+// ── ecCodes errors ───────────────────────────────────────────────────────────
 
-unsafe extern "C" {
-    fn codes_grib_handle_new_from_samples(ctx: *mut c_void, name: *const i8) -> *mut c_void;
-    fn codes_handle_new_from_message_copy(
-        ctx: *mut c_void,
-        msg: *const c_void,
-        size: usize,
-    ) -> *mut c_void;
-    fn codes_handle_delete(h: *mut c_void) -> c_int;
-    fn codes_set_long(h: *mut c_void, key: *const i8, val: c_long) -> c_int;
-    fn codes_set_string(
-        h: *mut c_void,
-        key: *const i8,
-        val: *const i8,
-        length: *mut usize,
-    ) -> c_int;
-    fn codes_set_double_array(
-        h: *mut c_void,
-        key: *const i8,
-        vals: *const f64,
-        length: usize,
-    ) -> c_int;
-    fn codes_get_double_array(
-        h: *mut c_void,
-        key: *const i8,
-        vals: *mut f64,
-        length: *mut usize,
-    ) -> c_int;
-    fn codes_get_message(
-        h: *mut c_void,
-        message: *mut *const c_void,
-        message_length: *mut usize,
-    ) -> c_int;
-}
-
-// ── RAII handle wrapper ──────────────────────────────────────────────────────
-
-struct GribHandle(*mut c_void);
-
-impl Drop for GribHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { codes_handle_delete(self.0) };
-        }
-    }
-}
-
-impl GribHandle {
-    fn from_samples(name: &str) -> Result<Self, BenchmarkError> {
-        let name_c = CString::new(name)
-            .map_err(|e| BenchmarkError::Pipeline(format!("invalid sample name '{name}': {e}")))?;
-        let h =
-            unsafe { codes_grib_handle_new_from_samples(std::ptr::null_mut(), name_c.as_ptr()) };
-        if h.is_null() {
-            Err(BenchmarkError::Pipeline(format!(
-                "codes_grib_handle_new_from_samples({name}) returned null; \
-                 check ECCODES_SAMPLES_PATH or ecCodes installation"
-            )))
-        } else {
-            Ok(GribHandle(h))
-        }
-    }
-
-    fn from_message_copy(msg: &[u8]) -> Result<Self, BenchmarkError> {
-        let h = unsafe {
-            codes_handle_new_from_message_copy(
-                std::ptr::null_mut(),
-                msg.as_ptr() as *const c_void,
-                msg.len(),
-            )
-        };
-        if h.is_null() {
-            Err(BenchmarkError::Pipeline(
-                "codes_handle_new_from_message_copy returned null".to_string(),
-            ))
-        } else {
-            Ok(GribHandle(h))
-        }
-    }
-
-    fn set_long(&self, key: &str, val: i64) -> Result<(), BenchmarkError> {
-        let key_c = CString::new(key)
-            .map_err(|e| BenchmarkError::Pipeline(format!("invalid key '{key}': {e}")))?;
-        let rc = unsafe { codes_set_long(self.0, key_c.as_ptr(), val as c_long) };
-        if rc != 0 {
-            Err(BenchmarkError::Pipeline(format!(
-                "codes_set_long({key}, {val}) returned {rc}"
-            )))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn set_string(&self, key: &str, val: &str) -> Result<(), BenchmarkError> {
-        let key_c = CString::new(key)
-            .map_err(|e| BenchmarkError::Pipeline(format!("invalid key '{key}': {e}")))?;
-        let val_c = CString::new(val).map_err(|e| {
-            BenchmarkError::Pipeline(format!("invalid value '{val}' for key '{key}': {e}"))
-        })?;
-        let mut len = val.len() + 1;
-        let rc = unsafe { codes_set_string(self.0, key_c.as_ptr(), val_c.as_ptr(), &mut len) };
-        if rc != 0 {
-            Err(BenchmarkError::Pipeline(format!(
-                "codes_set_string({key}, {val}) returned {rc}"
-            )))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn set_values(&self, vals: &[f64]) -> Result<(), BenchmarkError> {
-        let key_c = CString::new("values")
-            .map_err(|e| BenchmarkError::Pipeline(format!("invalid key 'values': {e}")))?;
-        let rc =
-            unsafe { codes_set_double_array(self.0, key_c.as_ptr(), vals.as_ptr(), vals.len()) };
-        if rc != 0 {
-            Err(BenchmarkError::Pipeline(format!(
-                "codes_set_double_array(values, len={}) returned {rc}",
-                vals.len()
-            )))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn get_values(&self, n: usize) -> Result<Vec<f64>, BenchmarkError> {
-        let key_c = CString::new("values")
-            .map_err(|e| BenchmarkError::Pipeline(format!("invalid key 'values': {e}")))?;
-        let mut buf = vec![0.0f64; n];
-        let mut len = n;
-        let rc =
-            unsafe { codes_get_double_array(self.0, key_c.as_ptr(), buf.as_mut_ptr(), &mut len) };
-        if rc != 0 {
-            Err(BenchmarkError::Pipeline(format!(
-                "codes_get_double_array(values) returned {rc}"
-            )))
-        } else {
-            buf.truncate(len);
-            Ok(buf)
-        }
-    }
-
-    fn message_bytes(&self) -> Result<Vec<u8>, BenchmarkError> {
-        let mut ptr: *const c_void = std::ptr::null();
-        let mut size: usize = 0;
-        let rc = unsafe { codes_get_message(self.0, &mut ptr, &mut size) };
-        if rc != 0 || ptr.is_null() {
-            return Err(BenchmarkError::Pipeline(format!(
-                "codes_get_message returned {rc}"
-            )));
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
-        Ok(bytes.to_vec())
-    }
+fn ecc<T>(what: &str, result: eccodes::Result<T>) -> Result<T, BenchmarkError> {
+    result.map_err(|e| BenchmarkError::Pipeline(format!("ecCodes, {what}: {e}")))
 }
 
 // ── Grid utilities ───────────────────────────────────────────────────────────
@@ -193,29 +41,33 @@ fn setup_grib_handle(
     n: usize,
     packing_type: &str,
     bits_per_value: i64,
-) -> Result<GribHandle, BenchmarkError> {
-    let h = GribHandle::from_samples("GRIB2")?;
+) -> Result<GribMessage, BenchmarkError> {
+    let mut h = ecc("sample GRIB2", GribMessage::from_sample("GRIB2"))?;
 
     let (ni, nj) = factorize(n);
 
     let i_inc = 360_000_000i64 / ni as i64;
     let j_inc = 160_000_000i64 / nj as i64;
 
-    h.set_string("gridType", "regular_ll")?;
-    h.set_long("Ni", ni as i64)?;
-    h.set_long("Nj", nj as i64)?;
-    h.set_long("latitudeOfFirstGridPoint", 80_000_000)?;
-    h.set_long(
-        "latitudeOfLastGridPoint",
-        80_000_000 - j_inc * (nj as i64 - 1),
-    )?;
-    h.set_long("longitudeOfFirstGridPoint", 0)?;
-    h.set_long("longitudeOfLastGridPoint", i_inc * (ni as i64 - 1))?;
-    h.set_long("iDirectionIncrement", i_inc)?;
-    h.set_long("jDirectionIncrement", j_inc)?;
-
-    h.set_long("bitsPerValue", bits_per_value)?;
-    h.set_string("packingType", packing_type)?;
+    ecc("set gridType", h.set("gridType", "regular_ll"))?;
+    let keys = [
+        ("Ni", ni as i64),
+        ("Nj", nj as i64),
+        ("latitudeOfFirstGridPoint", 80_000_000),
+        (
+            "latitudeOfLastGridPoint",
+            80_000_000 - j_inc * (nj as i64 - 1),
+        ),
+        ("longitudeOfFirstGridPoint", 0),
+        ("longitudeOfLastGridPoint", i_inc * (ni as i64 - 1)),
+        ("iDirectionIncrement", i_inc),
+        ("jDirectionIncrement", j_inc),
+        ("bitsPerValue", bits_per_value),
+    ];
+    for (key, value) in keys {
+        ecc(key, h.set(key, value))?;
+    }
+    ecc("set packingType", h.set("packingType", packing_type))?;
 
     Ok(h)
 }
@@ -233,15 +85,15 @@ fn time_grib(
     let n = values.len();
 
     for _ in 0..warmup {
-        let h = setup_grib_handle(n, packing_type, bits_per_value)?;
-        h.set_values(values)?;
-        let msg = h.message_bytes()?;
-        let dec_h = GribHandle::from_message_copy(&msg)?;
-        let _ = dec_h.get_values(n)?;
+        let mut h = setup_grib_handle(n, packing_type, bits_per_value)?;
+        ecc("set values", h.set("values", values))?;
+        let msg = ecc("message", h.to_vec())?;
+        let dec_h = ecc("read message", GribMessage::from_bytes(&msg))?;
+        let _: Vec<f64> = ecc("get values", dec_h.get("values"))?;
     }
 
-    // End-to-end encode: handle setup + set_values + message_bytes.
-    // End-to-end decode: from_message_copy + get_values.
+    // End-to-end encode: handle setup + set values + message bytes.
+    // End-to-end decode: read the message + get values.
     let mut encode_ns = Vec::with_capacity(iterations);
     let mut decode_ns = Vec::with_capacity(iterations);
     let mut compressed_sizes: Vec<usize> = Vec::with_capacity(iterations);
@@ -249,16 +101,16 @@ fn time_grib(
 
     for _ in 0..iterations {
         let t0 = Instant::now();
-        let h = setup_grib_handle(n, packing_type, bits_per_value)?;
-        h.set_values(values)?;
-        let msg = h.message_bytes()?;
+        let mut h = setup_grib_handle(n, packing_type, bits_per_value)?;
+        ecc("set values", h.set("values", values))?;
+        let msg = ecc("message", h.to_vec())?;
         encode_ns.push(t0.elapsed().as_nanos() as u64);
 
         compressed_sizes.push(msg.len());
 
         let t0 = Instant::now();
-        let dec_h = GribHandle::from_message_copy(&msg)?;
-        last_decoded_vals = dec_h.get_values(n)?;
+        let dec_h = ecc("read message", GribMessage::from_bytes(&msg))?;
+        last_decoded_vals = ecc("get values", dec_h.get("values"))?;
         decode_ns.push(t0.elapsed().as_nanos() as u64);
     }
 

@@ -31,10 +31,12 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Install system dependencies (eccodes + netcdf)
+      # tensogram-grib is published without a verification build, so nothing
+      # of ecCodes is needed here.
+      - name: Install system dependencies (netcdf)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libeccodes-dev libnetcdf-dev
+          sudo apt-get install -y -qq libnetcdf-dev
 
       # ── Helper: publish a single crate, skip if already on crates.io ──
       # Usage: publish_crate <crate-name> [extra-args...]

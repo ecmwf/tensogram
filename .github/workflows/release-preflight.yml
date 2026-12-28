@@ -36,12 +36,15 @@ jobs:
 
       - run: mkdir -p "$TMPDIR"
 
-      # The CI image has no Python; `make version-check` needs `python3`.
-      - name: Install system dependencies (libeccodes + libnetcdf + libhdf5 + python3)
+      # The CI image has no Python; `make version-check` and the build of
+      # ecCodes for GRIB need `python3`. The GRIB build also needs OpenJPEG
+      # and libpng; `libeccodes-tools` gives the GRIB tests `grib_compare`.
+      - name: Install system dependencies (GRIB build, libnetcdf, libhdf5, python3)
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            libeccodes-dev libnetcdf-dev libhdf5-dev python3
+            libopenjp2-7-dev libpng-dev python3 libeccodes-tools \
+            libnetcdf-dev libhdf5-dev
           apt-get clean && rm -rf /var/lib/apt/lists/*
 
       # `make version-check` compares every manifest, lock file and dependency
@@ -66,6 +69,7 @@ jobs:
           cargo clippy -p tensogram --all-targets --features "remote,async" -- -D warnings
           cargo clippy -p tensogram-cli --all-targets --features "grib,netcdf" -- -D warnings
           cargo clippy --manifest-path rust/tensogram-netcdf/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path rust/tensogram-grib/Cargo.toml --all-targets -- -D warnings
 
       - name: cargo test (workspace)
         run: cargo test --workspace

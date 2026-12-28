@@ -1,6 +1,6 @@
 # MARS Key Mapping
 
-The importer reads the following MARS namespace keys from each GRIB message using ecCodes' `read_key_dynamic` API.
+The importer reads the following MARS namespace keys from each GRIB message, by going through the keys that ecCodes has in that namespace.
 
 ## Keys Extracted
 
@@ -99,7 +99,7 @@ called with `preserve_all_keys=true`.
 
 Given N GRIB messages in merge-all mode:
 
-1. Extract all MARS keys from each message using `read_key_dynamic`
+1. Extract all keys of the `mars` namespace from each message
 2. Store ALL keys for each GRIB message in the corresponding `base[i]["mars"]` entry independently
 3. There is no common/varying partitioning in the output — each `base[i]` entry is self-contained
 

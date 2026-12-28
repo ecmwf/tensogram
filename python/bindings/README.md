@@ -45,7 +45,8 @@ arr = result.objects[0][1]  # numpy array
 - Full codec support: szip, zstd, lz4, blosc2, zfp, sz3
 - Validation (`tensogram.validate`, `tensogram.validate_file`)
 - GRIB / NetCDF conversion (when the wheel is built with the matching
-  feature)
+  feature; the published wheels have neither). For GRIB, see the
+  [GRIB guide](https://sites.ecmwf.int/docs/tensogram/main/grib/overview.html#python)
 
 ## Documentation
 

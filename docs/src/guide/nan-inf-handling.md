@@ -35,7 +35,7 @@ and the normative spec in
 | Finite data only, want hard failure on contamination | default (both off) |
 | Zarr missing data, sensor gaps | `allow_nan=true` |
 | NetCDF conversion without `simple_packing` (NaN in the data, or from [fill values](convert-netcdf.md#packed-data)) | none: the importer turns `allow_nan` on itself |
-| GRIB conversion without `simple_packing` of fields with [missing points](../grib/overview.md#missing-points) | none: the importer turns `allow_nan` on itself |
+| GRIB conversion of fields with [missing points](../grib/overview.md#missing-points) | none: the importer turns `allow_nan` on itself |
 | Propagating numerical overflow as `±Inf` | `allow_inf=true` |
 | Mixed missing-value / overflow data | both `true` |
 
@@ -199,13 +199,12 @@ line's `--allow-nan` and `--allow-inf`:
 `convert_grib_buffer` takes the same arguments as `convert_grib`. In Rust, set
 `allow_nan` / `allow_inf` in `ConvertOptions::encode_options`.
 
-The importers compute the packing parameters from all the values, and no option
-of theirs changes that:
+With `simple_packing`, the two importers differ too:
 
-- the GRIB importer then fails with an error; use `encoding="none"` for such
-  data;
-- the NetCDF importer stores the variable without `simple_packing`, with a
-  warning, and goes on (see
+- the GRIB importer computes the packing parameters from the finite values, as
+  the encoder does, and packs the field;
+- the NetCDF importer computes them from all the values. It stores a variable
+  with NaN without `simple_packing`, with a warning, and goes on (see
   [Variables that cannot be packed](convert-netcdf.md#variables-that-cannot-be-packed)).
 
 ## Decode-side reconstruction

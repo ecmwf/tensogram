@@ -19,7 +19,7 @@
 //! native comparison tools (`grib_compare`, `ncdump`); skipped, not failed,
 //! when a tool is absent.
 
-#![cfg(any(feature = "grib", feature = "netcdf"))]
+#![cfg(any(feature = "_grib", feature = "netcdf"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -120,8 +120,11 @@ fn check_szip_at_12_bits(command: &str, src: &Path) {
     assert!(packed_objects > 0, "{src}: nothing was packed");
 }
 
-#[cfg(feature = "grib")]
+#[cfg(feature = "_grib")]
 mod grib {
+    use std::io::Write;
+    use std::process::Stdio;
+
     use super::*;
 
     fn fixture(name: &str) -> PathBuf {
@@ -167,6 +170,99 @@ mod grib {
             String::from_utf8_lossy(&cmp.stdout),
             String::from_utf8_lossy(&cmp.stderr),
         );
+    }
+
+    /// `-` and `/dev/stdin` read a pipe, and give what the file gives: every
+    /// field of every message.
+    #[test]
+    fn cli_grib_reads_standard_input() {
+        let src = fixture("multi_field.grib2");
+        let dir = tempfile::tempdir().unwrap();
+        let from_file = dir.path().join("file.tgm");
+        run_ok(&[
+            "convert-grib",
+            src.to_str().unwrap(),
+            "-o",
+            from_file.to_str().unwrap(),
+        ]);
+        let shapes_and_data = |path: &Path| -> Vec<(Vec<u64>, Vec<u8>)> {
+            let objects = objects_of(path);
+            objects
+                .into_iter()
+                .map(|(d, data)| (d.shape, data))
+                .collect()
+        };
+        let wanted = shapes_and_data(&from_file);
+        assert!(wanted.len() > 1, "the fixture holds several fields");
+
+        for input in ["-", "/dev/stdin"] {
+            let from_pipe = dir.path().join("pipe.tgm");
+            let mut child = Command::new(cli())
+                .args(["convert-grib", input, "-o", from_pipe.to_str().unwrap()])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("launch the CLI");
+            let bytes = std::fs::read(&src).unwrap();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            assert!(child.wait().unwrap().success(), "convert-grib {input}");
+            assert_eq!(shapes_and_data(&from_pipe), wanted, "convert-grib {input}");
+        }
+    }
+
+    /// Run `convert-grib --all-keys` on the small fixture, with ecCodes pointed
+    /// to `definitions`.
+    fn convert_with_definitions(definitions: &Path, output: &Path) -> std::process::Output {
+        Command::new(cli())
+            .args(["convert-grib", "--all-keys", "-o", output.to_str().unwrap()])
+            .arg(fixture("small.grib2"))
+            .env("ECCODES_DEFINITION_PATH", definitions)
+            .output()
+            .expect("launch the CLI")
+    }
+
+    /// A folder of additions: the built-in definitions are still found.
+    #[test]
+    fn cli_grib_uses_additional_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("grib2/localConcepts/ecmf");
+        std::fs::create_dir_all(&local).unwrap();
+        // The file that ecCodes reads for the name of parameter 130, with a
+        // name that matches more keys than the built-in one.
+        std::fs::write(
+            local.join("name.lte33.def"),
+            "'A name of our own' = { discipline = 0; parameterCategory = 0; \
+             parameterNumber = 0; typeOfFirstFixedSurface = 1; \
+             productDefinitionTemplateNumber = 0; centre = 98; }\n",
+        )
+        .unwrap();
+        let out = dir.path().join("out.tgm");
+        let run = convert_with_definitions(dir.path(), &out);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let message = tensogram::TensogramFile::open(&out)
+            .unwrap()
+            .read_message(0)
+            .unwrap();
+        let metadata = tensogram::decode_metadata(&message).unwrap();
+        let grib = format!("{:?}", metadata.base[0]["grib"]);
+        assert!(grib.contains("A name of our own"), "{grib}");
+    }
+
+    /// Definitions that the built-in ecCodes cannot read, as those of another
+    /// version: an error that names the variable, and no output.
+    #[test]
+    fn cli_grib_names_the_variable_of_unreadable_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("boot.def"), "not a definition (\n").unwrap();
+        let out = dir.path().join("out.tgm");
+        let run = convert_with_definitions(dir.path(), &out);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("ECCODES_DEFINITION_PATH="), "{stderr}");
+        assert!(!out.exists(), "nothing is written");
     }
 
     #[test]

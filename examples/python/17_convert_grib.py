@@ -31,9 +31,9 @@ Run::
     python examples/python/17_convert_grib.py
 
 Requires:
-    - ``libeccodes`` installed at the OS level
-      (``brew install eccodes`` / ``apt install libeccodes-dev``)
-    - ``tensogram`` bindings built with the ``grib`` feature
+    - ``tensogram`` bindings built with the ``grib`` feature.  The build
+      compiles its own ecCodes: the GRIB guide says what it needs
+      (``docs/src/grib/overview.md``).
 """
 
 from __future__ import annotations

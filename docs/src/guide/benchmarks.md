@@ -82,8 +82,10 @@ compressed bytes, and decoding measures the reverse.
 
 ### Requirements
 
-- ecCodes C library installed (`brew install eccodes` on macOS, `apt install libeccodes-dev` on Debian/Ubuntu)
-- Build with `--features eccodes`
+- Build with `--features eccodes`. It builds ecCodes from source, with the same
+  package as [GRIB conversion](../grib/overview.md#what-a-build-needs), so it
+  needs Rust 1.90 and the same tools and development files. No installed ecCodes
+  is used.
 
 ### Quick start
 

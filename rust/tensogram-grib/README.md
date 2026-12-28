@@ -95,9 +95,16 @@ cargo add tensogram-grib
 ## CLI
 
 ```bash
-cargo install tensogram-cli --features grib
+cargo install tensogram-cli --features grib          # its own ecCodes
+cargo install tensogram-cli --features grib-system   # an installed one
 tensogram convert-grib forecast.grib -o forecast.tgm
 ```
+
+## Your own definitions
+
+`ECCODES_DEFINITION_PATH` may point to a folder of your own additions: the
+built-in definitions are still found. The definitions of another ecCodes make
+the calls fail, with an error that names the variable.
 
 ## Documentation
 

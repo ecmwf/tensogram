@@ -109,10 +109,14 @@ Each forecast step is encoded and appended to the `.tgm` file as it is produced.
 cargo install tensogram-cli
 ```
 
-With GRIB/NetCDF importers (requires system libraries):
+With GRIB/NetCDF importers:
 ```bash
 cargo install tensogram-cli --features grib,netcdf
 ```
+
+NetCDF needs the system's libnetcdf. GRIB builds its own ecCodes, which needs
+Rust 1.90, CMake, Python 3 and a few more things: see
+[what a GRIB build needs](https://sites.ecmwf.int/docs/tensogram/main/grib/overview.html#what-a-build-needs).
 
 ---
 
@@ -240,7 +244,8 @@ uv pip install -e "python/tensogram-xarray/[dask]"    # ~190 tests
 uv pip install -e python/tensogram-zarr/              # ~220 tests
 ```
 
-**GRIB import** (requires [ecCodes](https://confluence.ecmwf.int/display/ECC)):
+**GRIB import** (builds its own [ecCodes](https://github.com/ecmwf/eccodes); see the
+[GRIB guide](docs/src/grib/overview.md#what-a-build-needs)):
 ```bash
 cargo build -p tensogram-cli --features grib
 tensogram convert-grib input.grib -o output.tgm

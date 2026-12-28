@@ -226,24 +226,37 @@ fn to_grib_gives_back_the_bitmap_of_a_message_that_holds_9999() {
     assert_same(&values(&back[0]), every_seventh(496), "9999 message");
 }
 
-/// `simple_packing` computes its parameters from all the values it is given,
-/// and refuses NaN rather than packing something else.
+/// `simple_packing` computes its parameters from the valid values, so the
+/// missing points cost no precision.
 #[test]
-fn simple_packing_of_missing_points_is_an_error() {
+fn simple_packing_packs_the_valid_values_of_a_field_with_missing_points() {
     let options = ConvertOptions {
         pipeline: DataPipeline {
             encoding: "simple_packing".to_string(),
+            bits: Some(16),
             ..DataPipeline::default()
         },
         ..ConvertOptions::default()
     };
-    for name in ["small_bitmap.grib2", "missing_all.grib2"] {
-        let error = convert_grib_file(&testdata(name), &options).expect_err(name);
-        let text = error.to_string();
+    // `small_bitmap.grib2` has the valid values 0 to 495: the reference value
+    // is their smallest, and 16 bits hold each of them within 0.01.
+    let packed = convert_grib_file(&testdata("small_bitmap.grib2"), &options).expect("convert");
+    let (_, objects) = decode(&packed[0]);
+    assert!(objects[0].0.encoding.starts_with("simple_packing"));
+    assert_eq!(
+        objects[0].0.params.get("sp_reference_value"),
+        Some(&CborValue::Float(0.0))
+    );
+    let found = floats(&objects[0].1);
+    assert_eq!(found.len(), 496);
+    for (i, (found, wanted)) in found.iter().zip(every_seventh(496)).enumerate() {
         assert!(
-            text.contains("simple_packing") && text.contains("NaN"),
-            "{name}: {text}"
+            (found - wanted).abs() < 0.01 || (found.is_nan() && wanted.is_nan()),
+            "point {i} is {found}, not {wanted}"
         );
     }
-    convert_grib_file(&testdata("small.grib2"), &options).expect("a field without missing points");
+
+    // A field with no valid value at all.
+    let empty = convert_grib_file(&testdata("missing_all.grib2"), &options).expect("convert");
+    assert!(values(&empty[0]).iter().all(|v| v.is_nan()));
 }

@@ -15,12 +15,21 @@ cargo install tensogram-cli
 
 The binary is installed as `tensogram`.
 
-To enable GRIB and NetCDF conversion (requires ecCodes / libnetcdf at
-the OS level):
+To enable GRIB and NetCDF conversion:
 
 ```bash
 cargo install tensogram-cli --features grib,netcdf
 ```
+
+- `netcdf` needs libnetcdf at the OS level.
+- `grib` builds its own ecCodes and installs its libraries in
+  `lib/tensogram-cli` beside `bin/`. It needs Rust 1.90, Git, a network, CMake,
+  Python 3, a C++17 compiler, libclang and the development files of OpenJPEG
+  and libpng.
+- `grib-system`, instead of `grib`, uses an installed ecCodes.
+
+The [GRIB guide](https://sites.ecmwf.int/docs/tensogram/main/grib/overview.html)
+has the details.
 
 ## Usage
 
@@ -32,6 +41,7 @@ tensogram dump data.tgm -j
 
 # Convert GRIB / NetCDF
 tensogram convert-grib forecast.grib -o forecast.tgm
+cat forecast.grib | tensogram convert-grib - -o forecast.tgm
 tensogram convert-netcdf --cf data.nc -o data.tgm
 
 # Validate

@@ -97,9 +97,14 @@ interpreter, WebAssembly tooling, or external C libraries.
 | Cargo package | Directory | Excluded because | Build recipe |
 |---------------|-----------|------------------|--------------|
 | `tensogram-python` (PyPI package `tensogram`) | `python/bindings` | PyO3 extension requires the Python linker | `cd python/bindings && maturin develop` |
-| `tensogram-grib` | `rust/tensogram-grib` | Needs `libeccodes` (ecCodes) | `cd rust/tensogram-grib && cargo build` |
+| `tensogram-grib` | `rust/tensogram-grib` | Builds ecCodes from source (feature `vendored`), or links an installed one (`system`); needs Rust 1.90 | `cd rust/tensogram-grib && cargo build` |
 | `tensogram-netcdf` | `rust/tensogram-netcdf` | Needs `libnetcdf` | `cd rust/tensogram-netcdf && cargo build` |
 | `tensogram-wasm` | `rust/tensogram-wasm` | Needs `wasm-pack` and the `wasm32-unknown-unknown` target | `wasm-pack build rust/tensogram-wasm --target web` |
+
+The command line program and the Python bindings pass the choice of ecCodes on
+with the features `grib` (vendored) and `grib-system`. Their `build.rs` calls
+`bindman_utils::install_runtime_libs()`, which keeps the built libraries in
+`lib/<package>` of the install root and gives the program the paths to them.
 
 ### Separate Python packages
 
@@ -314,7 +319,7 @@ To run them:
 ```bash
 cargo test --workspace                                    # default features
 cargo test -p tensogram --features mmap,async,remote # optional features
-cd rust/tensogram-grib    && cargo test                   # requires libeccodes
+cd rust/tensogram-grib    && cargo test                   # builds ecCodes: CMake, Python 3, OpenJPEG, libpng
 cd rust/tensogram-netcdf  && cargo test                   # requires libnetcdf
 wasm-pack test --node rust/tensogram-wasm                 # requires wasm-pack
 

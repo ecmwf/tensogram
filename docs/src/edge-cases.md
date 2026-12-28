@@ -522,7 +522,7 @@ It is also 1-D when the values are stored column by column (`jPointsAreConsecuti
 
 ### Missing Points Are NaN
 
-A missing point of a GRIB field is NaN in the data object, whether a bitmap or the packing marks it. The message that holds it is encoded with `allow_nan`, without the option being set. A real value of `9999` stays `9999`. A field whose points are all missing is all NaN. `simple_packing` of a field with missing points is an error. See [Missing Points](grib/overview.md#missing-points).
+A missing point of a GRIB field is NaN in the data object, whether a bitmap or the packing marks it. The message that holds it is encoded with `allow_nan`, without the option being set. A real value of `9999` stays `9999`. A field whose points are all missing is all NaN. `simple_packing` computes its parameters from the values that are not missing. See [Missing Points](grib/overview.md#missing-points).
 
 A damaged message whose bitmap is shorter than its grid is still converted. The points that ecCodes reads as missing are NaN.
 

@@ -23,7 +23,7 @@ use pyo3::exceptions::{
 // `PyFileNotFoundError` is only referenced from the GRIB/NetCDF converter
 // error-mapping helpers, which are themselves cfg-gated.  Gate the import
 // so `--no-default-features --features async` builds do not warn.
-#[cfg(any(feature = "grib", feature = "netcdf"))]
+#[cfg(any(feature = "_grib", feature = "netcdf"))]
 use pyo3::exceptions::PyFileNotFoundError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
@@ -4238,7 +4238,7 @@ fn py_is_remote_url(source: &str) -> bool {
 // on the Python side).
 //
 // The official manylinux PyPI wheels do NOT ship with these features enabled
-// because libeccodes / libnetcdf are not part of the `manylinux_2_28` base
+// because ecCodes and libnetcdf are not part of the `manylinux_2_28` base
 // image.  Users who need GRIB / NetCDF conversion either:
 //   - install the C libraries + rebuild from source
 //     (`maturin develop --features grib,netcdf`), or
@@ -4276,7 +4276,7 @@ macro_rules! feature_disabled_stub {
 /// enabled; without those features the public `convert_grib` /
 /// `convert_netcdf` entry points are stubs that never reach this code
 /// path.
-#[cfg(any(feature = "grib", feature = "netcdf"))]
+#[cfg(any(feature = "_grib", feature = "netcdf"))]
 fn build_data_pipeline(
     encoding: &str,
     bits: Option<u32>,
@@ -4295,7 +4295,7 @@ fn build_data_pipeline(
 
 /// Build a `tensogram_grib::ConvertOptions` from the PyO3-level arguments,
 /// rejecting unknown `grouping` / `hash` strings up front.
-#[cfg(feature = "grib")]
+#[cfg(feature = "_grib")]
 #[allow(clippy::too_many_arguments)]
 fn build_grib_options(
     grouping: &str,
@@ -4384,7 +4384,7 @@ fn build_netcdf_options(
 /// - Caller-input problems ([`GribError::NoMessages`],
 ///   [`GribError::InvalidData`], [`GribError::Encode`]) → [`ValueError`]
 /// - Everything else (ecCodes C-library internal failures) → [`RuntimeError`]
-#[cfg(feature = "grib")]
+#[cfg(feature = "_grib")]
 fn grib_error_to_pyerr(e: tensogram_grib::GribError) -> PyErr {
     use tensogram_grib::GribError;
     match &e {
@@ -4430,7 +4430,7 @@ fn netcdf_error_to_pyerr(e: tensogram_netcdf::NetcdfError) -> PyErr {
 /// Wrap a list of Tensogram wire-format messages into a Python
 /// `list[bytes]` for return from the `convert_grib` / `convert_netcdf`
 /// PyO3 wrappers.
-#[cfg(any(feature = "grib", feature = "netcdf"))]
+#[cfg(any(feature = "_grib", feature = "netcdf"))]
 fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<PyObject> {
     let items: Vec<Bound<'_, PyBytes>> =
         messages.into_iter().map(|m| PyBytes::new(py, &m)).collect();
@@ -4482,9 +4482,9 @@ fn messages_to_pybytes_list(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<
 ///   raises `ValueError`.
 /// - `allow_inf`: the same for ±Inf (the CLI's `--allow-inf`).
 ///
-/// GRIB data is float64.  With `encoding="simple_packing"` a field with NaN
-/// or ±Inf raises `ValueError` whatever the two flags say, because the
-/// packing parameters are computed from the values as they are.
+/// GRIB data is float64.  With `encoding="simple_packing"` the packing
+/// parameters are computed from the finite values: missing points, and the
+/// NaN and ±Inf that the flags let through, cost no precision.
 #[pyfunction]
 #[pyo3(name = "convert_grib", signature = (
     path,
@@ -4519,7 +4519,7 @@ fn py_convert_grib(
     allow_nan: bool,
     allow_inf: bool,
 ) -> PyResult<PyObject> {
-    #[cfg(feature = "grib")]
+    #[cfg(feature = "_grib")]
     {
         let options = build_grib_options(
             grouping,
@@ -4552,11 +4552,11 @@ fn py_convert_grib(
             .map_err(grib_error_to_pyerr)?;
         messages_to_pybytes_list(py, messages)
     }
-    #[cfg(not(feature = "grib"))]
+    #[cfg(not(feature = "_grib"))]
     feature_disabled_stub!(
-        "tensogram was built without GRIB support. Install libeccodes \
-         (`brew install eccodes` or `apt install libeccodes-dev`) and \
-         rebuild the Python bindings with `maturin develop --features grib`.",
+        "tensogram was built without GRIB support. Rebuild the Python \
+         bindings with `maturin develop --features grib`; see the GRIB \
+         documentation for what that build needs.",
         py,
         path,
         grouping,
@@ -4627,7 +4627,7 @@ fn py_convert_grib_buffer(
     allow_nan: bool,
     allow_inf: bool,
 ) -> PyResult<PyObject> {
-    #[cfg(feature = "grib")]
+    #[cfg(feature = "_grib")]
     {
         // Accept any Python bytes-like object. PyO3's `extract::<Vec<u8>>`
         // goes through the buffer protocol, so `bytes`, `bytearray`,
@@ -4661,11 +4661,11 @@ fn py_convert_grib_buffer(
             .map_err(grib_error_to_pyerr)?;
         messages_to_pybytes_list(py, messages)
     }
-    #[cfg(not(feature = "grib"))]
+    #[cfg(not(feature = "_grib"))]
     feature_disabled_stub!(
-        "tensogram was built without GRIB support. Install libeccodes \
-         (`brew install eccodes` or `apt install libeccodes-dev`) and \
-         rebuild the Python bindings with `maturin develop --features grib`.",
+        "tensogram was built without GRIB support. Rebuild the Python \
+         bindings with `maturin develop --features grib`; see the GRIB \
+         documentation for what that build needs.",
         py,
         buffer,
         grouping,
@@ -4834,7 +4834,7 @@ fn py_convert_netcdf(
 #[pyfunction]
 #[pyo3(name = "to_grib", signature = (messages))]
 fn py_to_grib(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<PyObject> {
-    #[cfg(feature = "grib")]
+    #[cfg(feature = "_grib")]
     {
         let grib = py
             .detach(|| -> Result<Vec<u8>, tensogram_grib::GribError> {
@@ -4847,11 +4847,11 @@ fn py_to_grib(py: Python<'_>, messages: Vec<Vec<u8>>) -> PyResult<PyObject> {
             .map_err(grib_error_to_pyerr)?;
         Ok(PyBytes::new(py, &grib).into_any().unbind())
     }
-    #[cfg(not(feature = "grib"))]
+    #[cfg(not(feature = "_grib"))]
     feature_disabled_stub!(
-        "tensogram was built without GRIB support. Install libeccodes \
-         (`brew install eccodes` or `apt install libeccodes-dev`) and \
-         rebuild the Python bindings with `maturin develop --features grib`.",
+        "tensogram was built without GRIB support. Rebuild the Python \
+         bindings with `maturin develop --features grib`; see the GRIB \
+         documentation for what that build needs.",
         py,
         messages,
     )
@@ -4960,7 +4960,7 @@ fn tensogram(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // when the wheel was built without a converter feature:
     //   if tensogram.__has_grib__:
     //       msgs = tensogram.convert_grib(...)
-    m.add("__has_grib__", cfg!(feature = "grib"))?;
+    m.add("__has_grib__", cfg!(feature = "_grib"))?;
     m.add("__has_netcdf__", cfg!(feature = "netcdf"))?;
     // Probe for memory-mapped file support. When true,
     // `TensogramFile.open_mmap(path)` is available.

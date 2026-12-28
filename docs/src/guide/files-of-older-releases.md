@@ -29,6 +29,8 @@ below. It cannot know which values you meant to store.
 8. Did you read `szip` data in a **browser**, with Node.js (the npm package), in
    **Tensoscope** or with the **pure Rust library**?
 
+9. Did you convert **GRIB** files (with releases up to 0.25.0)?
+
 If every answer is no, look at the rarer cases and at the table of reading errors
 below.
 
@@ -44,6 +46,9 @@ Compare the file with its source. "Write again" means from the source.
 | `zfp` or `sz3` with another type than `float64`, with an encoding, or with a filter | wrong values | Write again. **`validate` reports it**, and the values can no longer be read. If the source is lost, an older release may still read some of them: check the values |
 | `szip` with 32-bit samples (packed, `int32`, `uint32`, `float32`) written from TypeScript or with the pure Rust library | wrong values where the data do not compress | Compare with the source |
 | NetCDF import of variables with `scale_factor` or `add_offset` | scale and offset of byte or unsigned types ignored, missing points scaled as data, valid 64-bit integers taken for missing points, or unsigned values read as negative. With `--cf`, the valid range stayed in packed units | Convert again |
+| GRIB conversion, up to 0.25.0, of a message that holds several fields (such as u and v) | only the first field was converted | Convert again |
+| GRIB conversion, up to 0.25.0, of fields with missing points | the missing points were stored as `9999`, not marked as missing | Convert again |
+| `to-grib`, up to 0.25.0, of fields on pressure levels or of ensemble members | pressure levels came back as level 0, and the member number was lost | Convert the GRIB source again, then run `to-grib` again |
 | `tensogram-zarr`: wrote arrays that hold only their fill value, arrays never written, scalars, an array at the root, arrays with another chunk key encoding (`.` or `v2`), or Zarr format 2 | not in the file | Check that every array is there; write again |
 | `tensogram-zarr`: used compression, filters, `transpose`, another byte order, uneven chunks, several chunks of which only one was written, or a resized array | compressed bytes stored as values, or values in the wrong places | Compare the values, not only the names. The CHANGELOG has a repair for simple cases |
 | `tensogram-zarr`: changed existing arrays in mode `a`, wrote to a deleted array, after `close()` or from other processes, or did not close the store | changes lost | Compare with what you meant to write |
