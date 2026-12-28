@@ -3347,80 +3347,133 @@ fn py_validate_buffer(
 ///
 /// A Rust future ends on a thread of the Tokio runtime, which attaches to
 /// Python to hand the result to the event loop.  The loop can go on, and the
-/// program end, before that thread is done.  CPython before 3.14 ends a thread
-/// that asks for the GIL of a finalising interpreter with `pthread_exit`, and
-/// the process aborts when this unwinds through Rust frames.  Therefore:
+/// program end, before that thread is done.  It then asks for the GIL of a
+/// finalising interpreter: CPython up to 3.13.7 ends such a thread with
+/// `pthread_exit`, and the process aborts when this unwinds through Rust
+/// frames; later versions park it for ever.  Therefore:
 ///
 /// - a future works on Rust values only: its result or error becomes a Python
 ///   object while it is delivered, the only time its thread attaches;
 /// - the deliveries under way are counted, and interpreter shutdown waits for
 ///   them and lets no new one begin.  A future that is still running, or was
 ///   cancelled, is not waited for.
+///
+/// A call made from then on gets no result.  On the thread that shuts the
+/// interpreter down it is refused, as that thread could wait for ever.  Other
+/// threads still running then are daemon threads, which Python abandons: their
+/// futures never end.  An exception there would have them report it while the
+/// interpreter finalises, which can abort CPython.
+///
+/// Shutdown waits for as long as a delivery, or a call, takes.  An event loop
+/// of one's own whose `call_soon_threadsafe` or `create_future` blocks until
+/// something that happens after the exit functions can therefore make it wait
+/// for ever.  Those of asyncio and uvloop do not wait for anything.
 #[cfg(feature = "async")]
 mod asyncio_bridge {
+    use std::any::Any;
     use std::future::Future;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+    use std::thread::{self, ThreadId};
 
-    use pyo3::IntoPyObjectExt;
+    use pyo3::exceptions::PyRuntimeError;
     use pyo3::prelude::*;
-    use pyo3_async_runtimes::{TaskLocals, generic, tokio as shared};
+    use pyo3::{IntoPyObjectExt, ffi};
+    use pyo3_async_runtimes::err::RustPanic;
+    use pyo3_async_runtimes::{TaskLocals, generic, tokio as shared_runtime};
     use tensogram_lib::TensogramError;
     use tokio::task::{JoinError, JoinHandle};
 
+    /// What one process knows of its deliveries and of its shutdown.
+    struct Process {
+        id: u32,
+        state: Mutex<State>,
+        idle: Condvar,
+    }
+
     struct State {
-        /// Shutdown has begun: no result is delivered any more.
-        shutting_down: bool,
+        /// The thread that shuts the interpreter down, once it has begun to:
+        /// no result is delivered from then on.
+        shutting_down: Option<ThreadId>,
         /// [`ExitHook`] is registered with `atexit`.
         hooked: bool,
         /// Threads that shutdown waits for: see [`Busy`].
         busy: usize,
     }
 
-    static STATE: Mutex<State> = Mutex::new(State {
-        shutting_down: false,
-        hooked: false,
-        busy: 0,
-    });
-    static IDLE: Condvar = Condvar::new();
-    /// The process that registered the hook.  A forked child inherits the
-    /// state above, but none of the threads that are counted in it.
-    static PROCESS: AtomicU32 = AtomicU32::new(0);
+    static PROCESS: AtomicPtr<Process> = AtomicPtr::new(std::ptr::null_mut());
+    /// The process that started the Tokio runtime; 0 while none did.
+    static RUNTIME_PROCESS: AtomicU32 = AtomicU32::new(0);
 
-    /// Never held while a thread attaches to Python.
-    fn state() -> MutexGuard<'static, State> {
-        STATE.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The record of this process.  A forked child inherits that of its parent,
+    /// which counts threads the child does not have, and whose mutex one of
+    /// them may hold: the child never locks it, it starts its own.
+    fn this_process() -> &'static Process {
+        let id = std::process::id();
+        let mut found = PROCESS.load(Ordering::Acquire);
+        loop {
+            // SAFETY: null, or published below and never freed.
+            if let Some(process) = unsafe { found.as_ref() }
+                && process.id == id
+            {
+                return process;
+            }
+            let own = Box::into_raw(Box::new(Process {
+                id,
+                state: Mutex::new(State {
+                    shutting_down: None,
+                    hooked: false,
+                    busy: 0,
+                }),
+                idle: Condvar::new(),
+            }));
+            match PROCESS.compare_exchange(found, own, Ordering::AcqRel, Ordering::Acquire) {
+                // SAFETY: published now, and never freed.
+                Ok(_) => return unsafe { &*own },
+                Err(other) => {
+                    // SAFETY: never published, so no one else has it.
+                    drop(unsafe { Box::from_raw(own) });
+                    found = other;
+                }
+            }
+        }
     }
 
-    /// While one of these lives, interpreter shutdown waits.
-    struct Busy;
-
-    impl Busy {
-        /// For a thread that runs `future_into_py`, which calls Python code
-        /// and so can lose the GIL in the middle: a daemon thread at exit.
-        fn starting() -> Self {
-            state().busy += 1;
-            Busy
+    impl Process {
+        /// Never held while a thread attaches to Python.
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        /// For a delivery; `None` once shutdown has begun.
-        fn delivering() -> Option<Self> {
-            let mut state = state();
-            if state.shutting_down {
+        /// Counts a thread that runs `future_into_py`, which calls Python
+        /// code and so can lose the GIL in the middle: a daemon thread at exit.
+        fn calling(&'static self) -> Busy {
+            self.state().busy += 1;
+            Busy(self)
+        }
+
+        /// Counts a delivery; `None` once shutdown has begun.
+        fn delivering(&'static self) -> Option<Busy> {
+            let mut state = self.state();
+            if state.shutting_down.is_some() {
                 return None;
             }
             state.busy += 1;
-            Some(Busy)
+            Some(Busy(self))
         }
     }
 
+    /// While one of these lives, interpreter shutdown waits.
+    struct Busy(&'static Process);
+
     impl Drop for Busy {
         fn drop(&mut self) {
-            let mut state = state();
+            let mut state = self.0.state();
             state.busy -= 1;
             if state.busy == 0 {
-                IDLE.notify_all();
+                self.0.idle.notify_all();
             }
         }
     }
@@ -3437,17 +3490,18 @@ mod asyncio_bridge {
         where
             F: Future<Output = ()> + Send + 'static,
         {
-            shared::get_runtime().spawn(future)
+            RUNTIME_PROCESS.store(std::process::id(), Ordering::Relaxed);
+            shared_runtime::get_runtime().spawn(future)
         }
 
         fn spawn_blocking<F>(deliver: F) -> Self::JoinHandle
         where
             F: FnOnce() + Send + 'static,
         {
-            shared::get_runtime().spawn_blocking(move || {
+            shared_runtime::get_runtime().spawn_blocking(move || {
                 // A delivery that is not run is dropped unattached: PyO3
                 // then leaves its Python references alone.
-                if let Some(_busy) = Busy::delivering() {
+                if let Some(_busy) = this_process().delivering() {
                     deliver();
                 }
             })
@@ -3511,6 +3565,23 @@ mod asyncio_bridge {
         }
     }
 
+    /// Results are delivered through the C API for threads that Python does
+    /// not know, which attaches them to the main interpreter.
+    fn in_main_interpreter(_py: Python<'_>) -> bool {
+        // SAFETY: the calling thread is attached, as `_py` shows.
+        unsafe { ffi::PyInterpreterState_GetID(ffi::PyInterpreterState_Get()) == 0 }
+    }
+
+    /// The exception that `pyo3-async-runtimes` raises for a panic.
+    fn panic_error(panic: Box<dyn Any + Send>) -> PyErr {
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown error");
+        RustPanic::new_err(format!("rust future panicked: {message}"))
+    }
+
     /// An `asyncio` future of the running loop for the outcome of `future`.
     pub(super) fn future_into_py<'py, F, T>(
         py: Python<'py>,
@@ -3520,15 +3591,40 @@ mod asyncio_bridge {
         F: Future<Output = Result<T, Failure>> + Send + 'static,
         T: for<'a> IntoPyObject<'a> + Send + 'static,
     {
-        let _busy = Busy::starting();
+        if !in_main_interpreter(py) {
+            return Err(PyRuntimeError::new_err(
+                "tensogram's asynchronous functions work in the main interpreter only",
+            ));
+        }
+        let runtime = RUNTIME_PROCESS.load(Ordering::Relaxed);
+        if runtime != 0 && runtime != std::process::id() {
+            return Err(PyRuntimeError::new_err(
+                "this process was forked after its parent had used tensogram's asynchronous \
+                 functions, and the threads that run them were not copied: fork before the \
+                 first such call, or start the process with the \"spawn\" method of \
+                 multiprocessing",
+            ));
+        }
+        let process = this_process();
+        let _busy = process.calling();
+        if process.state().shutting_down == Some(thread::current().id()) {
+            return Err(PyRuntimeError::new_err(
+                "the interpreter is shutting down: tensogram can no longer hand results to asyncio",
+            ));
+        }
         hook_into_exit(py)?;
-        let locals = shared::get_current_locals(py)?;
+        let locals = shared_runtime::get_current_locals(py)?;
         generic::future_into_py_with_locals::<CountedDelivery, _, _>(py, locals, async move {
             let outcome = future.await;
-            Ok(later(move |py| match outcome {
-                Ok(value) => value.into_py_any(py),
-                Err(Failure::Core(error)) => Err(super::to_py_err(error)),
-                Err(Failure::Python(error)) => Err(error),
+            Ok(later(move |py| {
+                // `pyo3-async-runtimes` catches the panics of this future, not
+                // those of its delivery: the Python future would never end.
+                catch_unwind(AssertUnwindSafe(|| match outcome {
+                    Ok(value) => value.into_py_any(py),
+                    Err(Failure::Core(error)) => Err(super::to_py_err(error)),
+                    Err(Failure::Python(error)) => Err(error),
+                }))
+                .unwrap_or_else(|panic| Err(panic_error(panic)))
             }))
         })
     }
@@ -3551,51 +3647,58 @@ mod asyncio_bridge {
         }
     }
 
-    /// Registers [`ExitHook`]: at import, and again if the program released
-    /// it itself (`atexit._clear()`, `atexit._run_exitfuncs()`).
+    /// Registers [`ExitHook`]: at import, in a forked child at its first
+    /// call, and again if the program released it itself (`atexit._clear()`,
+    /// `atexit._run_exitfuncs()`).
     pub(super) fn hook_into_exit(py: Python<'_>) -> PyResult<()> {
+        // A subinterpreter ends while the program goes on: its `atexit` says
+        // nothing about the interpreter that the results are delivered to.
+        if !in_main_interpreter(py) {
+            return Ok(());
+        }
+        let process = this_process();
         {
-            let mut state = state();
-            if state.hooked || state.shutting_down {
+            let mut state = process.state();
+            if state.hooked || state.shutting_down.is_some() {
                 return Ok(());
             }
             state.hooked = true;
         }
-        PROCESS.store(std::process::id(), Ordering::Relaxed);
         let registered = Bound::new(py, ExitHook).and_then(|hook| {
             py.import("atexit")?.call_method1("register", (hook,))?;
             Ok(())
         });
         if registered.is_err() {
-            state().hooked = false;
+            process.state().hooked = false;
         }
         registered
     }
 
     fn hook_released(py: Python<'_>) {
-        if PROCESS.load(Ordering::Relaxed) != std::process::id() {
-            return;
-        }
+        let process = this_process();
         // At shutdown no Python code is running on this thread.
         let by_the_program = py
             .import("sys")
             .and_then(|sys| sys.call_method0("_getframe"))
             .is_ok();
         if by_the_program {
-            state().hooked = false;
+            process.state().hooked = false;
             return;
         }
-        state().shutting_down = true;
+        process.state().shutting_down = Some(thread::current().id());
         loop {
             py.detach(|| {
-                let mut state = state();
+                let mut state = process.state();
                 while state.busy > 0 {
-                    state = IDLE.wait(state).unwrap_or_else(PoisonError::into_inner);
+                    state = process
+                        .idle
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
             });
-            // Attached again, so a count of zero stays zero with a GIL: no
-            // other thread can enter `future_into_py` from here on.
-            if state().busy == 0 {
+            // Attached again, so with a GIL a count of zero stays zero until
+            // this thread gives it up: no call can have begun unseen.
+            if process.state().busy == 0 {
                 break;
             }
         }
