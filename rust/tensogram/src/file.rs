@@ -711,7 +711,7 @@ impl TensogramFile {
                 let cbor = read_at(start + cbor_offset, to_usize(cbor_end - cbor_offset)?)?;
                 (
                     metadata::cbor_to_object_descriptor(&cbor)?,
-                    framing::inline_hash(wire::read_u64_be(&footer, 8)),
+                    framing::inline_hash(fh.flags, wire::read_u64_be(&footer, 8)),
                 )
             } else {
                 // Descriptor before the payload: its length is only known

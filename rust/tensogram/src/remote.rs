@@ -1760,7 +1760,7 @@ impl RemoteBackend {
             )));
         }
 
-        let hash = framing::inline_hash(crate::wire::read_u64_be(&footer_bytes, 8));
+        let hash = framing::inline_hash(fh.flags, crate::wire::read_u64_be(&footer_bytes, 8));
 
         let cbor_after = fh.flags & DataObjectFlags::CBOR_AFTER_PAYLOAD != 0;
         let cbor_start = frame_start
@@ -3104,7 +3104,7 @@ impl RemoteBackend {
             )));
         }
 
-        let hash = framing::inline_hash(crate::wire::read_u64_be(&footer_bytes, 8));
+        let hash = framing::inline_hash(fh.flags, crate::wire::read_u64_be(&footer_bytes, 8));
 
         let cbor_after = fh.flags & DataObjectFlags::CBOR_AFTER_PAYLOAD != 0;
         let cbor_start = frame_start

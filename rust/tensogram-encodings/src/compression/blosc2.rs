@@ -6,9 +6,10 @@
 // granted to it by virtue of its status as an intergovernmental organisation nor
 // does it submit to any jurisdiction.
 
+use std::borrow::Cow;
 use std::sync::Once;
 
-use blosc2::chunk::SChunk;
+use blosc2::chunk::{Chunk, Decoder, SChunk};
 use blosc2::{CParams, CompressAlgo, DParams};
 
 use super::{CompressResult, CompressionError, Compressor};
@@ -153,12 +154,24 @@ impl Blosc2Compressor {
         requested_chunk_bytes: usize,
     ) -> Result<CompressResult, CompressionError> {
         ensure_blosc2_init();
-        let cparams = self.build_cparams()?;
+        let mut cparams = self.build_cparams()?;
         let dparams = self.build_dparams();
 
-        let mut schunk = SChunk::new(cparams, dparams).map_err(map_err)?;
-
         let chunk_bytes = effective_chunk_bytes(requested_chunk_bytes, self.typesize);
+
+        // c-blosc2 keeps a chunk of zeros as a mark without bytes, and cannot
+        // make it anew when its size is no multiple of the item size (packed
+        // values can give such a size): releases up to 0.25.0 crash on it.
+        // Only the last chunk can be of such a size.  Such data is written as
+        // items of one byte.
+        let zeros_of_odd_size = data.chunks(chunk_bytes).last().is_some_and(|last| {
+            !last.len().is_multiple_of(self.typesize.max(1)) && last.iter().all(|&byte| byte == 0)
+        });
+        if zeros_of_odd_size {
+            cparams.typesize(1).map_err(map_err)?;
+        }
+
+        let mut schunk = SChunk::new(cparams, dparams).map_err(map_err)?;
 
         if data.is_empty() {
             // Blosc2 cannot append an empty buffer.  A frame with no chunks
@@ -185,6 +198,79 @@ impl Blosc2Compressor {
     }
 }
 
+/// `data` as c-blosc2 can read it.
+///
+/// c-blosc2 makes a chunk of zeros anew with the item size of the frame header,
+/// and fails to where the chunk's size is no multiple of it.  An item size of 1
+/// in the header gives any size.  The other chunks say their item size
+/// themselves, and reading goes chunk by chunk, so nothing else depends on the
+/// header's.
+fn readable(data: &[u8]) -> Cow<'_, [u8]> {
+    // Where the frame header holds these, most significant byte first (see
+    // `c-blosc2/blosc/frame.h`).
+    const MAGIC: std::ops::Range<usize> = 2..10;
+    const NBYTES: std::ops::Range<usize> = 30..38;
+    const TYPESIZE: std::ops::Range<usize> = 48..52;
+    const CHUNKSIZE: std::ops::Range<usize> = 58..62;
+    const HEADER: usize = 87;
+
+    let number = |at: std::ops::Range<usize>| {
+        data[at]
+            .iter()
+            .fold(0u64, |number, &byte| (number << 8) | u64::from(byte))
+    };
+    if data.len() < HEADER || &data[MAGIC] != b"b2frame\0" {
+        return Cow::Borrowed(data);
+    }
+    let typesize = number(TYPESIZE);
+    if typesize <= 1
+        || (number(NBYTES).is_multiple_of(typesize) && number(CHUNKSIZE).is_multiple_of(typesize))
+    {
+        return Cow::Borrowed(data);
+    }
+    let mut frame = data.to_vec();
+    frame[TYPESIZE].copy_from_slice(&1i32.to_be_bytes());
+    Cow::Owned(frame)
+}
+
+/// A frame opened for reading.
+struct Frame<'a> {
+    /// Reads its chunks from `_bytes` when they are asked for.  Declared, and
+    /// so dropped, before them.
+    schunk: SChunk,
+    _bytes: Cow<'a, [u8]>,
+}
+
+/// Open the frame `data` for reading.
+///
+/// `SChunk::from_buffer` is not used: it copies the frame chunk by chunk, and
+/// c-blosc2 then frees memory that it does not own where a chunk of zeros is
+/// followed by another chunk, or goes on with pointers that it never set where
+/// a chunk cannot be read.  Opened without the copy, the chunks are read from
+/// the frame as they are asked for, and a chunk that cannot be is an error.
+fn open_frame(data: &[u8]) -> Result<Frame<'_>, CompressionError> {
+    ensure_blosc2_init();
+    let bytes = readable(data);
+    let length = i64::try_from(bytes.len())
+        .map_err(|_| CompressionError::Blosc2("frame too large".to_string()))?;
+    // SAFETY: the pointer and the length are those of `bytes`, which live as
+    // long as the super-chunk (see `Frame`).  With `copy` false c-blosc2 only
+    // reads them, and does not free them.
+    let schunk =
+        unsafe { blosc2_sys::blosc2_schunk_from_buffer(bytes.as_ptr().cast_mut(), length, false) };
+    if schunk.is_null() {
+        return Err(CompressionError::Blosc2(
+            "the bytes are no blosc2 frame".to_string(),
+        ));
+    }
+    // SAFETY: a super-chunk that c-blosc2 has just made, owned by nothing else.
+    let schunk = unsafe { SChunk::from_raw_ptr(schunk.cast()) }.map_err(map_err)?;
+    Ok(Frame {
+        schunk,
+        _bytes: bytes,
+    })
+}
+
 impl Compressor for Blosc2Compressor {
     fn compress(&self, data: &[u8]) -> Result<CompressResult, CompressionError> {
         self.compress_with_chunk_bytes(data, DEFAULT_BLOSC2_CHUNK_BYTES)
@@ -201,11 +287,14 @@ impl Compressor for Blosc2Compressor {
         byte_pos: usize,
         byte_size: usize,
     ) -> Result<Vec<u8>, CompressionError> {
-        ensure_blosc2_init();
         // See note in `decompress_to_size()` — decompression is single-threaded.
-        let mut schunk = SChunk::from_buffer(data.into()).map_err(map_err)?;
-        let total = decoded_size(&mut schunk)?;
-        range_of(&mut schunk, total, byte_pos, byte_size)
+        let mut frame = open_frame(data)?;
+        range_of(
+            &mut frame.schunk,
+            byte_pos,
+            byte_size,
+            BLOSC2_MAX_BUFFERSIZE,
+        )
     }
 
     fn decompress_range_sized(
@@ -216,10 +305,10 @@ impl Compressor for Blosc2Compressor {
         byte_size: usize,
         decoded_size: usize,
     ) -> Result<Vec<u8>, CompressionError> {
-        ensure_blosc2_init();
-        let mut schunk = SChunk::from_buffer(data.into()).map_err(map_err)?;
-        check_decoded_size(&mut schunk, decoded_size)?;
-        range_of(&mut schunk, decoded_size as u64, byte_pos, byte_size)
+        let mut frame = open_frame(data)?;
+        // As for a complete decode: no chunk is larger than what is declared.
+        check_decoded_size(&mut frame.schunk, decoded_size)?;
+        range_of(&mut frame.schunk, byte_pos, byte_size, decoded_size)
     }
 }
 
@@ -253,7 +342,6 @@ pub(crate) fn decompress_to_size(
     data: &[u8],
     expected_size: usize,
 ) -> Result<Vec<u8>, CompressionError> {
-    ensure_blosc2_init();
     // We iterate chunks explicitly instead of going through
     // `schunk.items(0..schunk.items_num())` because `items_num()` in
     // blosc2-rs 0.2.x is computed as
@@ -277,10 +365,11 @@ pub(crate) fn decompress_to_size(
     // largely memory-bound anyway.
     // Opening the frame already reserves c-blosc2's chunk index, of the size
     // the frame header claims.
-    let mut schunk = SChunk::from_buffer(data.into()).map_err(map_err)?;
+    let mut frame = open_frame(data)?;
+    let schunk = &mut frame.schunk;
     // Before any chunk is decompressed: `Chunk::decompress` allocates the
     // size in the chunk's header, infallibly.
-    check_decoded_size(&mut schunk, expected_size)?;
+    check_decoded_size(schunk, expected_size)?;
 
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(expected_size).map_err(|e| {
@@ -295,34 +384,22 @@ pub(crate) fn decompress_to_size(
     Ok(out)
 }
 
-/// The bytes `byte_pos..byte_pos + byte_size` of the `total` bytes that
-/// `schunk` holds.
+/// The bytes `byte_pos..byte_pos + byte_size` of what `schunk` holds, read from
+/// the chunks that the range touches.  A chunk that has to be decompressed
+/// whole may hold at most `limit` bytes.
 ///
-/// Blosc2 reads whole items of `typesize` bytes.  The bytes need not fill the
-/// last one (packed values with 9 bits make 2-byte items of 9 bytes), and what
-/// is left over is at the end of the last chunk, which is decompressed for it.
+/// `SChunk::items` is not used: it finds an item by taking every chunk to have
+/// the size of the first, in whole items, which other writers need not do.
 fn range_of(
     schunk: &mut SChunk,
-    total: u64,
     byte_pos: usize,
     byte_size: usize,
+    limit: usize,
 ) -> Result<Vec<u8>, CompressionError> {
-    let ts = schunk.typesize();
-    if ts == 0 {
-        return Err(CompressionError::Blosc2("typesize is 0".to_string()));
-    }
-    let total = usize::try_from(total)
-        .map_err(|_| CompressionError::Blosc2("decoded size overflow".to_string()))?;
-
     // `byte_pos + byte_size` can wrap on hostile input.
     let byte_end = byte_pos
         .checked_add(byte_size)
         .ok_or_else(|| CompressionError::Blosc2("byte range overflow".to_string()))?;
-    if byte_end > total {
-        return Err(CompressionError::Blosc2(format!(
-            "range exceeds decompressed data: need {byte_end} bytes, got {total}"
-        )));
-    }
 
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(byte_size).map_err(|e| {
@@ -331,36 +408,82 @@ fn range_of(
         ))
     })?;
 
-    let left_over = total % ts;
-    let in_items = total - left_over;
-    if byte_pos < in_items {
-        let item_start = byte_pos / ts;
-        let item_end = byte_end.min(in_items).div_ceil(ts);
-        let items = schunk.items(item_start..item_end).map_err(map_err)?;
-        let start = byte_pos - item_start * ts;
-        let end = byte_end.min(in_items) - item_start * ts;
-        out.extend_from_slice(items.get(start..end).ok_or_else(|| {
-            CompressionError::Blosc2(format!("short read: {} bytes of {end}", items.len()))
-        })?);
+    // Where the chunk starts in the decoded bytes.
+    let mut start = 0usize;
+    for idx in 0..schunk.num_chunks() {
+        if start >= byte_end {
+            break;
+        }
+        let chunk = schunk.get_chunk(idx).map_err(map_err)?;
+        let end = start.saturating_add(chunk.nbytes());
+        if end > byte_pos {
+            let from = byte_pos.saturating_sub(start);
+            append_from_chunk(&chunk, from, byte_end.min(end) - start, limit, &mut out)?;
+        }
+        start = end;
     }
-    if byte_end > in_items {
-        let last = schunk.num_chunks().checked_sub(1).ok_or_else(|| {
-            CompressionError::Blosc2("no chunk holds the requested bytes".to_string())
-        })?;
-        let chunk = schunk
-            .get_chunk(last)
-            .map_err(map_err)?
-            .decompress()
+    if out.len() != byte_size {
+        return Err(CompressionError::Blosc2(format!(
+            "range exceeds decompressed data: need {byte_end} bytes, got {start}"
+        )));
+    }
+    Ok(out)
+}
+
+/// Append the bytes `from..to` of `chunk` to `out`.
+///
+/// Blosc2 reads whole items, only the blocks that hold them.  The bytes of a
+/// chunk need not fill its last item (packed values with 9 bits make 2-byte
+/// items of 9 bytes): for those the chunk is decompressed whole.
+fn append_from_chunk(
+    chunk: &Chunk<'_>,
+    from: usize,
+    to: usize,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), CompressionError> {
+    let short = || CompressionError::Blosc2("blosc2 returned too few bytes".to_string());
+    // An item size of 0 in a damaged header: no whole items to read.
+    let typesize = chunk.typesize();
+    let in_items = chunk.nbytes().checked_div(typesize).unwrap_or(0) * typesize;
+    if from < in_items {
+        let first = from / typesize;
+        let end = to.min(in_items);
+        let items = chunk
+            .items(first..end.div_ceil(typesize))
             .map_err(map_err)?;
-        let tail = chunk
-            .len()
-            .checked_sub(left_over)
-            .map(|start| &chunk[start..])
-            .ok_or_else(|| {
-                CompressionError::Blosc2("the last chunk is shorter than an item".to_string())
-            })?;
-        out.extend_from_slice(&tail[byte_pos.saturating_sub(in_items)..byte_end - in_items]);
+        let skip = first * typesize;
+        out.extend_from_slice(items.get(from - skip..end - skip).ok_or_else(short)?);
     }
+    if to > in_items {
+        let whole = decompress_chunk(chunk, limit)?;
+        out.extend_from_slice(whole.get(from.max(in_items)..to).ok_or_else(short)?);
+    }
+    Ok(())
+}
+
+/// Decompress the whole of `chunk`, which may hold at most `limit` bytes.
+///
+/// Its header says how many it holds, so that is checked before anything is
+/// allocated for them, and an allocation that fails is an error.
+fn decompress_chunk(chunk: &Chunk<'_>, limit: usize) -> Result<Vec<u8>, CompressionError> {
+    let size = chunk.nbytes();
+    if size > limit {
+        return Err(CompressionError::Blosc2(format!(
+            "a chunk of {size} bytes is over the limit of {limit} bytes"
+        )));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(size).map_err(|e| {
+        CompressionError::Blosc2(format!("failed to reserve {size} bytes for a chunk: {e}"))
+    })?;
+    let written = Decoder::new(DParams::default())
+        .map_err(map_err)?
+        .decompress_into(chunk.as_bytes(), &mut out.spare_capacity_mut()[..size])
+        .map_err(map_err)?;
+    // SAFETY: c-blosc2 has written the first `written` bytes, and writes no
+    // more than the `size` bytes it was given.
+    unsafe { out.set_len(written.min(size)) };
     Ok(out)
 }
 
@@ -665,6 +788,139 @@ mod tests {
                 .decompress_range(&compressed, &[], 8192, 4)
                 .is_err()
         );
+    }
+
+    /// A frame as another writer may make it: chunks of `chunk_bytes`, which
+    /// need not be a multiple of the item size.
+    fn frame_of_chunks(data: &[u8], chunk_bytes: usize, typesize: usize) -> Vec<u8> {
+        ensure_blosc2_init();
+        let compressor = Blosc2Compressor {
+            codec: Blosc2Codec::Lz4,
+            clevel: 5,
+            typesize,
+            nthreads: 0,
+        };
+        let mut schunk = SChunk::new(
+            compressor.build_cparams().unwrap(),
+            compressor.build_dparams(),
+        )
+        .unwrap();
+        for chunk in data.chunks(chunk_bytes) {
+            schunk.append(chunk).unwrap();
+        }
+        schunk.to_buffer().unwrap().as_slice().to_vec()
+    }
+
+    #[test]
+    fn blosc2_range_decode_of_chunks_that_are_no_multiple_of_the_item_size() {
+        let data: Vec<u8> = (0..3 * 4097 + 6).map(|i| (i % 251) as u8).collect();
+        let frame = frame_of_chunks(&data, 4097, 4);
+        let compressor = small_chunk_compressor();
+        let ranges = [
+            (0, 4),
+            (4092, 4096),
+            (4096, 4098),
+            (4100, 4104),
+            (8190, 8200),
+            (1, data.len() - 1),
+            (data.len() - 1, data.len()),
+        ];
+        for (start, end) in ranges {
+            let expected = &data[start..end];
+            let part = compressor
+                .decompress_range(&frame, &[], start, end - start)
+                .unwrap();
+            assert_eq!(part, expected, "{start}..{end}");
+            let part = compressor
+                .decompress_range_sized(&frame, &[], start, end - start, data.len())
+                .unwrap();
+            assert_eq!(part, expected, "sized {start}..{end}");
+        }
+    }
+
+    /// A read with the decoded size decompresses no chunk of a frame that
+    /// holds more than that, also not for one byte of its end.
+    #[test]
+    fn blosc2_range_decode_refuses_more_than_the_decoded_size() {
+        let data = vec![0u8; 4097];
+        let frame = frame_of_chunks(&data, 4097, 4);
+        let result = small_chunk_compressor().decompress_range_sized(&frame, &[], 0, 1, 16);
+        assert!(matches!(
+            result,
+            Err(CompressionError::DecodedSizeMismatch {
+                expected: 16,
+                actual: 4097,
+                ..
+            })
+        ));
+    }
+
+    /// Zeros of every size, as they are written now and in one chunk, as
+    /// releases up to 0.25.0 wrote them.
+    #[test]
+    fn blosc2_zeros_that_fill_no_whole_item_are_read() {
+        for typesize in [2, 3, 4, 5, 8] {
+            for len in (1..=80).chain([1505, 4097, 65_537]) {
+                let data = vec![0u8; len];
+                let compressor = Blosc2Compressor {
+                    codec: Blosc2Codec::Lz4,
+                    clevel: 5,
+                    typesize,
+                    nthreads: 0,
+                };
+                let written = compressor.compress(&data).unwrap().data;
+                // Items of one byte where the size fills no whole item, which
+                // releases up to 0.25.0 can read.
+                let items = if len.is_multiple_of(typesize) {
+                    typesize
+                } else {
+                    1
+                };
+                assert_eq!(open_frame(&written).unwrap().schunk.typesize(), items);
+                assert_eq!(written[48..52], (items as i32).to_be_bytes());
+                for frame in [written, frame_of_chunks(&data, len, typesize)] {
+                    let what = format!("{len} bytes, items of {typesize}");
+                    assert_eq!(compressor.decompress(&frame, len).unwrap(), data, "{what}");
+                    let part = compressor
+                        .decompress_range_sized(&frame, &[], len - 1, 1, len)
+                        .unwrap();
+                    assert_eq!(part, [0], "{what}");
+                    let part = compressor.decompress_range(&frame, &[], 0, len).unwrap();
+                    assert_eq!(part, data, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blosc2_a_chunk_over_the_limit_is_not_decompressed() {
+        let data: Vec<u8> = (0..4097).map(|i| (i % 251) as u8).collect();
+        let bytes = frame_of_chunks(&data, 4097, 4);
+        let mut frame = open_frame(&bytes).unwrap();
+        let chunk = frame.schunk.get_chunk(0).unwrap();
+        let error = decompress_chunk(&chunk, 4096).unwrap_err().to_string();
+        assert!(error.contains("over the limit"), "{error}");
+        assert_eq!(decompress_chunk(&chunk, 4097).unwrap(), data);
+    }
+
+    /// A chunk of zeros with chunks of other values after it, as a payload
+    /// larger than one chunk can give.
+    #[test]
+    fn blosc2_a_chunk_of_zeros_before_other_chunks_is_read() {
+        let mut data = vec![0u8; 4 * 4096];
+        for (i, byte) in data.iter_mut().enumerate().skip(4096) {
+            *byte = (i % 251) as u8;
+        }
+        let compressor = small_chunk_compressor();
+        let frame = compressor
+            .compress_with_chunk_bytes(&data, 4096)
+            .unwrap()
+            .data;
+        assert_eq!(compressor.decompress(&frame, data.len()).unwrap(), data);
+        let part = compressor
+            .decompress_range_sized(&frame, &[], 4000, 5000, data.len())
+            .unwrap();
+        assert_eq!(part, data[4000..9000]);
     }
 
     /// A small input with the production default `chunk_bytes` must stay
