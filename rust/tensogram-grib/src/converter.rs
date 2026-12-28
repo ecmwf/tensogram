@@ -21,8 +21,8 @@ use crate::error::GribError;
 use crate::input::{path_messages, reader_messages};
 use crate::library;
 use crate::metadata::{
-    GribKeySet, extract_all_namespace_keys, extract_mars_keys, extract_reconstruct_keys,
-    read_string,
+    GribKeySet, NOTHING_MISSING_KEY, USUAL_MISSING_VALUE, extract_all_namespace_keys,
+    extract_mars_keys, extract_reconstruct_keys, read_string,
 };
 
 /// Options for GRIB → Tensogram conversion.
@@ -67,7 +67,10 @@ impl Default for ConvertOptions {
 /// Data extracted from a single GRIB message.
 pub(crate) struct GribExtracted {
     pub(crate) keys: GribKeySet,
+    /// The values, NaN at the missing points.
     pub(crate) values: Vec<f64>,
+    /// Whether any point is missing.
+    pub(crate) has_missing: bool,
     pub(crate) shape: Vec<u64>,
     /// Non-mars namespace keys (`{ ns → { key → value } }`).
     /// `None` when `preserve_all_keys` is disabled.
@@ -83,6 +86,9 @@ pub(crate) struct GribExtracted {
 /// payload and its MARS namespace keys (discovered dynamically), and
 /// produces one or more Tensogram messages depending on
 /// [`ConvertOptions::grouping`].
+///
+/// Missing points are NaN in the data.  A message that holds any is encoded
+/// with [`EncodeOptions::allow_nan`], whatever `options` says.
 ///
 /// A GRIB message of several fields gives one object per field. The path may
 /// name a pipe, such as `/dev/stdin`; its content is then copied into a
@@ -145,9 +151,8 @@ fn extract_messages(
 ) -> Result<Vec<GribExtracted>, GribError> {
     let mut grib_messages = Vec::new();
     for msg in messages {
-        let msg = msg?;
+        let mut msg = msg?;
         let mut keys = extract_mars_keys(&msg)?;
-        let values: Vec<f64> = msg.get("values")?;
 
         // gridType is outside the MARS namespace — read it separately
         // and store as "grid" within the mars key set.
@@ -199,19 +204,63 @@ fn extract_messages(
         };
 
         // Always capture the key-set needed to rebuild the message on export.
-        let reconstruct_keys = extract_reconstruct_keys(&msg)?;
+        let mut reconstruct_keys = extract_reconstruct_keys(&msg)?;
+
+        // After every other key: the values are read with a `missingValue`
+        // that the statistics of the field must not see.
+        let (values, has_missing) = read_values(&mut msg)?;
+
+        // A bitmap that marks no point, over values of which one is the usual
+        // `missingValue`: `to-grib` must not take that value for a missing point.
+        if !has_missing
+            && reconstruct_keys.contains_key("bitmapPresent")
+            && values.contains(&USUAL_MISSING_VALUE)
+        {
+            reconstruct_keys.insert(
+                NOTHING_MISSING_KEY.to_string(),
+                CborValue::Integer(0.into()),
+            );
+        }
 
         let shape = grid_shape(&msg, values.len(), grib_messages.len() + 1)?;
 
         grib_messages.push(GribExtracted {
             keys,
             values,
+            has_missing,
             shape,
             grib_keys,
             reconstruct_keys,
         });
     }
     Ok(grib_messages)
+}
+
+/// The values of one message, NaN at its missing points, and whether it has any.
+fn read_values(msg: &mut GribMessage) -> Result<(Vec<f64>, bool), GribError> {
+    // A bitmap, or a packing that codes the missing values itself.  Both keys
+    // are asked: with a damaged bitmap ecCodes cannot tell the second, and
+    // still has missing points.
+    let marks_missing = ["bitmapPresent", "missingValuesPresent"]
+        .iter()
+        .any(|key| msg.get::<i64>(key).is_ok_and(|marks| marks != 0));
+    if marks_missing {
+        // ecCodes writes this at the missing points and compares nothing with
+        // it, so no value of the field can be taken for a missing one.
+        msg.set("missingValue", f64::NAN)?;
+    }
+    let values: Vec<f64> = msg.get("values")?;
+    // Counted here: `numberOfMissing` knows only the points of a bitmap.
+    let has_missing = marks_missing && values.iter().any(|value| value.is_nan());
+    Ok((values, has_missing))
+}
+
+/// The options to encode these fields as one message with: NaN is allowed when
+/// one of them has missing points.
+fn encode_options_for(options: &EncodeOptions, fields: &[GribExtracted]) -> EncodeOptions {
+    let mut options = options.clone();
+    options.allow_nan |= fields.iter().any(|field| field.has_missing);
+    options
 }
 
 /// The shape of the values of one message: `[Nj, Ni]` for a grid with rows
@@ -317,7 +366,8 @@ fn convert_one_to_one(
         };
 
         let (desc, data_bytes) = build_data_object(&msg.values, &msg.shape, pipeline)?;
-        let encoded = encode(&global_meta, &[(&desc, &data_bytes)], encode_options)
+        let options = encode_options_for(encode_options, std::slice::from_ref(msg));
+        let encoded = encode(&global_meta, &[(&desc, &data_bytes)], &options)
             .map_err(|e| GribError::Encode(e.to_string()))?;
 
         results.push(encoded);
@@ -374,8 +424,9 @@ fn convert_merge_all(
         .map(|(desc, data)| (desc, data.as_slice()))
         .collect();
 
-    let encoded = encode(&global_meta, &refs, encode_options)
-        .map_err(|e| GribError::Encode(e.to_string()))?;
+    let options = encode_options_for(encode_options, messages);
+    let encoded =
+        encode(&global_meta, &refs, &options).map_err(|e| GribError::Encode(e.to_string()))?;
 
     Ok(vec![encoded])
 }

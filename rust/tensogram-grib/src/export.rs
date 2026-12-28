@@ -13,12 +13,16 @@
 //! captured keys + values, and re-emits GRIB.  This is the reverse of
 //! [`crate::convert_grib_file`].  See `plans/GRIB_NETCDF_ROUNDTRIP.md`.
 //!
-//! Scope: the grids of [`SAMPLES`].  The WMO geometry / product / packing /
-//! level keys, the identification section, and the ECMWF local-use section
-//! (section 2) are restored — `grib_compare` on all keys is clean for the real
-//! ECMWF field `2t.grib2`.  Each rebuilt message is read back, and refused
-//! when its parameter, grid, level or values are not the source's.
+//! Scope: the grids of [`SAMPLES`] and the product templates of
+//! [`PRODUCT_TEMPLATES`].  The WMO geometry / product / packing / level keys,
+//! the identification section, and the ECMWF local-use section (section 2) are
+//! restored — `grib_compare` on all keys is clean for the real ECMWF field
+//! `2t.grib2`.  Each rebuilt message is read back, and refused when its
+//! parameter, product, grid, level or values are not the source's.
+//!
+//! NaN is a missing point: the rebuilt message marks it in a bitmap.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use ciborium::Value as CborValue;
@@ -29,7 +33,10 @@ use tensogram::{DecodeOptions, Dtype, decode};
 
 use crate::error::GribError;
 use crate::library;
-use crate::metadata::{LAYER_KEYS, read_cbor, read_code};
+use crate::metadata::{
+    LAYER_KEYS, NOTHING_MISSING_KEY, PRODUCT_TEMPLATES, TEMPLATE_KEY, USUAL_MISSING_VALUE,
+    product_keys, read_cbor, read_code, read_coded,
+};
 
 /// The grids that can be rebuilt, each with the ecCodes sample it starts
 /// from.  Other grids need keys that are not stored, such as the projection or
@@ -58,6 +65,7 @@ const PRIORITY_KEYS: &[&str] = &[
     "gridType",
     "setLocalDefinition",
     "grib2LocalSectionNumber",
+    TEMPLATE_KEY,
     "packingType",
     "bitsPerValue",
 ];
@@ -110,9 +118,9 @@ const CHECKED_KEYS: &[&str] = &[
 ///
 /// - [`GribError::InvalidData`] — the message is not decodable, an object is
 ///   not `float64`, an object lacks the `grib_repro` key-set (i.e. was not
-///   produced by `convert-grib`), its grid is not one of those that can be
-///   rebuilt, or the rebuilt message would not have its parameter, grid, level
-///   and values.
+///   produced by `convert-grib`), its grid or product template is not one of
+///   those that can be rebuilt, it holds an infinite value, or the rebuilt
+///   message would not have its parameter, product, grid, level and values.
 /// - [`GribError::EcCodes`] — ecCodes rejected a key or failed to encode.
 /// - [`GribError::UnsuitableLibrary`] — the ecCodes in use is too old or has
 ///   no MEMFS.
@@ -199,6 +207,77 @@ fn refused(object: usize, why: &str) -> GribError {
     ))
 }
 
+fn integer(repro: &BTreeMap<String, CborValue>, key: &str) -> Option<i64> {
+    let value = repro.get(key)?.as_integer()?;
+    i64::try_from(value).ok()
+}
+
+/// The product definition template of a message of edition 2: the one stored,
+/// else that of a single forecast, at one time (4.0) or over an interval (4.8).
+fn template_of(repro: &BTreeMap<String, CborValue>) -> i64 {
+    integer(repro, TEMPLATE_KEY).unwrap_or_else(|| {
+        let statistic = repro
+            .get("stepType")
+            .and_then(CborValue::as_text)
+            .is_some_and(|step_type| step_type != "instant");
+        if statistic { 8 } else { 0 }
+    })
+}
+
+/// Refuse a product of which not every key is stored.
+fn check_product(
+    object: usize,
+    repro: &BTreeMap<String, CborValue>,
+    edition: i64,
+) -> Result<(), GribError> {
+    if edition == 1 {
+        return match integer(repro, "localDefinitionNumber") {
+            Some(number) if number != 1 => Err(refused(
+                object,
+                &format!(
+                    "the keys of its local definition {number} are not stored, and only local \
+                     definition 1 can be rebuilt"
+                ),
+            )),
+            _ => Ok(()),
+        };
+    }
+    let template = template_of(repro);
+    if !PRODUCT_TEMPLATES
+        .iter()
+        .any(|&(number, _)| number == template)
+    {
+        let supported: Vec<_> = PRODUCT_TEMPLATES
+            .iter()
+            .map(|(number, _)| format!("4.{number}"))
+            .collect();
+        return Err(refused(
+            object,
+            &format!(
+                "it has product definition template 4.{template}, and only these templates can \
+                 be rebuilt: {}",
+                supported.join(", ")
+            ),
+        ));
+    }
+    match integer(repro, "numberOfTimeRange") {
+        Some(ranges) if ranges != 1 => Err(refused(
+            object,
+            &format!("it has {ranges} time ranges, and only one can be rebuilt"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A value that no point of the field has, to stand for the missing points.
+fn value_of_no_point(values: &[f64]) -> f64 {
+    let mut marker = USUAL_MISSING_VALUE;
+    while values.contains(&marker) {
+        marker = marker * 10.0 + 9.0;
+    }
+    marker
+}
+
 /// Build a message from the sample, set the captured keys + values, and
 /// return the encoded GRIB message bytes.
 fn reconstruct_message(
@@ -207,6 +286,10 @@ fn reconstruct_message(
     values: &[f64],
 ) -> Result<Vec<u8>, GribError> {
     let sample = sample_of(object, repro)?;
+    let edition = integer(repro, "edition").unwrap_or(2);
+    check_product(object, repro, edition)?;
+    let template = template_of(repro);
+    let product = product_keys(edition, template);
     // These shapes come with a radius or axes of their own, which are not
     // stored.
     if let Some(shape) = repro.get("shapeOfTheEarth")
@@ -219,11 +302,8 @@ fn reconstruct_message(
             "the size of the shape of the Earth it uses is not stored",
         ));
     }
-    if values.iter().any(|value| !value.is_finite()) {
-        return Err(refused(
-            object,
-            "GRIB cannot store a value that is not finite",
-        ));
+    if values.iter().any(|value| value.is_infinite()) {
+        return Err(refused(object, "GRIB cannot store an infinite value"));
     }
     let mut msg = GribMessage::from_sample(sample)?;
 
@@ -256,9 +336,11 @@ fn reconstruct_message(
     for k in repro.keys() {
         let k = k.as_str();
         let set_elsewhere = k == "pl"
+            || k == NOTHING_MISSING_KEY
             || PRIORITY_KEYS.contains(&k)
             || LEVEL_KEYS.contains(&k)
             || LAYER_KEYS.contains(&k)
+            || product.contains(&k)
             || (has_param_id && PARAMETER_NAMES.contains(&k));
         if !set_elsewhere {
             set(&mut msg, k);
@@ -289,30 +371,66 @@ fn reconstruct_message(
     if repro.get("paramId") != read_cbor(&msg, "paramId").as_ref() {
         set(&mut msg, "paramId");
     }
-    // Values last — this sizes the data section (`numberOfValues`).
-    msg.set("values", values)?;
+    // The parameter and the local section may select another product template.
+    if edition == 2 && msg.get::<i64>(TEMPLATE_KEY).ok() != Some(template) {
+        msg.set(TEMPLATE_KEY, template)?;
+    }
+    // A range of steps holds only once the message is a statistic over time.
+    if repro.get("stepRange") != read_cbor(&msg, "stepRange").as_ref() {
+        set(&mut msg, "stepType");
+        set(&mut msg, "stepRange");
+    }
+    // What the product says beyond its parameter, level and step comes last, so
+    // that nothing set after it changes it.
+    for &k in &product {
+        set(&mut msg, k);
+    }
 
-    check_keys(object, &msg, repro, values.len())?;
-    check_values(object, &msg, values)?;
+    // NaN is a missing point.  A bitmap that marks no point is rebuilt too.
+    let marker = (values.iter().any(|value| value.is_nan())
+        || repro.contains_key(NOTHING_MISSING_KEY))
+    .then(|| value_of_no_point(values));
+    let coded: Cow<[f64]> = match marker {
+        Some(marker) => {
+            msg.set("bitmapPresent", 1_i64)?;
+            msg.set("missingValue", marker)?;
+            let marked = values.iter().map(|&v| if v.is_nan() { marker } else { v });
+            marked.collect::<Vec<_>>().into()
+        }
+        None => values.into(),
+    };
+    // Values last — this sizes the data section (`numberOfValues`).
+    msg.set("values", coded.as_ref())?;
+
+    check_keys(object, &msg, repro, &product, values.len())?;
+    check_values(object, &msg, &coded, marker)?;
 
     Ok(msg.to_vec()?)
 }
 
-/// Refuse a message whose parameter, grid or level is not the source's.
+/// Refuse a message whose parameter, product, grid or level is not the source's.
 fn check_keys(
     object: usize,
     msg: &GribMessage,
     repro: &BTreeMap<String, CborValue>,
+    product: &[&str],
     values: usize,
 ) -> Result<(), GribError> {
+    let not_kept = |key: &str| refused(object, &format!("'{key}' would not be kept"));
+    if integer(repro, "edition") != Some(1)
+        && msg.get::<i64>(TEMPLATE_KEY).ok() != Some(template_of(repro))
+    {
+        return Err(not_kept(TEMPLATE_KEY));
+    }
     let named = CHECKED_KEYS.iter().map(|&key| (key, read_cbor(msg, key)));
     let coded = LAYER_KEYS.iter().map(|&key| (key, read_code(msg, key)));
-    for (key, found) in named.chain(coded) {
+    let of_product = product.iter().map(|&key| (key, read_coded(msg, key)));
+    for (key, found) in named.chain(coded).chain(of_product) {
         let Some(wanted) = repro.get(key) else {
             continue;
         };
         if !found.is_some_and(|found| same(wanted, &found)) {
-            return Err(refused(object, &format!("'{key}' would not be kept")));
+            return Err(not_kept(key));
         }
     }
     let points = msg.get::<i64>("numberOfDataPoints")?;
@@ -339,8 +457,14 @@ fn same(a: &CborValue, b: &CborValue) -> bool {
 
 /// Refuse a message that does not give the values back, up to what its
 /// packing loses: one step of the packed integers, and the precision of single
-/// floats.
-fn check_values(object: usize, msg: &GribMessage, values: &[f64]) -> Result<(), GribError> {
+/// floats.  `marker` stands for the missing points, which must stay exactly
+/// where they are.
+fn check_values(
+    object: usize,
+    msg: &GribMessage,
+    values: &[f64],
+    marker: Option<f64>,
+) -> Result<(), GribError> {
     let factor = |key| msg.get::<i64>(key).ok().and_then(|f| i32::try_from(f).ok());
     let step = match (
         msg.get::<i64>("bitsPerValue"),
@@ -354,10 +478,13 @@ fn check_values(object: usize, msg: &GribMessage, values: &[f64]) -> Result<(), 
     };
     let stored: Vec<f64> = msg.get("values")?;
     let kept = stored.len() == values.len()
-        && values
-            .iter()
-            .zip(&stored)
-            .all(|(a, b)| (a - b).abs() <= step + 1e-6 * a.abs());
+        && values.iter().zip(&stored).all(|(&a, &b)| {
+            if marker.is_some_and(|marker| a == marker || b == marker) {
+                a == b
+            } else {
+                (a - b).abs() <= step + 1e-6 * a.abs()
+            }
+        });
     if kept {
         Ok(())
     } else {
@@ -396,6 +523,8 @@ fn set_key(msg: &mut GribMessage, key: &str, value: &CborValue) -> Result<(), Gr
                 }
             }
         }
+        // Coded as missing.
+        CborValue::Null => msg.set_value_missing(key)?,
         _ => {}
     }
     Ok(())

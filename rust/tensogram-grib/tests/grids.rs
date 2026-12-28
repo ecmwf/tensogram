@@ -82,16 +82,22 @@ fn floats(payload: &[u8]) -> Vec<f64> {
 
 /// The values of a fixture: 0, 1, 2 and so on, with every seventh point from
 /// the fourth missing under a bitmap.
-fn expected(points: usize, bitmap: bool) -> Vec<f64> {
+fn expected(points: usize, bitmap: bool) -> Vec<u64> {
     (0..points)
         .map(|i| {
             if bitmap && i % 7 == 3 {
-                9999.0
+                f64::NAN
             } else {
                 i as f64
             }
         })
+        .map(f64::to_bits)
         .collect()
+}
+
+/// The bits of the values, so that the NaN of a missing point compares.
+fn bits(payload: &[u8]) -> Vec<u64> {
+    floats(payload).into_iter().map(f64::to_bits).collect()
 }
 
 #[test]
@@ -109,7 +115,7 @@ fn field_on_a_reduced_grid_has_one_dimension() {
                 assert_eq!(objects.len(), 1, "{name}");
                 assert_eq!(objects[0].0.shape, [points as u64], "{name}");
                 assert_eq!(objects[0].0.strides, [1], "{name}");
-                assert_eq!(floats(&objects[0].1), expected(points, bitmap), "{name}");
+                assert_eq!(bits(&objects[0].1), expected(points, bitmap), "{name}");
             }
         }
     }
@@ -270,7 +276,7 @@ fn field_whose_values_do_not_run_along_rows_has_one_dimension() {
     for name in ["scan_columns.grib2", "scan_alternate_rows.grib2"] {
         let (_, objects) = decode(&convert(name));
         assert_eq!(objects[0].0.shape, [496], "{name}");
-        assert_eq!(floats(&objects[0].1), expected(496, false), "{name}");
+        assert_eq!(bits(&objects[0].1), expected(496, false), "{name}");
     }
 }
 
@@ -283,7 +289,7 @@ fn other_grids_are_converted() {
         assert_eq!(objects[0].1.len(), points * 8, "{name}");
         // Spectral coefficients are packed with a scaling of their own.
         if name != "sh.grib2" {
-            assert_eq!(floats(&objects[0].1), expected(points, false), "{name}");
+            assert_eq!(bits(&objects[0].1), expected(points, false), "{name}");
         }
     }
 }
@@ -371,11 +377,19 @@ fn to_grib_refuses_a_shape_of_the_earth_it_cannot_rebuild() {
     assert!(text.contains("shape of the Earth"), "{text}");
 }
 
+/// NaN is a missing point, but GRIB has nothing for an infinite value.
 #[test]
 fn to_grib_refuses_values_it_cannot_store() {
-    let message = changed(&convert("small.grib2"), |_, payload| {
-        payload[..8].copy_from_slice(&f64::NAN.to_le_bytes());
-    });
+    let (mut meta, mut objects) = decode(&convert("small.grib2"));
+    meta.base[0].remove("_reserved_");
+    meta.reserved.clear();
+    let (descriptor, payload) = &mut objects[0];
+    payload[..8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    let options = EncodeOptions {
+        allow_inf: true,
+        ..EncodeOptions::default()
+    };
+    let message = tensogram::encode(&meta, &[(descriptor, payload)], &options).expect("encode");
     let text = refusal(&message);
-    assert!(text.contains("value"), "{text}");
+    assert!(text.contains("infinite value"), "{text}");
 }

@@ -48,6 +48,30 @@ With a bitmap, every seventh point from the fourth is missing (9999).
   sample with ``jPointsAreConsecutive`` and ``alternativeRowScanning`` set.
 - ``rotated_ll.grib2``, ``sh.grib2`` (T10), ``polar_stereographic.grib2``,
   ``lambert.grib2``, ``healpix.grib2`` (Nside 2), ``unstructured.grib2``.
+
+The kinds of product, each as ``small.grib2`` with another product definition:
+
+- ``ensemble.grib2`` (template 4.1, member 7 of 51, with the ECMWF local
+  section), ``ensemble_accumulation.grib2`` (4.11),
+  ``ensemble_mean.grib2`` (4.2), ``ensemble_mean_accumulation.grib2`` (4.12),
+  ``probability.grib2`` (4.5, above a limit, so the other one is missing),
+  ``probability_accumulation.grib2`` (4.9) and ``percentile.grib2`` (4.10).
+- ``process.grib2``: an analysis with a background process, a process
+  identifier and data cut-off times; ``no_cut_off.grib2`` codes the cut-off
+  times as missing.
+- ``member.grib1``, ``control.grib1`` and ``member_accumulation.grib1``:
+  edition 1 with the ECMWF local definition 1.  ``accumulation.grib1`` is a
+  single forecast.  ``seasonal.grib1`` has the local definition 16.
+
+Fields with missing points, again every seventh point from the fourth:
+
+- ``missing_ieee.grib2``: a bitmap, packed as IEEE.
+- ``missing_complex.grib2`` and ``missing_spatial.grib2``: no bitmap, the
+  complex packings code the missing values themselves.
+- ``missing_all.grib2``: every point is missing.
+- ``missing_and_9999.grib2``: a bitmap, and the value 9999 at the first point.
+- ``bitmap_full_9999.grib2``: a bitmap that marks no point, and the value 9999
+  at the first point.
 """
 
 import pathlib
@@ -233,6 +257,111 @@ def other_grids(work):
     grid("unstructured_grid", {}, 100, "unstructured.grib2")
 
 
+def products(work):
+    ensemble = {
+        "typeOfEnsembleForecast": 3,
+        "perturbationNumber": 7,
+        "numberOfForecastsInEnsemble": 51,
+    }
+    mean = {"derivedForecast": 4, "numberOfForecastsInEnsemble": 51}
+    probability = {
+        "forecastProbabilityNumber": 2,
+        "totalNumberOfForecastProbabilities": 5,
+        "probabilityType": 3,
+        "scaleFactorOfLowerLimit": 1,
+        "scaledValueOfLowerLimit": 25,
+        "scaleFactorOfUpperLimit": "MISSING",
+        "scaledValueOfUpperLimit": "MISSING",
+    }
+    accumulation = {"paramId": 228, "stepType": '"accum"', "startStep": 0, "endStep": 6}
+
+    def product(target, template, keys):
+        keys = {"productDefinitionTemplateNumber": template, **keys}
+        field(work, SAMPLE, keys, POINTS, HERE / target)
+
+    local = {
+        "setLocalDefinition": 1,
+        "localDefinitionNumber": 1,
+        "marsType": '"pf"',
+        "marsStream": '"enfo"',
+    }
+    product("ensemble.grib2", 1, {**local, "step": 12, **ensemble})
+    product("ensemble_accumulation.grib2", 11, {**accumulation, **ensemble})
+    product("ensemble_mean.grib2", 2, {"step": 12, **mean})
+    product("ensemble_mean_accumulation.grib2", 12, {**accumulation, **mean})
+    product("probability.grib2", 5, {"step": 12, **probability})
+    product("probability_accumulation.grib2", 9, {**accumulation, **probability})
+    product(
+        "percentile.grib2",
+        10,
+        {"paramId": 228, "percentileValue": 90, "startStep": 0, "endStep": 6},
+    )
+
+    process = {
+        "localTablesVersion": 1,
+        "significanceOfReferenceTime": 0,
+        "typeOfGeneratingProcess": 0,
+        "backgroundProcess": 5,
+        "generatingProcessIdentifier": 77,
+        "hoursAfterDataCutoff": 3,
+        "minutesAfterDataCutoff": 30,
+    }
+    field(work, SAMPLE, process, POINTS, HERE / "process.grib2")
+    no_cut_off = {
+        "hoursAfterDataCutoff": "MISSING",
+        "minutesAfterDataCutoff": "MISSING",
+    }
+    field(work, SAMPLE, no_cut_off, POINTS, HERE / "no_cut_off.grib2")
+
+    edition_1 = "regular_ll_sfc_grib1"
+    member = {
+        "marsType": '"pf"',
+        "marsStream": '"enfo"',
+        "perturbationNumber": 7,
+        "numberOfForecastsInEnsemble": 51,
+    }
+    control = {
+        "marsType": '"cf"',
+        "marsStream": '"enfo"',
+        "numberOfForecastsInEnsemble": 51,
+    }
+    field(work, edition_1, {**member, "step": 12}, POINTS, HERE / "member.grib1")
+    field(work, edition_1, control, POINTS, HERE / "control.grib1")
+    keys = {**accumulation, **member}
+    field(work, edition_1, keys, POINTS, HERE / "member_accumulation.grib1")
+    field(work, edition_1, accumulation, POINTS, HERE / "accumulation.grib1")
+    seasonal = {"setLocalDefinition": 1, "localDefinitionNumber": 16}
+    field(work, edition_1, seasonal, POINTS, HERE / "seasonal.grib1")
+
+
+def missing_points(work):
+    missing = [9999 if i % 7 == 3 else i for i in range(POINTS)]
+    keys = {"paramId": 130, "bitsPerValue": 16, "missingValue": 9999}
+    bitmap = {**keys, "bitmapPresent": 1}
+
+    ieee = {**bitmap, "packingType": '"grid_ieee"'}
+    with_values(work, sample(), ieee, missing, HERE / "missing_ieee.grib2")
+    for name, packing in (
+        ("missing_complex.grib2", "grid_complex"),
+        ("missing_spatial.grib2", "grid_complex_spatial_differencing"),
+    ):
+        managed = {
+            **keys,
+            "packingType": f'"{packing}"',
+            "missingValueManagementUsed": 1,
+        }
+        with_values(work, sample(), managed, missing, HERE / name)
+    nothing = [9999] * POINTS
+    with_values(work, sample(), bitmap, nothing, HERE / "missing_all.grib2")
+
+    # Here the marker of the missing points is not 9999, which is a value.
+    other = {**bitmap, "missingValue": -1}
+    values = [9999 if i == 0 else -1 if i % 7 == 3 else i for i in range(POINTS)]
+    with_values(work, sample(), other, values, HERE / "missing_and_9999.grib2")
+    values = [9999 if i == 0 else i for i in range(POINTS)]
+    with_values(work, sample(), other, values, HERE / "bitmap_full_9999.grib2")
+
+
 def every_fourth_point(source):
     """The values of the 721 x 1440 field ``source`` at every whole degree."""
     lines = run("grib_get_data", str(source)).splitlines()[1:]
@@ -290,6 +419,8 @@ def main():
 
         reduced_grids(work)
         other_grids(work)
+        products(work)
+        missing_points(work)
 
 
 if __name__ == "__main__":

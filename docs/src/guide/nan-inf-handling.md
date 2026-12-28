@@ -35,6 +35,7 @@ and the normative spec in
 | Finite data only, want hard failure on contamination | default (both off) |
 | Zarr missing data, sensor gaps | `allow_nan=true` |
 | NetCDF conversion without `simple_packing` (NaN in the data, or from [fill values](convert-netcdf.md#packed-data)) | none: the importer turns `allow_nan` on itself |
+| GRIB conversion without `simple_packing` of fields with [missing points](../grib/overview.md#missing-points) | none: the importer turns `allow_nan` on itself |
 | Propagating numerical overflow as `±Inf` | `allow_inf=true` |
 | Mixed missing-value / overflow data | both `true` |
 
@@ -112,9 +113,10 @@ The two importers treat NaN differently:
 - **NetCDF**: the importer always turns `allow_nan` on (CLI, Python and
   Rust). A variable with NaN is not packed by `simple_packing`. ±Inf is
   rejected unless `allow_inf` is set.
-- **GRIB**: the importer does not turn it on. NaN and ±Inf are rejected
-  unless the matching option is set. The importer does not turn missing
-  GRIB points into NaN: they keep the ecCodes `missingValue` number.
+- **GRIB**: missing points are NaN, and the importer turns `allow_nan` on for
+  a message that holds any (CLI, Python and Rust). Without missing points,
+  NaN coded as a value, as IEEE packing can, is rejected unless `allow_nan` is
+  set. ±Inf is rejected unless `allow_inf` is set.
 
 The Python functions `convert_grib`, `convert_grib_buffer` and
 `convert_netcdf` take `allow_nan` and `allow_inf`, which act like the command
@@ -124,7 +126,8 @@ line's `--allow-nan` and `--allow-inf`:
 |---|---|
 | NetCDF with NaN | `tensogram.convert_netcdf(path)`. NaN is restored on decode; `allow_nan` changes nothing. |
 | NetCDF with ±Inf | `tensogram.convert_netcdf(path, allow_inf=True)` |
-| GRIB with NaN values | `tensogram.convert_grib(path, allow_nan=True)` |
+| GRIB with missing points | `tensogram.convert_grib(path)`. NaN is restored on decode. |
+| GRIB with NaN coded as a value | `tensogram.convert_grib(path, allow_nan=True)` |
 | GRIB with ±Inf values | `tensogram.convert_grib(path, allow_inf=True)` |
 
 `convert_grib_buffer` takes the same arguments as `convert_grib`. In Rust, set

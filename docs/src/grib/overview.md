@@ -68,11 +68,27 @@ number of points of each row is in `base[i]["grib_repro"]["pl"]`, and in
 `base[i]["grib"]["geography"]["pl"]` with `--all-keys`. It takes about 7.5 KB
 for each field of an O1280 grid.
 
-Missing points of a field with a bitmap have the value `9999`, the missing
-value of ecCodes. They are not NaN.
-
 A message is refused with `GribError::InvalidData` when it holds another number
 of values than its grid has points.
+
+## Missing Points
+
+A missing point is **NaN** in the data object. This holds for a field with a
+bitmap, and for complex packing that codes missing values itself
+(`missingValueManagementUsed`). A value that the field really holds, `9999`
+included, stays a value.
+
+A Tensogram message with such a field is encoded with `allow_nan`: a mask keeps
+the positions, and decoding gives NaN back. You do not set the option. A message
+without missing points is encoded as without it. See
+[NaN / Inf handling](../guide/nan-inf-handling.md).
+
+`simple_packing` cannot pack a field with missing points: the conversion fails
+with an error that names NaN. Leave the encoding at `none` for such input.
+Compression still applies.
+
+Releases up to 0.25.0 stored `9999` at missing points, and the files they wrote
+still hold it.
 
 ## Messages of Several Fields
 
@@ -140,23 +156,37 @@ It is much narrower than the import:
 - Only these grids are rebuilt: `regular_ll`, `regular_gg`, `reduced_gg`
   (classic and octahedral) and `reduced_ll`. Rotated, projected, spectral,
   HEALPix and unstructured grids are refused.
-- Values that are not finite are refused. Give a missing point the value
-  `9999`, as the import does: a bitmap is written for a field that had one.
+- Only the products below are rebuilt.
+- NaN is written as a missing point, in a bitmap. This is also so for a field
+  whose packing coded its missing values itself. Infinite values are refused.
+
+| Product | GRIB 2 product definition template |
+|---|---|
+| Forecast or analysis at one time | 4.0 |
+| Ensemble member | 4.1 |
+| Ensemble mean, spread and other derived values | 4.2 |
+| Probability | 4.5 |
+| Accumulation, maximum and other statistics over a time interval | 4.8 |
+| The same of probabilities, members and derived values | 4.9, 4.11, 4.12 |
+
+A time interval must have one time range. Other templates, such as percentiles
+(4.10) or re-forecasts, are refused.
+
+For GRIB 1, the ECMWF local definition 1 is rebuilt, with the ensemble member.
+A message with another local definition is refused.
 
 Each rebuilt message is read back before it is returned. It is refused with
-`GribError::InvalidData` when its parameter, date, time, step, grid, level or
-values are not those of the field it was made from. The values are compared up
-to what the packing of the message loses.
+`GribError::InvalidData` when its parameter, product, date, time, step, grid,
+level or values are not those of the field it was made from. The values are
+compared up to what the packing of the message loses.
 
 **Not every GRIB key is kept.** Keys that the import does not store come from
-the ecCodes sample, without an error. Among them:
+the ecCodes sample, without an error. The values, and what the checks above
+name, do not depend on them.
 
-- the ensemble member: an ensemble field comes back as a single forecast,
-  without `perturbationNumber` and `numberOfForecastsInEnsemble`;
-- `backgroundProcess` and `significanceOfReferenceTime`;
-- `hoursAfterDataCutoff` and `minutesAfterDataCutoff`.
-
-Do not use `to-grib` where these keys matter.
+A file converted by release 0.25.0 or earlier does not hold the keys of the
+ensemble and probability products: such fields come back as single forecasts,
+without an error. Convert the GRIB file again.
 
 ## See also
 

@@ -120,3 +120,7 @@ ecCodes uses sentinel values for missing keys:
 - String: `"MISSING"` or `"not_found"` → skipped
 - Integer: `2147483647` or `-2147483647` → skipped
 - Float: `NaN` or `Inf` → skipped
+
+In `base[i]["grib_repro"]`, which `to-grib` reads, a key of the product
+definition that is coded as missing is stored as null, such as the upper limit
+of the probability of exceeding a value.

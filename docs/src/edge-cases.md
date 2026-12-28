@@ -457,17 +457,19 @@ The shape is `[Nj, Ni]` (row-major) when ecCodes has both `Ni` and `Nj`. It is `
 
 It is also 1-D when the values are stored column by column (`jPointsAreConsecutive`) or along rows that alternate in direction (`alternativeRowScanning`). See [Grids and Shapes](grib/overview.md#grids-and-shapes).
 
-### Missing Points Are 9999
+### Missing Points Are NaN
 
-A point that the bitmap of a GRIB field marks as missing has the value `9999` in the data object, the missing value of ecCodes. It is not NaN.
+A missing point of a GRIB field is NaN in the data object, whether a bitmap or the packing marks it. The message that holds it is encoded with `allow_nan`, without the option being set. A real value of `9999` stays `9999`. A field whose points are all missing is all NaN. `simple_packing` of a field with missing points is an error. See [Missing Points](grib/overview.md#missing-points).
+
+A damaged message whose bitmap is shorter than its grid is still converted. The points that ecCodes reads as missing are NaN.
 
 ### GRIB Messages of Several Fields
 
 Each field of a GRIB message becomes a data object of its own. The content of a pipe or of a buffer is copied into a temporary file for this, so a temporary folder must be writable.
 
-### to-grib Keeps Only Some Keys
+### to-grib Rebuilds Only Some Messages
 
-`to-grib` rebuilds `regular_ll`, `regular_gg`, `reduced_gg` and `reduced_ll` grids, and refuses a message whose parameter, date, time, step, grid, level or values it cannot keep. It does **not** keep the ensemble member, `backgroundProcess` or `significanceOfReferenceTime`, and gives no error for them. See [Scope](grib/overview.md#scope).
+`to-grib` rebuilds `regular_ll`, `regular_gg`, `reduced_gg` and `reduced_ll` grids, the GRIB 2 product definition templates 4.0, 4.1, 4.2, 4.5, 4.8, 4.9, 4.11 and 4.12, and the GRIB 1 local definition 1. It refuses the others, and a message whose parameter, product, date, time, step, grid, level or values it cannot keep. A file converted by release 0.25.0 or earlier gives ensemble fields back as single forecasts. See [Scope](grib/overview.md#scope).
 
 ### Empty params in DataObjectDescriptor
 

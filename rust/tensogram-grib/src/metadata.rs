@@ -267,6 +267,151 @@ pub(crate) const LAYER_KEYS: &[&str] = &[
 /// The code of a surface that is not there.
 const NO_SURFACE: i64 = 255;
 
+/// The `missingValue` of a message that nothing else was set on.
+pub(crate) const USUAL_MISSING_VALUE: f64 = 9999.0;
+
+/// Stored, as 0, for a message whose bitmap marks no point while one of its
+/// values is [`USUAL_MISSING_VALUE`].
+pub(crate) const NOTHING_MISSING_KEY: &str = "numberOfMissing";
+
+/// The key of the product definition template.
+pub(crate) const TEMPLATE_KEY: &str = "productDefinitionTemplateNumber";
+
+/// The keys of the identification and product definition sections of edition 2
+/// that every product template has and that no namespace lists, each with the
+/// value of the samples.  A key is stored only when the message differs.
+const SECTION_KEYS: &[(&str, i64)] = &[
+    (TEMPLATE_KEY, 0),
+    ("localTablesVersion", 0),
+    ("significanceOfReferenceTime", 1),
+    ("backgroundProcess", 255),
+    ("hoursAfterDataCutoff", 0),
+    ("minutesAfterDataCutoff", 0),
+];
+
+/// The same for the ECMWF local definition of edition 1, which holds the member
+/// of an ensemble.  Only local definition 1 can be rebuilt, so the number of
+/// another one is stored for `to-grib` to refuse.
+const EDITION_1_KEYS: &[(&str, i64)] = &[
+    ("localDefinitionNumber", 1),
+    ("perturbationNumber", 0),
+    ("numberOfForecastsInEnsemble", 0),
+];
+
+/// A member of an ensemble.
+const ENSEMBLE_KEYS: &[&str] = &[
+    "typeOfEnsembleForecast",
+    "perturbationNumber",
+    "numberOfForecastsInEnsemble",
+];
+
+/// A value derived from all members, such as their mean or spread.
+const DERIVED_KEYS: &[&str] = &["derivedForecast", "numberOfForecastsInEnsemble"];
+
+/// The probability of an event.
+const PROBABILITY_KEYS: &[&str] = &[
+    "forecastProbabilityNumber",
+    "totalNumberOfForecastProbabilities",
+    "probabilityType",
+    "scaleFactorOfLowerLimit",
+    "scaledValueOfLowerLimit",
+    "scaleFactorOfUpperLimit",
+    "scaledValueOfUpperLimit",
+];
+
+/// A statistic over a time interval, such as an accumulation.
+const INTERVAL_KEYS: &[&str] = &[
+    "indicatorOfUnitOfTimeRange",
+    "forecastTime",
+    "yearOfEndOfOverallTimeInterval",
+    "monthOfEndOfOverallTimeInterval",
+    "dayOfEndOfOverallTimeInterval",
+    "hourOfEndOfOverallTimeInterval",
+    "minuteOfEndOfOverallTimeInterval",
+    "secondOfEndOfOverallTimeInterval",
+    "numberOfTimeRange",
+    "numberOfMissingInStatisticalProcess",
+    "typeOfStatisticalProcessing",
+    "typeOfTimeIncrement",
+    "indicatorOfUnitForTimeRange",
+    "lengthOfTimeRange",
+    "indicatorOfUnitForTimeIncrement",
+    "timeIncrement",
+];
+
+/// The product definition templates of edition 2 that `to-grib` can rebuild,
+/// each with the keys it adds to those of template 4.0.
+pub(crate) const PRODUCT_TEMPLATES: &[(i64, &[&[&str]])] = &[
+    (0, &[]),
+    (1, &[ENSEMBLE_KEYS]),
+    (2, &[DERIVED_KEYS]),
+    (5, &[PROBABILITY_KEYS]),
+    (8, &[INTERVAL_KEYS]),
+    (9, &[PROBABILITY_KEYS, INTERVAL_KEYS]),
+    (11, &[ENSEMBLE_KEYS, INTERVAL_KEYS]),
+    (12, &[DERIVED_KEYS, INTERVAL_KEYS]),
+];
+
+/// The keys of the product definition of a message of this edition and product
+/// template that are set and checked after all others.
+pub(crate) fn product_keys(edition: i64, template: i64) -> Vec<&'static str> {
+    if edition == 1 {
+        return EDITION_1_KEYS
+            .iter()
+            .map(|&(key, _)| key)
+            .filter(|&key| key != "localDefinitionNumber")
+            .collect();
+    }
+    let section = SECTION_KEYS.iter().map(|&(key, _)| key);
+    let of_template = PRODUCT_TEMPLATES
+        .iter()
+        .filter(|(number, _)| *number == template)
+        .flat_map(|(_, groups)| groups.iter().copied().flatten().copied());
+    section
+        .filter(|&key| key != TEMPLATE_KEY)
+        .chain(of_template)
+        .collect()
+}
+
+/// Read a key of the product definition: the number that is coded, or null when
+/// it is coded as missing.  `None` when the message has no such key.
+pub(crate) fn read_coded(msg: &GribMessage, name: &str) -> Option<CborValue> {
+    if msg.key(name).is_value_missing().ok()? {
+        return Some(CborValue::Null);
+    }
+    msg.get::<i64>(name)
+        .ok()
+        .map(|number| CborValue::Integer(number.into()))
+}
+
+/// Store what the message says about its product beyond what the namespaces
+/// list.
+fn extract_product_keys(msg: &GribMessage, edition: i64, keys: &mut BTreeMap<String, CborValue>) {
+    let usual_keys = match edition {
+        1 => EDITION_1_KEYS,
+        _ => SECTION_KEYS,
+    };
+    for &(key, usual) in usual_keys {
+        if let Some(value) = read_coded(msg, key)
+            && value != CborValue::Integer(usual.into())
+        {
+            keys.insert(key.to_string(), value);
+        }
+    }
+    if edition != 2 {
+        return;
+    }
+    let Ok(template) = msg.get::<i64>(TEMPLATE_KEY) else {
+        return;
+    };
+    for key in product_keys(edition, template) {
+        let section_key = SECTION_KEYS.iter().any(|&(section, _)| section == key);
+        if !section_key && let Some(value) = read_coded(msg, key) {
+            keys.insert(key.to_string(), value);
+        }
+    }
+}
+
 /// Capture the key-set needed to rebuild this message from an ecCodes sample.
 ///
 /// Stored flat under `base[i]["grib_repro"]`; consumed by the `to-grib`
@@ -285,7 +430,9 @@ pub(crate) fn extract_reconstruct_keys(
             keys.insert(k.to_string(), cbor);
         }
     }
-    let edition_2 = msg.get::<i64>("edition").is_ok_and(|edition| edition == 2);
+    let edition = msg.get::<i64>("edition")?;
+    extract_product_keys(msg, edition, &mut keys);
+    let edition_2 = edition == 2;
     let shape = edition_2.then_some(("shapeOfTheEarth", SPHERE_OF_6371_KM));
     for &(key, usual) in KEYS_OF_NO_NAMESPACE.iter().chain(&shape) {
         if let Ok(value) = msg.get::<i64>(key)
