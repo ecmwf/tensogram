@@ -277,6 +277,25 @@ inline void check(tgm_error err) {
     throw_for_code(err, message, object_index);
 }
 
+/// Reject a string that cannot survive the trip through a C string.
+///
+/// The C ABI takes NUL-terminated `const char*`, so an interior NUL would
+/// silently truncate the value — opening a *different* object than the
+/// caller named.  std::string / std::string_view can carry one, so the
+/// wrapper checks rather than letting the truncation happen.
+inline void require_nul_free(std::string_view value, const char* what) {
+    if (value.find('\0') != std::string_view::npos) {
+        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
+                                std::string(what) + " must not contain an embedded NUL");
+    }
+}
+
+/// @p value as the C string that the C ABI takes, refused if it has a NUL.
+inline const char* c_string(const std::string& value, const char* what) {
+    require_nul_free(value, what);
+    return value.c_str();
+}
+
 /// Releases the FFI byte buffer it holds.
 struct owned_bytes {
     tgm_bytes_t raw{};
@@ -795,7 +814,7 @@ public:
                  : std::vector<std::uint64_t>{};
     }
 
-    /// Tensor strides (in bytes) as a vector.
+    /// Tensor strides (in elements, not bytes) as a vector.
     [[nodiscard]] std::vector<std::uint64_t> strides() const {
         const auto n = ndim();
         const auto* p = tgm_object_strides(msg_, index_);
@@ -1604,19 +1623,6 @@ struct remote_scan_options {
 
 namespace detail {
 
-/// Reject a string that cannot survive the trip through a C string.
-///
-/// The C ABI takes NUL-terminated `const char*`, so an interior NUL would
-/// silently truncate the value — opening a *different* object than the
-/// caller named.  std::string / std::string_view can carry one, so the
-/// wrapper checks rather than letting the truncation happen.
-inline void require_nul_free(std::string_view value, const char* what) {
-    if (value.find('\0') != std::string_view::npos) {
-        throw invalid_arg_error(TGM_ERROR_INVALID_ARG,
-                                std::string(what) + " must not contain an embedded NUL");
-    }
-}
-
 }  // namespace detail
 
 /// True when @p source is a URL this build can open remotely.
@@ -1655,7 +1661,7 @@ public:
     /// @throws io_error if the file does not exist or cannot be opened.
     [[nodiscard]] static file open(const std::string& path) {
         tgm_file_t* raw = nullptr;
-        detail::check(tgm_file_open(path.c_str(), &raw));
+        detail::check(tgm_file_open(detail::c_string(path, "path"), &raw));
         return file(raw);
     }
 
@@ -1664,7 +1670,7 @@ public:
     /// @throws io_error if the file cannot be created.
     [[nodiscard]] static file create(const std::string& path) {
         tgm_file_t* raw = nullptr;
-        detail::check(tgm_file_create(path.c_str(), &raw));
+        detail::check(tgm_file_create(detail::c_string(path, "path"), &raw));
         return file(raw);
     }
 
@@ -1782,17 +1788,17 @@ public:
         if (detail::needs_encode_options(opts)) {
             const TgmEncodeOptions c_opts = detail::build_encode_opts(opts);
             detail::check(tgm_file_append_with_encode_options(
-                handle_.get(), metadata_json.c_str(),
+                handle_.get(), detail::c_string(metadata_json, "metadata_json"),
                 sg.ptrs.data(), sg.lens.data(),
                 objects.size(), opts.threads, &c_opts));
         } else if (mask_holder.active) {
             detail::check(tgm_file_append_with_options(
-                handle_.get(), metadata_json.c_str(),
+                handle_.get(), detail::c_string(metadata_json, "metadata_json"),
                 sg.ptrs.data(), sg.lens.data(),
                 objects.size(), hash, opts.threads,
                 &mask_holder.value));
         } else {
-            detail::check(tgm_file_append(handle_.get(), metadata_json.c_str(),
+            detail::check(tgm_file_append(handle_.get(), detail::c_string(metadata_json, "metadata_json"),
                                            sg.ptrs.data(), sg.lens.data(),
                                            objects.size(), hash, opts.threads));
         }
@@ -2378,14 +2384,14 @@ public:
         if (detail::needs_encode_options(opts)) {
             const TgmEncodeOptions c_opts = detail::build_encode_opts(opts);
             detail::check(tgm_streaming_encoder_create_with_encode_options(
-                path.c_str(), metadata_json.c_str(), opts.threads, &c_opts, &raw));
+                detail::c_string(path, "path"), detail::c_string(metadata_json, "metadata_json"), opts.threads, &c_opts, &raw));
         } else if (mask_holder.active) {
             detail::check(tgm_streaming_encoder_create_with_options(
-                path.c_str(), metadata_json.c_str(), hash, opts.threads,
+                detail::c_string(path, "path"), detail::c_string(metadata_json, "metadata_json"), hash, opts.threads,
                 &mask_holder.value, &raw));
         } else {
             detail::check(tgm_streaming_encoder_create(
-                path.c_str(), metadata_json.c_str(), hash, opts.threads, &raw));
+                detail::c_string(path, "path"), detail::c_string(metadata_json, "metadata_json"), hash, opts.threads, &raw));
         }
         handle_.reset(raw);
     }
@@ -2410,7 +2416,7 @@ public:
     /// or finish().
     void write_preceder(const std::string& metadata_json) {
         detail::check(tgm_streaming_encoder_write_preceder(
-            handle_.get(), metadata_json.c_str()));
+            handle_.get(), detail::c_string(metadata_json, "metadata_json")));
     }
 
     /// Add message-level annotations to the footer metadata frame.
@@ -2432,14 +2438,14 @@ public:
     /// Callable at any point before finish().
     void set_footer_metadata(const std::string& metadata_json) {
         detail::check(tgm_streaming_encoder_set_footer_metadata(
-            handle_.get(), metadata_json.c_str()));
+            handle_.get(), detail::c_string(metadata_json, "metadata_json")));
     }
 
     /// Write a single data object.
     void write_object(const std::string& descriptor_json,
                       const std::uint8_t* data, std::size_t len) {
         detail::check(tgm_streaming_encoder_write(
-            handle_.get(), descriptor_json.c_str(), data, len));
+            handle_.get(), detail::c_string(descriptor_json, "descriptor_json"), data, len));
     }
 
     /// Write a single pre-encoded data object.
@@ -2461,7 +2467,7 @@ public:
     void write_object_pre_encoded(const std::string& descriptor_json,
                                    const std::uint8_t* data, std::size_t len) {
         detail::check(tgm_streaming_encoder_write_pre_encoded(
-            handle_.get(), descriptor_json.c_str(), data, len));
+            handle_.get(), detail::c_string(descriptor_json, "descriptor_json"), data, len));
     }
 
     /// Number of objects written so far.
@@ -2498,7 +2504,10 @@ private:
 ///                       extra keys (e.g. "mars") which become message-level
 ///                       annotations in the `_extra_` CBOR section.
 /// @param objects        Vector of (pointer, length) pairs — one per
-///                       descriptor entry.
+///                       descriptor entry.  Each buffer is row-major (C
+///                       order) for the descriptor's `shape`, with its bytes
+///                       already in `byte_order`; `strides` are in elements.
+///                       The other calls that take data expect the same.
 /// @param opts           Encoding options (hash algorithm, etc.).
 /// @return The encoded message as a byte vector.
 [[nodiscard]] inline std::vector<std::uint8_t> encode(
@@ -2516,18 +2525,18 @@ private:
         // option struct, which also carries the hash algorithm and the mask
         // policy — so there is no separate `hash_algo` argument here.
         const TgmEncodeOptions c_opts = detail::build_encode_opts(opts);
-        detail::check(tgm_encode_with_encode_options(metadata_json.c_str(),
+        detail::check(tgm_encode_with_encode_options(detail::c_string(metadata_json, "metadata_json"),
                                                      sg.ptrs.data(), sg.lens.data(),
                                                      objects.size(), opts.threads,
                                                      &c_opts, &bytes.raw));
     } else if (mask_ptr != nullptr) {
-        detail::check(tgm_encode_with_options(metadata_json.c_str(),
+        detail::check(tgm_encode_with_options(detail::c_string(metadata_json, "metadata_json"),
                                               sg.ptrs.data(), sg.lens.data(), objects.size(),
                                               hash, opts.threads,
                                               mask_ptr,
                                               &bytes.raw));
     } else {
-        detail::check(tgm_encode(metadata_json.c_str(),
+        detail::check(tgm_encode(detail::c_string(metadata_json, "metadata_json"),
                                  sg.ptrs.data(), sg.lens.data(), objects.size(),
                                  hash, opts.threads,
                                  &bytes.raw));
@@ -2597,7 +2606,7 @@ private:
     detail::scatter_gather sg(objects);
     const char* hash = opts.hash_algo.empty() ? nullptr : opts.hash_algo.c_str();
     detail::owned_bytes bytes;
-    detail::check(tgm_encode_pre_encoded(metadata_json.c_str(),
+    detail::check(tgm_encode_pre_encoded(detail::c_string(metadata_json, "metadata_json"),
                                           sg.ptrs.data(), sg.lens.data(),
                                           objects.size(), hash,
                                           opts.threads, &bytes.raw));
@@ -2807,7 +2816,7 @@ namespace detail {
 [[nodiscard]] inline std::vector<scan_entry> scan_file(std::string_view path) {
     const std::string path_str(path);
     tgm_scan_result_t* raw = nullptr;
-    detail::check(tgm_scan_file(path_str.c_str(), &raw));
+    detail::check(tgm_scan_file(detail::c_string(path_str, "path"), &raw));
     return detail::collect_scan_result(raw);
 }
 
@@ -2826,7 +2835,7 @@ namespace detail {
     const std::string path_str(path);
     const TgmScanOptions c_opts = detail::to_c_scan_options(opts);
     tgm_scan_result_t* raw = nullptr;
-    detail::check(tgm_scan_file_with_options(path_str.c_str(), &c_opts, &raw));
+    detail::check(tgm_scan_file_with_options(detail::c_string(path_str, "path"), &c_opts, &raw));
     return detail::collect_scan_result(raw);
 }
 

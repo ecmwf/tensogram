@@ -46,9 +46,9 @@ std::filesystem::path make_multi_object_file() {
     const std::string meta = R"({
         "version": 3,
         "descriptors": [
-            {"type":"ntensor","ndim":1,"shape":[4],"strides":[4],
+            {"type":"ntensor","ndim":1,"shape":[4],"strides":[1],
              "dtype":"float32","encoding":"none","filter":"none","compression":"none"},
-            {"type":"ntensor","ndim":1,"shape":[3],"strides":[8],
+            {"type":"ntensor","ndim":1,"shape":[3],"strides":[1],
              "dtype":"float64","encoding":"none","filter":"none","compression":"none"},
             {"type":"ntensor","ndim":1,"shape":[64],"strides":[1],
              "dtype":"uint8","encoding":"none","filter":"none","compression":"none"}

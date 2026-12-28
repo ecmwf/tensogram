@@ -118,7 +118,7 @@ export interface DataObjectDescriptor {
   ndim: number;
   /** Size of each dimension. `[]` for a scalar. */
   shape: readonly number[];
-  /** Element stride per dimension. `[]` for a scalar. */
+  /** Stride per dimension, in elements (not bytes). `[]` for a scalar. */
   strides: readonly number[];
   /** Element type. */
   dtype: Dtype;
@@ -328,9 +328,10 @@ export interface EncodeInput {
   /** Shape, dtype, and encoding-pipeline configuration for this object. */
   descriptor: DataObjectDescriptor;
   /**
-   * Raw payload bytes in native byte order. Any `ArrayBufferView` is
-   * accepted (`TypedArray`, `DataView`, ...); the wrapper normalises
-   * to a `Uint8Array` view before the WASM call.
+   * The elements, row-major (C order) for `descriptor.shape`. A typed array
+   * is in the host's byte order and is stored in `descriptor.byte_order`.
+   * Raw bytes (`Uint8Array`, `DataView`) are stored as they are, so they
+   * must already be in that order.
    */
   data: ArrayBufferView;
 }

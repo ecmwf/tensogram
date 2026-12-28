@@ -24,7 +24,7 @@ pub(crate) fn decompress_to_size(
     if size != expected_size {
         return Err(CompressionError::DecodedSizeMismatch {
             codec: "lz4",
-            expected: expected_size,
+            expected: expected_size as u64,
             actual: size as u64,
         });
     }

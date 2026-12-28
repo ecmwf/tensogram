@@ -1086,11 +1086,10 @@ class TestDefaultFillValueComprehensive:
 
         from tensogram_zarr.mapping import _default_fill_value
 
-        # complex starts with "complex", not "float" — but the prefix
-        # check should still match
-        # Actually "complex" doesn't start with "float" or "bfloat"
-        # but our code checks _FLOAT_LIKE_PREFIXES = ("float", "bfloat", "complex")
-        assert math.isnan(_default_fill_value("complex128"))
+        # Zarr takes the real and the imaginary part.
+        real, imaginary = _default_fill_value("complex128")
+        assert math.isnan(real)
+        assert math.isnan(imaginary)
 
     def test_unknown_dtype_fill(self):
         from tensogram_zarr.mapping import _default_fill_value

@@ -32,7 +32,7 @@ TEST(DescriptorTest, Ndim1D) {
 
 TEST(DescriptorTest, Ndim2D) {
     // 2x3 float32 array
-    std::string json = R"({"version":3,"descriptors":[{"type":"ndarray","ndim":2,"shape":[2,3],"strides":[12,4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
+    std::string json = R"({"version":3,"descriptors":[{"type":"ndarray","ndim":2,"shape":[2,3],"strides":[3,1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
     std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
     std::vector<std::pair<const std::uint8_t*, std::size_t>> objects = {
         {reinterpret_cast<const std::uint8_t*>(values.data()),
@@ -48,26 +48,30 @@ TEST(DescriptorTest, Ndim2D) {
 // shape and strides
 // ---------------------------------------------------------------------------
 
-TEST(DescriptorTest, ShapeAndStrides) {
-    std::string json = R"({"version":3,"descriptors":[{"type":"ndarray","ndim":2,"shape":[2,3],"strides":[12,4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
-    std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+TEST(DescriptorTest, ElementsOfA2DArrayAreRowMajorWithStridesInElements) {
+    std::string json = R"({"version":3,"descriptors":[{"type":"ndarray","ndim":2,"shape":[2,3],"strides":[3,1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
+    const float values[2][3] = {{10.0f, 11.0f, 12.0f}, {20.0f, 21.0f, 22.0f}};
     std::vector<std::pair<const std::uint8_t*, std::size_t>> objects = {
-        {reinterpret_cast<const std::uint8_t*>(values.data()),
-         values.size() * sizeof(float)}
+        {reinterpret_cast<const std::uint8_t*>(&values[0][0]), sizeof(values)}
     };
     auto encoded = tensogram::encode(json, objects);
     auto msg = tensogram::decode(encoded.data(), encoded.size());
     auto obj = msg.object(0);
 
-    auto shape = obj.shape();
-    ASSERT_EQ(shape.size(), 2u);
-    EXPECT_EQ(shape[0], 2u);
-    EXPECT_EQ(shape[1], 3u);
+    const auto shape = obj.shape();
+    const auto strides = obj.strides();
+    ASSERT_EQ(shape, (std::vector<std::uint64_t>{2, 3}));
+    ASSERT_EQ(strides, (std::vector<std::uint64_t>{3, 1}));
 
-    auto strides = obj.strides();
-    ASSERT_EQ(strides.size(), 2u);
-    EXPECT_EQ(strides[0], 12u);
-    EXPECT_EQ(strides[1], 4u);
+    // A reader finds element (i, j) `i * strides[0] + j * strides[1]`
+    // elements into the data.
+    const float* data = obj.data_as<float>();
+    for (std::size_t i = 0; i < shape[0]; ++i) {
+        for (std::size_t j = 0; j < shape[1]; ++j) {
+            EXPECT_EQ(data[i * strides[0] + j * strides[1]], values[i][j])
+                << "element (" << i << ", " << j << ")";
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -82,7 +86,7 @@ TEST(DescriptorTest, DtypeStringFloat32) {
 }
 
 TEST(DescriptorTest, DtypeStringFloat64) {
-    std::string json = R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[2],"strides":[8],"dtype":"float64","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
+    std::string json = R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[2],"strides":[1],"dtype":"float64","byte_order":"little","encoding":"none","filter":"none","compression":"none"}]})";
     std::vector<double> values = {1.0, 2.0};
     std::vector<std::pair<const std::uint8_t*, std::size_t>> objects = {
         {reinterpret_cast<const std::uint8_t*>(values.data()),

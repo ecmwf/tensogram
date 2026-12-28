@@ -38,13 +38,12 @@ std::vector<std::uint8_t> encode_one(const std::string& dtype_name,
                                      std::size_t elem_bits,
                                      std::size_t count,
                                      const std::string& byte_order_name) {
-    const std::size_t stride = elem_bits >= 8 ? elem_bits / 8 : 1;
     const std::size_t bytes = (elem_bits * count + 7) / 8;
     // encode() consumes the bytes during the call, so a local buffer is fine.
     const std::vector<std::uint8_t> data(bytes, 0x01);
     const std::string json =
         R"({"descriptors":[{"type":"ndarray","ndim":1,"shape":[)" + std::to_string(count) +
-        R"(],"strides":[)" + std::to_string(stride) + R"(],"dtype":")" + dtype_name +
+        R"(],"strides":[1],"dtype":")" + dtype_name +
         R"(","byte_order":")" + byte_order_name +
         R"(","encoding":"none","filter":"none","compression":"none"}]})";
     std::vector<std::pair<const std::uint8_t*, std::size_t>> objects{{data.data(), data.size()}};

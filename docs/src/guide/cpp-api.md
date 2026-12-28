@@ -36,6 +36,25 @@ auto obj = msg.object(0);
 const float* values = obj.data_as<float>();
 ```
 
+## Array layout
+
+The data of an object is one flat buffer, and the descriptor says how to read
+it:
+
+- **Row-major** (C order) for `shape`: the last index varies fastest. Element
+  `(i, j)` of shape `[2, 3]` is element `i * 3 + j` of the buffer. Column-major
+  data is not noticed: its values end up in the wrong places.
+- The bytes are in the descriptor's `byte_order`. The library does not convert
+  them: native bytes declared `"big"` decode wrong, without an error.
+- `strides` are in **elements**, not bytes: `[3, 1]` for shape `[2, 3]`. The
+  library checks only that there is one for each dimension.
+
+A `std::string` with a NUL byte in it would be cut on its way to the C
+library. Metadata JSON, descriptor JSON, paths, URLs and storage options with
+one are refused with `tensogram::invalid_arg_error` (the callback, coroutine
+and `std::future` calls report it like any other failed launch). An integer
+literal in JSON outside -2^63 to 2^64-1 is a `tensogram::metadata_error`.
+
 ## RAII Classes
 
 | Class | Wraps | Cleanup |

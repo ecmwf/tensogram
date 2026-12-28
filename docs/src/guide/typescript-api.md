@@ -67,6 +67,19 @@ const arr = objects[0].data();  // Float32Array (inferred from dtype)
 console.log(arr.length);        // 20000
 ```
 
+## Array layout
+
+The data of an object is one flat buffer, and the descriptor says how to read
+it:
+
+- **Row-major** (C order) for `shape`: the last index varies fastest. Element
+  `(i, j)` of shape `[2, 3]` is element `i * 3 + j` of the buffer. Column-major
+  data is not noticed: its values end up in the wrong places.
+- The bytes are in the descriptor's `byte_order`. A typed array is converted to
+  it; raw bytes (`Uint8Array`, `DataView`) must already be in it.
+- `strides` are in **elements**, not bytes: `[3, 1]` for shape `[2, 3]`. The
+  library checks only that there is one for each dimension.
+
 ## API surface
 
 ### `init(opts?)`

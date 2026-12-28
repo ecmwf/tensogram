@@ -40,7 +40,7 @@ namespace {
 std::string f32_descriptor(std::size_t count) {
     return R"({"type":"ndarray","ndim":1,"shape":[)" +
            std::to_string(count) +
-           R"(],"strides":[4],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"})";
+           R"(],"strides":[1],"dtype":"float32","byte_order":"little","encoding":"none","filter":"none","compression":"none"})";
 }
 
 } // anonymous namespace

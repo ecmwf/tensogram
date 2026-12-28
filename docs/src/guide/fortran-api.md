@@ -30,6 +30,12 @@ If you exchange `.tgm` data between Fortran and other languages, account
 for that transpose (or transpose on one side). This is the single most
 common source of cross-language confusion.
 
+The descriptor that the binding writes is that of a **row-major** array of the
+reversed shape: its bytes are in `byte_order` (the host's), and its `strides`
+are in **elements**, not bytes (`[ni, 1]`). A descriptor JSON that you write
+yourself follows the same rules: the buffer is row-major for the `shape` you
+give, in `byte_order`, with element strides.
+
 ## Install and link
 
 The binding links the system `libtensogram` discovered through
@@ -185,6 +191,9 @@ end if
 
 - `tensogram_last_error()` returns the thread-local message from the most
   recent failing call.
+- `tensogram_last_error_object_index()` returns the number of the object,
+  counted from 1, whose hash is missing or wrong; 0 when the error is not
+  about one object. Call it right after the failing call.
 - `tensogram_strerror(err)` returns a static description of a code.
 - `tensogram_check(err, context)` is a convenience guard: it is a no-op
   on success and prints `context` + the detail then `error stop`s on

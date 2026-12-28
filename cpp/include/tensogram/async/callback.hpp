@@ -268,7 +268,14 @@ inline void launch_with_callback(std::chrono::milliseconds timeout,
         return;
     }
     tgm_async_task_t* task = nullptr;
-    const tgm_error err = start(static_cast<std::uint64_t>(timeout.count()), &task);
+    tgm_error err = TGM_ERROR_OK;
+    try {
+        err = start(static_cast<std::uint64_t>(timeout.count()), &task);
+    } catch (const tensogram::invalid_arg_error& refused) {
+        // An argument that cannot be passed to C, refused before the call.
+        cb(result<T>::err(refused.code(), refused.what()));
+        return;
+    }
     if (err != TGM_ERROR_OK) {
         cb(result<T>::err(err, error_message_from_last()));
         return;
@@ -493,7 +500,7 @@ public:
         detail::launch_with_callback<async_file>(
             timeout, std::move(cb), &async_file::join_result,
             [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
-                return tgm_async_file_open(path.c_str(), token ? token->raw() : nullptr,
+                return tgm_async_file_open(tensogram::detail::c_string(path, "path"), token ? token->raw() : nullptr,
                                            timeout_ms, task);
             });
     }
@@ -520,22 +527,22 @@ public:
         std::function<void(result<async_file>)> cb,
         cancellation_token* token = nullptr,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero()) {
-        // The FFI copies every key/value string into an owned map
-        // before returning, so these `c_str()` views only need to
-        // stay valid across the synchronous launch call below.
-        std::vector<const char*> keys;
-        std::vector<const char*> values;
-        keys.reserve(storage_options.size());
-        values.reserve(storage_options.size());
-        for (const auto& [k, v] : storage_options) {
-            keys.push_back(k.c_str());
-            values.push_back(v.c_str());
-        }
         detail::launch_with_callback<async_file>(
             timeout, std::move(cb), &async_file::join_result,
             [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
+                // The FFI copies every key/value string into an owned map
+                // before returning, so these views only need to stay valid
+                // across the call below.
+                std::vector<const char*> keys;
+                std::vector<const char*> values;
+                keys.reserve(storage_options.size());
+                values.reserve(storage_options.size());
+                for (const auto& [k, v] : storage_options) {
+                    keys.push_back(tensogram::detail::c_string(k, "storage option key"));
+                    values.push_back(tensogram::detail::c_string(v, "storage option value"));
+                }
                 return tgm_async_file_open_remote(
-                    url.c_str(),
+                    tensogram::detail::c_string(url, "url"),
                     keys.empty() ? nullptr : keys.data(),
                     values.empty() ? nullptr : values.data(),
                     storage_options.size(),
@@ -771,7 +778,8 @@ public:
             timeout, std::move(cb), &async_streaming_encoder::join_result,
             [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
                 return tgm_async_streaming_encoder_create(
-                    path.c_str(), metadata_json.c_str(),
+                    tensogram::detail::c_string(path, "path"),
+                    tensogram::detail::c_string(metadata_json, "metadata_json"),
                     hash_algo.empty() ? nullptr : hash_algo.c_str(), threads,
                     token ? token->raw() : nullptr, timeout_ms, task);
             });
@@ -795,7 +803,8 @@ public:
         launch_void(timeout, std::move(cb),
                     [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
                         return tgm_async_streaming_encoder_write_object(
-                            handle_.get(), descriptor_json.c_str(), data, len,
+                            handle_.get(),
+                            tensogram::detail::c_string(descriptor_json, "descriptor_json"), data, len,
                             token ? token->raw() : nullptr, timeout_ms, task);
                     });
     }
@@ -810,7 +819,8 @@ public:
         launch_void(timeout, std::move(cb),
                     [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
                         return tgm_async_streaming_encoder_write_pre_encoded(
-                            handle_.get(), descriptor_json.c_str(), data, len,
+                            handle_.get(),
+                            tensogram::detail::c_string(descriptor_json, "descriptor_json"), data, len,
                             token ? token->raw() : nullptr, timeout_ms, task);
                     });
     }
@@ -825,7 +835,8 @@ public:
         launch_void(timeout, std::move(cb),
                     [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
                         return tgm_async_streaming_encoder_write_preceder(
-                            handle_.get(), metadata_json.c_str(),
+                            handle_.get(),
+                            tensogram::detail::c_string(metadata_json, "metadata_json"),
                             token ? token->raw() : nullptr, timeout_ms, task);
                     });
     }
@@ -842,7 +853,8 @@ public:
         launch_void(timeout, std::move(cb),
                     [&](std::uint64_t timeout_ms, tgm_async_task_t** task) {
                         return tgm_async_streaming_encoder_set_footer_metadata(
-                            handle_.get(), metadata_json.c_str(),
+                            handle_.get(),
+                            tensogram::detail::c_string(metadata_json, "metadata_json"),
                             token ? token->raw() : nullptr, timeout_ms, task);
                     });
     }

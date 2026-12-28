@@ -89,7 +89,7 @@ contains
       allocate(lens(size(names)), data(0))
       do k = 1, size(names)
          if (k > 1) json = json // ','
-         json = json // desc1(trim(names(k)), widths(k))
+         json = json // desc1(trim(names(k)))
          data = [data, spread(int(k, c_int8_t), 1, widths(k))]
          lens(k) = int(widths(k), c_size_t)
       end do
@@ -207,16 +207,13 @@ contains
       end select
    end function expected_byte_order
 
-   !> A single-element 1-D descriptor of `dtype` (`width` bytes per element,
-   !> no encoding pipeline, so the pre-encoded bytes ARE the element bytes).
-   function desc1(dtype, width) result(s)
+   !> A single-element 1-D descriptor of `dtype`, no encoding pipeline, so the
+   !> pre-encoded bytes ARE the element bytes.
+   function desc1(dtype) result(s)
       character(len=*), intent(in) :: dtype
-      integer,          intent(in) :: width
       character(len=:), allocatable :: s
-      character(len=32) :: ws
-      write (ws, '(i0)') width
-      s = '{"type":"ndarray","ndim":1,"shape":[1],"strides":[' // trim(ws) //   &
-          '],"dtype":"' // dtype // '","byte_order":"' // host_bo() //          &
+      s = '{"type":"ndarray","ndim":1,"shape":[1],"strides":[1]' //             &
+          ',"dtype":"' // dtype // '","byte_order":"' // host_bo() //           &
           '","encoding":"none","filter":"none","compression":"none"}'
    end function desc1
 

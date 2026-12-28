@@ -234,8 +234,7 @@ Remove an entry here and update the matrix when a gap is closed.
 - [ ] **Fortran: bind what the C ABI has** — the thread budget;
   `restore_non_finite` and, for range reads, `verify_hash` (the
   `_with_options` functions); message, file and object iterators; file path and raw append; preceder and pre-encoded writes of the
-  streaming encoder; the object index of a hash error
-  (`tgm_last_error_object_index`).
+  streaming encoder.
 - [ ] **TypeScript gaps** — an async streaming encoder (`onBytes` is
   synchronous); scanning a file without reading it whole; range decoding from a
   bare payload; byte-order, restore and `verifyHash` options of `decodeRange`;

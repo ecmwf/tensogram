@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import tensogram
+import zarr
 from tensogram_zarr import TensogramStore
 from tensogram_zarr.mapping import (
     _default_fill_value,
@@ -224,8 +225,8 @@ class TestFillValue:
     def test_bfloat16_fill_is_nan(self):
         assert np.isnan(_default_fill_value("bfloat16"))
 
-    def test_complex_fill_is_nan(self):
-        assert np.isnan(_default_fill_value("complex64"))
+    def test_complex_fill_is_nan_in_both_parts(self):
+        assert np.isnan(_default_fill_value("complex64")).tolist() == [True, True]
 
     def test_int_fill_is_zero(self):
         assert _default_fill_value("int32") == 0
@@ -477,3 +478,27 @@ class TestVariableNameResolutionOrder:
             # Should fallback to "object_0", NOT "from_extra"
             assert "object_0" in names
             assert "from_extra" not in names
+
+
+class TestComplexArrays:
+    @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+    def test_complex_object_opens_with_its_values(self, tmp_path: Path, dtype: str):
+        values = np.array([[1 + 2j, 3 - 4j], [complex(np.nan, 0), 5j]], dtype=dtype)
+        path = str(tmp_path / "complex.tgm")
+        with tensogram.TensogramFile.create(path) as f:
+            f.append(
+                {"base": [{"name": "spectrum"}]},
+                # A complex object takes the array of its parts.
+                [
+                    (
+                        {"type": "ntensor", "shape": [2, 2], "dtype": dtype},
+                        values.view(values.real.dtype),
+                    )
+                ],
+                allow_nan=True,
+            )
+
+        with TensogramStore(path, mode="r") as store:
+            array = zarr.open_group(store, mode="r")["spectrum"]
+            assert array.dtype == np.dtype(dtype)
+            np.testing.assert_array_equal(array[:], values)

@@ -341,6 +341,83 @@ async fn test_remote_decode_metadata_gives_the_footer_metadata() -> Result<(), B
     Ok(())
 }
 
+/// Two objects, the second in a frame too large to be fetched whole when only
+/// its descriptor is read, with an empty hash slot in both.
+fn message_with_empty_hash_slots(hashed: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+    let small = vec![7u8; 16];
+    let large = vec![7u8; 80_000];
+    let mut message = encode::encode(
+        &make_global_meta(),
+        &[
+            (&make_descriptor(vec![4]), &small),
+            (&make_descriptor(vec![20_000]), &large),
+        ],
+        &EncodeOptions {
+            hashing: hashed,
+            ..Default::default()
+        },
+    )?;
+    let slots: Vec<usize> = tensogram::frames(&message)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|frame| frame.frame_type.is_data_object())
+        // The frame ends with `[hash u64][ENDF]`.
+        .map(|frame| frame.offset + frame.length - 12)
+        .collect();
+    for at in slots {
+        message[at..at + 8].fill(0);
+    }
+    Ok(message)
+}
+
+/// A remote file goes by the `HASH_PRESENT` flag too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_stored_hash_goes_by_the_flag() -> Result<(), Box<dyn Error>> {
+    for (hashed, expected) in [(true, Some(0)), (false, None)] {
+        let server = MockServer::start(message_with_empty_hash_slots(hashed)?).await?;
+        let file = TensogramFile::open_source(server.url(), None)?;
+        let options = DecodeOptions::default();
+
+        let (_, descriptors) = file.decode_descriptors_with_hashes(0)?;
+        for (_, hash) in descriptors {
+            assert_eq!(hash, expected);
+        }
+        for index in 0..2 {
+            let (.., hash) = file.decode_object_with_hash(0, index, &options)?;
+            assert_eq!(hash, expected);
+        }
+        let batch = file.decode_object_batch_with_hashes(&[0], 1, &options)?;
+        assert_eq!(batch[0].3, expected);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "async")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_async_stored_hash_goes_by_the_flag() -> Result<(), Box<dyn Error>> {
+    for (hashed, expected) in [(true, Some(0)), (false, None)] {
+        let server = MockServer::start(message_with_empty_hash_slots(hashed)?).await?;
+        let file = TensogramFile::open_source(server.url(), None)?;
+        let options = DecodeOptions::default();
+
+        let (_, descriptors) = file.decode_descriptors_with_hashes_async(0).await?;
+        for (_, hash) in descriptors {
+            assert_eq!(hash, expected);
+        }
+        for index in 0..2 {
+            let (.., hash) = file
+                .decode_object_with_hash_async(0, index, &options)
+                .await?;
+            assert_eq!(hash, expected);
+        }
+        let batch = file
+            .decode_object_batch_with_hashes_async(&[0], 1, &options)
+            .await?;
+        assert_eq!(batch[0].3, expected);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_remote_decode_metadata() -> Result<(), Box<dyn Error>> {
     let msg = encode_test_message(vec![4], 42)?;

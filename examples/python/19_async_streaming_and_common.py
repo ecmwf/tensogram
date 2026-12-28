@@ -82,10 +82,9 @@ async def build_message() -> bytes:
 
 def show_common(msg: bytes) -> None:
     """Discover the metadata keys shared across every object."""
-    # Full `decode` surfaces the enriched footer metadata (with the
-    # per-object preceder payloads merged in); the fast `decode_metadata`
-    # only reads the streaming header, whose base is still empty here.
-    meta = tensogram.decode(msg).metadata
+    # `decode_metadata` gives the footer metadata of a finished stream, with
+    # the per-object preceder payloads merged in, without decoding any payload.
+    meta = tensogram.decode_metadata(msg)
     print(f"\ndecoded {meta.num_objects} objects; per-object mars.param:")
     for i, entry in enumerate(meta.base):
         print(f"  base[{i}].mars.param = {entry['mars']['param']}")

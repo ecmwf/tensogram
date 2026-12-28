@@ -242,6 +242,10 @@ _FLOAT_LIKE_PREFIXES = ("float", "bfloat", "complex")
 
 def _default_fill_value(zarr_dtype: str) -> Any:
     """Return a sensible default fill value for a Zarr dtype."""
+    # Zarr takes the fill value of a complex array as its real and imaginary
+    # parts, and refuses a single number for it.
+    if zarr_dtype.startswith("complex"):
+        return [float("nan"), float("nan")]
     if any(zarr_dtype.startswith(p) for p in _FLOAT_LIKE_PREFIXES):
         return float("nan")
     return 0

@@ -68,4 +68,4 @@ print(f"\nMetadata:")
 print(f"  version = {meta.version}")
 print(f"  descriptor shape  = {desc.shape}")
 print(f"  descriptor dtype  = {desc.dtype}")
-print(f"  descriptor hash   = {desc.hash}")
+print(f"  stored hash       = {desc.hash}")  # not checked here: verify_hash=True does

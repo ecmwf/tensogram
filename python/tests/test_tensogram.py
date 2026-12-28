@@ -567,26 +567,15 @@ class TestDataObjectDescriptor:
         assert desc.strides == [12, 4, 1]
 
     def test_hash_present(self):
-        """v3: `descriptor.hash` is always None (deprecated surface).
-
-        The per-object hash moved from the CBOR descriptor to the frame
-        footer's inline slot in v3 (see plans/WIRE_FORMAT.md §2.4).
-        `descriptor.hash` is retained on the Python class for source
-        compatibility but returns None regardless of whether the
-        encoder wrote a hash slot.  Use `tensogram validate --checksum`
-        for frame-level integrity.
-        """
-        data = np.ones(10, dtype=np.float32)
-        msg = encode_simple(data, hash_algo="xxh3")
+        """`descriptor.hash` is the hash stored with the object."""
+        msg = encode_simple(np.ones(10, dtype=np.float32), hash_algo="xxh3")
         _, objects = tensogram.decode(msg)
         desc, _ = objects[0]
-        # v3 contract: descriptor.hash is always None.
-        assert desc.hash is None
+        assert desc.hash == {"type": "xxh3", "value": tensogram.object_inline_hashes(msg)[0]}
 
     def test_hash_absent(self):
-        """Without hash, descriptor.hash is None (same as with-hash in v3)."""
-        data = np.ones(10, dtype=np.float32)
-        msg = encode_simple(data, hash_algo=None)
+        """Without a stored hash, descriptor.hash is None."""
+        msg = encode_simple(np.ones(10, dtype=np.float32), hash_algo=None)
         _, objects = tensogram.decode(msg)
         desc, _ = objects[0]
         assert desc.hash is None
@@ -1729,19 +1718,12 @@ class TestDescriptorCoverage:
         assert isinstance(desc.params, dict)
 
     def test_hash_with_xxh3(self):
-        """v3: `descriptor.hash` is deprecated — always None.
-
-        The per-object hash lives in the frame footer's inline slot
-        (plans/WIRE_FORMAT.md §2.4).  Python's `descriptor.hash`
-        stays on the class for source compatibility and returns
-        None regardless of the encoder's `hash` option.  Use the
-        validate API to confirm integrity.
-        """
+        """The stored hash is reported, and `validate` confirms it."""
         msg = encode_simple(np.ones(10, dtype=np.float32), hash_algo="xxh3")
         _, objects = tensogram.decode(msg)
         desc, _ = objects[0]
-        assert desc.hash is None
-        # Integrity verification lives at the validate layer now.
+        assert desc.hash["type"] == "xxh3"
+        assert len(desc.hash["value"]) == 16
         report = tensogram.validate(msg, level="checksum")
         assert report["hash_verified"], (
             f"checksum validation should pass on fresh encode, got: {report}"

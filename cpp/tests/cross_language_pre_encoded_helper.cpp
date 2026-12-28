@@ -68,7 +68,7 @@ int main() {
     // Build descriptor JSON for encoding="none" (raw pass-through).
     std::string json =
         R"({"version":3,"descriptors":[{"type":"ndarray","ndim":1,"shape":[1024],)"
-        R"("strides":[8],"dtype":"float64","byte_order":"little",)"
+        R"("strides":[1],"dtype":"float64","byte_order":"little",)"
         R"("encoding":"none","filter":"none","compression":"none"}]})";
 
     std::vector<std::pair<const std::uint8_t*, std::size_t>> objects = {

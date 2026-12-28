@@ -1461,7 +1461,8 @@ pub fn decode_range_pipeline(
             block_offsets,
             byte_start,
             byte_size,
-            estimate_decompressed_size(config),
+            // A `u64`: a part of more bytes than a `usize` counts can be read.
+            u64::try_from(exact_decoded_bytes(config)).unwrap_or(u64::MAX),
         )?,
     };
 

@@ -51,7 +51,7 @@ impl Compressor for SzipPureCompressor {
         block_offsets: &[u64],
         byte_pos: usize,
         byte_size: usize,
-        decoded_size: usize,
+        decoded_size: u64,
     ) -> Result<Vec<u8>, CompressionError> {
         check_szip_offsets(
             data.len(),

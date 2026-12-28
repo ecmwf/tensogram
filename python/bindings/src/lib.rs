@@ -304,6 +304,8 @@ fn extra_to_py(py: Python<'_>, extra: &BTreeMap<String, ciborium::Value>) -> PyR
 #[derive(Clone)]
 struct PyDataObjectDescriptor {
     inner: DataObjectDescriptor,
+    /// The inline xxh3 hash of the object's frame, taken when it was read.
+    hash: Option<u64>,
 }
 
 #[pymethods]
@@ -365,28 +367,25 @@ impl PyDataObjectDescriptor {
         extra_to_py(py, &self.inner.params)
     }
 
-    /// **Deprecated in v3 — always returns ``None``.**
+    /// The hash stored with the object, as
+    /// ``{"type": "xxh3", "value": "<16 hex digits>"}``, or ``None`` when
+    /// the message was written without hashes.
     ///
-    /// The per-object hash moved from the CBOR descriptor to the data
-    /// object frame's inline footer slot (see `plans/WIRE_FORMAT.md`
-    /// §2.4), so it is no longer carried by the descriptor.  The
-    /// descriptor alone cannot reach the slot — it does not retain the
-    /// surrounding wire bytes.
-    ///
-    /// To read the inline digests, pass the message bytes to the
-    /// module-level :func:`tensogram.object_inline_hashes` function,
-    /// which mirrors the Rust core ``data_object_inline_hashes`` walker::
-    ///
-    ///     msg = tensogram.encode(meta, [(desc, data)])   # hashing on
-    ///     digests = tensogram.object_inline_hashes(msg)
-    ///     # digests[i] is the 16-char xxh3-64 hex string for object i,
-    ///     # or None when that frame was written without a hash.
-    ///
-    /// To check the digests against the data, decode with
-    /// ``verify_hash=True`` or call ``validate()``.
+    /// It is the xxh3-64 digest of the object's frame, read along with the
+    /// object; reading it here does not check it against the data.  Decode
+    /// with ``verify_hash=True`` or call :func:`tensogram.validate` for that.
+    /// :func:`tensogram.object_inline_hashes` gives the digests of a whole
+    /// message.
     #[getter]
-    fn hash(&self, py: Python<'_>) -> PyResult<PyObject> {
-        Ok(py.None())
+    fn hash<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.hash
+            .map(|digest| {
+                let dict = PyDict::new(py);
+                dict.set_item("type", tensogram_lib::HASH_ALGORITHM_NAME)?;
+                dict.set_item("value", format!("{digest:016x}"))?;
+                Ok(dict)
+            })
+            .transpose()
     }
 
     fn __repr__(&self) -> String {
@@ -940,10 +939,13 @@ impl PyTensogramFile {
             verify_hash,
             ..Default::default()
         };
-        let (global_meta, data_objects) = py
-            .detach(|| self.file.decode_message(index, &options))
+        let (global_meta, data_objects, hashes) = py
+            .detach(|| {
+                let msg = self.file.read_message(index)?;
+                decode_with_hashes(&msg, &options)
+            })
             .map_err(to_py_err)?;
-        let result_list = data_objects_to_python(py, &data_objects)?;
+        let result_list = data_objects_to_python(py, &data_objects, &hashes)?;
         pack_message(py, PyMetadata { inner: global_meta }, result_list)
     }
 
@@ -959,15 +961,18 @@ impl PyTensogramFile {
 
     fn file_decode_descriptors(&self, py: Python<'_>, msg_index: usize) -> PyResult<PyObject> {
         let (meta, descriptors) = py
-            .detach(|| self.file.decode_descriptors(msg_index))
+            .detach(|| self.file.decode_descriptors_with_hashes(msg_index))
             .map_err(to_py_err)?;
         let desc_list: Vec<PyObject> = descriptors
             .iter()
-            .map(|d| {
-                Ok(PyDataObjectDescriptor { inner: d.clone() }
-                    .into_pyobject(py)?
-                    .into_any()
-                    .unbind())
+            .map(|(d, hash)| {
+                Ok(PyDataObjectDescriptor {
+                    inner: d.clone(),
+                    hash: *hash,
+                }
+                .into_pyobject(py)?
+                .into_any()
+                .unbind())
             })
             .collect::<PyResult<_>>()?;
         let result = PyDict::new(py);
@@ -997,11 +1002,14 @@ impl PyTensogramFile {
             restore_non_finite,
             ..Default::default()
         };
-        let (meta, desc, data) = py
-            .detach(|| self.file.decode_object(msg_index, obj_index, &options))
+        let (meta, desc, data, hash) = py
+            .detach(|| {
+                self.file
+                    .decode_object_with_hash(msg_index, obj_index, &options)
+            })
             .map_err(to_py_err)?;
         let arr = bytes_to_numpy(py, &desc, &data)?;
-        let py_desc = PyDataObjectDescriptor { inner: desc }
+        let py_desc = PyDataObjectDescriptor { inner: desc, hash }
             .into_pyobject(py)?
             .into_any()
             .unbind();
@@ -1072,15 +1080,15 @@ impl PyTensogramFile {
         let batch = py
             .detach(|| {
                 self.file
-                    .decode_object_batch(&msg_indices, obj_index, &options)
+                    .decode_object_batch_with_hashes(&msg_indices, obj_index, &options)
             })
             .map_err(to_py_err)?;
 
         let py_results: Vec<PyObject> = batch
             .into_iter()
-            .map(|(meta, desc, data)| {
+            .map(|(meta, desc, data, hash)| {
                 let arr = bytes_to_numpy(py, &desc, &data)?;
-                let py_desc = PyDataObjectDescriptor { inner: desc }
+                let py_desc = PyDataObjectDescriptor { inner: desc, hash }
                     .into_pyobject(py)?
                     .into_any()
                     .unbind();
@@ -1301,10 +1309,13 @@ impl PyFileIter {
         let i = self.index;
         self.index += 1;
         let options = DecodeOptions::default();
-        let (global_meta, data_objects) = py
-            .detach(|| self.file.decode_message(i, &options))
+        let (global_meta, data_objects, hashes) = py
+            .detach(|| {
+                let msg = self.file.read_message(i)?;
+                decode_with_hashes(&msg, &options)
+            })
             .map_err(to_py_err)?;
-        let result_list = data_objects_to_python(py, &data_objects)?;
+        let result_list = data_objects_to_python(py, &data_objects, &hashes)?;
         Ok(Some(pack_message(
             py,
             PyMetadata { inner: global_meta },
@@ -1493,8 +1504,9 @@ fn py_decode(
         verify_hash,
         ..Default::default()
     };
-    let (global_meta, data_objects) = py.detach(|| decode(&buf, &options).map_err(to_py_err))?;
-    let result_list = data_objects_to_python(py, &data_objects)?;
+    let (global_meta, data_objects, hashes) =
+        py.detach(|| decode_with_hashes(&buf, &options).map_err(to_py_err))?;
+    let result_list = data_objects_to_python(py, &data_objects, &hashes)?;
     pack_message(py, PyMetadata { inner: global_meta }, result_list)
 }
 
@@ -1550,7 +1562,8 @@ fn py_decode_with_masks(
     };
     let (global_meta, objects) =
         py.detach(|| tensogram_lib::decode_with_masks(&buf, &options).map_err(to_py_err))?;
-    let result_list = objects_with_masks_to_python(py, &objects)?;
+    let hashes = data_object_inline_hashes(&buf).map_err(to_py_err)?;
+    let result_list = objects_with_masks_to_python(py, &objects, &hashes)?;
     pack_message(py, PyMetadata { inner: global_meta }, result_list)
 }
 
@@ -1574,10 +1587,15 @@ fn py_decode_metadata(buf: &[u8]) -> PyResult<PyMetadata> {
 #[pyo3(name = "decode_descriptors")]
 fn py_decode_descriptors(py: Python<'_>, buf: &[u8]) -> PyResult<(PyMetadata, PyObject)> {
     let (gm, descs) = decode_descriptors(buf).map_err(to_py_err)?;
+    let hashes = data_object_inline_hashes(buf).map_err(to_py_err)?;
     let py_descs: Vec<PyObject> = descs
         .into_iter()
-        .map(|d| {
-            let obj = PyDataObjectDescriptor { inner: d };
+        .enumerate()
+        .map(|(i, d)| {
+            let obj = PyDataObjectDescriptor {
+                inner: d,
+                hash: hashes.get(i).copied().flatten(),
+            };
             Ok(Py::new(py, obj)?.into_any())
         })
         .collect::<PyResult<Vec<_>>>()?;
@@ -1623,10 +1641,15 @@ fn py_decode_object(
     };
     let (global_meta, desc, obj_bytes) =
         py.detach(|| decode_object(&buf, index, &options).map_err(to_py_err))?;
+    let hash = data_object_inline_hashes(&buf)
+        .map_err(to_py_err)?
+        .get(index)
+        .copied()
+        .flatten();
     let arr = bytes_to_numpy(py, &desc, &obj_bytes)?;
     Ok((
         PyMetadata { inner: global_meta },
-        PyDataObjectDescriptor { inner: desc },
+        PyDataObjectDescriptor { inner: desc, hash },
         arr,
     ))
 }
@@ -2116,9 +2139,9 @@ impl PyBufferIter {
             verify_hash: self.verify_hash,
             ..Default::default()
         };
-        let (global_meta, data_objects) =
-            py.detach(|| decode(&msg_bytes, &options).map_err(to_py_err))?;
-        let result_list = data_objects_to_python(py, &data_objects)?;
+        let (global_meta, data_objects, hashes) =
+            py.detach(|| decode_with_hashes(&msg_bytes, &options).map_err(to_py_err))?;
+        let result_list = data_objects_to_python(py, &data_objects, &hashes)?;
         Ok(Some(pack_message(
             py,
             PyMetadata { inner: global_meta },
@@ -2196,7 +2219,10 @@ fn py_objects(
         ..Default::default()
     };
     let inner = core_objects(&buf, options).map_err(to_py_err)?;
-    Ok(PyObjectIter { inner })
+    let hashes = data_object_inline_hashes(&buf)
+        .map_err(to_py_err)?
+        .into_iter();
+    Ok(PyObjectIter { inner, hashes })
 }
 
 /// Lazy iterator over the decoded objects in a single message.
@@ -2207,6 +2233,7 @@ fn py_objects(
 #[pyclass(name = "ObjectIter")]
 struct PyObjectIter {
     inner: CoreObjectIter,
+    hashes: std::vec::IntoIter<Option<u64>>,
 }
 
 #[pymethods]
@@ -2218,11 +2245,12 @@ impl PyObjectIter {
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
         // Decode the next object off-GIL; `bytes_to_numpy` runs under
         // the GIL because it constructs Python (numpy) objects.
+        let hash = self.hashes.next().flatten();
         match py.detach(|| self.inner.next()) {
             None => Ok(None),
             Some(Ok((desc, bytes))) => {
                 let arr = bytes_to_numpy(py, &desc, &bytes)?;
-                let py_desc = PyDataObjectDescriptor { inner: desc }
+                let py_desc = PyDataObjectDescriptor { inner: desc, hash }
                     .into_pyobject(py)?
                     .into_any()
                     .unbind();
@@ -2266,7 +2294,12 @@ impl PyObjectIter {
 fn py_objects_metadata(buf: PyBackedBytes) -> PyResult<PyObjectMetadataIter> {
     let descs: Vec<DataObjectDescriptor> =
         core_objects_metadata(&buf).map_err(to_py_err)?.collect();
-    Ok(PyObjectMetadataIter { descs, index: 0 })
+    let hashes = data_object_inline_hashes(&buf).map_err(to_py_err)?;
+    Ok(PyObjectMetadataIter {
+        descs,
+        hashes,
+        index: 0,
+    })
 }
 
 /// Lazy iterator over the per-object descriptors in a message.
@@ -2277,6 +2310,7 @@ fn py_objects_metadata(buf: PyBackedBytes) -> PyResult<PyObjectMetadataIter> {
 #[pyclass(name = "ObjectMetadataIter")]
 struct PyObjectMetadataIter {
     descs: Vec<DataObjectDescriptor>,
+    hashes: Vec<Option<u64>>,
     index: usize,
 }
 
@@ -2294,6 +2328,7 @@ impl PyObjectMetadataIter {
         self.index += 1;
         let obj = PyDataObjectDescriptor {
             inner: self.descs[i].clone(),
+            hash: self.hashes.get(i).copied().flatten(),
         };
         Ok(Some(obj.into_pyobject(py)?.into_any().unbind()))
     }
@@ -3918,9 +3953,11 @@ impl PyAsyncTensogramFile {
         };
 
         asyncio_bridge::future_into_py(py, async move {
-            let (global_meta, data_objects) = file.decode_message_async(index, &options).await?;
+            let msg = file.read_message_async(index).await?;
+            let (global_meta, data_objects, hashes) =
+                decode_with_hashes_blocking(msg, options).await?;
             Ok(asyncio_bridge::later(move |py| {
-                let result_list = data_objects_to_python(py, &data_objects)?;
+                let result_list = data_objects_to_python(py, &data_objects, &hashes)?;
                 let msg = pack_message(py, PyMetadata { inner: global_meta }, result_list)?;
                 Ok(msg)
             }))
@@ -3955,15 +3992,18 @@ impl PyAsyncTensogramFile {
         let file = Arc::clone(&self.file);
 
         asyncio_bridge::future_into_py(py, async move {
-            let (meta, descriptors) = file.decode_descriptors_async(msg_index).await?;
+            let (meta, descriptors) = file.decode_descriptors_with_hashes_async(msg_index).await?;
             Ok(asyncio_bridge::later(move |py| {
                 let desc_list: Vec<Py<PyAny>> = descriptors
                     .iter()
-                    .map(|d| {
-                        Ok(PyDataObjectDescriptor { inner: d.clone() }
-                            .into_pyobject(py)?
-                            .into_any()
-                            .unbind())
+                    .map(|(d, hash)| {
+                        Ok(PyDataObjectDescriptor {
+                            inner: d.clone(),
+                            hash: *hash,
+                        }
+                        .into_pyobject(py)?
+                        .into_any()
+                        .unbind())
                     })
                     .collect::<PyResult<_>>()?;
                 let result = PyDict::new(py);
@@ -4001,12 +4041,12 @@ impl PyAsyncTensogramFile {
         };
 
         asyncio_bridge::future_into_py(py, async move {
-            let (meta, desc, data) = file
-                .decode_object_async(msg_index, obj_index, &options)
+            let (meta, desc, data, hash) = file
+                .decode_object_with_hash_async(msg_index, obj_index, &options)
                 .await?;
             Ok(asyncio_bridge::later(move |py| {
                 let arr = bytes_to_numpy(py, &desc, &data)?;
-                let py_desc = PyDataObjectDescriptor { inner: desc }
+                let py_desc = PyDataObjectDescriptor { inner: desc, hash }
                     .into_pyobject(py)?
                     .into_any()
                     .unbind();
@@ -4136,15 +4176,15 @@ impl PyAsyncTensogramFile {
 
         asyncio_bridge::future_into_py(py, async move {
             let batch = file
-                .decode_object_batch_async(&msg_indices, obj_index, &options)
+                .decode_object_batch_with_hashes_async(&msg_indices, obj_index, &options)
                 .await?;
 
             Ok(asyncio_bridge::later(move |py| {
                 let py_results: Vec<PyObject> = batch
                     .into_iter()
-                    .map(|(meta, desc, data)| {
+                    .map(|(meta, desc, data, hash)| {
                         let arr = bytes_to_numpy(py, &desc, &data)?;
-                        let py_desc = PyDataObjectDescriptor { inner: desc }
+                        let py_desc = PyDataObjectDescriptor { inner: desc, hash }
                             .into_pyobject(py)?
                             .into_any()
                             .unbind();
@@ -4297,9 +4337,10 @@ impl PyAsyncTensogramFileIter {
         let file = Arc::clone(&self.file);
         let options = DecodeOptions::default();
         Ok(Some(asyncio_bridge::future_into_py(py, async move {
-            let (meta, objects) = file.decode_message_async(idx, &options).await?;
+            let msg = file.read_message_async(idx).await?;
+            let (meta, objects, hashes) = decode_with_hashes_blocking(msg, options).await?;
             Ok(asyncio_bridge::later(move |py| {
-                let result_list = data_objects_to_python(py, &objects)?;
+                let result_list = data_objects_to_python(py, &objects, &hashes)?;
                 pack_message(py, PyMetadata { inner: meta }, result_list)
             }))
         })?))
@@ -4542,12 +4583,13 @@ impl PyAsyncStreamingEncoder {
     ) -> PyResult<Bound<'py, PyAny>> {
         let map = py_dict_to_btree(extra.as_any(), &|| "_extra_".to_string())?;
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        asyncio_bridge::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             let enc = guard
                 .as_mut()
                 .ok_or_else(|| PyRuntimeError::new_err("AsyncStreamingEncoder already finished"))?;
-            enc.set_footer_metadata(map).map_err(to_py_err)
+            enc.set_footer_metadata(map)?;
+            Ok(())
         })
     }
 
@@ -5968,16 +6010,50 @@ fn extract_pre_encoded_item(item: &Bound<'_, PyAny>, caller: &str) -> PyResult<V
 }
 
 /// Convert decoded data objects to a Python list of (descriptor, ndarray) tuples.
+/// A decoded message with the inline hash of each object's frame.
+type DecodedWithHashes = (
+    GlobalMetadata,
+    Vec<(DataObjectDescriptor, Vec<u8>)>,
+    Vec<Option<u64>>,
+);
+
+/// Decode a whole message, and take the hash of each object from it.
+fn decode_with_hashes(
+    msg: &[u8],
+    options: &DecodeOptions,
+) -> Result<DecodedWithHashes, TensogramError> {
+    let (meta, objects) = decode(msg, options)?;
+    let hashes = data_object_inline_hashes(msg)?;
+    Ok((meta, objects, hashes))
+}
+
+/// [`decode_with_hashes`] on a thread that may block, for the asynchronous
+/// functions.
+#[cfg(feature = "async")]
+async fn decode_with_hashes_blocking(
+    msg: Vec<u8>,
+    options: DecodeOptions,
+) -> Result<DecodedWithHashes, asyncio_bridge::Failure> {
+    let decoded = pyo3_async_runtimes::tokio::get_runtime()
+        .spawn_blocking(move || decode_with_hashes(&msg, &options))
+        .await
+        .map_err(|e| PyRuntimeError::new_err(format!("decoding task failed: {e}")))?;
+    Ok(decoded?)
+}
+
 fn data_objects_to_python(
     py: Python<'_>,
     data_objects: &[(DataObjectDescriptor, Vec<u8>)],
+    hashes: &[Option<u64>],
 ) -> PyResult<PyObject> {
     let items: PyResult<Vec<PyObject>> = data_objects
         .iter()
-        .map(|(desc, bytes)| {
+        .enumerate()
+        .map(|(i, (desc, bytes))| {
             let arr = bytes_to_numpy(py, desc, bytes)?;
             let py_desc = PyDataObjectDescriptor {
                 inner: desc.clone(),
+                hash: hashes.get(i).copied().flatten(),
             }
             .into_pyobject(py)?
             .into_any()
@@ -5998,14 +6074,17 @@ fn data_objects_to_python(
 fn objects_with_masks_to_python(
     py: Python<'_>,
     objects: &[tensogram_lib::DecodedObjectWithMasks],
+    hashes: &[Option<u64>],
 ) -> PyResult<PyObject> {
     use numpy::PyArray1;
     let items: PyResult<Vec<PyObject>> = objects
         .iter()
-        .map(|obj| {
+        .enumerate()
+        .map(|(i, obj)| {
             let arr = bytes_to_numpy(py, &obj.descriptor, &obj.payload)?;
             let py_desc = PyDataObjectDescriptor {
                 inner: obj.descriptor.clone(),
+                hash: hashes.get(i).copied().flatten(),
             }
             .into_pyobject(py)?
             .into_any()

@@ -40,7 +40,7 @@ namespace {
 std::string f32_json(std::size_t n) {
     return std::string(R"({"version":3,"descriptors":[{)")
         + R"("type":"ndarray","ndim":1,)"
-        + "\"shape\":[" + std::to_string(n) + "],\"strides\":[4],"
+        + "\"shape\":[" + std::to_string(n) + "],\"strides\":[1],"
         + R"("dtype":"float32","byte_order":"little",)"
         + R"("encoding":"none","filter":"none","compression":"none"}]})";
 }
